@@ -69,8 +69,8 @@ def test_its_name_is_one_the_front_end_picks_up_and_the_dialog_says_what_it_is()
     assert SET.display_name_of({"precision": "f16"}) == "Music Flamingo 2601 for audio.cpp"   # one precision only
     purpose = SET.purpose_of()
     assert "Describe source" in purpose and "same style" in purpose
-    assert "expected peak VRAM unmeasured" in purpose                  # nobody measured it: said, never guessed
-    assert "GiB" not in purpose
+    assert "10418 MiB" in purpose and "unmeasured" not in purpose      # measured live on 2026-12-21
+    assert "10.25 GiB" in purpose                                       # the declared 10500 MiB, as the dialog says sizes
     assert "llama-server" in SET.CONSEQUENCE_IF_DECLINED
 
 
@@ -95,7 +95,7 @@ def test_the_row_the_registration_and_the_problem(tmp_path):
     row = _row(engine)
     assert row["name"] == "Music Flamingo 2601" and row["setting"] is None and row["precision"] == "q8_0"
     assert row["download_name"] == KEY and row["present"] is False and row["licence"]["key"] == SET.LICENCE["key"]
-    assert row["precisions"][0]["size_bytes"] == SIZE and row["precisions"][0]["vram_mib"] is None
+    assert row["precisions"][0]["size_bytes"] == SIZE and row["precisions"][0]["vram_mib"] == 10500
     reg = engine.music_flamingo_registration()
     assert (reg.id, reg.family, reg.task) == ("music_flamingo_2601", "audio_flamingo", "asr")
     assert reg.path == ac.default_models_dir(home) / FILE

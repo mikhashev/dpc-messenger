@@ -69,7 +69,7 @@ class TestThePins:
 
     def test_the_default_is_audio_cpps_own_and_no_vram_is_guessed(self):
         assert ac.ACE_STEP_DEFAULT_PRECISION == mmf.AUDIOCPP_ACE_STEP_MODELS.DEFAULT_PRECISION == "bf16"
-        assert {p: o.vram_mib for p, o in ac.ACE_STEP_PRECISIONS.items()} == {"q8_0": None, "bf16": None}
+        assert {p: o.vram_mib for p, o in ac.ACE_STEP_PRECISIONS.items()} == {"q8_0": None, "bf16": 17400}   # BF16 measured live 2026-12-21; Q8_0 not run
         assert "sampling can fail" in ac.ACE_STEP_PRECISIONS["q8_0"].vram_note
 
     def test_the_licence_is_the_models_mit_at_the_pinned_revision(self):
@@ -236,7 +236,7 @@ def test_the_packages_table_has_the_row_with_its_choice_pins_and_its_own_setting
     # The engine settings' form binds the row to its own key, never to ACE Music's (team chat 1013-1015).
     assert row["setting"] == "audiocpp_ace_step_precision"
     assert {p["precision"]: (p["size_bytes"], p["vram_mib"], p["present"]) for p in row["precisions"]} == {
-        "q8_0": (6185468096, None, False), "bf16": (len(PACKAGE_BYTES), None, True)}
+        "q8_0": (6185468096, None, False), "bf16": (len(PACKAGE_BYTES), 17400, True)}
     assert row["licence"]["key"] == "mit"
     install = make_engine(home).package_install_info("ace_step")
     assert install["model_files_present"] is True and install["download_name"] == "audiocpp-ace-step-models"

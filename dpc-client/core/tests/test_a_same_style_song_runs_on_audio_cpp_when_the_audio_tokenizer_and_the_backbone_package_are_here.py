@@ -113,7 +113,7 @@ def test_the_download_names_both_files_and_their_sizes_until_they_are_in_place_a
     settings = SimpleNamespace(dpc_home_dir=tmp_path / "home", get=lambda s, k, f=None: f)
     assert models.download_config(settings) == {"models_dir": str(ac.default_models_dir(tmp_path / "home")),
                                                 "precision": "q8_0"}
-    assert "unmeasured" in models.purpose_of(config)
+    assert "5494 MiB" in models.purpose_of(config)   # measured live on 2026-12-21, said as measured
 
 
 def test_the_engine_lists_the_package_without_a_precision_key_and_says_whether_it_is_here(tmp_path, monkeypatch):

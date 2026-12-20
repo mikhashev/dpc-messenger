@@ -255,7 +255,9 @@ ACE_STEP_NAME = "ACE-Step 1.5 Turbo"
 ACE_STEP_PRECISIONS: Dict[str, PackagePrecision] = {
     "q8_0": PackagePrecision("q8_0", Path("ACE-Step1.5-GGUF") / "turbo" / "ace-step-1.5-turbo-q8_0.gguf", None,
                              "unmeasured; audio.cpp grades its Q8_0 planner as one whose sampling can fail"),
-    "bf16": PackagePrecision("bf16", Path("ACE-Step1.5-GGUF") / "turbo" / "ace-step-1.5-turbo-bf16.gguf"),
+    "bf16": PackagePrecision("bf16", Path("ACE-Step1.5-GGUF") / "turbo" / "ace-step-1.5-turbo-bf16.gguf", 17400,
+                             "a 6 s repaint of a 30 s song peaked at 17326 MiB with the server alone on the card on "
+                             "2026-12-21 (a 30 s song from text: 12704 MiB); declared as the larger, rounded up"),
 }
 ACE_STEP_DEFAULT_PRECISION = "bf16"
 ACE_STEP_PRECISION_SETTING = "audiocpp_ace_step_precision"
@@ -416,7 +418,8 @@ MUSIC_FLAMINGO_MAX_AUDIO_S = 1200.0
 MUSIC_FLAMINGO_PRECISION = "q8_0"
 MUSIC_FLAMINGO_PRECISIONS: Dict[str, PackagePrecision] = {
     MUSIC_FLAMINGO_PRECISION: PackagePrecision(
-        MUSIC_FLAMINGO_PRECISION, Path("Audio-Flamingo-GGUF") / "music-flamingo-2601-q8_0.gguf"),   # VRAM unmeasured
+        MUSIC_FLAMINGO_PRECISION, Path("Audio-Flamingo-GGUF") / "music-flamingo-2601-q8_0.gguf", 10500,
+        "a 150 s track described whole peaked at 10418 MiB with the server alone on the card on 2026-12-21, rounded up"),
 }
 MUSIC_FLAMINGO_PACKAGE = MUSIC_FLAMINGO_PRECISIONS[MUSIC_FLAMINGO_PRECISION].package
 MUSIC_FLAMINGO_LICENCE = "nvidia-oneway-noncommercial"
@@ -487,7 +490,8 @@ YUE2_MERT = _YUE2_AUDIO_TOKENIZER_DIR / "MERT-v2-FullSong-Q8_0.gguf"
 YUE2_AUDIO_TOKENIZER_PRECISIONS: Dict[str, PackagePrecision] = {
     YUE2_AUDIO_TOKENIZER_PRECISION: PackagePrecision(
         YUE2_AUDIO_TOKENIZER_PRECISION, _YUE2_AUDIO_TOKENIZER_DIR / "yue2-mothersuperior-realaudio-tokenizer-v4-Q8_0.gguf",
-        companions=(YUE2_MERT,)),
+        5500, "a same-style job (a 30 s section, two 60 s takes on the stock 3B Q8_0, which shares the session) peaked "
+              "at 5494 MiB on an empty card on 2026-12-21, rounded up", companions=(YUE2_MERT,)),
 }
 YUE2_AUDIO_TOKENIZER_LICENCE = "cc-by-nc-4.0"
 
