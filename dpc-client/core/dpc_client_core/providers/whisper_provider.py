@@ -44,6 +44,8 @@ DEFAULT_IDLE_UNLOAD_S = 300.0
 MODEL_CHILD_DEFAULT_IDLE_UNLOAD_S = 30.0
 # How long shutdown waits for running transcriptions before it unloads anyway.
 SHUTDOWN_DRAIN_S = 10.0
+# Share of `shutdown_unload`'s budget given to waiting for running transcriptions before unloading anyway.
+_SHUTDOWN_DRAIN_FRACTION = 0.8
 
 # mlx-whisper's `hallucination_silence_threshold` for the music path (`with_detail`): a segment that
 # sits in more than this much silence around a suspect word is skipped.
@@ -2797,11 +2799,12 @@ class LocalWhisperProvider(AIProvider):
         deadline = loop.time() + timeout
         twin = self._cpu_twin
         self._cpu_twin = None
+        drain_s = timeout * _SHUTDOWN_DRAIN_FRACTION
         try:
-            await asyncio.wait_for(self._drained.wait(), timeout * 0.8)
+            await asyncio.wait_for(self._drained.wait(), drain_s)
         except asyncio.TimeoutError:
             logger.warning("Whisper '%s': %d transcription(s) still running after %g s at shutdown; "
-                           "unloading anyway", self.alias, self._active_transcriptions, timeout * 0.8)
+                           "unloading anyway", self.alias, self._active_transcriptions, drain_s)
         self.retire(detach_child=False)
         await self._stop_audiocpp("shutdown", force=True)
 

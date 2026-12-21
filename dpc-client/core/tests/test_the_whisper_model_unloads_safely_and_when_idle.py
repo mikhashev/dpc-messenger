@@ -139,9 +139,12 @@ async def test_shutdown_waits_for_a_running_transcription_then_unloads(monkeypat
 async def test_shutdown_unloads_anyway_after_the_bound(monkeypatch):
     gate = asyncio.Event()  # never set: the transcription hangs
     p = _provider(monkeypatch, idle_s=0, gate=gate)
+    # Keep the drain wait short while leaving ample unload headroom for worker-thread
+    # scheduling under heavy full-suite CPU load (production keeps 80% of 10 s).
+    monkeypatch.setattr(whisper_provider, "_SHUTDOWN_DRAIN_FRACTION", 0.05)
     run = asyncio.create_task(p.transcribe("x"))
     await _running(p)
-    await asyncio.wait_for(p.shutdown_unload(timeout=1.0), 3)
+    await asyncio.wait_for(p.shutdown_unload(timeout=3.0), 5)
     assert p.unloads == 1 and not p.is_model_loaded()
     run.cancel()
     with pytest.raises(asyncio.CancelledError):

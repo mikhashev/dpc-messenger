@@ -204,12 +204,14 @@ def test_a_relative_yue2_models_folder_is_made_absolute_and_its_copies_are_hashe
     st = bad.stat()
     os.utime(bad, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000_000))
     assert [f.name for f in pinned.missing(config)] == [HEAD_NAME]
-    # Sibling: a different-size overwrite invalidates the cache without changing mtime_ns.
+    # Sibling: a different-size overwrite invalidates the cache even with identical mtime_ns.
     good = _put(where / "serveurperso", HEAD_NAME, HEAD_BYTES)
     st = good.stat()
-    os.utime(good, ns=(st.st_atime_ns, st.st_mtime_ns + 10_000_000_000))
+    good_mtime = st.st_mtime_ns + 10_000_000_000
+    os.utime(good, ns=(st.st_atime_ns, good_mtime))
     assert pinned.missing(config) == []
-    _put(where / "serveurperso", HEAD_NAME, bytes(len(HEAD_BYTES) + 7))
+    diff = _put(where / "serveurperso", HEAD_NAME, bytes(len(HEAD_BYTES) + 7))
+    os.utime(diff, ns=(st.st_atime_ns, good_mtime))
     assert [f.name for f in pinned.missing(config)] == [HEAD_NAME]
 
 
