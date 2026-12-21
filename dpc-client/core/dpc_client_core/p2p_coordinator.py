@@ -136,10 +136,10 @@ def _taken_out_by_owner_cause(error: BaseException) -> bool:
 
 
 def _music_model_of(passport: Dict[str, Any]) -> Optional[str]:
-    """The model a music call's usage row names: the backbone file the passport lists, else None."""
+    """The model a music call's usage row names: the backbone/model file the passport lists, else None."""
     models = passport.get("models") if isinstance(passport, dict) else None
     for item in models if isinstance(models, list) else []:
-        if isinstance(item, dict) and item.get("role") == "backbone" and isinstance(item.get("file"), str):
+        if isinstance(item, dict) and item.get("role") in ("backbone", "model") and isinstance(item.get("file"), str):
             return item["file"][:128]
     return None
 
@@ -1907,15 +1907,24 @@ class P2PCoordinator:
         if await self._answer_a_known_music_call(peer_id, request_id):
             return
         try:
+            from .music import audiocpp as ac
+            from .music import job_schemas as js
+            from .music.runner import yue2_on_audiocpp
             store = await self.service._music_jobs()
             engines = self.service._music_engine_set()
-            engine = engines.find("yue2")
+            ac_engine = engines.find(ac.KEY)
+            if ac_engine is not None and isinstance(raw, dict) and await asyncio.to_thread(
+                yue2_on_audiocpp, js.GENERATE_FROM_TEXT, raw, ac_engine
+            ):
+                engine = ac_engine
+            else:
+                engine = engines.find("yue2")
         except Exception:
             logger.error("The music service did not open for a peer's call", exc_info=True)
             engines = engine = store = None
         if engine is None:
             await self._send_music_status(peer_id, request_id, MUSIC_CALL_FAILED,
-                                          error="yue2.cpp is not set up on this node", failure_class=ENGINE_FAILED)
+                                          error="no YuE2 engine is set up on this node", failure_class=ENGINE_FAILED)
             return
         problem = self._music_card_problem(engines, engine)
         if problem is not None:
@@ -2132,6 +2141,15 @@ class P2PCoordinator:
             await self._send_music_status(peer_id, request_id, MUSIC_CALL_FAILED, error=words,
                                           failure_class=failure_class)
 
+        from .music import audiocpp as ac
+        from .music import job_schemas as js
+        is_audiocpp = getattr(engine, "KEY", None) == ac.KEY
+        engine_name = ac.ENGINE_ID if is_audiocpp else "yue2.cpp"
+        backbone = params.get("backbone") or js.YUE2_BACKBONE_DEFAULT
+        vram_mib: Optional[int] = None
+        if is_audiocpp:
+            prec = await asyncio.to_thread(engine.yue2_precision, backbone)
+            vram_mib = getattr(prec, "vram_mib", None)
         self._music_calls_served.add(key)
         try:
             folder = await asyncio.to_thread(store.open_call, peer_id, request_id, kind)
@@ -2139,8 +2157,9 @@ class P2PCoordinator:
                 started_at = datetime.now(timezone.utc)
                 t0 = time.monotonic()
                 try:
+                    lease_kw = {"vram_mib": vram_mib} if (is_audiocpp and vram_mib is not None) else {}
                     async with engine.in_use(f"music call of peer {peer_id}", check=the_peer_is_still_there,
-                                             expected_s=expected_s_of(params)):
+                                             expected_s=expected_s_of(params), **lease_kw):
                         # Only now is the call running: a lease refusal above answers busy (Zcode #82).
                         await self._send_music_status(peer_id, request_id, MUSIC_CALL_RUNNING)
                         out = await run_yue2_synth(engines, engine, params, body, folder, timeout_s=wait_s,
@@ -2150,16 +2169,25 @@ class P2PCoordinator:
                     engine.card_lease.release_when_empty("a peer's music call ended with no engine running",
                                                          holds=engine.alive)
                 wav = out["wav"]
-                engine_output = await asyncio.to_thread(engine_output_of, wav, out["latent_sha256"])
+                if is_audiocpp:
+                    engine_output = await asyncio.to_thread(engine_output_of, wav, out["latent_sha256"], fmt="wav")
+                else:
+                    engine_output = await asyncio.to_thread(engine_output_of, wav, out["latent_sha256"])
                 size = wav.stat().st_size
                 if size <= 0 or size > MEDIA_MAX_BYTES:
                     raise MusicEngineError("engine_failed", f"the engine's output is {size} bytes")
                 sent = _json.loads(body.decode("utf-8"))
                 device = await asyncio.to_thread(prov.device_identity)
+                out_engine = out.get("engine") or engine_name
+                if out_engine == ac.ENGINE_ID:
+                    passport_replay = {"sent": sent, "replay": out["replay"], "backbone": backbone,
+                                       "precision": out.get("precision")}
+                else:
+                    passport_replay = {"sent": sent, "replay": out["replay"], "lm_seed": sent.get("lm_seed"),
+                                       "backbone": backbone}
                 passport, _text = prov.build_passport(
-                    engine="yue2.cpp", identity=out["identity"], engine_output=engine_output, device=device,
-                    replay={"sent": sent, "replay": out["replay"], "lm_seed": sent.get("lm_seed"),
-                            "backbone": params.get("backbone") or "stock"})
+                    engine=out_engine, identity=out["identity"], engine_output=engine_output, device=device,
+                    replay=passport_replay)
                 self._record_music_call(peer_id=peer_id, request_id=request_id, kind=kind, passport=passport,
                                         started_at=started_at, duration_s=card_s)
                 chunks = max(1, -(-size // MEDIA_CHUNK_BYTES))
@@ -2217,7 +2245,7 @@ class P2PCoordinator:
         except MusicEngineError as exc:
             # The engine's own words may hold a path, and its log tail the peer's text: the first line is
             # logged here (the engine's log keeps the rest, D5), nothing of it is sent.
-            logger.warning("Music call %s of %s failed in yue2.cpp (%s): %s", request_id, peer_id, exc.code,
+            logger.warning("Music call %s of %s failed in %s (%s): %s", request_id, peer_id, engine_name, exc.code,
                            str(exc.message).splitlines()[0][:200] if exc.message else "")
             if exc.code in START_REFUSALS_THAT_ARE_BUSY:
                 # Not enough free memory or the card taken at the start: busy now, the peer tries again (Zcode #91).
@@ -2225,7 +2253,7 @@ class P2PCoordinator:
             elif exc.code == "backend_stopping":
                 await fail("the owner's node is restarting, try again later", OWNER_RESTARTED)
             else:
-                await fail("yue2.cpp failed on this node", ENGINE_FAILED)
+                await fail(f"{engine_name} failed on this node", ENGINE_FAILED)
         except Exception as exc:
             logger.error("Music call %s of %s failed: %s", request_id, peer_id, exc, exc_info=True)
             await fail("the call failed on this node", ENGINE_FAILED)

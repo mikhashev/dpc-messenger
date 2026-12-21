@@ -270,12 +270,12 @@ def test_an_adapter_is_refused_on_rs_ftw_only(backbone, adapters, ok):
         assert err.value.field == "adapters" and "takes no adapter" in err.value.message
 
 
-@pytest.mark.parametrize("backbone,refused", [(V2, True), ("stock", False)])
+@pytest.mark.parametrize("backbone,refused", [(V2, False), ("stock", False)])
 def test_another_node_is_not_asked_to_run_rs_ftw(backbone, refused):
     report = {"name": "studio", "steps": {"yue2.synth": {"status": "shared"}}, "adapters": []}
     _out, _choice, why = remote_job_params({"engine": "yue2", "backbone": backbone, "lyrics": "la", "style": "x"},
                                            report, "dpc-node-" + "a" * 32, at="2026-12-18T00:00:00Z")
-    assert (why is not None and "runs on audio.cpp" in why) if refused else why is None
+    assert why is None
 
 
 @pytest.mark.parametrize("backbone", ["rs-ftw-4.6b-v2", "rs-ftw-4.6b"])
@@ -304,9 +304,9 @@ def test_yue2_is_offered_on_audio_cpp_when_yue2_cpp_is_missing(tmp_path, yue2_st
     assert backbones[V2]["present"] is package and backbones[V2]["runtime"] == "audio.cpp"
     assert backbones[V1]["present"] is False and "no YuE2 RS-FTW 4.6B package (Q8_0)" in backbones[V1]["reason"]
     assert str(tmp_path) not in json.dumps(report) and tmp_path.name not in json.dumps(report)
-    # The peer steps run on yue2.cpp alone: audio.cpp does not make them shared.
+    # YuE2 peer step yue2.synth is shared on both yue2.cpp and audio.cpp when a YuE2 package is here.
     peer = caps.peer_report(["yue2.synth"])
-    assert peer["steps"]["yue2.synth"]["status"] == ("shared" if yue2_state == "stopped" else "unavailable")
+    assert peer["steps"]["yue2.synth"]["status"] == ("shared" if available else "unavailable")
     if available:
         with pytest.raises(js.ParamsError) as err:
             caps.check_params(js.GENERATE_FROM_TEXT, js.normalize_params_from_text(

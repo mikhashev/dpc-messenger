@@ -1269,12 +1269,16 @@ class MusicCapabilities:
         key = STEP_ENGINES.get(step)
         if key is not None:
             st = statuses.get(key) or self.engine_status(key)
-            if key in (js.ENGINE_YUE2, js.ENGINE_ACESTEP) and st.engine_id == "audio.cpp":
-                # The peer steps run on yue2.cpp and acestep.cpp only: YuE2 and ACE-Step on audio.cpp are not
-                # among them yet.
+            if key == js.ENGINE_ACESTEP and st.engine_id == "audio.cpp":
+                # ACE-Step peer steps run on acestep.cpp only.
                 st = self._safe(self._probe_of(key), key)
             ok = st.available
-            if ok and step == "yue2.transcribe":
+            if ok and key == js.ENGINE_YUE2 and st.engine_id == "audio.cpp":
+                if step == "yue2.transcribe":
+                    ok = self._cover_on_audiocpp_problem(js.YUE2_STOCK) is None
+                elif step == "yue2.tokenize":
+                    ok = self._same_style_on_audiocpp_problem(js.YUE2_STOCK) is None
+            elif ok and step == "yue2.transcribe":
                 ok = self._yue2_transcriber_problem() is None
             elif ok and step == "yue2.tokenize":
                 ok = self._yue2_tokenizer_problem() is None

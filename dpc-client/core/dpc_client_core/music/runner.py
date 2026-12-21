@@ -2131,17 +2131,24 @@ class MusicJobRunner:
                                   variant: int, variants: int, seed: int, sent: Mapping[str, Any],
                                   replay: Mapping[str, Any], replay_raw: bytes, job: Mapping[str, Any],
                                   identity: Dict[str, Any], precision: Any, backbone: str, name: str, name_of: str,
-                                  version: str, wav: Path, size: int) -> None:
+                                  version: str, wav: Path, size: int,
+                                  remote: Optional[Mapping[str, Any]] = None) -> None:
         """One YuE2 take made on audio.cpp (`wav`, `size` bytes) with its record."""
         v_seed = int(sent["request"]["seed"])
         payloads = {p["name"]: p["sha256"] for p in job.get("payloads") or []}
 
         def make_record(facts: Dict[str, Any]) -> Dict[str, Any]:
-            return prov.build_yue2_audiocpp_record(
+            if remote is not None:
+                facts = {**facts, "device": remote["device"]}
+            rec = prov.build_yue2_audiocpp_record(
                 job_id=job_id, variant=variant, params=params, identity=identity, sent=sent, replay=replay,
                 seed=seed, variant_seed=v_seed, backbone=backbone, payloads=payloads,
                 engine_choice=job.get("engine_choice"), requested_by=job.get("requested_by"),
                 job_request=job.get("request"), **facts)
+            if remote is not None:
+                rec["computed_on"] = dict(remote["computed_on"])
+                rec["asserted_by"] = dict(remote["asserted_by"])
+            return rec
 
         tokens = replay["semantic_tokens"]
         abc = replay["abc"]
@@ -2408,21 +2415,44 @@ class MusicJobRunner:
                     sent, replay = facts["sent"], facts["replay"]
                     # The request the node ran and its replay, kept with the job as a local run keeps them.
                     replay_raw = json.dumps(replay, ensure_ascii=False).encode("utf-8") if replay else b""
-                    await self._call(self.store.write_payload, job_id, yue2_request_name(variant),
-                                     json.dumps(sent, ensure_ascii=False).encode("utf-8"), endpoint="/synth")
-                    if replay_raw:
-                        await self._call(self.store.write_payload, job_id, yue2_result_name(variant), replay_raw,
-                                         endpoint="/synth")
-                    current = await self._get(job_id)
-                    payloads = {p["name"]: p["sha256"] for p in (current or {}).get("payloads") or []}
-                    await self._yue2_take(job_id, params, out_dir, slug_of(job_request_title(current)
-                                                                           or params.get("style") or ""),
-                                          part, 0, part.stat().st_size, variant, seed, sent, replay, replay_raw,
-                                          payloads, facts["identity"], facts["latent_sha256"],
-                                          engine_choice=(current or {}).get("engine_choice"),
-                                          title=take_title_of(current, variant, variants, "") or None,
-                                          requested_by=(current or {}).get("requested_by"),
-                                          job_request=(current or {}).get("request"), remote=facts)
+                    if facts.get("engine") == ac.ENGINE_ID:
+                        from types import SimpleNamespace
+                        req_name = ace_music_request_name(variant)
+                        await self._call(self.store.write_payload, job_id, req_name,
+                                         json.dumps(sent, ensure_ascii=False).encode("utf-8"), endpoint="/v1/tasks/run")
+                        if replay_raw:
+                            await self._call(self.store.write_payload, job_id, yue2_audiocpp_result_name(variant),
+                                             replay_raw, endpoint="/v1/tasks/run")
+                        current = await self._get(job_id)
+                        backbone = facts["backbone"]
+                        prec_key = facts.get("precision") or ac.YUE2_DEFAULT_PRECISION
+                        precs = ac.YUE2_PRECISIONS.get(backbone) or {}
+                        prec_obj = precs.get(prec_key) or SimpleNamespace(precision=prec_key, label=prec_key.upper())
+                        model_name = (facts["identity"].get("models") or {}).get("model", {}).get("name") or ac.YUE2_NAMES.get(backbone, backbone)
+                        await self._audiocpp_yue2_take(
+                            job_id=job_id, params=params, out_dir=out_dir,
+                            slug=slug_of(job_request_title(current) or params.get("style") or ""),
+                            variant=variant, variants=variants, seed=seed, sent=sent, replay=replay,
+                            replay_raw=replay_raw, job=current or job, identity=facts["identity"],
+                            precision=prec_obj, backbone=backbone, name=req_name, name_of=model_name,
+                            version=str(facts["identity"].get("version") or ""), wav=part, size=part.stat().st_size,
+                            remote=facts)
+                    else:
+                        await self._call(self.store.write_payload, job_id, yue2_request_name(variant),
+                                         json.dumps(sent, ensure_ascii=False).encode("utf-8"), endpoint="/synth")
+                        if replay_raw:
+                            await self._call(self.store.write_payload, job_id, yue2_result_name(variant), replay_raw,
+                                             endpoint="/synth")
+                        current = await self._get(job_id)
+                        payloads = {p["name"]: p["sha256"] for p in (current or {}).get("payloads") or []}
+                        await self._yue2_take(job_id, params, out_dir, slug_of(job_request_title(current)
+                                                                               or params.get("style") or ""),
+                                              part, 0, part.stat().st_size, variant, seed, sent, replay, replay_raw,
+                                              payloads, facts["identity"], facts["latent_sha256"],
+                                              engine_choice=(current or {}).get("engine_choice"),
+                                              title=take_title_of(current, variant, variants, "") or None,
+                                              requested_by=(current or {}).get("requested_by"),
+                                              job_request=(current or {}).get("request"), remote=facts)
                 finally:
                     part.unlink(missing_ok=True)
                 await self._progress(job_id, round(0.05 + 0.95 * variant / variants, 4))

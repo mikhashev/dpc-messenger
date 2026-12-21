@@ -1126,9 +1126,10 @@ def finalize(rec: Dict[str, Any], *, extra_private: Sequence[str] = ()) -> Tuple
 # What the owner's node returns with a call's output: identity and replay material from a
 # whitelist, names and hashes only. Never `form_info()` (paths) or `status()` (PID, port, holder).
 
-PASSPORT_ENGINES = ("acestep.cpp", "yue2.cpp")
+PASSPORT_ENGINES = ("acestep.cpp", "yue2.cpp", "audio.cpp")
 _PASSPORT_REPLAY = {"acestep.cpp": ("lm_request", "lm_result", "synth_request"),
-                    "yue2.cpp": ("sent", "replay", "lm_seed", "backbone")}
+                    "yue2.cpp": ("sent", "replay", "lm_seed", "backbone"),
+                    "audio.cpp": ("sent", "replay", "backbone", "precision")}
 _PASSPORT_LM_RESULT = ("audio_codes", "lm_seed", "caption", "bpm", "keyscale", "timesignature", "vocal_language",
                        "lyrics", "task_type")
 _PASSPORT_ENGINE_OUTPUT = ("format", "sample_rate", "channels", "bits", "duration_s", "sha256", "latent_sha256")
@@ -1162,7 +1163,7 @@ def build_passport(*, engine: str, identity: Mapping[str, Any], engine_output: M
     if engine not in PASSPORT_ENGINES:
         raise ProvenanceError(f"no passport for engine {str(engine)[:48]!r}")
     version = identity.get("version")
-    adapters = identity.get("adapters") if engine == "yue2.cpp" else []
+    adapters = identity.get("adapters") if engine in ("yue2.cpp", "audio.cpp") else []
     passport: Dict[str, Any] = {
         "engine": engine,
         "engine_version": _ns(version),
@@ -1177,7 +1178,8 @@ def build_passport(*, engine: str, identity: Mapping[str, Any], engine_output: M
     }
     # The owner's own reading of the licence, by its table: the peer keeps it as `asserted_by` and
     # computes its own from the names above (ADR-054 D8).
-    passport["licence"] = licence_record(engine, backbone=replay.get("backbone"), adapters=adapters)
+    passport["licence"] = licence_record(engine, backbone=replay.get("backbone"), adapters=adapters,
+                                         models=identity.get("models"))
     for key in _PASSPORT_REPLAY[engine]:
         if key not in replay:
             continue
