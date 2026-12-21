@@ -1556,7 +1556,10 @@ class AudioCppServer(SupervisedEngine):
         try:
             data = resp.json()
         except ValueError:
-            raise MusicEngineError("engine_refused", f"POST {path} answered no JSON: {resp.text[:200]}") from None
+            # The text is what the server said, and it quotes the files it was given: the folders go before the cut
+            # (as `_error_of` does), because the reason reaches a peer and the log.
+            raise MusicEngineError("engine_refused",
+                                   f"POST {path} answered no JSON: {_without_paths(resp.text[:4000])[:200]}") from None
         if not isinstance(data, dict):
             raise MusicEngineError("engine_refused", f"POST {path} answered {type(data).__name__}, not an object")
         return data
