@@ -310,6 +310,12 @@ def a_card_borrow():
         _CARD_BORROW.reset(token)
 
 
+def in_card_borrow() -> bool:
+    """True when the current call runs inside `a_card_borrow()` under a live turn hold (`_CARD_HOLD`)."""
+    hold = _CARD_HOLD.get()
+    return bool(_CARD_BORROW.get() and hold is not None and hold.live)
+
+
 def _foreign_owner_loop() -> Optional[asyncio.AbstractEventLoop]:
     """The owner loop when the caller runs on another one and the owner is alive."""
     owner = _OWNER_LOOP

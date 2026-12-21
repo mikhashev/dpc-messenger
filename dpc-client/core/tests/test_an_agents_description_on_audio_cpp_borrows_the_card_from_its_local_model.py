@@ -123,3 +123,33 @@ async def test_a_refused_borrow_is_card_busy_with_what_to_do_and_no_alias_descri
             assert not record.exists() or _runs(record) == []
     finally:
         await engine.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_outside_a_turn_a_lease_wait_timeout_carries_no_turn_borrow_wording(tmp_path, monkeypatch):
+    from dpc_client_core.managers import card_lease
+    service, engine, *_ = _setup(tmp_path, monkeypatch, values={"describe_alias": "audiocpp"})
+    try:
+        async def wait_times_out(*_args, **_kwargs):
+            raise card_lease.LeaseWaitedTooLong("music:audiocpp waited for the card", "other", "test")
+
+        monkeypatch.setattr(card_lease, "_enter", wait_times_out)
+
+        # Music Player call outside a turn: must NOT carry turn-borrow guidance.
+        out = await asyncio.wait_for(service.describe_music_track(track_id=TRACK), SLOW)
+        assert out["status"] == "error" and out["code"] == "internal", out
+        assert "not borrowed from this turn's model" not in out["message"]
+        assert "Ask the person to describe it from the Music Player" not in out["message"]
+
+        # Job describer call outside a turn: LeaseWaitedTooLong propagates unchanged (not wrapped as card_busy).
+        track_path = (await service._music()).get_track_path(TRACK)
+        with pytest.raises(card_lease.LeaseWaitedTooLong):
+            await service._music_describe_for_job(track_path, "sha256:" + "0" * 64, 10.0, tmp_path / "work")
+
+        # Inside an active turn borrow (`a_card_borrow` + live `_CARD_HOLD`): keeps turn-borrow `card_busy`.
+        async with a_turn():
+            in_turn = await describe_in_the_turn(service)
+        assert in_turn["status"] == "error" and in_turn["code"] == "card_busy", in_turn
+        assert "not borrowed from this turn's model" in in_turn["message"]
+    finally:
+        await engine.shutdown()

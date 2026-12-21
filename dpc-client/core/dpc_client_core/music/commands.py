@@ -2263,9 +2263,12 @@ class MusicCommandsMixin:
                     await stop_before_the_use_ends()
         except (card_lease.LeaseWouldWaitOnItself, card_lease.LeaseWaitedTooLong) as exc:
             # A turn's description borrows the card from the turn's own alias (rule 9, `card_lease._borrow_for`);
-            # a borrow refused (the turn's limit, its deadline, another holder or a request waiting) is the card's
-            # answer, not the describer's failure, and says what can be done instead.
-            raise mp_describe.DescribeError("card_busy", _card_busy_for_a_description(exc)) from exc
+            # translate to turn-borrow `card_busy` only inside an active turn borrow (`_CARD_BORROW` + live
+            # `_CARD_HOLD`). Calls from the Music Player or `_music_describe_for_job` outside a turn let the
+            # refusal propagate without turn-borrow wording.
+            if card_lease._sup.in_card_borrow():
+                raise mp_describe.DescribeError("card_busy", _card_busy_for_a_description(exc)) from exc
+            raise
         except MusicEngineError as exc:
             raise mp_describe.DescribeError("failed", f"audio.cpp: {exc.message}") from exc
         finally:
