@@ -2081,6 +2081,30 @@ class AudioCppTranscriber(AudioCppServer):
                 "segments": segments}
 
 
+async def stop_shielded_from_a_cancel(engine: Any, why: str, *, keep_the_card: bool, what: str) -> None:
+    """`engine.stop(why, keep_the_card=...)` that a cancel of the caller does not cut short, as the transcriber's
+    `_stop_for_an_abandoned_run` is guarded: a stop cancelled while it waits for the engine's lock would never run, and
+    leave the abandoned run on the card. The stop is its own task, shielded; a cancel of the caller goes on at once and
+    the stop runs to its end. When it ends, a grant that no use holds and no server fills goes back
+    (`release_when_empty`): the caller's own release may have run while the server was still up. A failure of the stop is
+    logged (`what` names the call), never raised."""
+    stop = asyncio.ensure_future(engine.stop(why, keep_the_card=keep_the_card))
+
+    def ended(task: "asyncio.Future[Any]") -> None:
+        if not task.cancelled() and task.exception() is not None:
+            logger.warning("audio.cpp: stopping it after %s failed", what, exc_info=task.exception())
+        lease, alive = getattr(engine, "card_lease", None), getattr(engine, "alive", None)
+        if lease is not None and callable(alive):
+            lease.release_when_empty(f"audio.cpp: the stop after {what} ended", holds=alive)
+    stop.add_done_callback(ended)
+    try:
+        await asyncio.shield(stop)
+    except asyncio.CancelledError:
+        raise   # the caller's cancel: the stop goes on, and `ended` logs and releases
+    except Exception:
+        pass    # logged by `ended`
+
+
 def _timed_out(exc: MusicEngineError) -> bool:
     """Whether `exc` is a request that gave up waiting for the answer (`_post_json` wraps httpx's timeout as
     `engine_unreachable`): not a refusal, not a server that died, not the conversion's own timeout (`decode_failed`)."""

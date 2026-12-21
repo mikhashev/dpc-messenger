@@ -843,23 +843,19 @@ class MusicCommandsMixin:
                     await asyncio.to_thread(engine.release_work_dir, work_dir)
             finally:
                 try:
+                    # A cancel again during the stop does not cut it short (`ac.stop_shielded_from_a_cancel`).
                     if holder is not None and holder is not engine.card_lease and engine.alive():
                         # Beside a job on another engine: the card goes back to that job, not to a warm audio.cpp.
-                        try:
-                            await engine.stop(stop_why)
-                        except Exception:
-                            logger.warning("music: stopping audio.cpp after %s failed", purpose, exc_info=True)
+                        await ac.stop_shielded_from_a_cancel(engine, stop_why, keep_the_card=False, what=purpose)
                     elif (stop_why == ac.CANCEL_STOP and on_the_server and engine.alive()
                           and not any(use is not own_use for use in uses)):
                         # A run is still on the server (a cancelled call's, or one that timed out; this call's request
                         # reached it) and nothing else uses it (the job's own use does not count, open or already
                         # closed): no orphan inference on the card. The job's grant stays while its use is open; a
                         # grant this call opened goes with the stop.
-                        try:
-                            await engine.stop(stop_why, keep_the_card=own_use is not None and own_use in uses)
-                        except Exception:
-                            logger.warning("music: stopping audio.cpp after an abandoned %s failed", purpose,
-                                           exc_info=True)
+                        await ac.stop_shielded_from_a_cancel(
+                            engine, stop_why, keep_the_card=own_use is not None and own_use in uses,
+                            what=f"an abandoned {purpose}")
                 finally:
                     # A grant this call opened that brought no server up (refused, or failed before the spawn) goes
                     # back; a running server keeps it for the idle stop, and the job's own open use keeps its grant.
@@ -2221,18 +2217,14 @@ class MusicCommandsMixin:
             # Inside the use, as `AudioCppTranscriber` stops inside its own: a contender waiting in the lease line
             # is granted the card the moment the use ends, and must not find a server still running our abandoned
             # request. The grant stays (`keep_the_card`) until `release_when_empty` below returns it with the stop.
+            # A cancel again during the stop does not cut it short (`ac.stop_shielded_from_a_cancel`).
             if holder is not None and holder is not engine.card_lease and engine.alive():
                 # Beside a job on another engine: the card goes back to that job, not to a warm audio.cpp.
-                try:
-                    await engine.stop(stop_why, keep_the_card=True)
-                except Exception:
-                    logger.warning("music: stopping audio.cpp after %s failed", purpose, exc_info=True)
+                await ac.stop_shielded_from_a_cancel(engine, stop_why, keep_the_card=True, what=purpose)
             elif (stop_why == ac.CANCEL_STOP and on_the_server and engine.alive()
                   and not any(use is not own_use and use is not mine for use in uses)):
-                try:
-                    await engine.stop(stop_why, keep_the_card=True)
-                except Exception:
-                    logger.warning("music: stopping audio.cpp after an abandoned %s failed", purpose, exc_info=True)
+                await ac.stop_shielded_from_a_cancel(engine, stop_why, keep_the_card=True,
+                                                     what=f"an abandoned {purpose}")
 
         try:
             # The lease names a size only when it was measured (ADR-052 L11); Music Flamingo's is not.

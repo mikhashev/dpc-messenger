@@ -118,3 +118,102 @@ async def test_a_cancelled_task_whose_request_had_not_gone_out_stops_nothing(tmp
     finally:
         await engine.shutdown()
     await nothing_left()
+
+
+# -- Anti's and Zcode's review of dd7b20ec and 1c43700e: a timeout in the cancel's tick, and a cancel during the stop --
+
+
+import httpx  # noqa: E402
+
+from dpc_client_core.music.runner import _Cancelled  # noqa: E402
+
+
+class _Lease:
+    def __init__(self):
+        self.released = []
+
+    def release_when_empty(self, why, holds=None):
+        self.released.append((why, holds() if holds else None))
+
+
+class _Engine:
+    request_in_flight = False
+
+    def __init__(self, gate=None, fails=False):
+        self.stops, self.gate, self.fails, self.card_lease, self.up = [], gate, fails, _Lease(), True
+
+    def alive(self):
+        return self.up
+
+    async def stop(self, why, keep_the_card=False):
+        if self.gate is not None:
+            await self.gate.wait()          # as a stop waiting for the engine's lock
+        if self.fails:
+            raise RuntimeError("the stop failed")
+        self.stops.append((why, keep_the_card))
+        self.up = False
+        return True
+
+
+def _timed_out_error():
+    try:
+        raise httpx.ReadTimeout("slow")
+    except httpx.ReadTimeout as cause:
+        err = MusicEngineError("engine_unreachable", "POST /v1/tasks/run gave up")
+        err.__cause__ = cause
+        return err
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error, stopped", [
+    (_timed_out_error, True),                                                 # the run goes on at the server
+    (lambda: MusicEngineError("engine_refused", "POST /v1/tasks/run answered 400"), False),   # nothing runs there
+])
+async def test_a_request_that_ends_in_the_tick_of_the_cancel_is_stopped_when_it_timed_out(error, stopped):
+    go, ended = asyncio.Event(), asyncio.Event()
+
+    async def call():
+        await go.wait()
+        ended.set()
+        raise error()
+
+    async def check(job_id):
+        go.set()                         # the request ends while the cancel is being read
+        await ended.wait()
+        await asyncio.sleep(0)
+        raise _Cancelled()
+    runner = _runner()
+    runner._check = check
+    runner._engine_call = functools.partial(MusicJobRunner._engine_call, runner)
+    engine = _Engine()
+    with pytest.raises(_Cancelled):
+        await runner._engine_call("j1", engine, call())
+    assert engine.stops == ([(ac.CANCEL_STOP, True)] if stopped else [])
+
+
+@pytest.mark.asyncio
+async def test_a_cancel_during_the_stop_does_not_cut_it_short_and_the_grant_goes_back_after_it():
+    gate = asyncio.Event()
+    engine = _Engine(gate)
+    task = asyncio.ensure_future(ac.stop_shielded_from_a_cancel(engine, ac.CANCEL_STOP, keep_the_card=True,
+                                                                what="a test"))
+    await asyncio.sleep(0)
+    task.cancel()                        # cancelled again while the stop waits for the lock
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert engine.stops == [] and engine.card_lease.released == []
+    gate.set()
+    await until(lambda: engine.stops)
+    await asyncio.sleep(0)
+    assert engine.stops == [(ac.CANCEL_STOP, True)]
+    assert engine.card_lease.released and engine.card_lease.released[-1][1] is False      # no server: it goes back
+
+
+@pytest.mark.asyncio
+async def test_a_stop_with_no_cancel_is_awaited_and_a_failed_one_is_logged_not_raised(caplog):
+    engine = _Engine()
+    await ac.stop_shielded_from_a_cancel(engine, "swap", keep_the_card=False, what="a test")
+    assert engine.stops == [("swap", False)]
+    failing = _Engine(fails=True)
+    await ac.stop_shielded_from_a_cancel(failing, ac.CANCEL_STOP, keep_the_card=True, what="a failing test")
+    assert "stopping it after a failing test failed" in caplog.text

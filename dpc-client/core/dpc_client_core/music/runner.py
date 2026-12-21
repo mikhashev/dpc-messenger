@@ -1794,11 +1794,15 @@ class MusicJobRunner:
                     await self._check(job_id)
         except BaseException as exc:
             dropped = not run.done()
+            # The request may have timed out in the same tick as the cancel came (during `_check`): done, but its run
+            # goes on at the server as a dropped one does.
+            timed_out = (not dropped and not run.cancelled() and isinstance(run.exception(), MusicEngineError)
+                         and ac._timed_out(run.exception()))
             reached = bool(getattr(engine, "request_in_flight", False))   # read before the cancel below clears it
             run.cancel()
             with contextlib.suppress(BaseException):
                 await run
-            if dropped and (isinstance(exc, Exception) or reached):
+            if timed_out or (dropped and (isinstance(exc, Exception) or reached)):
                 await self._stop_after_abandoned_run(job_id, engine, "the cancel")
             raise
         try:
@@ -1810,11 +1814,10 @@ class MusicJobRunner:
 
     async def _stop_after_abandoned_run(self, job_id: str, engine: Any, after: str) -> None:
         """Stop audio.cpp without the unload (`ac.CANCEL_STOP`), keeping the job's own grant of the card; a failure
-        is logged."""
-        try:
-            await engine.stop(ac.CANCEL_STOP, keep_the_card=True)
-        except Exception:
-            logger.warning("music: job %s: stopping audio.cpp after %s failed", job_id, after, exc_info=True)
+        is logged. A cancel of the job's task again during the stop does not cut it short
+        (`ac.stop_shielded_from_a_cancel`)."""
+        await ac.stop_shielded_from_a_cancel(engine, ac.CANCEL_STOP, keep_the_card=True,
+                                             what=f"{after} of job {job_id}")
 
     async def _produce_ace_music(self, job_id: str, params: Mapping[str, Any], seed: int, engine: Any,
                                  precision: Optional[Any] = None, *, ace_step: bool = False,
