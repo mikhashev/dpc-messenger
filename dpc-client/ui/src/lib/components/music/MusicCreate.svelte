@@ -52,6 +52,7 @@
     engineCanStart,
     engineCanStop,
     engineInstallOffer,
+    installModelFilesName,
     engineKeyOf,
     engineLicenceLabel,
     engineStatusText,
@@ -149,6 +150,8 @@
   let installOffer = $derived(engineInstallOffer(engine, caps?.engines?.[selectedEngine]));
   // The word the install press sends: the engine's own, or the audio.cpp package the report offers in its place.
   let installKey = $derived<string>((installOffer?.kind === 'model_files' && installOffer.installKey) || selectedEngine);
+  // What that press downloads, by name: the engine's model files, or the audio.cpp package offered in their place.
+  let installName = $derived(installModelFilesName(engineLabel, installOffer, caps));
   // ADR-054 S2: the node whose engine runs the job (null: this node's own).
   let computeNode = $derived<string | null>($musicCreateDraft.computeNode ?? null);
   let support = $derived(computeNode ? remoteSupport(caps, computeNode, selectedEngine) : fromTextSupport(caps, selectedEngine));
@@ -390,8 +393,8 @@
     {#if installOffer?.kind === 'model_files'}
       <div class="form-row" data-install-model-files>
         <button type="button" class="small-btn" onclick={installModelFiles} disabled={installBusy}
-          aria-label="Install the {engineLabel} model files">{installBusy ? 'Asking…' : 'Install model files'}</button>
-        <span class="muted tiny">downloads the {engineLabel} model files after you agree; the size, free space and licence are shown first{#if selectedEngine === 'yue2'}. This is enough for songs from text; an instrumental also needs the instrumental adapter, and a cover or same style needs more parts, which this download does not bring yet{/if}</span>
+          aria-label="Install the {installName}">{installBusy ? 'Asking…' : 'Install model files'}</button>
+        <span class="muted tiny">downloads the {installName} after you agree; the size, free space and licence are shown first{#if installOffer.installKey === 'ace_step'}. acestep.cpp is not installed, so ACE-Step's songs from text, covers and region edits run on audio.cpp once this package is here; same style and a song from a track's lyrics still need acestep.cpp{/if}{#if selectedEngine === 'yue2'}. This is enough for songs from text; an instrumental also needs the instrumental adapter, and a cover or same style needs more parts, which this download does not bring yet{/if}</span>
       </div>
     {:else if installOffer?.kind === 'program_missing'}
       <p class="warn-text" role="status" data-engine-program-missing>{programMissingText(engineLabel, selectedEngine === 'acemusic' ? 'audio.cpp server' : undefined)}</p>

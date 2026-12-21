@@ -766,11 +766,43 @@ export function aceMusicPrecisionLabel(caps: MusicCapabilities | null | undefine
     return pkg.precisions?.find(p => p.precision === pkg.precision)?.label ?? pkg.precision.toUpperCase();
 }
 
-/** The line beside the form's heading for an engine choice: ACE Music's names the chosen precision. */
+/** The line beside the form's heading for an engine choice: ACE Music's names the chosen precision, ACE-Step's the
+ *  program and the precision a song from text runs at (`aceStepDetail`). */
 export function engineChoiceDetail(choice: { key: EngineKey; detail: string },
                                    caps: MusicCapabilities | null | undefined): string {
-    if (choice.key === 'acestep') return choice.detail.replace(/^acestep\.cpp/, acestepProgramOf(caps));
+    if (choice.key === 'acestep') return aceStepDetail(caps);
     return choice.key === 'acemusic' ? aceMusicDetail(aceMusicPrecisionLabel(caps)) : choice.detail;
+}
+
+/** ACE-Step's line: the program `runs_on_by_job` names for a song from text and the DiT, precision and steps the report's
+ *  limits give (core `_engine_limits`: `dit_quant` is audio.cpp's chosen `[music] audiocpp_ace_step_precision` when the
+ *  song runs there, acestep.cpp's Q8 otherwise). Without the limits: acestep.cpp's Q8, or on audio.cpp the precision its
+ *  `ace_step` package entry names; with neither, no precision rather than a stale one. */
+function aceStepDetail(caps: MusicCapabilities | null | undefined): string {
+    const program = acestepProgramOf(caps);
+    const limits = caps?.engines?.acestep?.limits ?? {};
+    const model = typeof limits.dit_model === 'string' && limits.dit_model ? limits.dit_model : 'turbo';
+    const steps = Number.isInteger(limits.inference_steps) && limits.inference_steps > 0 ? limits.inference_steps : 8;
+    let quant = typeof limits.dit_quant === 'string' && limits.dit_quant ? limits.dit_quant : '';
+    if (!quant && program === 'audio.cpp') {
+        const pkg = caps?.audiocpp?.packages?.find(p => p.family === 'ace_step');
+        quant = pkg?.precision ? (pkg.precisions?.find(p => p.precision === pkg.precision)?.label ?? pkg.precision.toUpperCase()) : '';
+    } else if (!quant) {
+        quant = 'Q8';
+    }
+    return `${program} · ${model}${quant ? ` ${quant}` : ''} · ${steps} steps · FLAC`;
+}
+
+/** What the Create panel's install line downloads: the engine's own model files, or, when the report offers audio.cpp's
+ *  package in their place (`install_key`, ACE-Step's `ace_step` while acestep.cpp is not here), that package by the name
+ *  and chosen precision its entry in `caps.audiocpp.packages` gives. */
+export function installModelFilesName(engineLabel: string, offer: EngineInstallOffer,
+                                      caps: MusicCapabilities | null | undefined): string {
+    if (offer?.kind !== 'model_files' || !offer.installKey) return `${engineLabel} model files`;
+    const pkg = caps?.audiocpp?.packages?.find(p => p.family === offer.installKey);
+    if (!pkg) return `audio.cpp ${offer.installKey} package`;
+    const precision = pkg.precisions?.find(p => p.precision === pkg.precision)?.label ?? pkg.precision?.toUpperCase() ?? '';
+    return `audio.cpp ${pkg.name}${precision ? ` ${precision}` : ''} package`;
 }
 
 /** An engine choice's name in the picker and on the buttons: ACE-Step names the program that runs a song from text
