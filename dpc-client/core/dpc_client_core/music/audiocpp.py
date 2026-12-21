@@ -1520,15 +1520,18 @@ class AudioCppServer(SupervisedEngine):
     # -- calls -------------------------------------------------------------------
 
     def _error_of(self, path: str, resp: Any) -> MusicEngineError:
-        """An error answer as `MusicEngineError`: the `Error` schema's `error.message` and `error.type`."""
-        message, kind = resp.text[:300], ""
+        """An error answer as `MusicEngineError`: the `Error` schema's `error.message` and `error.type`. The message
+        becomes the job's reason, which reaches a peer: a path in it (the server quotes the files it was given) is cut
+        as the describer cuts one (`_without_paths`), before the message is cut to its length."""
+        message, kind = resp.text, ""
         try:
             err = resp.json().get("error")
             if isinstance(err, dict):
-                message = str(err.get("message") or message)[:300]
+                message = str(err.get("message") or message)
                 kind = str(err.get("type") or "")
         except (ValueError, AttributeError):
             pass
+        message = _without_paths(message[:4000])[:300]
         code = {"server_busy": "engine_busy", "insufficient_memory": "insufficient_resources"}.get(kind,
                                                                                                     "engine_refused")
         return MusicEngineError(code, f"POST {path} answered {resp.status_code}"

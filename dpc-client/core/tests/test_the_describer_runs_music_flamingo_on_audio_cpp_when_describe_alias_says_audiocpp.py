@@ -598,3 +598,96 @@ def test_the_instruction_for_a_model_without_a_grammar_names_every_key_and_the_v
     assert "exactly one of: none, male, female, mixed, choir, unknown" in words
     assert "double quotes" in words
     assert "Its keys" not in describe.audiocpp_instruction("Describe it.")    # the free turn carries no schema
+
+
+# -- Zcode's review of 604e4d75: every bad answer ends in DescribeError, and no error keeps a folder -----------------
+
+
+@pytest.mark.parametrize("text", [
+    '{"bpm": ' + "1" * 5000 + "}",                     # json: ValueError, more than 4300 digits
+    "[" * 30000 + "]" * 30000,                          # json: RecursionError, within the size bound
+    "{'a': " + "[" * 30000 + "]" * 30000 + "}",         # neither JSON nor a literal Python can nest that deep
+    "{'bpm': " + "1" * 5000 + "}",                      # Python's spelling of the long number
+], ids=["json-long-number", "json-deep", "python-deep", "python-long-number"])
+def test_a_long_number_or_a_deep_nesting_is_a_description_error_not_a_crash(text):
+    assert len(text) <= describe.ANSWER_MAX_CHARS
+    with pytest.raises(describe.DescribeError) as err:
+        describe.parse_describe_answer(text)
+    assert err.value.code == "failed"
+
+
+def test_the_neighbours_of_the_long_number_are_read_as_before():
+    # a number at the limit parses and is refused as a tempo, not as a parse failure
+    with pytest.raises(describe.DescribeError) as err:
+        describe.parse_describe_answer(json.dumps({**GOOD, "bpm": int("9" * 4300)}))
+    assert "bpm" in err.value.message
+    nested = {**GOOD, "tags": ["a"]}
+    assert describe.parse_describe_answer(json.dumps(nested))["tags"] == ["a"]
+
+
+class _Result:
+    def __init__(self, stderr: bytes, returncode: int = 1):
+        self.stderr, self.returncode, self.stdout = stderr, returncode, b""
+
+
+def _decoder_failing_with(monkeypatch, stderr=None, raised=None):
+    from dpc_client_core.dpc_agent.tools import process
+
+    def run_probe(cmd, **kw):
+        if raised is not None:
+            raise raised
+        return _Result(stderr)
+    monkeypatch.setattr(process, "run_probe", run_probe)
+
+
+@pytest.mark.parametrize("cut_inside", [True, False])
+def test_an_ffmpeg_error_is_cleaned_of_its_paths_before_it_is_cut(tmp_path, monkeypatch, cut_inside):
+    src = tmp_path / "someowner" / "Music" / "song.flac"
+    dest = tmp_path / "work" / "w.wav"
+    path = str(src)
+    tail = " : Invalid data found when processing input"
+    # the 300-character tail starts inside the path, three characters into its owner's folder (`cut_inside`), or the
+    # path is wholly inside it
+    kept = len(path) - (path.index("someowner") + 3) if cut_inside else len(path) + 10
+    stderr = "x" * 500 + " " + path + " " + "z" * (300 - len(tail) - 1 - kept) + tail
+    assert ("owner" in stderr[-300:]) and (("someowner" in stderr[-300:]) is not cut_inside)
+    _decoder_failing_with(monkeypatch, stderr=stderr.encode("utf-8"))
+    with pytest.raises(describe.DescribeError) as err:
+        describe.ffmpeg_window_decoder("ffmpeg")(src, dest, None, None)
+    assert err.value.code == "decode_failed"
+    assert "owner" not in err.value.message and "Music" not in err.value.message
+    assert str(tmp_path) not in err.value.message and "song.flac" in err.value.message
+    assert "Invalid data found" in err.value.message
+
+
+@pytest.mark.parametrize("exe_in_a_folder", [True, False])
+def test_an_ffmpeg_that_cannot_be_run_is_said_without_its_folder(tmp_path, monkeypatch, exe_in_a_folder):
+    exe = str(tmp_path / "someowner" / "bin" / "ffmpeg.exe") if exe_in_a_folder else "ffmpeg"
+    src = tmp_path / "someowner" / "song.flac"
+    _decoder_failing_with(monkeypatch, raised=FileNotFoundError(2, "No such file or directory", exe))
+    with pytest.raises(describe.DescribeError) as err:
+        describe.ffmpeg_window_decoder(exe)(src, tmp_path / "w.wav", None, None)
+    assert err.value.code == "decode_failed" and "FileNotFoundError" in err.value.message
+    assert "someowner" not in err.value.message and str(tmp_path) not in err.value.message
+
+
+class _ErrorAnswer:
+    def __init__(self, status, body):
+        self.status_code, self._body = status, body
+        self.text = json.dumps(body)
+
+    def json(self):
+        return self._body
+
+
+@pytest.mark.parametrize("where", ["message", "text"])
+def test_a_servers_error_reaches_the_reason_without_the_folders_it_names(tmp_path, where):
+    path = tmp_path / "someowner" / "input-1.wav"
+    said = f"cannot open {path}: no such file"
+    body = {"error": {"message": said, "type": "invalid_request"}} if where == "message" else {"detail": said}
+    resp = _ErrorAnswer(400, body)
+    if where == "text":
+        resp.text = said
+        resp.json = lambda: {}
+    err = ac.AudioCppServer._error_of(None, "/v1/tasks/run", resp)
+    assert "input-1.wav" in err.message and "someowner" not in err.message and str(tmp_path) not in err.message

@@ -233,7 +233,9 @@ def _whole_object(text: str) -> Any:
                                       f"{ANSWER_MAX_CHARS} a description of the schema's size takes")
     try:
         return json.loads(inner)
-    except json.JSONDecodeError as exc:
+    except (ValueError, RecursionError) as exc:
+        # Not only `JSONDecodeError`: a number of more than 4300 digits is a plain ValueError, and a deep nesting a
+        # RecursionError, both within the size bound above; every one of them ends in `DescribeError`.
         # A model with no grammar (Music Flamingo on audio.cpp) may answer the object in Python's own spelling
         # (single quotes): read as literals only, never evaluated as code. A literal that is no dict of text keys
         # (`{[]: 1}` is a TypeError, `{1: 2}` has a number for a key) is no answer either.
@@ -243,7 +245,13 @@ def _whole_object(text: str) -> Any:
             obj = None
         if isinstance(obj, dict) and all(isinstance(k, str) for k in obj):
             return obj
-        raise DescribeError("failed", f"the describer's JSON does not parse: {exc.msg} at char {exc.pos}") from None
+        if isinstance(exc, json.JSONDecodeError):
+            why = f"{exc.msg} at char {exc.pos}"
+        elif isinstance(exc, RecursionError):
+            why = "it is nested too deeply"
+        else:
+            why = "a number in it is too long"
+        raise DescribeError("failed", f"the describer's JSON does not parse: {why}") from None
 
 
 def parse_describe_answer(text: str) -> Dict[str, Any]:
@@ -653,9 +661,13 @@ def ffmpeg_window_decoder(ffmpeg: Optional[str] = None) -> Decoder:
         except subprocess.TimeoutExpired:
             raise DescribeError("decode_failed", f"decoding the source took longer than {DECODE_TIMEOUT_S:g} s")
         except OSError as exc:
-            raise DescribeError("decode_failed", f"ffmpeg could not be run: {exc}")
+            # The error names the executable and may name the files: cleaned as the stderr is.
+            raise DescribeError("decode_failed", "ffmpeg could not be run: "
+                                                 + _without_paths(f"{type(exc).__name__}: {exc}", src, dest, exe))
         if result.returncode != 0 or not dest.is_file():
-            err = _without_paths((result.stderr or b"").decode("utf-8", errors="replace").strip()[-300:], src, dest)
+            # Cleaned whole, then cut: a cut first could leave the tail of a path the cleaning no longer knows.
+            err = _without_paths((result.stderr or b"").decode("utf-8", errors="replace"), src, dest,
+                                 exe).strip()[-300:]
             raise DescribeError("decode_failed", f"ffmpeg could not decode the source (rc {result.returncode}): {err}")
     return decode
 
