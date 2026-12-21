@@ -95,6 +95,7 @@ import secrets
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -578,6 +579,11 @@ YUE2_AUDIO_TOKENIZER_NAME = "YuE2 audio tokenizer"
 YUE2_AUDIO_TOKENIZER_PRECISION = "q8_0"
 YUE2_AUDIO_TOKENIZER_OPTION = "yue2.audio_tokenizer_gguf"
 YUE2_MERT_OPTION = "yue2.mert_gguf"
+# YuE2 LoRA session options (src/models/yue2/session.cpp): at most 1 AR + 1 NAR per session.
+YUE2_AR_LORA_OPTION = "yue2.ar_lora"
+YUE2_AR_LORA_SCALE_OPTION = "yue2.ar_lora_scale"
+YUE2_NAR_LORA_OPTION = "yue2.nar_lora"
+YUE2_NAR_LORA_SCALE_OPTION = "yue2.nar_lora_scale"
 _YUE2_AUDIO_TOKENIZER_DIR = Path("YuE2-Audio-Tokenizer-GGUF")
 YUE2_MERT = _YUE2_AUDIO_TOKENIZER_DIR / "MERT-v2-FullSong-Q8_0.gguf"
 YUE2_AUDIO_TOKENIZER_PRECISIONS: Dict[str, PackagePrecision] = {
@@ -722,6 +728,10 @@ class AudioCppConfig:
     # yue2.cpp's models folder (`[music] yue2_models_dir`): its copies of the YuE2 audio tokenizer's two files are used in
     # place when audio.cpp's folder has none (`AudioCppServer.package_path`). None looks nowhere.
     yue2_models_dir: Optional[Path] = None
+    # YuE2 LoRA adapters folder (`[music] yue2_adapters_dir`) and instrumental adapter name
+    # (`[music] yue2_instrumental_adapter`, None when "none").
+    yue2_adapters_dir: Optional[Path] = None
+    yue2_instrumental_adapter: Optional[str] = "YuE2-instrumental-cot-full-loras"
 
 
 def default_binary(dpc_home: Path) -> Path:
@@ -739,6 +749,10 @@ def read_config(get: Callable[[str, str, str], Any], dpc_home: Path) -> AudioCpp
     s = SettingsReader(get)
     default = default_binary(home)
     binary = s.path("audiocpp_binary") or default
+    from . import yue2 as _yue2
+    y_models = s.path("yue2_models_dir") or home / "models" / "music" / "yue2"
+    raw_inst = s.text("yue2_instrumental_adapter")
+    inst = None if raw_inst.lower() == "none" else (raw_inst or _yue2.DEFAULT_INSTRUMENTAL_ADAPTER)
     return AudioCppConfig(binary=binary, models_dir=s.path("audiocpp_models_dir") or default_models_dir(home),
                           port=s.port("audiocpp_port", DEFAULT_PORT),
                           idle_stop_s=s.seconds("audiocpp_idle_stop_s", DEFAULT_IDLE_STOP_S),
@@ -757,7 +771,9 @@ def read_config(get: Callable[[str, str, str], Any], dpc_home: Path) -> AudioCpp
                                                           GIGAAM_ASR_DEFAULT_PRECISION),
                           yue2_precision=_precision(s, YUE2_PRECISION_SETTING, YUE2_PRECISION_WORDS,
                                                     YUE2_DEFAULT_PRECISION),
-                          yue2_models_dir=s.path("yue2_models_dir") or home / "models" / "music" / "yue2")
+                          yue2_models_dir=y_models,
+                          yue2_adapters_dir=s.path("yue2_adapters_dir") or (y_models / _yue2.DEFAULT_ADAPTERS_SUBDIR),
+                          yue2_instrumental_adapter=inst)
 
 
 def _precision(s: SettingsReader, key: str, offered: Mapping[str, PackagePrecision], default: str) -> str:
@@ -904,6 +920,8 @@ class AudioCppServer(SupervisedEngine):
         self._read_folders_logged: Optional[tuple] = None
         self._read_folders_enforced: Optional[bool] = None
         self._read_folders_unenforced_logged: Optional[tuple] = None
+        self._adapter_split_lock = threading.Lock()
+        self.skipped_yue2_adapters: Dict[str, str] = {}
 
     # -- what a supervisor supplies --------------------------------------------------
 
@@ -1297,18 +1315,24 @@ class AudioCppServer(SupervisedEngine):
         return out
 
     def identity(self, *, model_sha256: bool = True,
-                 packages: Optional[Mapping[str, Path]] = None) -> Dict[str, Any]:
+                 packages: Optional[Mapping[str, Path]] = None,
+                 adapters: Sequence[Mapping[str, Any]] = ()) -> Dict[str, Any]:
         """The engine's identity for a record: binary and ggml libraries by name, size and sha256, the
-        build's git commit and backend as `/health` named them, and each package in `packages` (role to
-        path) by name, size and sha256 through the hash cache; no paths. Blocking."""
+        build's git commit and backend as `/health` named them, each package in `packages` (role to
+        path) by name, size and sha256 through the hash cache, and any YuE2 LoRA `adapters` used by
+        name, source and half file name/size/sha256/scale; no paths. Blocking."""
         props = self._props if isinstance(self._props, dict) else {}
         git, backend = props.get("git"), props.get("backend")
         args = {**self.server_args(), **({"device": backend} if isinstance(backend, str) and backend else {})}
         models = {role: self._file_identity(Path(path), with_sha=model_sha256)
                   for role, path in (packages or {}).items()}
-        return {"engine": ENGINE_ID, "version": self.version, "commit": git if isinstance(git, str) and git else None,
-                "binaries": self._binaries_identity(), "server_args": args, "models": models,
-                **self.build_identity()}
+        out: Dict[str, Any] = {"engine": ENGINE_ID, "version": self.version,
+                               "commit": git if isinstance(git, str) and git else None,
+                               "binaries": self._binaries_identity(), "server_args": args, "models": models,
+                               **self.build_identity()}
+        if adapters:
+            out["adapters"] = self.yue2_adapter_identities(adapters)
+        return out
 
     # -- vocal separation (Mel-Band RoFormer) ----------------------------------------------
 
@@ -1398,27 +1422,324 @@ class AudioCppServer(SupervisedEngine):
         return YUE2_PRECISIONS[backbone].get(self._settings_now().yue2_precision)
 
     def yue2_registration(self, backbone: str, precision: Optional[PackagePrecision] = None, *,
-                          audio_tokenizer: bool = False) -> ModelRegistration:
+                          audio_tokenizer: bool = False,
+                          ar_lora: Optional[Tuple[Path, float]] = None,
+                          nar_lora: Optional[Tuple[Path, float]] = None) -> ModelRegistration:
         """A YuE2 backbone's registration at `precision` (default: the chosen one, which must be offered). With
         `audio_tokenizer` the session also names the tokenizer head and its MERT file by absolute path
         (`yue2.audio_tokenizer_gguf`, `yue2.mert_gguf`), which a same-style song needs (`semantic_prefix_audio`); the
         session checks that they exist when it opens, so a registration without them is the one every other job gets
-        and a server holding the one is restarted for the other (`start`)."""
+        and a server holding the one is restarted for the other (`start`). With `ar_lora` / `nar_lora` (`(path, scale)`),
+        the session merges those adapters at load time (`yue2.ar_lora` / `yue2.nar_lora`)."""
         chosen = precision or self.yue2_precision(backbone)
         if chosen is None:
             raise MusicEngineError("not_installed", self.yue2_problem(backbone) or f"no {backbone} package")
-        tokenizer: Tuple[Tuple[str, str], ...] = ()
+        extras: List[Tuple[str, str]] = []
         if audio_tokenizer:
             head = YUE2_AUDIO_TOKENIZER_PRECISIONS[YUE2_AUDIO_TOKENIZER_PRECISION]
-            tokenizer = ((YUE2_AUDIO_TOKENIZER_OPTION, str(self.package_path(head.package))),
-                         (YUE2_MERT_OPTION, str(self.package_path(YUE2_MERT))))
+            extras.append((YUE2_AUDIO_TOKENIZER_OPTION, str(self.package_path(head.package))))
+            extras.append((YUE2_MERT_OPTION, str(self.package_path(YUE2_MERT))))
+        if ar_lora is not None:
+            extras.append((YUE2_AR_LORA_OPTION, str(Path(ar_lora[0]).resolve())))
+            extras.append((YUE2_AR_LORA_SCALE_OPTION, f"{float(ar_lora[1]):g}"))
+        if nar_lora is not None:
+            extras.append((YUE2_NAR_LORA_OPTION, str(Path(nar_lora[0]).resolve())))
+            extras.append((YUE2_NAR_LORA_SCALE_OPTION, f"{float(nar_lora[1]):g}"))
+        extra_opts = tuple(extras)
         if chosen.companions:
             # The session loads the main GGUF and the VAE named relative to the package folder.
             return ModelRegistration(yue2_model_id(backbone), self.package_path(chosen.package.parent), YUE2_FAMILY,
                                      YUE2_TASK, session_options=(("yue2.model_gguf", chosen.package.name),
-                                                                 ("yue2.vae_gguf", YUE2_STOCK_VAE.name)) + tokenizer)
+                                                                 ("yue2.vae_gguf", YUE2_STOCK_VAE.name)) + extra_opts)
         return ModelRegistration(yue2_model_id(backbone), self.package_path(chosen.package), YUE2_FAMILY, YUE2_TASK,
-                                 session_options=tokenizer)
+                                 session_options=extra_opts)
+
+    # -- YuE2 LoRA adapters (1 AR + 1 NAR per session) ------------------------------------
+
+    def yue2_adapter_dirs(self) -> List[Path]:
+        """The folders YuE2 adapters are read from, in order: `yue2_adapters_dir`, then
+        `<yue2_models_dir>/loras` (once, when they are the same folder)."""
+        from . import yue2 as _yue2
+        now = self._settings_now()
+        y_models = now.yue2_models_dir
+        primary = now.yue2_adapters_dir
+        if primary is None and y_models is not None:
+            primary = y_models / _yue2.DEFAULT_ADAPTERS_SUBDIR
+        out: List[Path] = []
+        seen = set()
+        for folder in (primary, (y_models / _yue2.LORAS_SUBDIR) if y_models is not None else None):
+            if folder is None:
+                continue
+            key = os.path.normcase(os.path.abspath(folder))
+            if key not in seen:
+                seen.add(key)
+                out.append(Path(folder))
+        return out
+
+    def yue2_adapters(self) -> List[Dict[str, Any]]:
+        """Every YuE2 adapter in the source folders, offered or not (`problem`)."""
+        from . import yue2 as _yue2
+        inst = self._settings_now().yue2_instrumental_adapter
+        out: List[Dict[str, Any]] = []
+        first: Dict[str, str] = {}
+        for folder in self.yue2_adapter_dirs():
+            for a in _yue2.scan_adapters(folder):
+                if a["name"] in first:
+                    a = dict(a, layout=None, halves=[],
+                             problem=f"the name is already taken by an adapter in {first[a['name']]}")
+                else:
+                    first[a["name"]] = folder.name
+                if inst and a["name"] == inst:
+                    a["kind"] = _yue2.PURPOSE_INSTRUMENTAL
+                out.append(a)
+        return out
+
+    def yue2_offered_adapters(self) -> List[Dict[str, Any]]:
+        return [a for a in self.yue2_adapters() if not a["problem"]]
+
+    def yue2_purpose_adapters(self, all_adapters: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Dict[str, Any]]:
+        """The adapter of each purpose (`instrumental`), matching `Yue2Server.purpose_adapters`."""
+        from . import yue2 as _yue2
+        name = self._settings_now().yue2_instrumental_adapter
+        found = {a["name"]: a for a in (self.yue2_adapters() if all_adapters is None else all_adapters)}
+        a = found.get(name) if name else None
+        if not name:
+            reason = "turned off: [music] yue2_instrumental_adapter is none"
+        elif a is None:
+            reason = f"{name} is not in the adapters folders ({', '.join(d.name for d in self.yue2_adapter_dirs())})"
+        else:
+            reason = a["problem"]
+        offered = a is not None and not a["problem"]
+        state = "offered" if offered else "off" if not name else "missing" if a is None else "unusable"
+        return {_yue2.PURPOSE_INSTRUMENTAL: {
+            "adapter": name, "offered": offered, "state": state,
+            "halves": list(a["halves"]) if offered else [],
+            "scale": _yue2.INSTRUMENTAL_ADAPTER_SCALE, "reason": None if offered else reason,
+        }}
+
+    def yue2_instrumental_lyrics_for(self, adapters: Sequence[Mapping[str, Any]]) -> Optional[str]:
+        """`[instrumental]` when the instrumental adapter is among `adapters`, else None."""
+        from . import yue2 as _yue2
+        name = self._settings_now().yue2_instrumental_adapter
+        if name and any(str(a.get("name")) == name for a in adapters):
+            return _yue2.INSTRUMENTAL_LYRICS
+        return None
+
+    def yue2_form_info(self) -> Dict[str, Any]:
+        """Adapter fields for the Create form when yue2.cpp is absent or unavailable. No local paths:
+        this dict feeds `capabilities.report()`."""
+        from . import yue2 as _yue2
+        all_adapters = self.yue2_adapters()
+        return {
+            "adapters": [{"name": a["name"], "file": a["path"].name, "kind": a["kind"], "layout": a["layout"],
+                          "halves": a["halves"]}
+                         for a in all_adapters if not a["problem"]],
+            "adapters_skipped": [{"name": a["name"], "reason": a["problem"]} for a in all_adapters if a["problem"]],
+            "adapter_note": _yue2.ADAPTER_NOTE,
+            "purpose_adapters": self.yue2_purpose_adapters(all_adapters),
+        }
+
+    @property
+    def yue2_split_dir(self) -> Path:
+        """audio.cpp's own derived adapter cache (NAR keys remapped to `model.layers.<L>.nar_<proj>`)."""
+        from . import yue2 as _yue2
+        y_models = self._settings_now().yue2_models_dir or (self.dpc_home / "models" / "music" / "yue2")
+        return y_models / _yue2.LORAS_SUBDIR / _yue2.AUDIOCPP_SPLIT_DIRNAME
+
+    def _yue2_manifest_path(self) -> Path:
+        from . import yue2 as _yue2
+        return self.yue2_split_dir / _yue2.SPLIT_MANIFEST
+
+    def read_yue2_adapter_manifest(self) -> Dict[str, Any]:
+        from . import yue2 as _yue2
+        try:
+            doc = json.loads(self._yue2_manifest_path().read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        entries = doc.get("adapters") if isinstance(doc, dict) and doc.get("schema") == _yue2.AUDIOCPP_SPLIT_SCHEMA else None
+        return entries if isinstance(entries, dict) else {}
+
+    def _yue2_split_file_intact(self, half: Any) -> bool:
+        name = half.get("file") if isinstance(half, Mapping) else None
+        if not isinstance(name, str) or not name or Path(name).name != name:
+            return False
+        path = self.yue2_split_dir / name
+        if not path.is_file():
+            return False
+        ident = self._file_identity(path, with_sha=True)
+        return ident["bytes"] == half.get("bytes") and ident["sha256"] == half.get("sha256")
+
+    def _remember_yue2_split_hashes(self, halves: Mapping[str, Mapping[str, Any]]) -> None:
+        for h in halves.values():
+            try:
+                path = self.yue2_split_dir / h["file"]
+                st = path.stat()
+                if st.st_size == h.get("bytes") and h.get("sha256"):
+                    self._hashes.store(path, st.st_size, st.st_mtime_ns, h["sha256"])
+            except (OSError, KeyError, TypeError):
+                logger.debug("audio.cpp: could not cache the hash of a split adapter file", exc_info=True)
+
+    def yue2_adapters_need_refresh(self, adapters: Sequence[Mapping[str, Any]]) -> bool:
+        """Whether any adapter in `adapters` is missing or stale in `.split-audiocpp/` (blocking)."""
+        if not adapters:
+            return False
+        offered = {a["name"]: a for a in self.yue2_offered_adapters()}
+        old = self.read_yue2_adapter_manifest()
+        for a in adapters:
+            name = str(a.get("name"))
+            src = offered.get(name)
+            if src is None:
+                continue
+            ident = self._file_identity(src["path"], with_sha=True)
+            entry = old.get(name)
+            fresh = (isinstance(entry, dict) and entry.get("source_sha256") == ident["sha256"]
+                     and entry.get("layout", "split") == src["layout"]
+                     and entry.get("source_bytes") == ident["bytes"]
+                     and all(self._yue2_split_file_intact(h) for h in (entry.get("halves") or {}).values())
+                     and sorted((entry.get("halves") or {})) == sorted(src["halves"]))
+            if not fresh:
+                return True
+        return False
+
+    def prepare_yue2_adapters(self) -> Dict[str, Any]:
+        """Bring `.split-audiocpp/` up to date with the YuE2 adapter folders, remapping NAR keys
+        for audio.cpp (`yue2.remap_audiocpp_nar_key`). Blocking."""
+        from . import yue2 as _yue2
+        with self._adapter_split_lock:
+            offered = self.yue2_offered_adapters()
+            old = self.read_yue2_adapter_manifest()
+            entries: Dict[str, Any] = {}
+            self.skipped_yue2_adapters = {}
+            split_dir = self.yue2_split_dir
+            for a in offered:
+                try:
+                    source = a["path"]
+                    ident = self._file_identity(source, with_sha=True)
+                    entry = old.get(a["name"])
+                    fresh = (isinstance(entry, dict) and entry.get("source_sha256") == ident["sha256"]
+                             and entry.get("layout", "split") == a["layout"]
+                             and entry.get("source_bytes") == ident["bytes"]
+                             and all(self._yue2_split_file_intact(h) for h in (entry.get("halves") or {}).values())
+                             and sorted((entry.get("halves") or {})) == sorted(a["halves"]))
+                    if not fresh:
+                        try:
+                            if a["layout"] == "whole":
+                                logger.info("audio.cpp: copying YuE2 adapter %s whole (%s half)", a["name"], a["halves"][0])
+                                halves = _yue2.copy_adapter(source, a["name"], a["halves"][0], split_dir, remap_nar=True)
+                            else:
+                                logger.info("audio.cpp: splitting YuE2 adapter %s for audio.cpp (%s)",
+                                            a["name"], ", ".join(a["halves"]))
+                                halves = _yue2.split_adapter(source, a["name"], split_dir, remap_nar=True)
+                        except (OSError, ValueError) as exc:
+                            logger.warning("audio.cpp: YuE2 adapter %s could not be prepared: %s", a["name"], exc)
+                            self.skipped_yue2_adapters[a["name"]] = f"{type(exc).__name__}: {exc}"
+                            continue
+                        self._remember_yue2_split_hashes(halves)
+                        entry = {"source_file": source.name, "source_bytes": ident["bytes"],
+                                 "source_sha256": ident["sha256"], "layout": a["layout"], "halves": halves}
+                    entries[a["name"]] = entry
+                except Exception as exc:
+                    reason = f"{type(exc).__name__}: {exc}"
+                    logger.warning("audio.cpp: YuE2 adapter %s skipped, it could not be prepared: %s", a["name"], reason)
+                    self.skipped_yue2_adapters[a["name"]] = reason
+                    continue
+            keep = {_yue2.SPLIT_MANIFEST} | {h["file"] for e in entries.values() for h in e["halves"].values()}
+            if split_dir.is_dir():
+                for f in split_dir.iterdir():
+                    if f.is_file() and f.name not in keep and (f.name.endswith(".safetensors") or f.name.endswith(".tmp")):
+                        try:
+                            f.unlink()
+                        except OSError:
+                            logger.warning("audio.cpp: could not remove stale YuE2 split %s", f, exc_info=True)
+            manifest_path = split_dir / _yue2.SPLIT_MANIFEST
+            if entries != old or not manifest_path.is_file():
+                split_dir.mkdir(parents=True, exist_ok=True)
+                atomic_write_text(manifest_path, json.dumps(
+                    {"schema": _yue2.AUDIOCPP_SPLIT_SCHEMA,
+                     "note": "derived copies of YuE2 adapters for audio.cpp (NAR keys remapped); same use limits as sources",
+                     "adapters": entries}, ensure_ascii=False, indent=1))
+            return entries
+
+    def yue2_adapters_fit(self, adapters: Sequence[Mapping[str, Any]],
+                          offered: Optional[Mapping[str, Mapping[str, Any]]] = None) -> Tuple[bool, Optional[str]]:
+        """Whether `adapters` fit in audio.cpp's session limit (at most 1 AR + 1 NAR).
+        A single adapter is always accepted (handles capability probes with a placeholder name)."""
+        if not adapters or len(adapters) <= 1:
+            return True, None
+        found = offered if offered is not None else {a["name"]: a for a in self.yue2_offered_adapters()}
+        ar_count = 0
+        nar_count = 0
+        for a in adapters:
+            name = str(a.get("name"))
+            info = found.get(name)
+            halves = list(info["halves"]) if info is not None else ["music", "sound"]
+            if "music" in halves:
+                ar_count += 1
+            if "sound" in halves:
+                nar_count += 1
+        if ar_count > 1 or nar_count > 1:
+            return False, "audio.cpp takes at most one music (AR) and one sound (NAR) adapter per job"
+        return True, None
+
+    def yue2_adapter_slots(self, adapters: Sequence[Mapping[str, Any]]
+                           ) -> Tuple[Optional[Tuple[Path, float]], Optional[Tuple[Path, float]]]:
+        """Resolve prepared `(ar_lora, nar_lora)` `(path, scale)` tuples for `adapters`.
+        Raises `MusicEngineError('invalid_adapter', ...)` when an adapter is missing, skipped, or
+        exceeds audio.cpp's `1 AR + 1 NAR` limit."""
+        if not adapters:
+            return None, None
+        offered = {a["name"]: a for a in self.yue2_offered_adapters()}
+        fits, why = self.yue2_adapters_fit(adapters, offered)
+        if not fits:
+            raise MusicEngineError("invalid_adapter", why or "too many adapters for audio.cpp")
+        manifest = self.read_yue2_adapter_manifest()
+        split_dir = self.yue2_split_dir
+        ar_lora: Optional[Tuple[Path, float]] = None
+        nar_lora: Optional[Tuple[Path, float]] = None
+        for a in adapters:
+            name = str(a.get("name"))
+            src = offered.get(name)
+            if src is None:
+                where = ", ".join(str(d) for d in self.yue2_adapter_dirs()) or "the adapters folder"
+                raise MusicEngineError("invalid_adapter", f"adapter {name!r} is not in {where} (or cannot be split)")
+            entry = manifest.get(name)
+            halves = (entry or {}).get("halves") if isinstance(entry, Mapping) else None
+            if not isinstance(halves, Mapping):
+                reason = self.skipped_yue2_adapters.get(name) or "its split files are missing"
+                raise MusicEngineError("invalid_adapter", f"adapter {name!r} could not be prepared: {reason}")
+            for half in src["halves"]:
+                h_info = halves.get(half)
+                if not isinstance(h_info, Mapping) or not h_info.get("file"):
+                    raise MusicEngineError("invalid_adapter", f"adapter {name!r} is missing its {half} split file")
+                path = split_dir / str(h_info["file"])
+                if not path.is_file():
+                    raise MusicEngineError("invalid_adapter", f"adapter {name!r} split file {h_info['file']} is missing")
+                scale = float(a[half]) if a.get(half) is not None else 1.0
+                if half == "music":
+                    if ar_lora is not None:
+                        raise MusicEngineError("invalid_adapter", "audio.cpp takes at most one music (AR) adapter per job")
+                    ar_lora = (path, scale)
+                elif half == "sound":
+                    if nar_lora is not None:
+                        raise MusicEngineError("invalid_adapter", "audio.cpp takes at most one sound (NAR) adapter per job")
+                    nar_lora = (path, scale)
+        return ar_lora, nar_lora
+
+    def yue2_adapter_identities(self, adapters: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
+        """Provenance identity entries for `adapters` (file names, bytes, sha256, scale; no paths)."""
+        manifest = self.read_yue2_adapter_manifest() if adapters else {}
+        used: List[Dict[str, Any]] = []
+        for a in adapters:
+            name = str(a.get("name"))
+            entry = manifest.get(name) or {}
+            item: Dict[str, Any] = {"name": name, "source": {
+                "file": entry.get("source_file"), "bytes": entry.get("source_bytes"),
+                "sha256": entry.get("source_sha256")}}
+            for half, h in (entry.get("halves") or {}).items():
+                item[half] = {"file": h.get("file"), "bytes": h.get("bytes"), "sha256": h.get("sha256"),
+                              "scale": a.get(half)}
+            used.append(item)
+        return used
 
     def mel_band_roformer_registration(self, precision: Optional[PackagePrecision] = None) -> ModelRegistration:
         """Mel-Band RoFormer's registration at `precision` (default: the chosen one)."""

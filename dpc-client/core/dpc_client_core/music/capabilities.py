@@ -574,7 +574,8 @@ class MusicCapabilities:
             for b in js.YUE2_BACKBONES
         }
         with_adapter = entry(js.GENERATE_FROM_TEXT, {**stock, "adapters": [{"name": "adapter"}]},
-                             lambda: "audio.cpp loads no adapter", f"{YUE2_AUDIOCPP_NAME}: with an adapter")
+                             lambda: self._text_on_audiocpp_problem(js.YUE2_STOCK),
+                             f"{YUE2_AUDIOCPP_NAME}: with an adapter (at most 1 AR + 1 NAR)")
         return {"runs_on_by_job": by_job, "runs_on_by_backbone": by_backbone, "runs_on_with_adapter": with_adapter}
 
     def _text_on_audiocpp_problem(self, backbone: str) -> Optional[str]:
@@ -680,6 +681,18 @@ class MusicCapabilities:
                 logger.warning("music: reading the %s form info failed", key, exc_info=True)
                 out = {}
         if key == js.ENGINE_YUE2:
+            audiocpp = self._engines.get(AUDIOCPP_KEY)
+            if not out.get("adapters") and "purpose_adapters" not in out:
+                y_info = getattr(audiocpp, "yue2_form_info", None)
+                if callable(y_info):
+                    try:
+                        ac_adapters = y_info()
+                        for k_name, val in ac_adapters.items():
+                            out.setdefault(k_name, val)
+                            if k_name in ("adapters", "adapters_skipped", "purpose_adapters") and not out.get(k_name):
+                                out[k_name] = val
+                    except Exception:
+                        logger.warning("music: reading YuE2 adapter info from audio.cpp failed", exc_info=True)
             extra = self._yue2_audiocpp_backbones()
             if extra:
                 out["backbones"] = {**dict(out.get("backbones") or {}), **extra}
@@ -792,14 +805,23 @@ class MusicCapabilities:
             return _without_path(problem)
         return self._yue2_cpp_backbone_problem(backbone)
 
-    def _cover_on_audiocpp_problem(self, backbone: str, adapters: bool = False,
+    def _cover_on_audiocpp_problem(self, backbone: str, adapters: Any = False,
                                    vocal_notes: str = js.VOCAL_NOTES_DEFAULT) -> Optional[str]:
         """Why a YuE2 cover with `backbone` cannot run on audio.cpp (`runner.yue2_on_audiocpp`: the server, SheetSage2's
-        package for the score, that backbone's package, and no adapter; with `vocal_notes` ROSVOT also the Mel-Band
-        RoFormer package that separates the vocal and ROSVOT's own), or None. No path: the report reaches peers."""
+        package for the score, that backbone's package, and adapters fitting audio.cpp's 1 AR + 1 NAR limit; with
+        `vocal_notes` ROSVOT also the Mel-Band RoFormer package that separates the vocal and ROSVOT's own), or None.
+        No path: the report reaches peers."""
         engine = self._engines.get(AUDIOCPP_KEY)
         if engine is None:
             return "audio.cpp is not set up in this DPC"
+        if adapters and not isinstance(adapters, bool):
+            fit_fn = getattr(engine, "yue2_adapters_fit", None)
+            if callable(fit_fn):
+                ok, fit_why = fit_fn(adapters)
+                if not ok:
+                    return fit_why or "audio.cpp takes at most one music (AR) and one sound (NAR) adapter per job"
+            elif len(adapters) > 1:
+                return "audio.cpp takes at most one music (AR) and one sound (NAR) adapter per job"
         sheet = getattr(engine, "sheetsage2_problem", None)
         if not callable(sheet):
             return "audio.cpp does not report its SheetSage2 package"
@@ -822,8 +844,6 @@ class MusicCapabilities:
                     return f"asking audio.cpp whether it can run {why} failed"
                 if problem:
                     return f"vocal notes from ROSVOT need audio.cpp for {why}: {problem}"
-        if adapters:
-            return "audio.cpp takes no adapter"
         info = self._yue2_audiocpp_backbones(backbone).get(backbone)
         if not info or not info.get("present"):
             return str((info or {}).get("reason") or f"audio.cpp has no YuE2 package for backbone {backbone}")
@@ -951,7 +971,7 @@ class MusicCapabilities:
         if job_type == js.COVER and key == js.ENGINE_YUE2:
             # The form sends the stock backbone, so a report without params judges that one.
             problem = self._cover_problem((params or {}).get("backbone") or js.YUE2_STOCK,
-                                          bool((params or {}).get("adapters")),
+                                          (params or {}).get("adapters") or False,
                                           (params or {}).get(js.VOCAL_NOTES_PARAM) or js.VOCAL_NOTES_DEFAULT)
             if problem:
                 return {"status": UNSUPPORTED, "reason": f"yue2.cpp cover: {problem}; {COVER_FALLBACK_WORDS}"}
@@ -1140,8 +1160,8 @@ class MusicCapabilities:
         if out.get("backbone") in js.YUE2_AUDIOCPP_BACKBONES:
             return out, None   # audio.cpp takes no adapter here (`job_schemas.check_audiocpp_backbone`)
         status = yue2_status or self.engine_status(js.ENGINE_YUE2)
-        if not status.available or status.engine_id == "audio.cpp":
-            return out, None   # an adapter needs yue2.cpp, which is not running YuE2 here
+        if not status.available:
+            return out, None
         purpose = (self._form_info(js.ENGINE_YUE2).get("purpose_adapters") or {}).get("instrumental")
         if not isinstance(purpose, Mapping):
             return out, None
@@ -1192,13 +1212,13 @@ class MusicCapabilities:
         installed, nothing is checked."""
         if job_type == js.COVER and js.engine_of(params) == js.ENGINE_YUE2:
             # A cover names the backbone it sings on; the same rule as the door (`_cover_problem`).
-            problem = self._cover_problem(params.get("backbone") or js.YUE2_STOCK, bool(params.get("adapters")),
+            problem = self._cover_problem(params.get("backbone") or js.YUE2_STOCK, params.get("adapters") or False,
                                           params.get(js.VOCAL_NOTES_PARAM) or js.VOCAL_NOTES_DEFAULT)
             if problem:
                 # the backbone alone could sing it: what is missing is ROSVOT's side, so the field is vocal_notes
                 notes_only = (params.get(js.VOCAL_NOTES_PARAM) == js.VOCAL_NOTES_ROSVOT
                               and self._cover_problem(params.get("backbone") or js.YUE2_STOCK,
-                                                      bool(params.get("adapters"))) is None)
+                                                      params.get("adapters") or False) is None)
                 raise js.ParamsError(js.VOCAL_NOTES_PARAM if notes_only else "backbone",
                                      f"a cover on backbone {params.get('backbone') or js.YUE2_STOCK!r} "
                                      f"cannot run here: {problem}")
@@ -1224,19 +1244,22 @@ class MusicCapabilities:
         on_audiocpp = choice == js.YUE2_STOCK and (backbones.get(js.YUE2_STOCK, {}).get("audiocpp") or {}).get("present")
         if choice in backbones and not backbones[choice].get("present") and not on_audiocpp:
             raise js.ParamsError("backbone", f"backbone {choice!r}: {backbones[choice].get('reason') or 'its file is missing'}")
-        if on_audiocpp and not backbones[choice].get("present") and params.get("adapters"):
-            # The package exists only for audio.cpp, which loads no adapter: the runner sends an adapter job to
-            # yue2.cpp (`runner.yue2_on_audiocpp`), which has no 3B file to load.
-            raise js.ParamsError("adapters", f"backbone {choice!r} is here only for audio.cpp, which takes no adapter "
-                                             f"(yue2.cpp lacks its file: {backbones[choice].get('reason') or 'missing'})")
         if choice in js.YUE2_AUDIOCPP_BACKBONES:
-            return  # no adapter on audio.cpp (`job_schemas.check_audiocpp_backbone`)
+            return  # no adapter on audio.cpp RS-FTW (`job_schemas.check_audiocpp_backbone`)
         found = {a.get("name") for a in info.get("adapters") or []}
         for a in params.get("adapters") or []:
             if a.get("name") not in found:
                 where = info.get("adapters_dir") or "the adapters folder"
                 raise js.ParamsError("adapters", f"adapter {a.get('name')!r} is not in {where}"
                                                  + ("" if found else " (no adapters found there)"))
+        if on_audiocpp and not backbones[choice].get("present") and params.get("adapters"):
+            audiocpp = self._engines.get(AUDIOCPP_KEY)
+            fit_fn = getattr(audiocpp, "yue2_adapters_fit", None)
+            if callable(fit_fn):
+                offered = {a["name"]: a for a in (info.get("adapters") or []) if a.get("name")}
+                ok, fit_why = fit_fn(params.get("adapters") or [], offered=offered)
+                if not ok:
+                    raise js.ParamsError("adapters", fit_why or "audio.cpp takes at most one AR and one NAR adapter")
 
     # -- the report a peer gets (ADR-054 S1) ---------------------------------------------------
 

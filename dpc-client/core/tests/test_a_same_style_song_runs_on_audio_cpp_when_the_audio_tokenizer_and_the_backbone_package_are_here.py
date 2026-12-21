@@ -185,15 +185,16 @@ def _ready(yue2_problem=None, tokenizer_problem=None):
     (js.GENERATE_SIMILAR, {"engine": "yue2"}, _ready(), True),                                    # the default backbone
     (js.GENERATE_SIMILAR, {"engine": "yue2", "backbone": STOCK}, _ready(tokenizer_problem="no package"), False),
     (js.GENERATE_SIMILAR, {"engine": "yue2", "backbone": STOCK}, _ready(yue2_problem="no package"), False),
-    (js.GENERATE_SIMILAR, {"engine": "yue2", "backbone": STOCK, "adapters": [{"name": "v"}]}, _ready(), False),
+    (js.GENERATE_SIMILAR, {"engine": "yue2", "backbone": STOCK, "adapters": [{"name": "v"}]}, _ready(), True),
+    (js.GENERATE_SIMILAR, {"engine": "yue2", "backbone": STOCK, "adapters": [{"name": "a"}, {"name": "b"}]}, _ready(), False),
     (js.GENERATE_SIMILAR, {"engine": "yue2", "backbone": STOCK}, SimpleNamespace(yue2_problem=lambda b: None), False),
     (js.GENERATE_SIMILAR, {"engine": "yue2", "backbone": STOCK}, None, False),                    # no audio.cpp here
     (js.GENERATE_SIMILAR, {"engine": "yue2", "backbone": V2}, _ready(), True),                    # only audio.cpp has it
     (js.GENERATE_SIMILAR, {"engine": "yue2", "backbone": "rs-tw"}, _ready(), False),             # yue2.cpp's own
     (js.GENERATE_SIMILAR, {"engine": "acestep"}, _ready(), False),
     (js.GENERATE_FROM_LYRICS, {"engine": "yue2", "backbone": STOCK}, _ready(tokenizer_problem="no package"), True),
-], ids=["stock", "default backbone", "no tokenizer package", "no 3B package", "an adapter", "no report", "no audio.cpp",
-        "rs-ftw", "rs-tw", "acestep", "from lyrics needs no tokenizer"])
+], ids=["stock", "default backbone", "no tokenizer package", "no 3B package", "one adapter", "two adapters", "no report",
+        "no audio.cpp", "rs-ftw", "rs-tw", "acestep", "from lyrics needs no tokenizer"])
 def test_a_same_style_song_goes_to_audio_cpp_only_when_both_its_packages_are_here(job_type, params, engine, expected):
     assert yue2_on_audiocpp(job_type, params, engine) is expected
 

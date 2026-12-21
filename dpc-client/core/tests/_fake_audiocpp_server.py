@@ -357,12 +357,32 @@ def main():
                 "timing": {"wall_ms": 1.0}})
         if "yue2" in modes and registered[model]["family"] == "yue2":
             options = request.get("options") or {}
+            session = registered[model].get("session_options") or {}
             if registered[model]["task"] != "gen":
                 return error(500, "Yue2 requires the gen task", "server_error")
             if not options.get("style"):
                 return error(500, "Yue2 requires non-empty style", "server_error")
             if audio is not None:
                 return error(500, "Yue2 does not consume audio_input", "server_error")
+            for lora_key, scale_key in (("yue2.ar_lora", "yue2.ar_lora_scale"),
+                                        ("yue2.nar_lora", "yue2.nar_lora_scale")):
+                lora_path = session.get(lora_key)
+                if not lora_path:
+                    continue
+                if not os.path.isfile(lora_path):
+                    return error(500, f"failed to load {lora_key}: file not found: {lora_path}", "server_error")
+                raw_scale = session.get(scale_key)
+                if raw_scale is not None:
+                    try:
+                        float(raw_scale)
+                    except (TypeError, ValueError):
+                        return error(500, f"invalid {scale_key}: {raw_scale}", "server_error")
+                with open(lora_path, "rb") as lf:
+                    head = lf.read(128)
+                bad_env = os.environ.get("FAKE_AUDIOCPP_BAD_LORA", "")
+                if b"FAKE_BAD_LORA" in head or (bad_env and (bad_env == lora_key or bad_env in lora_path)):
+                    return error(500, f"LoRA {lora_key} ({os.path.basename(lora_path)}) matched 0 tensors",
+                                 "server_error")
             prefix = options.get("semantic_prefix")
             if isinstance(prefix, str) and prefix.strip():
                 try:
@@ -372,7 +392,6 @@ def main():
             prefix = prefix if isinstance(prefix, list) else []
             listened = options.get("semantic_prefix_audio")
             if listened and not prefix:
-                session = registered[model].get("session_options") or {}
                 head, mert = session.get("yue2.audio_tokenizer_gguf"), session.get("yue2.mert_gguf")
                 if not head:
                     return error(500, "Yue2 semantic_prefix_audio requires the yue2.audio_tokenizer_gguf session option",

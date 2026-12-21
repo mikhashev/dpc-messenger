@@ -261,7 +261,25 @@ HALF_PREFIXES = (("music", "text_encoders."), ("sound", "diffusion_model."))
 SPLIT_DIRNAME = ".split"
 SPLIT_MANIFEST = "manifest.json"
 SPLIT_SCHEMA = "dpc.yue2-adapter-split/1"
+AUDIOCPP_SPLIT_DIRNAME = ".split-audiocpp"
+AUDIOCPP_SPLIT_SCHEMA = "dpc.audiocpp-yue2-adapter-split/1"
 _HEADER_MAX = 64 * 1024 * 1024
+_AUDIOCPP_NAR_LAYER_RE = re.compile(r"^(?:model\.)?layers\.([0-9]+)\.(?!nar_)(.+)$")
+
+
+def remap_audiocpp_nar_key(key: str) -> str:
+    """Rewrite a YuE2 NAR safetensors tensor key into audio.cpp's binding name.
+
+    audio.cpp's `weight_adapter.cpp` does not strip `diffusion_model.` and
+    `src/models/yue2/lora.cpp` binds NAR projections as `model.layers.<L>.nar_<proj>`.
+    AR keys (`text_encoders.*` or bare `layers.<L>.<proj>`) and already-`nar_`-prefixed
+    keys are left unchanged."""
+    if key.startswith("diffusion_model."):
+        key = key[len("diffusion_model."):]
+    m = _AUDIOCPP_NAR_LAYER_RE.match(key)
+    if m:
+        return f"model.layers.{m.group(1)}.nar_{m.group(2)}"
+    return key
 
 
 def read_safetensors_header(path: Path) -> Tuple[Dict[str, Any], int]:
@@ -373,26 +391,67 @@ def adapter_layout(header: Mapping[str, Any]) -> Tuple[Optional[str], List[str],
     return "whole", sorted(found), None
 
 
-def copy_adapter(source: Path, name: str, half: str, dest_dir: Path) -> Dict[str, Dict[str, Any]]:
-    """Copy a one-half adapter byte for byte as `dest_dir/<name>-<half>.safetensors` (temp
-    file then rename). Returns `{half: {file, bytes, sha256, tensors}}`. Blocking."""
-    header, _start = read_safetensors_header(source)
-    tensors = len([k for k in header if k != "__metadata__"])
+def copy_adapter(source: Path, name: str, half: str, dest_dir: Path, *,
+                 remap_nar: bool = False) -> Dict[str, Dict[str, Any]]:
+    """Copy a one-half adapter as `dest_dir/<name>-<half>.safetensors` (temp file then rename).
+    When `remap_nar=True` and `half == "sound"`, rewrites only the JSON header tensor keys for
+    audio.cpp (`remap_audiocpp_nar_key`) while copying tensor bytes verbatim.
+    Returns `{half: {file, bytes, sha256, tensors}}`. Blocking."""
+    header, data_start = read_safetensors_header(source)
+    keys = [k for k in header if k != "__metadata__"]
+    tensors = len(keys)
     dest_dir.mkdir(parents=True, exist_ok=True)
     target = dest_dir / split_name(name, half)
     tmp = target.with_name(f".{target.name}.tmp")
     h = hashlib.sha256()
     size = 0
-    with open(source, "rb") as src, open(tmp, "wb") as o:
-        while True:
-            chunk = src.read(4 * 1024 * 1024)
-            if not chunk:
-                break
-            o.write(chunk)
-            h.update(chunk)
-            size += len(chunk)
-        o.flush()
-        os.fsync(o.fileno())
+    needs_remap = remap_nar and half == "sound" and any(remap_audiocpp_nar_key(k) != k for k in keys)
+    try:
+        if needs_remap:
+            meta = header.get("__metadata__") or {}
+            new: Dict[str, Any] = {"__metadata__": dict(meta, part=half, derived_from=source.name)}
+            ranges = []
+            off = 0
+            for k in keys:
+                a, b = header[k]["data_offsets"]
+                rk = remap_audiocpp_nar_key(k)
+                new[rk] = dict(dtype=header[k]["dtype"], shape=header[k]["shape"], data_offsets=[off, off + b - a])
+                off += b - a
+                ranges.append((a, b))
+            hb = json.dumps(new, separators=(",", ":")).encode("utf-8")
+            hb += b" " * ((8 - len(hb) % 8) % 8)
+            with open(source, "rb") as src, open(tmp, "wb") as o:
+                for chunk in (struct.pack("<Q", len(hb)), hb):
+                    o.write(chunk)
+                    h.update(chunk)
+                    size += len(chunk)
+                for a, b in ranges:
+                    src.seek(data_start + a)
+                    left = b - a
+                    while left > 0:
+                        chunk = src.read(min(4 * 1024 * 1024, left))
+                        if not chunk:
+                            raise ValueError(f"{source.name} ends inside tensor data")
+                        o.write(chunk)
+                        h.update(chunk)
+                        size += len(chunk)
+                        left -= len(chunk)
+                o.flush()
+                os.fsync(o.fileno())
+        else:
+            with open(source, "rb") as src, open(tmp, "wb") as o:
+                while True:
+                    chunk = src.read(4 * 1024 * 1024)
+                    if not chunk:
+                        break
+                    o.write(chunk)
+                    h.update(chunk)
+                    size += len(chunk)
+                o.flush()
+                os.fsync(o.fileno())
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
     os.replace(tmp, target)
     return {half: {"file": target.name, "bytes": size, "sha256": "sha256:" + h.hexdigest(), "tensors": tensors}}
 
@@ -406,10 +465,12 @@ def split_name(name: str, half: str) -> str:
     return f"{split_stem(name)}-{half}.safetensors"
 
 
-def split_adapter(source: Path, name: str, dest_dir: Path) -> Dict[str, Dict[str, Any]]:
+def split_adapter(source: Path, name: str, dest_dir: Path, *,
+                  remap_nar: bool = False) -> Dict[str, Dict[str, Any]]:
     """Write each half of `source` as `dest_dir/<name>-<half>.safetensors` (tensor bytes
-    copied as they are; temp file then rename). Returns `{half: {file, bytes, sha256,
-    tensors}}`. Blocking."""
+    copied as they are; temp file then rename). When `remap_nar=True`, the `sound` half's
+    JSON header keys are rewritten for audio.cpp (`remap_audiocpp_nar_key`).
+    Returns `{half: {file, bytes, sha256, tensors}}`. Blocking."""
     header, data_start = read_safetensors_header(source)
     halves, why = adapter_halves(header)
     if not halves:
@@ -427,7 +488,8 @@ def split_adapter(source: Path, name: str, dest_dir: Path) -> Dict[str, Dict[str
             off = 0
             for k in keys:
                 a, b = header[k]["data_offsets"]
-                new[k] = dict(dtype=header[k]["dtype"], shape=header[k]["shape"], data_offsets=[off, off + b - a])
+                out_key = remap_audiocpp_nar_key(k) if (remap_nar and half == "sound") else k
+                new[out_key] = dict(dtype=header[k]["dtype"], shape=header[k]["shape"], data_offsets=[off, off + b - a])
                 off += b - a
                 ranges.append((a, b))
             hb = json.dumps(new, separators=(",", ":")).encode("utf-8")

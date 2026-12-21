@@ -205,6 +205,9 @@ def licence_record(engine: str, *, backbone: Optional[str] = None, adapters: Any
             if isinstance(m.get("attribution"), Mapping):
                 part["attribution"] = {k: str(m["attribution"][k]) for k in ("text", "url") if k in m["attribution"]}
             parts.append(part)
+        for adapter in adapters or ():
+            if isinstance(adapter, Mapping):
+                parts.append({"role": "adapter", "name": str(adapter.get("name")), "licence": _adapter_licence(adapter)})
     else:
         parts.append({"role": "weights", "name": f"{engine} models", "licence": LICENCE_UNKNOWN})
     keys = {p["licence"] for p in parts}
@@ -710,7 +713,7 @@ def build_yue2_audiocpp_record(*, job_id: str, variant: int, created_at: str, pa
                 device=device, payloads=payloads)
     _add_engine_choice(rec, engine_choice)
     _add_request_provenance(rec, requested_by, job_request)
-    rec["licence"] = licence_record("audio.cpp", models=identity.get("models"))
+    rec["licence"] = licence_record("audio.cpp", models=identity.get("models"), adapters=identity.get("adapters"))
     req = sent.get("request") if isinstance(sent.get("request"), Mapping) else {}
     options = req.get("options") if isinstance(req.get("options"), Mapping) else {}
     tokens = str(replay.get("semantic_tokens") or "")
@@ -727,7 +730,7 @@ def build_yue2_audiocpp_record(*, job_id: str, variant: int, created_at: str, pa
         "semantic_tokens": tokens,
         "semantic_tokens_sha256": text_sha256(tokens) if tokens else NOT_STORED,
         "semantic_tokens_count": count_codes(tokens) if tokens else NOT_STORED,
-        "backbone": backbone, "adapters": [],
+        "backbone": backbone, "adapters": _adapters_list(identity.get("adapters")),
         "seed": seed, "variant_seed": variant_seed,
         "inference_steps": req.get("num_inference_steps", ENGINE_DEFAULT),
         "cot": options.get("cot", ENGINE_DEFAULT),

@@ -89,11 +89,13 @@ def test_the_answer_depends_on_the_backbone_and_an_adapter_and_the_report_gives_
     assert list(by_backbone) == list(js.YUE2_BACKBONES)
     assert {b: v["engine"] for b, v in by_backbone.items()} == {
         "stock": AUDIO if stock else CPP, "rs-tw": CPP, "rs-ftw-4.6b-v2": AUDIO, "rs-ftw-4.6b": AUDIO}
-    # an adapter keeps a stock job on yue2.cpp, with the 3B package here or not (audio.cpp loads no adapter)
-    assert entry["runs_on_with_adapter"]["engine"] == CPP
-    assert "adapter" in entry["runs_on_with_adapter"]["reason"]
+    # one adapter runs on audio.cpp when the 3B package is here; two conflicting adapters stay on yue2.cpp
+    assert entry["runs_on_with_adapter"]["engine"] == (AUDIO if stock else CPP)
+    assert ("adapter" if stock else "YuE2 3B") in entry["runs_on_with_adapter"]["reason"]
     assert yue2_on_audiocpp(js.GENERATE_FROM_TEXT, {"engine": "yue2", "backbone": "stock", "adapters": [{"name": "a"}]},
-                            engine) is False
+                            engine) is stock
+    assert yue2_on_audiocpp(js.GENERATE_FROM_TEXT, {"engine": "yue2", "backbone": "stock",
+                                                    "adapters": [{"name": "a"}, {"name": "b"}]}, engine) is False
     assert "rs-tw" in by_backbone["rs-tw"]["reason"] and "audio.cpp has no package" in by_backbone["rs-tw"]["reason"]
 
 

@@ -134,7 +134,9 @@ def _ready_engine(problem=None):
     (js.GENERATE_FROM_TEXT, {"engine": "yue2"}, _ready_engine(), True),                       # the default backbone
     (js.GENERATE_FROM_LYRICS, {"engine": "yue2", "backbone": STOCK}, _ready_engine(), True),
     (js.GENERATE_FROM_TEXT, {"engine": "yue2", "backbone": STOCK,
-                             "adapters": [{"name": "voice", "music": 0.4, "sound": 0.3}]}, _ready_engine(), False),
+                             "adapters": [{"name": "voice", "music": 0.4, "sound": 0.3}]}, _ready_engine(), True),
+    (js.GENERATE_FROM_TEXT, {"engine": "yue2", "backbone": STOCK,
+                             "adapters": [{"name": "a"}, {"name": "b"}]}, _ready_engine(), False),
     (js.GENERATE_FROM_TEXT, {"engine": "yue2", "backbone": STOCK}, _ready_engine("no package"), False),
     (js.GENERATE_FROM_TEXT, {"engine": "yue2", "backbone": STOCK}, None, False),               # no audio.cpp here
     (js.COVER, {"engine": "yue2", "backbone": STOCK}, _ready_engine(), False),
@@ -142,8 +144,8 @@ def _ready_engine(problem=None):
     (js.GENERATE_FROM_TEXT, {"engine": "yue2", "backbone": "rs-tw"}, _ready_engine(), False),
     (js.GENERATE_FROM_TEXT, {"engine": "yue2", "backbone": "rs-ftw-4.6b-v2"}, None, True),     # only audio.cpp has it
     (js.GENERATE_FROM_TEXT, {"engine": "acestep"}, _ready_engine(), False),
-], ids=["stock from text", "default backbone", "stock from lyrics", "an adapter", "package missing", "no audio.cpp",
-        "cover", "same style", "rs-tw", "rs-ftw", "another engine"])
+], ids=["stock from text", "default backbone", "stock from lyrics", "one adapter", "two adapters", "package missing",
+        "no audio.cpp", "cover", "same style", "rs-tw", "rs-ftw", "another engine"])
 def test_a_stock_job_goes_to_audio_cpp_only_when_it_can_run_there(job_type, params, engine, expected):
     assert yue2_on_audiocpp(job_type, params, engine) is expected
 
@@ -208,10 +210,10 @@ def test_the_form_shows_audio_cpp_beside_stock_and_a_stock_job_passes_without_yu
     status = caps.engine_status(js.ENGINE_YUE2)
     assert status.available and status.engine_id == "audio.cpp" and "stock" in status.reason
     caps.check_params(js.GENERATE_FROM_TEXT, {"engine": "yue2", "backbone": STOCK, "adapters": []})
-    # No instrumental adapter is added while YuE2 runs through audio.cpp: no adapter loads there.
-    out, choice = caps.choose_engine(js.GENERATE_FROM_TEXT, {"engine": "yue2", "backbone": STOCK, "lyrics": None},
-                                     at="test")
-    assert choice is None and not out.get("adapters")
+    # With no instrumental adapter present on audio.cpp, choose_engine falls back to ACE-Step when available.
+    out, choice = caps.choose_engine(js.GENERATE_FROM_TEXT, {"engine": "yue2", "backbone": STOCK, "lyrics": None,
+                                                             "style": "ambient piano"}, at="test")
+    assert choice and choice["rule"] == "instrumental" and choice["engine"] == js.ENGINE_ACESTEP
 
 
 def test_the_3b_package_states_the_peak_measured_at_q8_0_and_none_at_bf16():

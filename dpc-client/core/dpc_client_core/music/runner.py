@@ -486,8 +486,8 @@ def yue2_on_audiocpp(job_type: str, params: Mapping[str, Any], engine: Any) -> b
     audio.cpp runs and for a cover with `vocal_notes` ROSVOT (yue2.cpp has no ROSVOT; a missing package is
     refused); for `stock` when the job is from text, from lyrics, a cover (which also needs SheetSage2's package:
     `sheetsage2_problem`) or same style (which also needs the audio tokenizer's package: `audio_tokenizer_problem`),
-    names no adapter (yue2.cpp alone loads them) and audio.cpp can run the 3B package now (`yue2_problem`).
-    Blocking (a few `stat`s)."""
+    any adapters fit in audio.cpp's session limit (at most 1 AR + 1 NAR), and audio.cpp can run the 3B package now
+    (`yue2_problem`). Blocking (a few `stat`s)."""
     if js.engine_of(params) != js.ENGINE_YUE2:
         return False
     backbone = params.get("backbone", js.YUE2_BACKBONE_DEFAULT)
@@ -495,8 +495,17 @@ def yue2_on_audiocpp(job_type: str, params: Mapping[str, Any], engine: Any) -> b
         return True
     if job_type == js.COVER and params.get(js.VOCAL_NOTES_PARAM) == js.VOCAL_NOTES_ROSVOT:
         return True       # ROSVOT runs on audio.cpp alone: a missing package is refused there, never sung without it
-    if backbone != ac.YUE2_STOCK or params.get("adapters"):
+    if backbone != ac.YUE2_STOCK:
         return False
+    adapters = params.get("adapters") or []
+    if adapters:
+        fit = getattr(engine, "yue2_adapters_fit", None)
+        if callable(fit):
+            ok, _why = fit(adapters)
+            if not ok:
+                return False
+        elif len(adapters) > 1:
+            return False
     ask = getattr(engine, "yue2_problem", None)
     if job_type == js.COVER:
         # A cover also needs the score from SheetSage2 on audio.cpp (`similar._cover_on_audiocpp`).
@@ -513,19 +522,21 @@ def yue2_on_audiocpp(job_type: str, params: Mapping[str, Any], engine: Any) -> b
 
 def build_yue2_audiocpp_body(params: Mapping[str, Any], seed: int, *, abc: Optional[str] = None,
                              min_tokens: Optional[int] = None, max_tokens: Optional[int] = None,
-                             prefix: Optional[List[int]] = None, guidance_scale: Optional[float] = None) -> bytes:
+                             prefix: Optional[List[int]] = None, guidance_scale: Optional[float] = None,
+                             instrumental_lyrics: Optional[str] = None) -> bytes:
     """One variant's audio.cpp `/v1/tasks/run` body for YuE2 (docs/models/yue2.md), `{model, request}`: the lyrics as
-    written (none for an instrumental: the model composes on its own), the seed, yue2.cpp's midpoint steps
-    (`num_inference_steps` is the same ODE step count yue2.cpp calls `steps`) and, in `options`, the style, the cot,
-    the duration cap as `semantic_max_tokens` (25 codes a second) and `export_semantic`, so the codes come back.
-    A cover (`similar._cover_on_audiocpp`) adds its score as `options.abc` and its length as `semantic_min_tokens`
-    and `semantic_max_tokens`, as the source's seconds give them. A same-style song (`similar._same_style_on_audiocpp`)
-    opens on `prefix`, the codes of its section (`options.semantic_prefix`, forced frames that count in both token
-    bounds), with the cot off and `guidance_scale` (yue2.cpp's `cfg_scale`)."""
+    written (the instrumental adapter's bare tag when `instrumental_lyrics` is set, else empty), the seed, yue2.cpp's
+    midpoint steps (`num_inference_steps` is the same ODE step count yue2.cpp calls `steps`) and, in `options`, the
+    style, the cot, the duration cap as `semantic_max_tokens` (25 codes a second) and `export_semantic`, so the codes
+    come back. A cover (`similar._cover_on_audiocpp`) adds its score as `options.abc` and its length as
+    `semantic_min_tokens` and `semantic_max_tokens`, as the source's seconds give them. A same-style song
+    (`similar._same_style_on_audiocpp`) opens on `prefix`, the codes of its section (`options.semantic_prefix`, forced
+    frames that count in both token bounds), with the cot off and `guidance_scale` (yue2.cpp's `cfg_scale`)."""
     backbone = params["backbone"]
     cap_tokens = int(round(float(params["duration_s"]) * ac.YUE2_FRAMES_PER_S))
+    lyrics = params.get("lyrics")
     req: Dict[str, Any] = {
-        "lyrics": params.get("lyrics") or "",
+        "lyrics": lyrics if lyrics is not None else (instrumental_lyrics or ""),
         "seed": seed,
         "num_inference_steps": js.YUE2_STEPS,
         "options": {"style": params["style"], "cot": params.get("cot") or js.YUE2_COT_DEFAULT,
@@ -1187,10 +1198,12 @@ class MusicJobRunner:
             if js.engine_of(job["params"]) == js.ENGINE_ACESTEP and await self.acestep_runs_on_audiocpp(job):
                 await self._run_ace_music(job, ace_step=True)
                 return
-            if js.engine_of(job["params"]) == js.ENGINE_YUE2 and await self.yue2_runs_on_audiocpp(job):
-                await self._run_yue2_on_audiocpp(job)
-                return
             started = False
+            if js.engine_of(job["params"]) == js.ENGINE_YUE2 and await self.yue2_runs_on_audiocpp(job):
+                moved = await self._run_yue2_on_audiocpp(job)
+                if moved is None:
+                    return
+                job, started = moved
             try:
                 while True:
                     fell: Optional[_FallBack] = None
@@ -1331,7 +1344,13 @@ class MusicJobRunner:
             if key == js.ENGINE_ACEMUSIC or on_ace_step:
                 await self._produce_ace_music(job_id, job["params"], seed, engine, precision, ace_step=on_ace_step)
             elif on_audiocpp:
-                await self._produce_yue2_on_audiocpp(job_id, job["params"], seed, engine, precision)
+                try:
+                    await self._produce_yue2_on_audiocpp(job_id, job["params"], seed, engine, precision)
+                except MusicEngineError as exc:
+                    why = self._fall_back_why(job, exc, "did not load in audio.cpp")
+                    if why is None:
+                        raise
+                    raise _FallBack(why, exc.message) from exc
             elif key == js.ENGINE_YUE2:
                 try:
                     await self._produce_yue2(job_id, job["params"], seed, engine, engine_job)
@@ -1736,30 +1755,57 @@ class MusicJobRunner:
                 yue2_on_audiocpp, job["type"], job["params"], self.engines.find(ac.KEY))
         return self._yue2_on_audiocpp[job["id"]]
 
-    async def _run_yue2_on_audiocpp(self, job: dict) -> None:
+    async def _run_yue2_on_audiocpp(self, job: dict) -> Optional[Tuple[dict, bool]]:
         """A `generate_from_text` job on YuE2 with a backbone audio.cpp runs (module docstring): the checks and the
-        payloads before the card, then one use of audio.cpp's lease for the whole job, as `_run_ace_music` holds it."""
+        payloads before the card, then one use of audio.cpp's lease for the whole job, as `_run_ace_music` holds it.
+        Returns `(fallback_job, started)` when an instrumental adapter is missing or fails to load and the job
+        falls back to ACE-Step; else None."""
         job_id, params = job["id"], job["params"]
         backbone = params["backbone"]
         engine = self.engines.find(ac.KEY)
         ask = getattr(engine, "yue2_problem", None)
         if engine is None or not callable(ask):
             await self._refuse(job_id, f"audio.cpp is not set up in this DPC; YuE2 backbone {backbone} runs on it")
-            return
+            return None
         # The precision is read once, here: the card's estimate, the registration and the record all name it.
         problem, precision = await asyncio.to_thread(lambda: (ask(backbone), engine.yue2_precision(backbone)))
         if problem or precision is None:
             await self._refuse(job_id, problem or f"audio.cpp has no {backbone} package at the chosen precision")
-            return
+            return None
+        adapters = params.get("adapters") or []
+        inst_lyrics_fn = getattr(engine, "yue2_instrumental_lyrics_for", None)
+        instrumental_lyrics = inst_lyrics_fn(adapters) if (adapters and callable(inst_lyrics_fn)) else None
         try:
-            why = js.yue2_text_overflow(params["style"], params.get("lyrics") or "", float(params["duration_s"]))
+            if adapters:
+                slots_fn = getattr(engine, "yue2_adapter_slots", None)
+                fit_fn = getattr(engine, "yue2_adapters_fit", None)
+                if callable(fit_fn):
+                    ok, fit_why = await asyncio.to_thread(fit_fn, adapters)
+                    if not ok:
+                        raise MusicEngineError("invalid_adapter", fit_why or "too many adapters for audio.cpp")
+                if callable(slots_fn):
+                    offered_fn = getattr(engine, "yue2_offered_adapters", None)
+                    if callable(offered_fn):
+                        offered = {a["name"]: a for a in await asyncio.to_thread(offered_fn)}
+                        for a in adapters:
+                            if str(a.get("name")) not in offered:
+                                raise MusicEngineError("invalid_adapter", f"adapter {a.get('name')!r} is not in the adapters folder")
+            lyrics = params.get("lyrics")
+            why = js.yue2_text_overflow(params["style"], lyrics if lyrics is not None else (instrumental_lyrics or ""),
+                                        float(params["duration_s"]))
             if why is not None:
                 raise MusicJobError("context_exceeded", f"context_exceeded: {why}")
-            seed = await self._ace_music_payloads(job, build_yue2_audiocpp_body)
-        except MusicJobError as exc:
+            build = (lambda p, s: build_yue2_audiocpp_body(p, s, instrumental_lyrics=instrumental_lyrics))
+            seed = await self._ace_music_payloads(job, build)
+        except (MusicEngineError, MusicJobError) as exc:
+            why = self._fall_back_why(job, exc, "is no longer offered by the adapters folders")
+            moved = await self._fall_back(job_id, why, exc.message) if why else None
+            if moved is not None:
+                return moved, False
             await self._refuse(job_id, exc.message)
-            return
+            return None
         shown = _CardWait(self, job_id, engine.card_lease)
+        fell: Optional[_FallBack] = None
         try:
             try:
                 async with engine.in_use(f"music job {job_id}", wait_s=None, check=self._card_check(job_id),
@@ -1772,9 +1818,20 @@ class MusicJobRunner:
                 await shown.settled()
                 self._clear_deferred_align(job_id)
                 logger.info("music: job %s cancelled while it waited for the card", job_id)
+            except _FallBack as exc:
+                self._clear_deferred_align(job_id)
+                fell = exc
             finally:
                 engine.card_lease.release_when_empty("its job ended with no engine running", holds=engine.alive)
-            await self._finalize_deferred(job_id)
+            if fell is None:
+                await self._finalize_deferred(job_id)
+                return None
+            moved = None if await self._cancelled(job_id) else await self._fall_back(job_id, fell.why, fell.detail)
+            if moved is None:
+                if not await self._cancelled(job_id):
+                    await self._fail(job_id, fell.detail)
+                return None
+            return moved, True
         finally:
             self._clear_deferred_align(job_id)
 
@@ -1944,7 +2001,22 @@ class MusicJobRunner:
         if mismatch:
             raise MusicEngineError("not_installed", mismatch)
         await self._check(job_id)
-        registration = registration or engine.yue2_registration(backbone, precision)
+        adapters = params.get("adapters") or []
+        if adapters:
+            refresh_fn = getattr(engine, "yue2_adapters_need_refresh", None)
+            if engine.alive() and callable(refresh_fn) and await asyncio.to_thread(refresh_fn, adapters):
+                engine.card_lease.mark_starting()
+                await engine.stop("swap", keep_the_card=True)
+            prepare_fn = getattr(engine, "prepare_yue2_adapters", None)
+            if callable(prepare_fn):
+                await asyncio.to_thread(prepare_fn)
+            ar_lora, nar_lora = await asyncio.to_thread(engine.yue2_adapter_slots, adapters)
+            has_tok = registration is not None and any(
+                k == ac.YUE2_AUDIO_TOKENIZER_OPTION for k, _ in (registration.session_options or ()))
+            registration = engine.yue2_registration(
+                backbone, precision, audio_tokenizer=has_tok, ar_lora=ar_lora, nar_lora=nar_lora)
+        else:
+            registration = registration or engine.yue2_registration(backbone, precision)
         await self._start_engine(job_id, ac.KEY, engine, models=[registration])
         # The main GGUF by name, size and sha256; a package folder's VAE beside it (the 3B package); with the audio
         # tokenizer in the session, its head and its MERT file.
@@ -1955,7 +2027,7 @@ class MusicJobRunner:
             tokenizer = ac.YUE2_AUDIO_TOKENIZER_PRECISIONS[ac.YUE2_AUDIO_TOKENIZER_PRECISION]
             files.update({"audio_tokenizer": engine.package_path(tokenizer.package),
                           "mert": engine.package_path(ac.YUE2_MERT)})
-        identity = await asyncio.to_thread(engine.identity, packages=files)
+        identity = await asyncio.to_thread(engine.identity, packages=files, adapters=adapters)
         model = identity["models"]["model"]
         model.update({**yue2_audiocpp_model_entry(backbone, precision.precision, model.get("file")),
                       "size_bytes": model.get("bytes")})
@@ -2004,8 +2076,18 @@ class MusicJobRunner:
                 wav = out_dir / f"run.v{variant}.wav.part"
                 keep = False
                 try:
-                    result = await self._engine_call(job_id, engine, engine.run_task(
-                        sent["model"], sent["request"], dest=wav, timeout_s=timeout_s))
+                    try:
+                        result = await self._engine_call(job_id, engine, engine.run_task(
+                            sent["model"], sent["request"], dest=wav, timeout_s=timeout_s))
+                    except MusicEngineError as exc:
+                        if adapters and variant == 1 and exc.code == "engine_refused":
+                            msg = exc.message or ""
+                            hit = [str(a.get("name")) for a in adapters
+                                   if a.get("name") and self._adapter_mentioned(str(a.get("name")), msg)]
+                            if hit or ac.YUE2_AR_LORA_OPTION in msg or ac.YUE2_NAR_LORA_OPTION in msg:
+                                label = ", ".join(hit or [str(a.get("name")) for a in adapters if a.get("name")])
+                                raise MusicEngineError("invalid_adapter", f"{msg} (adapter: {label})") from exc
+                        raise
                     if not wav.is_file():
                         raise MusicEngineError("engine_refused", f"audio.cpp's YuE2 run answered no audio (variant {variant})")
                     await self._check(job_id)
@@ -2063,12 +2145,15 @@ class MusicJobRunner:
 
         tokens = replay["semantic_tokens"]
         abc = replay["abc"]
+        used_adapters = identity.get("adapters") or []
+        adapter_note = (f", adapters {', '.join(str(a.get('name')) for a in used_adapters)}"
+                        if used_adapters else "")
         await self._store_take(
             job_id, params, out_dir, slug, variant, wav, 0, size, latent_sha=None,
             provenance=make_record, title=take_title_of(job, variant, variants, "") or None,
             artist="DPC (YuE2 on audio.cpp)",
             comment=(f"Generated by DPC with {name_of} on audio.cpp {version}; job {job_id}, variant "
-                     f"{variant}, seed {v_seed}, backbone {backbone} {precision.label}").replace("  ", " "),
+                     f"{variant}, seed {v_seed}, backbone {backbone} {precision.label}{adapter_note}").replace("  ", " "),
             tags={"DPC_ENGINE": ac.ENGINE_ID, "DPC_MODEL": name_of, "DPC_SEED": str(v_seed),
                   "DPC_BACKBONE": backbone, "DPC_SYNTH_BATCH_SIZE": "1", "DPC_SYNTH_BATCH_INDEX": "0"},
             record={
@@ -2076,6 +2161,7 @@ class MusicJobRunner:
                 "engine": {k: identity.get(k) for k in ("engine", "version", "commit", "binaries", "server_args")},
                 "models": identity.get("models"),
                 "backbone": backbone,
+                "adapters": used_adapters,
                 "precision": precision.precision,
                 "engine_choice": job.get("engine_choice"),
                 "payloads": payloads,

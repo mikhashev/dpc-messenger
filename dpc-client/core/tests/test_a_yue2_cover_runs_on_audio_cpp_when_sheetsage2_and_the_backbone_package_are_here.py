@@ -55,6 +55,8 @@ def _ready(yue2_problem=None, sheetsage2_problem=None):
     (js.COVER, {"engine": "yue2", "backbone": STOCK}, _ready(sheetsage2_problem="no package"), False),
     (js.COVER, {"engine": "yue2", "backbone": STOCK}, _ready(yue2_problem="no package"), False),
     (js.COVER, {"engine": "yue2", "backbone": STOCK, "adapters": [{"name": "voice", "music": 0.4, "sound": 0.3}]},
+     _ready(), True),
+    (js.COVER, {"engine": "yue2", "backbone": STOCK, "adapters": [{"name": "a"}, {"name": "b"}]},
      _ready(), False),
     (js.COVER, {"engine": "yue2", "backbone": STOCK}, SimpleNamespace(yue2_problem=lambda b: None), False),  # no report
     (js.COVER, {"engine": "yue2", "backbone": STOCK}, None, False),                           # no audio.cpp here
@@ -62,8 +64,8 @@ def _ready(yue2_problem=None, sheetsage2_problem=None):
     (js.COVER, {"engine": "acestep"}, _ready(), False),
     (js.GENERATE_SIMILAR, {"engine": "yue2", "backbone": STOCK}, _ready(), False),
     (js.GENERATE_FROM_LYRICS, {"engine": "yue2", "backbone": STOCK}, _ready(sheetsage2_problem="no package"), True),
-], ids=["stock cover", "default backbone", "no SheetSage2 package", "no 3B package", "an adapter", "no report",
-        "no audio.cpp", "rs-ftw cover", "acestep", "same style", "from lyrics needs no SheetSage2"])
+], ids=["stock cover", "default backbone", "no SheetSage2 package", "no 3B package", "one adapter", "two adapters",
+        "no report", "no audio.cpp", "rs-ftw cover", "acestep", "same style", "from lyrics needs no SheetSage2"])
 def test_a_cover_goes_to_audio_cpp_only_when_both_its_packages_are_here(job_type, params, engine, expected):
     assert yue2_on_audiocpp(job_type, params, engine) is expected
 
@@ -203,9 +205,11 @@ def test_the_refusal_names_what_is_missing_and_no_folder_of_this_machine(
 
 def test_a_cover_with_an_adapter_needs_yue2_cpp_whatever_audio_cpp_has(tmp_path, monkeypatch):
     _home, engine = _engine_at(tmp_path, monkeypatch)
-    params = {"engine": "yue2", "backbone": STOCK, "adapters": [{"name": "voice"}]}
-    assert _caps_with(engine, "absent").unsupported_reason(js.COVER, params)
-    assert _caps_with(engine, "with transcriber").unsupported_reason(js.COVER, params) is None
+    one = {"engine": "yue2", "backbone": STOCK, "adapters": [{"name": "voice"}]}
+    assert _caps_with(engine, "absent").unsupported_reason(js.COVER, one) is None
+    two = {"engine": "yue2", "backbone": STOCK, "adapters": [{"name": "a"}, {"name": "b"}]}
+    assert _caps_with(engine, "absent").unsupported_reason(js.COVER, two)
+    assert _caps_with(engine, "with transcriber").unsupported_reason(js.COVER, two) is None
 
 
 def test_the_report_judges_the_cover_for_the_stock_backbone_the_form_sends(tmp_path, monkeypatch):
