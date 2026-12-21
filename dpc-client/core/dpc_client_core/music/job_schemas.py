@@ -39,7 +39,7 @@ converts to FLAC.
   classifier choose); the yue2 keys are refused.
 - yue2 [P]: `duration_s` is a cap, not a length: the model ends the song on its own, and a
   30 s cap gave an intro without vocals in the trial, so the default is 180 s, from 30 to
-  360 (the engine's own ceiling). `backbone` `stock` (default) or `rs-tw`; `cot` `full`
+  360 (the engine's own ceiling). `backbone` `stock` (default; `rs-tw` was retired for new jobs); `cot` `full`
   (default), `melody` or `off`; `adapters` `[{name, music, sound}]`, at most 4, each
   strength 0-2, default music 0.45 / sound 0.35 (Ruach's voice README); `{name, scale}` is
   short for both halves at `scale`. yue2.cpp takes one strength per adapter file, so DPC
@@ -255,7 +255,8 @@ YUE2_DURATION_MIN_S, YUE2_DURATION_MAX_S, YUE2_DURATION_DEFAULT_S = 30, 360, 180
 # 2026-12-18): a job's backbone picks the server. RS-FTW runs from text, from lyrics, a cover and same style, and
 # with no adapter (`check_audiocpp_backbone`).
 YUE2_STOCK = "stock"   # the 3B backbone: yue2.cpp, or audio.cpp when its package is here (`runner.yue2_on_audiocpp`)
-YUE2_CPP_BACKBONES = (YUE2_STOCK, "rs-tw")
+YUE2_CPP_BACKBONES = (YUE2_STOCK,)
+LEGACY_YUE2_BACKBONES = ("rs-tw",)   # historical: accepted only when reading stored jobs/takes from disk
 YUE2_AUDIOCPP_BACKBONES = ("rs-ftw-4.6b-v2", "rs-ftw-4.6b")
 YUE2_BACKBONES = YUE2_CPP_BACKBONES + YUE2_AUDIOCPP_BACKBONES
 YUE2_BACKBONE_DEFAULT = "stock"
@@ -781,7 +782,8 @@ def check_vocal_language(params: Mapping[str, Any], engine: str, instrumental: b
 
 
 def normalize_params_from_text(
-    params: Any, *, missing_engine: str = DEFAULT_FROM_TEXT_ENGINE, check_context: bool = True
+    params: Any, *, missing_engine: str = DEFAULT_FROM_TEXT_ENGINE, check_context: bool = True,
+    allow_legacy_backbone: bool = False,
 ) -> Dict[str, Any]:
     """The params of a `generate_from_text` job with the defaults filled in, or
     `ParamsError` naming the first param that breaks a rule.
@@ -875,7 +877,8 @@ def normalize_params_from_text(
         return out
 
     backbone = params.get("backbone", YUE2_BACKBONE_DEFAULT)
-    if backbone not in YUE2_BACKBONES:
+    allowed_backbones = YUE2_BACKBONES + LEGACY_YUE2_BACKBONES if allow_legacy_backbone else YUE2_BACKBONES
+    if backbone not in allowed_backbones:
         raise ParamsError("backbone", f"backbone must be one of {', '.join(YUE2_BACKBONES)}, got {backbone!r}")
     out["backbone"] = backbone
     cot = params.get("cot", YUE2_COT_DEFAULT)
@@ -1383,9 +1386,10 @@ def check_audiocpp_backbone(backbone: str, *, job_type: str = GENERATE_FROM_TEXT
                                       f"leave the adapters out, or use backbone {', '.join(YUE2_CPP_BACKBONES)}")
 
 
-def _song_yue2(job_type: str, params: Mapping[str, Any]) -> Dict[str, Any]:
+def _song_yue2(job_type: str, params: Mapping[str, Any], *, allow_legacy_backbone: bool = False) -> Dict[str, Any]:
     backbone = params.get("backbone", YUE2_BACKBONE_DEFAULT)
-    if backbone not in YUE2_BACKBONES:
+    allowed_backbones = YUE2_BACKBONES + LEGACY_YUE2_BACKBONES if allow_legacy_backbone else YUE2_BACKBONES
+    if backbone not in allowed_backbones:
         raise ParamsError("backbone", f"backbone must be one of {', '.join(YUE2_BACKBONES)}, got {backbone!r}")
     check_audiocpp_backbone(backbone, job_type=job_type)
     if job_type == GENERATE_SIMILAR:
@@ -1465,7 +1469,8 @@ def _section_words_first(raw: Any) -> bool:
 
 
 def normalize_params_song(job_type: str, params: Any, *, track_id: Optional[str] = None,
-                          source: Optional[Mapping[str, Any]] = None, check_context: bool = True) -> Dict[str, Any]:
+                          source: Optional[Mapping[str, Any]] = None, check_context: bool = True,
+                          allow_legacy_backbone: bool = False) -> Dict[str, Any]:
     """The params of a `generate_similar`, `cover` or `generate_from_lyrics` job with every key filled
     in, or `ParamsError` naming the first param that breaks a rule (`SongParamsError` for
     `missing_lyrics` and `track_not_ready`). `source` is the library's `{kind, content_hash,
@@ -1582,7 +1587,7 @@ def normalize_params_song(job_type: str, params: Any, *, track_id: Optional[str]
         if given:
             raise ParamsError(given[0], f"{given[0]} is a param of same style on yue2.cpp")
     if engine == ENGINE_YUE2:
-        out.update(_song_yue2(job_type, params))
+        out.update(_song_yue2(job_type, params, allow_legacy_backbone=allow_legacy_backbone))
     else:
         given = [k for k in ("backbone", "cot") if k in params]
         if given:
@@ -1644,7 +1649,8 @@ def check_params_separate_vocals(params: Any) -> Optional[str]:
 def check_params_song(job_type: str, params: Any, *, check_context: bool = True) -> Optional[str]:
     """Why stored song-job params are not a normalized record, or None (`validate_job`)."""
     try:
-        normalized = normalize_params_song(job_type, params, check_context=check_context)
+        normalized = normalize_params_song(job_type, params, check_context=check_context,
+                                           allow_legacy_backbone=True)
     except ParamsError as exc:
         return exc.message
     if isinstance(params, Mapping) and SECTION_WORDS_FIRST not in params:
@@ -1773,7 +1779,8 @@ def validate_job(job: Any) -> None:
                 "a generate_from_text job has track_id and base_version_id null")
         # A record without `engine` predates YuE2: it ran on acestep and is read so.
         try:
-            normalized = normalize_params_from_text(job["params"], missing_engine=ENGINE_ACESTEP, check_context=False)
+            normalized = normalize_params_from_text(job["params"], missing_engine=ENGINE_ACESTEP,
+                                                    check_context=False, allow_legacy_backbone=True)
         except ParamsError as exc:
             _fail(s, f"params: {exc.message}")
         if isinstance(job["params"], Mapping) and "engine" not in job["params"]:

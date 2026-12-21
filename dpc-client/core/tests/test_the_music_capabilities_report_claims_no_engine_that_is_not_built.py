@@ -94,7 +94,7 @@ def test_the_limits_are_the_slice_one_decisions_per_engine():
     assert (ace["dit_model"], ace["dit_quant"], ace["inference_steps"]) == ("turbo", "Q8", 8)
     yue = g["engines"]["yue2"]
     assert yue["audiocpp_backbones"] == ["rs-ftw-4.6b-v2", "rs-ftw-4.6b"]   # they run on audio.cpp (2026-12-18)
-    assert yue["duration_is_cap"] is True and yue["backbones"] == ["stock", "rs-tw", "rs-ftw-4.6b-v2", "rs-ftw-4.6b"] and yue["cot_default"] == "full"
+    assert yue["duration_is_cap"] is True and yue["backbones"] == ["stock", "rs-ftw-4.6b-v2", "rs-ftw-4.6b"] and yue["cot_default"] == "full"
     assert yue["adapter_scale"]["music_default"] == 0.45 and yue["adapter_scale"]["sound_default"] == 0.35
     assert (g["engine_output"], g["library_format"]) == ("wav24", "flac")
 

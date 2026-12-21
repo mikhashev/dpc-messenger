@@ -12,11 +12,11 @@ const caps = (opts: { audiocpp?: boolean; rule?: 'adapter' | 'acestep' | 'none';
 }) as unknown as MusicCapabilities;
 
 describe('an Instrumental stock song', () => {
-    it('runs on yue2.cpp while the core gives it the instrumental adapter, and says why', () => {
+    it('runs on audio.cpp when the 3B package is here (1 AR + 1 NAR adapter limit)', () => {
         const c = caps({ audiocpp: true, rule: 'adapter' });
-        expect(stockOnAudioCpp(c, 'stock', '', true)).toBe(false);
-        expect(runsOnText(c, 'stock', '', null, null, true)).toMatch(/^Runs on yue2\.cpp: an Instrumental song takes/);
-        expect(liveEngineKeyOf('yue2', 'stock', c, '', true)).toBe('yue2');
+        expect(stockOnAudioCpp(c, 'stock', '', true)).toBe(true);
+        expect(runsOnText(c, 'stock', '', null, null, true)).toBe('Runs on audio.cpp.');
+        expect(liveEngineKeyOf('yue2', 'stock', c, '', true)).toBe('audiocpp');
     });
 
     it('runs on audio.cpp when instrumental is off, or when no adapter rule applies', () => {

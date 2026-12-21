@@ -18,10 +18,10 @@ const caps = (present: Record<string, boolean>) =>
     ({ engines: { yue2: { backbones: Object.fromEntries(Object.entries(present).map(([k, v]) => [k, { present: v }])) } } }) as unknown as MusicCapabilities;
 
 describe('the RS-FTW backbones', () => {
-    it('are offered beside stock and rs-tw, and only they run on audio.cpp', () => {
-        expect(BACKBONE_CHOICES.map(b => b.key)).toEqual(['stock', 'rs-tw', 'rs-ftw-4.6b-v2', 'rs-ftw-4.6b']);
+    it('are offered beside stock, and only they run on audio.cpp only', () => {
+        expect(BACKBONE_CHOICES.map(b => b.key)).toEqual(['stock', 'rs-ftw-4.6b-v2', 'rs-ftw-4.6b']);
         expect([...AUDIOCPP_BACKBONES]).toEqual(['rs-ftw-4.6b-v2', 'rs-ftw-4.6b']);
-        expect(['stock', 'rs-tw', '', null].map(runsOnAudioCpp)).toEqual([false, false, false, false]);
+        expect(['stock', '', null].map(runsOnAudioCpp)).toEqual([false, false, false]);
         // A start of yue2.cpp by hand never names one.
         expect(YUE2_BACKBONES.some(runsOnAudioCpp)).toBe(false);
     });

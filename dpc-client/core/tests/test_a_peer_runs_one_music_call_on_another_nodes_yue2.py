@@ -716,7 +716,7 @@ async def test_a_running_owner_generation_refuses_the_call_at_once_and_its_engin
             await asyncio.sleep(0.02)
         pid = n.rig.yue2._proc.pid
 
-        refused = n.peer_node.propose(_instrumental(backbone="rs-tw"))   # another backbone would need a swap
+        refused = n.peer_node.propose(_instrumental(backbone="stock"))   # owner's engine is busy
         done = await n.peer_node.wait_for(refused["id"])
         assert done["state"] == js.FAILED and done["state_reason"] == f"node Studio box: {MUSIC_BUSY_TEXT}"
         assert n.rig.yue2.alive() and n.rig.yue2._proc.pid == pid        # no swap, no stop: the child is untouched

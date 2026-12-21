@@ -260,7 +260,7 @@ export function songSupport(caps: any, form: SimilarForm): { ok: boolean; reason
             const verdict = coverVerdict(caps, backbone);
             if (verdict) return { ok: verdict.status === 'supported', reason: verdict.reason ?? '' };
             // An older core (a peer) does not: read what its report does say per backbone, the core's refusal
-            // has the last word. RS-FTW: audio.cpp's SheetSage2 package; RS-TW: the stock door (yue2.cpp only).
+            // has the last word. RS-FTW: audio.cpp's SheetSage2 package.
             if (runsOnAudioCpp(backbone)) {
                 return sheetsage2Present(caps) ? { ok: true, reason: '' }
                     : { ok: false, reason: "audio.cpp's SheetSage2 package is not downloaded." };
@@ -370,8 +370,8 @@ export function validateSimilarForm(form: SimilarForm): SimilarValidation {
             if (form.coverScore === 'vocal') params.vocal_only = true;
             if (form.coverLyrics === 'none') errors.form = MISSING_LYRICS;
             if (form.backbone && form.backbone !== 'stock') params.backbone = form.backbone;
-            // ROSVOT runs on audio.cpp only; RS-TW sings on yue2.cpp only, so the pair is never sent.
-            if (form.vocalNotes && !(form.vocalNotes === 'rosvot' && form.backbone === 'rs-tw')) params.vocal_notes = form.vocalNotes;
+            // ROSVOT runs on audio.cpp only.
+            if (form.vocalNotes) params.vocal_notes = form.vocalNotes;
         }
         const seedText = (form.seed ?? '').trim();
         if (seedText !== '') {

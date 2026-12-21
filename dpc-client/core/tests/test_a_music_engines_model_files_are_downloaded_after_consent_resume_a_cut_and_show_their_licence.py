@@ -530,10 +530,11 @@ class TestTheReport:
     def test_yue2_model_files_are_present_with_any_backbone_and_the_vae(self, tmp_path):
         _binary(tmp_path, "yue2.cpp", yue2.BINARY_NAME)
         models = tmp_path / "models" / "music" / "yue2"
-        (models / "rs-tw").mkdir(parents=True)
-        (models / yue2.BACKBONE_FILES["rs-tw"][0]).write_bytes(b"b")
+        backbone = models / yue2.BACKBONE_FILES["stock"][0]
+        backbone.parent.mkdir(parents=True)
+        backbone.write_bytes(b"b")
         assert _report(tmp_path)["yue2"]["install"]["model_files_present"] is False   # no VAE yet
-        (models / "serveurperso").mkdir()
+        (models / yue2.VAE_FILES[0]).parent.mkdir(parents=True, exist_ok=True)
         (models / yue2.VAE_FILES[0]).write_bytes(b"v")
         engines = _report(tmp_path)
         assert engines["yue2"]["install"]["model_files_present"] is True

@@ -67,7 +67,7 @@ describe('a same-style song on audio.cpp', () => {
 describe('a same-style line from the per-backbone verdict (features.same_style.same_style_by_backbone)', () => {
     const withVerdicts = (v: Record<string, [string, string?]>, tokenizer?: boolean) => {
         const c = caps(true, tokenizer) as any;
-        for (const b of ['rs-ftw-4.6b-v2', 'rs-tw']) c.engines.yue2.backbones[b] = { present: true };
+        c.engines.yue2.backbones['rs-ftw-4.6b-v2'] = { present: true };
         c.features = { same_style: { same_style_by_backbone: Object.fromEntries(
             Object.entries(v).map(([k, [status, reason = '']]) => [k, { status, reason }])) } };
         return c as MusicCapabilities;
@@ -81,12 +81,6 @@ describe('a same-style line from the per-backbone verdict (features.same_style.s
         const older = caps(true, false) as any;
         older.engines.yue2.backbones['rs-ftw-4.6b-v2'] = { present: true };
         expect(same(older as MusicCapabilities, 'rs-ftw-4.6b-v2')).toBe("audio.cpp's YuE2 audio tokenizer package is not downloaded.");
-    });
-
-    it('RS-TW follows its own verdict and is yue2.cpp\'s alone', () => {
-        expect(same(withVerdicts({ 'rs-tw': ['unsupported', 'the rs-tw backbone file is not in its models folder'] }), 'rs-tw'))
-            .toBe('the rs-tw backbone file is not in its models folder');
-        expect(same(withVerdicts({ 'rs-tw': ['supported'] }, true), 'rs-tw')).toBe('Runs on yue2.cpp.');
     });
 
     it('a backbone that is not installed stays silent, and a cover ignores these verdicts', () => {

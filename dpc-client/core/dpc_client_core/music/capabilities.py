@@ -849,11 +849,11 @@ class MusicCapabilities:
             return str((info or {}).get("reason") or f"audio.cpp has no YuE2 package for backbone {backbone}")
         return None
 
-    def _cover_problem(self, backbone: str = js.YUE2_STOCK, adapters: bool = False,
+    def _cover_problem(self, backbone: str = js.YUE2_STOCK, adapters: Any = False,
                        vocal_notes: str = js.VOCAL_NOTES_DEFAULT) -> Optional[str]:
         """The one rule for a YuE2 cover with `backbone`, or None when it is supported: audio.cpp runs it
         (`_cover_on_audiocpp_problem`), or yue2.cpp can (`_yue2_cpp_cover_problem`: its binary, its transcriber and that
-        backbone's own file; `stock` or `rs-tw`). Else what is missing; the door, `check_params` and the form all say
+        backbone's own file). Else what is missing; the door, `check_params` and the form all say
         it from here. Vocal notes from ROSVOT run on audio.cpp alone, so yue2.cpp never stands in for it."""
         if vocal_notes == js.VOCAL_NOTES_ROSVOT:
             return self._cover_on_audiocpp_problem(backbone, adapters, vocal_notes)
@@ -861,8 +861,7 @@ class MusicCapabilities:
             return self._cover_on_audiocpp_problem(backbone, adapters)   # only audio.cpp runs an RS-FTW backbone
         cpp = self._yue2_cpp_cover_problem(backbone)
         if backbone != js.YUE2_STOCK:
-            # A yue2.cpp-only backbone (rs-tw): only yue2.cpp sings it (Anti, team chat 819: it was refused as if
-            # audio.cpp had to).
+            # A non-stock yue2.cpp backbone (historical): only yue2.cpp sings it.
             return None if cpp is None else f"yue2.cpp: {cpp}"
         audio = self._cover_on_audiocpp_problem(backbone, adapters)
         if audio is None or cpp is None:
@@ -901,14 +900,14 @@ class MusicCapabilities:
 
     def _same_style_problem(self, backbone: str = js.YUE2_STOCK) -> Optional[str]:
         """The one rule for a same-style song with `backbone`, or None when it is supported: audio.cpp runs it
-        (`_same_style_on_audiocpp_problem`), or yue2.cpp can (`_yue2_cpp_same_style_problem`; `stock` or `rs-tw`; an
+        (`_same_style_on_audiocpp_problem`), or yue2.cpp can (`_yue2_cpp_same_style_problem`; an
         RS-FTW backbone only audio.cpp sings). Else what is missing; the door, the report and the form all say it from
         here, and the runner takes the same road (`runner.yue2_on_audiocpp`)."""
         if backbone in js.YUE2_AUDIOCPP_BACKBONES:
             return self._same_style_on_audiocpp_problem(backbone)
         cpp = self._yue2_cpp_same_style_problem(backbone)
         if backbone != js.YUE2_STOCK or self._engines.get(AUDIOCPP_KEY) is None:
-            return cpp      # yue2.cpp alone: rs-tw is its own backbone, and without audio.cpp there is nothing to add
+            return cpp      # yue2.cpp alone: without audio.cpp there is nothing to add
         audio = self._same_style_on_audiocpp_problem(backbone)
         if audio is None or cpp is None:
             return None

@@ -8,7 +8,7 @@
  * The defaults and kinds mirror the backend readers, not guesses: the ports are
  * whole numbers 0..65535 (0 = a free port at each start, as the writer accepts), the idle figures numbers of at least 0,
  * `yue2_max_seq` a whole number of at least 0 (0 = the model context), the queue
- * limits at least 1, `yue2_backbone` stock or rs-tw, the devices CUDA0, Vulkan0,
+ * limits at least 1, `yue2_backbone` stock, the devices CUDA0, Vulkan0,
  * MTL0, CPU or empty (the engine picks), and every path empty = its default folder.
  */
 
@@ -67,7 +67,7 @@ export interface MusicSettings {
 
 /** The backbones yue2.cpp loads, which a start by hand may name (`music/job_schemas.py` YUE2_CPP_BACKBONES); the
  *  RS-FTW backbones run on audio.cpp and are picked per job in the Create form. */
-export const YUE2_BACKBONES: readonly string[] = ['stock', 'rs-tw'];
+export const YUE2_BACKBONES: readonly string[] = ['stock'];
 
 /** The `--device` spellings the engines document; '' = the engine picks the best device. */
 export const ENGINE_DEVICES: readonly string[] = ['', 'CUDA0', 'Vulkan0', 'MTL0', 'CPU'];

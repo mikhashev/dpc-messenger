@@ -759,8 +759,8 @@ class Settings:
             'acestep_idle_stop_s': '300',  # Stop the acestep.cpp server after this many idle seconds to free the GPU card; 0 = as soon as a job ends
             'acestep_device': '',  # Passed to acestep.cpp as --device (CUDA0, Vulkan0, MTL0, CPU). Empty = the engine picks the best device
             'yue2_binary': '',  # The yue2.cpp server DPC starts for music jobs, the default engine (ADR-051 D35). Empty = <DPC home>/engines/yue2.cpp/build/yue-server(.exe), or the first one found a few folders down
-            'yue2_models_dir': '',  # The YuE2 weights folder. Empty = <DPC home>/models/music/yue2. Needs serveurperso/YuE2-3B-Q8_0.gguf (or rs-tw/YuE2-3B-RS-TW-2.0x0.75-Q8_0.gguf) and serveurperso/YuE2-Vae-F32.gguf
-            'yue2_backbone': 'stock',  # The backbone a start by hand loads: stock or rs-tw. A job names its own
+            'yue2_models_dir': '',  # The YuE2 weights folder. Empty = <DPC home>/models/music/yue2. Needs serveurperso/YuE2-3B-Q8_0.gguf and serveurperso/YuE2-Vae-F32.gguf
+            'yue2_backbone': 'stock',  # The backbone a start by hand loads: stock (rs-tw was retired; old records keep it). A job names its own
             'yue2_port': '9994',  # The loopback port of the yue2.cpp server (always 127.0.0.1). 0 = a free port at each start
             'yue2_idle_stop_s': '300',  # Stop the yue2.cpp server after this many idle seconds to free the GPU card; 0 = as soon as a job ends
             'yue2_adapters_dir': '',  # The LoRA adapters folder (one level: .safetensors files, or folders holding one). Empty = <yue2_models_dir>/loras/ruach-voices/voices. DPC splits each into music and sound halves under <yue2_models_dir>/loras/.split
@@ -2157,7 +2157,7 @@ class Settings:
         at each start (the engine readers take it, and the stream server binds 0 and then
         keeps the port it was given); the idle/poll figures numbers of at least 0 (the poll
         figure above 0: the reader takes any number, but a poll of 0 or less is a busy
-        loop); `yue2_backbone` stock or rs-tw and the
+        loop); `yue2_backbone` stock and the
         devices CUDA0, Vulkan0, MTL0 or CPU (the readers' own sets — empty lets the engine
         pick); `yue2_max_seq` a whole number of at least 0; the queue limits at least 1
         (`_music_positive_int` replaces a smaller figure with the default, so 0 is refused

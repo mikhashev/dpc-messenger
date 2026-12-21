@@ -190,11 +190,10 @@ def _ready(yue2_problem=None, tokenizer_problem=None):
     (js.GENERATE_SIMILAR, {"engine": "yue2", "backbone": STOCK}, SimpleNamespace(yue2_problem=lambda b: None), False),
     (js.GENERATE_SIMILAR, {"engine": "yue2", "backbone": STOCK}, None, False),                    # no audio.cpp here
     (js.GENERATE_SIMILAR, {"engine": "yue2", "backbone": V2}, _ready(), True),                    # only audio.cpp has it
-    (js.GENERATE_SIMILAR, {"engine": "yue2", "backbone": "rs-tw"}, _ready(), False),             # yue2.cpp's own
     (js.GENERATE_SIMILAR, {"engine": "acestep"}, _ready(), False),
     (js.GENERATE_FROM_LYRICS, {"engine": "yue2", "backbone": STOCK}, _ready(tokenizer_problem="no package"), True),
 ], ids=["stock", "default backbone", "no tokenizer package", "no 3B package", "one adapter", "two adapters", "no report",
-        "no audio.cpp", "rs-ftw", "rs-tw", "acestep", "from lyrics needs no tokenizer"])
+        "no audio.cpp", "rs-ftw", "acestep", "from lyrics needs no tokenizer"])
 def test_a_same_style_song_goes_to_audio_cpp_only_when_both_its_packages_are_here(job_type, params, engine, expected):
     assert yue2_on_audiocpp(job_type, params, engine) is expected
 
@@ -244,8 +243,6 @@ TABLE = list(itertools.product(("absent", "no tokenizer", "with tokenizer"), (Tr
 def _expected(backbone, cpp, tokenizer, stock, rs_ftw):
     if backbone == V2:
         return tokenizer and rs_ftw                 # only audio.cpp sings an RS-FTW backbone
-    if backbone == "rs-tw":
-        return cpp == "with tokenizer"              # a yue2.cpp backbone: yue2.cpp alone
     return (tokenizer and stock) or cpp == "with tokenizer"
 
 
@@ -257,7 +254,7 @@ def test_one_rule_decides_a_same_style_song_at_the_door_in_the_report_and_in_the
     caps = _caps_with(engine, cpp)
     by_backbone = caps.song_features()["same_style"]["same_style_by_backbone"]
     assert list(by_backbone) == list(js.YUE2_BACKBONES)
-    for backbone in (STOCK, V2, "rs-tw"):
+    for backbone in (STOCK, V2):
         params = {"engine": "yue2", "backbone": backbone}
         ok = _expected(backbone, cpp, tokenizer, stock, rs_ftw)
         got = caps.song_engine_status(js.GENERATE_SIMILAR, js.ENGINE_YUE2, needs_audio=False, params=params)
@@ -312,10 +309,10 @@ def test_a_yue2_cpp_backbone_file_that_is_missing_refuses_its_same_style_song(tm
     _home, engine = _engine_at(tmp_path, monkeypatch, tokenizer=False, stock=False)
     caps = _caps_with(engine, "with tokenizer", files=())
     got = caps.song_features()["same_style"]["same_style_by_backbone"]
-    assert got["rs-tw"]["status"] == "unsupported" and "rs-tw backbone file is not in its models folder" in got["rs-tw"]["reason"]
-    assert "C:" not in got["rs-tw"]["reason"] and "<user>" not in got["rs-tw"]["reason"]
-    ok = _caps_with(engine, "with tokenizer", files=("rs-tw", STOCK)).song_features()["same_style"]["same_style_by_backbone"]
-    assert ok["rs-tw"]["status"] == "supported" and ok[STOCK]["status"] == "supported"
+    assert got[STOCK]["status"] == "unsupported" and "stock backbone file is not in its models folder" in got[STOCK]["reason"]
+    assert "C:" not in got[STOCK]["reason"] and "<user>" not in got[STOCK]["reason"]
+    ok = _caps_with(engine, "with tokenizer", files=(STOCK,)).song_features()["same_style"]["same_style_by_backbone"]
+    assert ok[STOCK]["status"] == "supported"
 
 
 def test_the_stock_verdict_is_a_copy_not_the_same_style_engines_own_dict(tmp_path, monkeypatch):
@@ -325,7 +322,7 @@ def test_the_stock_verdict_is_a_copy_not_the_same_style_engines_own_dict(tmp_pat
     assert stock == engines and stock is not engines
     stock["status"] = "changed"
     assert engines["status"] == "supported"
-    assert report["same_style_by_backbone"]["rs-tw"] is not stock
+    assert report["same_style_by_backbone"][V2] is not stock
 
 
 def test_no_ffmpeg_refuses_every_backbone_and_the_default_engine_keeps_following_the_report(tmp_path, monkeypatch):

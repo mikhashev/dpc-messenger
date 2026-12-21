@@ -17,6 +17,8 @@ import pytest
 
 from dpc_client_core.managers import card_lease
 
+from dpc_client_core.music import job_schemas as js
+from dpc_client_core.music import yue2
 from dpc_client_core.music.acestep import AceStepServer
 from dpc_client_core.music.yue2 import Yue2Server
 
@@ -165,9 +167,11 @@ async def test_a_child_that_exits_under_a_jobs_use_lets_go_and_the_next_start_as
 
 @pytest.mark.asyncio
 async def test_a_yue2_restart_for_another_backbone_keeps_the_card(tmp_path, monkeypatch):
+    monkeypatch.setitem(yue2.BACKBONE_FILES, "alt", ("alt.gguf",))
+    monkeypatch.setattr(js, "YUE2_CPP_BACKBONES", ("stock", "alt"))
     yue2_env(monkeypatch)
     home = tmp_path / "dpc"
-    install_fake_yue2(home, backbones=("stock", "rs-tw"))
+    install_fake_yue2(home, backbones=("stock", "alt"))
     engine = make_yue2(home)
     w = whisper()
     seen, waiter = [], []
@@ -187,8 +191,8 @@ async def test_a_yue2_restart_for_another_backbone_keeps_the_card(tmp_path, monk
             return await real_health(port)
 
         monkeypatch.setattr(engine, "_health_ok", health)
-        await asyncio.wait_for(engine.start(backbone="rs-tw"), 30)
-        assert engine.running_backbone == "rs-tw"
+        await asyncio.wait_for(engine.start(backbone="alt"), 30)
+        assert engine.running_backbone == "alt"
         assert seen and set(seen) == {(True, "starting")}, "nobody took the card between the two children"
         assert lease_of(engine)._grant_no == first
         # Once it answers again it is idle, and the waiter asks it to let go.

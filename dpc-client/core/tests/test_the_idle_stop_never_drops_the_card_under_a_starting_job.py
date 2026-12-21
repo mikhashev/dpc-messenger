@@ -18,6 +18,7 @@ import asyncio
 import pytest
 
 from dpc_client_core.music import job_schemas as js
+from dpc_client_core.music import yue2
 
 from tests._acestep_helpers import Rig, free_env, from_text, install_fake_engine, make_engine, wait_until
 from tests._card_lease_helpers import BOUND, fast, holding, nothing_left, until, whisper  # noqa: F401
@@ -227,9 +228,11 @@ async def test_contender_waiting_during_idle_unload_proc_wait_still_gets_the_rel
 
 @pytest.mark.asyncio
 async def test_yue2_backbone_restart_during_idle_unload_proc_wait_keeps_the_card(tmp_path, monkeypatch):
+    monkeypatch.setitem(yue2.BACKBONE_FILES, "alt", ("alt.gguf",))
+    monkeypatch.setattr(js, "YUE2_CPP_BACKBONES", ("stock", "alt"))
     yue2_env(monkeypatch)
     home = tmp_path / "dpc"
-    install_fake_yue2(home, backbones=("stock", "rs-tw"))
+    install_fake_yue2(home, backbones=("stock", "alt"))
     engine = make_yue2(home, settings={"yue2_idle_stop_s": "0.1"})
     allow_exit = asyncio.Event()
     try:
@@ -237,13 +240,13 @@ async def test_yue2_backbone_restart_during_idle_unload_proc_wait_keeps_the_card
         in_wait, allow_exit = _gate_stop_wait(monkeypatch, engine, engine._proc)
         await asyncio.wait_for(in_wait.wait(), 10)
 
-        restart = asyncio.create_task(engine.start(backbone="rs-tw"))
+        restart = asyncio.create_task(engine.start(backbone="alt"))
         await until(lambda: engine.card_lease._starting)
         await asyncio.sleep(0.05)
         allow_exit.set()
 
         await asyncio.wait_for(restart, 30)
-        assert engine.alive() and engine.running_backbone == "rs-tw" and engine.card_lease.granted
+        assert engine.alive() and engine.running_backbone == "alt" and engine.card_lease.granted
     finally:
         allow_exit.set()
         await engine.shutdown()

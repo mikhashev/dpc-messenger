@@ -19,6 +19,8 @@ import sys
 import pytest
 
 from dpc_client_core import process_registry
+from dpc_client_core.music import job_schemas as js
+from dpc_client_core.music import yue2
 from dpc_client_core.music.capabilities import MusicCapabilities
 from dpc_client_core.music.engine_base import MusicEngineError
 from dpc_client_core.music.yue2 import (
@@ -54,7 +56,6 @@ def test_an_installed_engine_is_stopped_available_and_reports_its_form(tmp_path)
     assert status.models["backbone"] == "YuE2-3B-Q8_0.gguf" and status.models["vae"] == "YuE2-Vae-F32.gguf"
     info = engine.form_info()
     assert info["backbones"]["stock"]["present"] is True
-    assert info["backbones"]["rs-tw"]["present"] is False and info["backbones"]["rs-tw"]["reason"]
     assert [a["name"] for a in info["adapters"]] == list(VOICES)
     assert all(a["kind"] == "voice" and a["halves"] == ["music", "sound"] for a in info["adapters"])
     assert [a["name"] for a in info["adapters_skipped"]] == ["native-style.safetensors"]
@@ -183,24 +184,26 @@ async def test_start_reaches_a_healthy_server_once_and_stop_ends_it(tmp_path, mo
 
 @pytest.mark.asyncio
 async def test_another_backbone_restarts_the_server_and_a_missing_one_is_refused(tmp_path, monkeypatch):
+    monkeypatch.setitem(yue2.BACKBONE_FILES, "alt", ("alt.gguf",))
+    monkeypatch.setattr(js, "YUE2_CPP_BACKBONES", ("stock", "alt"))
     yue2_env(monkeypatch)
     home = tmp_path / "dpc"
-    install_fake_yue2(home, backbones=("stock", "rs-tw"))
+    install_fake_yue2(home, backbones=("stock", "alt"))
     engine = make_yue2(home)
     try:
         await engine.start()
         first = engine.details()["pid"]
-        await engine.start(backbone="rs-tw")
-        assert engine.running_backbone == "rs-tw" and engine.details()["pid"] != first
-        assert engine.status().models["backbone"] == "YuE2-3B-RS-TW-2.0x0.75-Q8_0.gguf"
+        await engine.start(backbone="alt")
+        assert engine.running_backbone == "alt" and engine.details()["pid"] != first
+        assert engine.status().models["backbone"] == "alt.gguf"
         assert engine._last_exit["why"] == "swap"
     finally:
         await engine.shutdown()
     home2 = tmp_path / "dpc2"
     install_fake_yue2(home2)
     with pytest.raises(MusicEngineError) as err:
-        await make_yue2(home2).start(backbone="rs-tw")
-    assert err.value.code == "not_installed" and "rs-tw" in err.value.message
+        await make_yue2(home2).start(backbone="alt")
+    assert err.value.code == "not_installed" and "alt" in err.value.message
 
 
 @pytest.mark.asyncio

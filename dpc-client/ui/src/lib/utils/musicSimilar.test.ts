@@ -341,9 +341,9 @@ describe('Open in form on a cover job (the form from the job\'s parameters)', ()
 
 describe('a cover on another backbone (review P1-6, P2)', () => {
     const door = (status: string, reason = '') => ({ status, reason });
-    const capsOf = (opts: { stock?: string; sheet?: boolean; rsftw?: boolean; rstw?: boolean }) => ({
+    const capsOf = (opts: { stock?: string; sheet?: boolean; rsftw?: boolean }) => ({
         engines: { yue2: { backbones: {
-            stock: { present: true }, 'rs-tw': { present: opts.rstw ?? true },
+            stock: { present: true },
             'rs-ftw-4.6b-v2': { present: opts.rsftw ?? true },   // the real shape: `present` on the backbone (capabilities.py)
         } } },
         audiocpp: { packages: [{ family: 'sheetsage2', present: opts.sheet ?? true }] },
@@ -357,10 +357,7 @@ describe('a cover on another backbone (review P1-6, P2)', () => {
         expect(songSupport(capsOf({ rsftw: false }), cover('rs-ftw-4.6b-v2')).reason).toBe('RS-FTW 4.6B v2 (audio.cpp): not installed');
     });
 
-    it('RS-TW follows the door (it runs on yue2.cpp only) and needs its file; stock is the door as before', () => {
-        expect(songSupport(capsOf({ stock: 'supported' }), cover('rs-tw')).ok).toBe(true);
-        expect(songSupport(capsOf({}), cover('rs-tw'))).toEqual({ ok: false, reason: 'stock door shut' });
-        expect(songSupport(capsOf({ stock: 'supported', rstw: false }), cover('rs-tw')).ok).toBe(false);
+    it('stock follows the door as before', () => {
         expect(songSupport(capsOf({}), cover('stock'))).toEqual({ ok: false, reason: 'stock door shut' });
         expect(songSupport(capsOf({ stock: 'supported' }), cover('stock')).ok).toBe(true);
     });
@@ -378,18 +375,10 @@ describe('a cover on another backbone (review P1-6, P2)', () => {
             const no = verdicts({ 'rs-ftw-4.6b-v2': ['unsupported', 'ffmpeg is not on PATH'] });
             expect(songSupport(no, cover('rs-ftw-4.6b-v2'))).toEqual({ ok: false, reason: 'ffmpeg is not on PATH' });
         });
-        it('RS-TW follows its own verdict, not the stock door (stock on audio.cpp, no yue2.cpp transcriber)', () => {
-            const c = verdicts({ stock: ['supported'], 'rs-tw': ['unsupported', 'yue2.cpp: transcriber missing'] }, { stock: 'supported' });
-            expect(songSupport(c, cover('rs-tw'))).toEqual({ ok: false, reason: 'yue2.cpp: transcriber missing' });
-            expect(songSupport(c, cover('stock')).ok).toBe(true);
-            const open = verdicts({ stock: ['unsupported', 's'], 'rs-tw': ['supported'] });
-            expect(songSupport(open, cover('rs-tw')).ok).toBe(true);
-        });
         it('a backbone file that is not here is said first, and a backbone the report omits falls back', () => {
-            const c = verdicts({ 'rs-tw': ['supported'] }, { rstw: false });
-            expect(songSupport(c, cover('rs-tw')).reason).toMatch(/not installed/);
+            const c = verdicts({ 'rs-ftw-4.6b-v2': ['supported'] }, { rsftw: false });
+            expect(songSupport(c, cover('rs-ftw-4.6b-v2')).reason).toMatch(/not installed/);
             const partial = verdicts({ stock: ['supported'] }, { stock: 'supported' });
-            expect(songSupport(partial, cover('rs-tw')).ok).toBe(true);                       // fallback: the stock door
             expect(songSupport(partial, cover('rs-ftw-4.6b-v2')).ok).toBe(true);              // fallback: SheetSage2 here
         });
     });
@@ -414,10 +403,9 @@ describe('a cover on another backbone (review P1-6, P2)', () => {
         expect(coverFormFromJob(local, { params: { engine: 'yue2', caption: 'a' } }).title).toBe('');
     });
 
-    it('ROSVOT is not sent with RS-TW (only audio.cpp runs it); the neighbours: stock and RS-FTW still send it', () => {
+    it('ROSVOT is sent with stock and RS-FTW', () => {
         const base = { ...emptySimilarForm(local, 'cover'), caption: 'a', captionEdited: true, vocalNotes: 'rosvot' };
         const p = (backbone: string) => { const v = validateSimilarForm({ ...base, backbone }); return v.ok ? v.params : null; };
-        expect(p('rs-tw')).not.toHaveProperty('vocal_notes');
         expect(p('stock')).toMatchObject({ vocal_notes: 'rosvot' });
         expect(p('rs-ftw-4.6b-v2')).toMatchObject({ vocal_notes: 'rosvot' });
     });
@@ -435,7 +423,7 @@ describe('a same-style song on another backbone (core generate_similar takes `ba
     const sameStyle = (backbone: string) => ({ ...emptySimilarForm(local, 'same_style'), engine: 'yue2' as const, backbone });
     const capsOf = (verdicts: Record<string, [string, string?]> | null) => ({
         job_types: { generate_similar: { status: 'supported' } },
-        engines: { yue2: { backbones: { stock: { present: true }, 'rs-tw': { present: true }, 'rs-ftw-4.6b-v2': { present: true } } } },
+        engines: { yue2: { backbones: { stock: { present: true }, 'rs-ftw-4.6b-v2': { present: true } } } },
         features: { same_style: {
             same_style_engines: { yue2: { status: 'supported', reason: 'stock door' }, acestep: { status: 'supported' } },
             ...(verdicts ? { same_style_by_backbone: Object.fromEntries(
@@ -465,10 +453,10 @@ describe('a same-style song on another backbone (core generate_similar takes `ba
         const c = capsOf({ 'rs-ftw-4.6b-v2': ['supported'] }) as any;
         c.engines.yue2.backbones['rs-ftw-4.6b-v2'].present = false;
         expect(songSupport(c, sameStyle('rs-ftw-4.6b-v2')).reason).toBe('RS-FTW 4.6B v2 (audio.cpp): not installed');
-        expect(songSupport(capsOf(null), sameStyle('rs-tw'))).toEqual({ ok: true, reason: 'stock door' });
+        expect(songSupport(capsOf(null), sameStyle('stock'))).toEqual({ ok: true, reason: 'stock door' });
     });
 
-    it('on an older core, an RS-FTW backbone needs audio.cpp\'s audio tokenizer package; RS-TW and stock do not (review 1031, P1-5)', () => {
+    it('on an older core, an RS-FTW backbone needs audio.cpp\'s audio tokenizer package; stock does not (review 1031, P1-5)', () => {
         const withTokenizer = (present: boolean | null) => {
             const c = capsOf(null) as any;
             c.audiocpp = { packages: present === null ? [] : [{ family: 'yue2_audio_tokenizer', present }] };
@@ -478,8 +466,7 @@ describe('a same-style song on another backbone (core generate_similar takes `ba
         expect(songSupport(withTokenizer(false), sameStyle('rs-ftw-4.6b-v2'))).toEqual(missing);
         expect(songSupport(withTokenizer(null), sameStyle('rs-ftw-4.6b-v2'))).toEqual(missing);
         expect(songSupport(withTokenizer(true), sameStyle('rs-ftw-4.6b-v2'))).toEqual({ ok: true, reason: '' });
-        // the neighbours: yue2.cpp's own backbones do not read the package
-        expect(songSupport(withTokenizer(false), sameStyle('rs-tw')).ok).toBe(true);
+        // the neighbour: yue2.cpp's own stock backbone does not read the package
         expect(songSupport(withTokenizer(false), sameStyle('stock')).ok).toBe(true);
         // a core that reports the verdict keeps the last word, whatever the packages list
         const verdict = capsOf({ 'rs-ftw-4.6b-v2': ['supported'] }) as any;

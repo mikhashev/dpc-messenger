@@ -16,6 +16,8 @@ from dpc_client_core.managers.llama_server_supervisor import (
     bind_local_engine_settings,
 )
 from dpc_client_core.managers.strata_supervisor import StrataSupervisor
+from dpc_client_core.music import job_schemas as js
+from dpc_client_core.music import yue2
 from dpc_client_core.music.engine_base import MusicEngineError
 from dpc_client_core.settings import Settings
 from tests._acestep_helpers import free_env, install_fake_engine, make_engine
@@ -528,9 +530,11 @@ def test_post_eviction_order_and_machine_threshold_message(monkeypatch):
 @pytest.mark.asyncio
 async def test_yue2_swap_notes_previous_unloaded_on_prestart_refusal(monkeypatch, tmp_path):
     monkeypatch.setattr(engine_prestart, "_BYPASS_FOR_TESTS", False)
+    monkeypatch.setitem(yue2.BACKBONE_FILES, "alt", ("alt.gguf",))
+    monkeypatch.setattr(js, "YUE2_CPP_BACKBONES", ("stock", "alt"))
     home = tmp_path / "dpc"
     yue2_env(monkeypatch)
-    install_fake_yue2(home, backbones=("stock", "rs-tw"))
+    install_fake_yue2(home, backbones=("stock", "alt"))
     eng = make_yue2(home)
     eng.card_lease._granted = True
     eng._proc = SimpleNamespace(pid=4321, returncode=None)
@@ -558,7 +562,7 @@ async def test_yue2_swap_notes_previous_unloaded_on_prestart_refusal(monkeypatch
     )
 
     with pytest.raises(MusicEngineError) as exc_info:
-        await eng.start(backbone="rs-tw")
+        await eng.start(backbone="alt")
     assert stop_calls == [("swap", True)]
     assert exc_info.value.code == "insufficient_resources"
     assert "previously loaded engine was already unloaded" in exc_info.value.message

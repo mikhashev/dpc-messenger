@@ -156,7 +156,10 @@ NON_COMMERCIAL_LICENCES = frozenset({"cc-by-nc-4.0", "cc-by-nc-sa-4.0", "nvidia-
 # docs/model_licenses.md: Mel-Band RoFormer MIT).
 _ENGINE_CODE_LICENCE = {"acestep.cpp": "mit", "yue2.cpp": "mit", "audio-separator": "mit", "audio.cpp": "apache-2.0"}
 _ACESTEP_WEIGHTS_LICENCE = "mit"
-_YUE2_BACKBONE_LICENCE = {"stock": "cc-by-nc-4.0", "rs-tw": "cc-by-nc-sa-4.0"}
+_YUE2_BACKBONE_LICENCE = {
+    "stock": "cc-by-nc-4.0",
+    "rs-tw": "cc-by-nc-sa-4.0",  # historical: rs-tw is retired for new jobs, kept for stored records
+}
 INSTRUMENTAL_ADAPTER_NAME = "YuE2-instrumental-cot-full-loras"
 INSTRUMENTAL_ADAPTER_SOURCE_PREFIX = "ar_lora_inst_v3abc"
 _LICENCE_KEY_RE = re.compile(r"^[a-z0-9.+-]{1,96}$")

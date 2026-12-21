@@ -12,7 +12,7 @@ holds what is its own.
 - `yue2_binary`: the server binary. Empty means `<DPC home>/engines/yue2.cpp/build/
   yue-server(.exe)`, or the first one a short walk of that build folder finds.
 - `yue2_models_dir`: the weights folder, default `<DPC home>/models/music/yue2`.
-- `yue2_backbone`: `stock` (default) or `rs-tw`, the backbone a start by hand loads; a job
+- `yue2_backbone`: `stock` (default; `rs-tw` was retired), the backbone a start by hand loads; a job
   names its own (`params.backbone`), and a server running another one is restarted for it
   while idle.
 - `yue2_port`: the loopback port, default 9994 (9995 acestep.cpp, 9996 the track stream,
@@ -37,8 +37,8 @@ holds what is its own.
 
 **Models** (relative to the models folder; the first present is used): the stock Q8
 backbone `serveurperso/YuE2-3B-Q8_0.gguf` (Serveurperso's GGUF; our own conversion of
-m-a-p in `converted/` is tensor-identical, ai-studio `weights.sha256`), the RS-TW finetune
-`rs-tw/YuE2-3B-RS-TW-2.0x0.75-Q8_0.gguf`, and the VAE `serveurperso/YuE2-Vae-F32.gguf`.
+m-a-p in `converted/` is tensor-identical, ai-studio `weights.sha256`), and the VAE
+`serveurperso/YuE2-Vae-F32.gguf`.
 The engine is `not_installed` without the binary, the VAE, or any backbone; a job naming a
 backbone whose file is missing is refused at propose time (`form_info`, read by
 `MusicCapabilities.check_params`). Two optional heads on MERT, each loaded from beside its GGUF
@@ -129,7 +129,6 @@ INSTRUMENTAL_LYRICS = js.YUE2_INSTRUMENTAL_LYRICS   # its README's bare form; th
 # Relative to the models folder, by role; the first present file is used.
 BACKBONE_FILES: Dict[str, Sequence[str]] = {
     "stock": ("serveurperso/YuE2-3B-Q8_0.gguf", "converted/YuE2-3B-Q8_0.gguf", "YuE2-3B-Q8_0.gguf"),
-    "rs-tw": ("rs-tw/YuE2-3B-RS-TW-2.0x0.75-Q8_0.gguf", "YuE2-3B-RS-TW-2.0x0.75-Q8_0.gguf"),
 }
 VAE_FILES: Sequence[str] = ("serveurperso/YuE2-Vae-F32.gguf", "converted/YuE2-Vae-F32.gguf", "YuE2-Vae-F32.gguf")
 # The SheetSage2 transcriber (a cover's score, `--transcriber`); yue2.cpp loads the MERT GGUF of the same
@@ -912,8 +911,8 @@ class Yue2Server(SupervisedEngine):
                 problems.append(f"the {backbone} backbone is missing in {self.config.models_dir} "
                                 f"(looked for {', '.join(BACKBONE_FILES.get(backbone, ()))})")
         elif not any(self.backbone_path(c).is_file() for c in js.YUE2_CPP_BACKBONES):
-            problems.append(f"no backbone in {self.config.models_dir} (looked for "
-                            f"{', '.join(BACKBONE_FILES['stock'] + tuple(BACKBONE_FILES['rs-tw']))})")
+            wanted = [f for c in js.YUE2_CPP_BACKBONES for f in BACKBONE_FILES.get(c, ())]
+            problems.append(f"no backbone in {self.config.models_dir} (looked for {', '.join(wanted)})")
         if not self.vae_path().is_file():
             problems.append(f"the VAE is missing in {self.config.models_dir} (looked for {', '.join(VAE_FILES)})")
         return "; ".join(problems) if problems else None

@@ -14,7 +14,7 @@ import {
 
 describe('the option lists', () => {
     it('are the backend readers own sets — the backbones and the documented devices', () => {
-        expect(YUE2_BACKBONES).toEqual(['stock', 'rs-tw']);
+        expect(YUE2_BACKBONES).toEqual(['stock']);
         // '' is the engine's own pick; the four spellings are what --device documents.
         expect(ENGINE_DEVICES).toEqual(['', 'CUDA0', 'Vulkan0', 'MTL0', 'CPU']);
     });
@@ -78,13 +78,13 @@ describe('normaliseMusicSettings', () => {
     });
     it('takes the command answer as it is', () => {
         const s = normaliseMusicSettings({
-            yue2_port: 8500, yue2_backbone: 'rs-tw', yue2_idle_stop_s: 120.5,
+            yue2_port: 8500, yue2_backbone: 'stock', yue2_idle_stop_s: 120.5,
             agent_queue_max: 3, describe_alias: 'none', lrclib_enabled: false,
             export_dir: 'D:/exports', stream_ranges_linux: true, poll_interval_s: 30,
             yue2_instrumental_adapter: 'none',
         });
         expect(s.yue2_port).toBe(8500);
-        expect(s.yue2_backbone).toBe('rs-tw');
+        expect(s.yue2_backbone).toBe('stock');
         expect(s.yue2_idle_stop_s).toBe(120.5);
         expect(s.agent_queue_max).toBe(3);
         expect(s.describe_alias).toBe('none');

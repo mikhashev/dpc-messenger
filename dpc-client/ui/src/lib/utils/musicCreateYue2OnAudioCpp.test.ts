@@ -18,7 +18,7 @@ const caps = (byJob?: Table, extra: { byBackbone?: Table; withAdapter?: string; 
     } } }) as unknown as MusicCapabilities;
 const yue2 = ENGINE_CHOICES.find(c => c.key === 'yue2')!;
 const ON_AUDIO = { generate_from_text: 'audio.cpp', cover: 'audio.cpp', generate_similar: 'audio.cpp' };
-const BACKBONES = { 'stock': 'audio.cpp', 'rs-tw': 'yue2.cpp', 'rs-ftw-4.6b-v2': 'audio.cpp', 'rs-ftw-4.6b': 'audio.cpp' };
+const BACKBONES = { 'stock': 'audio.cpp', 'rs-ftw-4.6b-v2': 'audio.cpp', 'rs-ftw-4.6b': 'audio.cpp' };
 
 describe('YuE2 on audio.cpp', () => {
     it('names the program the report says for a song from text, yue2.cpp when it says nothing', () => {
@@ -45,17 +45,17 @@ describe('YuE2 on audio.cpp', () => {
 
     it('the detail names the program, the 3B package\'s precision on audio.cpp, and what runs elsewhere with a backbone or an adapter', () => {
         const here = caps(ON_AUDIO, { byBackbone: BACKBONES, withAdapter: 'yue2.cpp' });
-        expect(engineChoiceDetail(yue2, here)).toBe('audio.cpp · YuE2 3B Q8_0 · one run per variant · FLAC · with RS-TW or an adapter: yue2.cpp');
+        expect(engineChoiceDetail(yue2, here)).toBe('audio.cpp · YuE2 3B Q8_0 · one run per variant · FLAC · with an adapter: yue2.cpp');
         expect(engineChoiceDetail(yue2, caps(ON_AUDIO, { byBackbone: BACKBONES, withAdapter: 'yue2.cpp', precision: 'bf16' })))
             .toContain('YuE2 3B BF16 ·');
         // yue2.cpp for a stock song: audio.cpp only for the RS-FTW backbones, and the adapter stays where it was
         const cpp = caps({ generate_from_text: 'yue2.cpp' }, {
-            byBackbone: { 'stock': 'yue2.cpp', 'rs-tw': 'yue2.cpp', 'rs-ftw-4.6b-v2': 'audio.cpp', 'rs-ftw-4.6b': 'audio.cpp' },
+            byBackbone: { 'stock': 'yue2.cpp', 'rs-ftw-4.6b-v2': 'audio.cpp', 'rs-ftw-4.6b': 'audio.cpp' },
             withAdapter: 'yue2.cpp' });
         expect(engineChoiceDetail(yue2, cpp)).toBe(`${yue2.detail} · with RS-FTW: audio.cpp`);
         // everything on one program: nothing to add
         expect(engineChoiceDetail(yue2, caps({ generate_from_text: 'yue2.cpp' }, {
-            byBackbone: { 'stock': 'yue2.cpp', 'rs-tw': 'yue2.cpp' }, withAdapter: 'yue2.cpp' }))).toBe(yue2.detail);
+            byBackbone: { 'stock': 'yue2.cpp' }, withAdapter: 'yue2.cpp' }))).toBe(yue2.detail);
         // neighbours: no table, no report, a table without the backbone fields
         expect(engineChoiceDetail(yue2, caps())).toBe(yue2.detail);
         expect(engineChoiceDetail(yue2, null)).toBe(yue2.detail);
@@ -67,7 +67,13 @@ describe('YuE2 on audio.cpp', () => {
 
     it('the live engine is unchanged: it still follows the form (backbone, voice), not the label', () => {
         expect(liveEngineKeyOf('yue2', 'rs-ftw-4.6b-v2', caps(ON_AUDIO))).toBe('audiocpp');
-        expect(liveEngineKeyOf('yue2', 'rs-tw', caps(ON_AUDIO))).toBe('yue2');
+        expect(liveEngineKeyOf('yue2', 'stock', caps(ON_AUDIO))).toBe('audiocpp');
+        // Stock without the audio.cpp package falls back to yue2.cpp even when the label says audio.cpp.
+        const noPkg = { engines: { yue2: {
+            runs_on_by_job: entries(ON_AUDIO),
+            backbones: { stock: { present: true, audiocpp: { present: false } } },
+        } } } as unknown as MusicCapabilities;
+        expect(liveEngineKeyOf('yue2', 'stock', noPkg)).toBe('yue2');
     });
 
     it('the same-style and cover pickers read the program of their own job type, not a fixed word', () => {

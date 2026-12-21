@@ -45,7 +45,7 @@ from dpc_client_core.settings import Settings
 ENGINE_FORM = {
     "yue2_binary": "C:/engines/yue2.cpp/build/yue-server.exe",
     "yue2_models_dir": "C:/models/yue2",
-    "yue2_backbone": "rs-tw",
+    "yue2_backbone": "stock",
     "yue2_port": 8500,
     "yue2_idle_stop_s": 120,
     "yue2_adapters_dir": "C:/models/yue2/loras/ruach-voices/voices",
@@ -116,7 +116,7 @@ class TestAnEngineFormSave:
         assert out["status"] == "ok"
         file = Settings(home)
         assert file.get("music", "yue2_binary") == "C:/engines/yue2.cpp/build/yue-server.exe"
-        assert file.get("music", "yue2_backbone") == "rs-tw"
+        assert file.get("music", "yue2_backbone") == "stock"
         assert file.get("music", "yue2_port") == "8500"
         assert file.get("music", "yue2_instrumental_adapter") == "none"
 
@@ -125,7 +125,7 @@ class TestAnEngineFormSave:
         await MusicCommandsMixin.save_music_settings(host, config=dict(ENGINE_FORM))
         stored = await MusicCommandsMixin.get_music_settings(host)
         assert stored["yue2_port"] == 8500
-        assert stored["yue2_backbone"] == "rs-tw"
+        assert stored["yue2_backbone"] == "stock"
         assert stored["yue2_idle_stop_s"] == 120.0
         assert stored["yue2_max_seq"] == 8192
         assert stored["agent_queue_max"] == 3
@@ -188,6 +188,7 @@ class TestAnEngineFormSave:
         ({"acestep_port": "many"}, "music.acestep_port"),
         ({"stream_port": 70000}, "music.stream_port"),
         ({"yue2_backbone": "turbo"}, "music.yue2_backbone"),
+        ({"yue2_backbone": "rs-tw"}, "music.yue2_backbone"),
         ({"yue2_idle_stop_s": -5}, "music.yue2_idle_stop_s"),
         ({"acestep_idle_stop_s": "soon"}, "music.acestep_idle_stop_s"),
         ({"poll_interval_s": 0}, "music.poll_interval_s"),

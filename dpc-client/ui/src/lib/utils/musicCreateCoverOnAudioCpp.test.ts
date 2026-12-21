@@ -53,8 +53,7 @@ describe('a cover on audio.cpp', () => {
 
     it('leaves a song from text as it was, whether or not SheetSage2 is here', () => {
         expect(runsOnText(caps(true, false), 'stock', '', null)).toBe('Runs on audio.cpp.');
-        expect(runsOnText(caps(true, true), 'stock', 'reader-a', null))
-            .toBe('Runs on yue2.cpp: a voice is chosen, and voices work only there for now.');
+        expect(runsOnText(caps(true, true), 'stock', 'reader-a', null)).toBe('Runs on audio.cpp.');
         expect(runsOnText(caps(true, true), 'stock', '', 'dpc-node-x', null, false, 'cover')).toBe('');   // a peer runs it
     });
 
@@ -71,11 +70,10 @@ describe('a cover on audio.cpp', () => {
     });
 });
 
-describe('review #954 P1-2: a cover on RS-FTW or RS-TW says only what is true', () => {
+describe('review #954 P1-2: a cover on RS-FTW says only what is true', () => {
     const withBackbones = (sheet: boolean | undefined, ftw: boolean, door?: { status: string; reason?: string }) => {
         const c = caps(true, sheet, door) as any;
         c.engines.yue2.backbones['rs-ftw-4.6b-v2'] = { present: ftw };
-        c.engines.yue2.backbones['rs-tw'] = { present: true };
         return c as MusicCapabilities;
     };
     const cover = (c: MusicCapabilities, b: string) => runsOnText(c, b, null, null, null, false, 'cover');
@@ -91,28 +89,12 @@ describe('review #954 P1-2: a cover on RS-FTW or RS-TW says only what is true', 
     it('a song (not a cover) on RS-FTW is unchanged', () => {
         expect(runsOnText(withBackbones(false, true), 'rs-ftw-4.6b-v2', null, null)).toBe('Runs on audio.cpp.');
     });
-    it('RS-TW cover with the yue2.cpp door shut gives the door reason; with it open it runs on yue2.cpp', () => {
-        expect(cover(withBackbones(true, true, { status: 'unsupported', reason: 'yue2.cpp is not here' }), 'rs-tw')).toBe('yue2.cpp is not here');
-        expect(cover(withBackbones(true, true, { status: 'supported' }), 'rs-tw')).toBe('Runs on yue2.cpp.');
-        expect(cover(withBackbones(true, true), 'rs-tw')).toBe('Runs on yue2.cpp.');
-    });
-    it('RS-TW cover that is not installed stays silent, the door open or shut; a song on it is unchanged (Anti #959)', () => {
-        const notHere = (door?: { status: string; reason?: string }) => {
-            const c = withBackbones(true, true, door) as any;
-            c.engines.yue2.backbones['rs-tw'] = { present: false };
-            return c as MusicCapabilities;
-        };
-        expect(cover(notHere({ status: 'supported' }), 'rs-tw')).toBe('');
-        expect(cover(notHere(), 'rs-tw')).toBe('');
-        expect(cover(notHere({ status: 'unsupported', reason: 'yue2.cpp is not here' }), 'rs-tw')).toBe('');
-        expect(runsOnText(notHere({ status: 'supported' }), 'rs-tw', null, null)).toBe('Runs on yue2.cpp.');
-    });
 });
 
 describe('a cover line from the per-backbone verdict (features.cover.cover_by_backbone)', () => {
     const withVerdicts = (v: Record<string, [string, string?]>, door?: { status: string; reason?: string }) => {
         const c = caps(true, true, door) as any;
-        for (const b of ['rs-ftw-4.6b-v2', 'rs-tw']) c.engines.yue2.backbones[b] = { present: true };
+        c.engines.yue2.backbones['rs-ftw-4.6b-v2'] = { present: true };
         c.features = { cover: { ...(c.features?.cover ?? {}), cover_by_backbone: Object.fromEntries(
             Object.entries(v).map(([k, [status, reason = '']]) => [k, { status, reason }])) } };
         return c as MusicCapabilities;
@@ -126,21 +108,15 @@ describe('a cover line from the per-backbone verdict (features.cover.cover_by_ba
         expect(cover(withVerdicts({ 'rs-ftw-4.6b-v2': ['unsupported', 'ffmpeg is not on PATH'] }), 'rs-ftw-4.6b-v2'))
             .not.toBe("audio.cpp's SheetSage2 package is not downloaded.");
     });
-    it('RS-TW follows its own verdict although the stock door is open', () => {
-        const c = withVerdicts({ 'rs-tw': ['unsupported', 'yue2.cpp: transcriber missing'] }, { status: 'supported' });
-        expect(cover(c, 'rs-tw')).toBe('yue2.cpp: transcriber missing');
-        expect(cover(withVerdicts({ 'rs-tw': ['supported'] }, { status: 'unsupported', reason: 'stock shut' }), 'rs-tw'))
-            .toBe('Runs on yue2.cpp.');
-    });
     it('stock reads its verdict; a song (not a cover) ignores the verdicts', () => {
         expect(cover(withVerdicts({ stock: ['unsupported', 'no ffmpeg'] }), 'stock')).toBe('no ffmpeg');
         expect(cover(withVerdicts({ stock: ['supported'] }), 'stock')).toBe('Runs on audio.cpp.');
-        expect(runsOnText(withVerdicts({ 'rs-tw': ['unsupported', 'x'] }), 'rs-tw', null, null)).toBe('Runs on yue2.cpp.');
+        expect(runsOnText(withVerdicts({ stock: ['unsupported', 'x'] }), 'stock', null, null)).toBe('Runs on audio.cpp.');
     });
     it('a verdict is not asked of a backbone that is not installed: the line stays silent', () => {
-        const c = withVerdicts({ 'rs-tw': ['unsupported', 'x'] }) as any;
-        c.engines.yue2.backbones['rs-tw'] = { present: false };
-        expect(cover(c, 'rs-tw')).toBe('');
+        const c = withVerdicts({ 'rs-ftw-4.6b-v2': ['unsupported', 'x'] }) as any;
+        c.engines.yue2.backbones['rs-ftw-4.6b-v2'] = { present: false };
+        expect(cover(c, 'rs-ftw-4.6b-v2')).toBe('');
     });
 });
 
@@ -168,10 +144,9 @@ describe('an empty backbone is the stock one', () => {
         expect(cover(caps(true, true), b)).toBe('Runs on audio.cpp.');
         expect(cover(caps(true, true, shut), b)).toBe('no ffmpeg');
         expect(runsOnText(caps(true, true), b, '', null)).toBe('Runs on audio.cpp.');
-        expect(runsOnText(caps(true, true), b, 'reader-a', null))
-            .toBe('Runs on yue2.cpp: a voice is chosen, and voices work only there for now.');
+        expect(runsOnText(caps(true, true), b, 'reader-a', null)).toBe('Runs on audio.cpp.');
     });
-    it('the neighbour, a named yue2.cpp backbone, is not turned into stock', () => {
-        expect(cover(caps(true, true), 'rs-tw')).toBe('Runs on yue2.cpp.');
+    it('the neighbour, a named RS-FTW backbone, is not turned into stock', () => {
+        expect(cover(caps(true, true), 'rs-ftw-4.6b-v2')).toBe('Runs on audio.cpp.');
     });
 });

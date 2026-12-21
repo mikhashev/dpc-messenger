@@ -8,18 +8,17 @@ const caps = (cpp: boolean, audiocpp?: boolean) =>
     ({ engines: { yue2: { backbones: { stock: { present: cpp, ...(audiocpp === undefined ? {} : { audiocpp: { present: audiocpp } }) } } } } }) as unknown as MusicCapabilities;
 
 describe('stock on audio.cpp', () => {
-    it('runs there only with the 3B package here and no voice', () => {
+    it('runs there with the 3B package here, including with one voice adapter (1 AR + 1 NAR)', () => {
         expect(stockOnAudioCpp(caps(true, true), 'stock', '')).toBe(true);
         expect(stockOnAudioCpp(caps(true, true), 'stock', null)).toBe(true);
-        expect(stockOnAudioCpp(caps(true, true), 'stock', 'reader-a')).toBe(false);   // a voice needs yue2.cpp
+        expect(stockOnAudioCpp(caps(true, true), 'stock', 'reader-a')).toBe(true);
         expect(stockOnAudioCpp(caps(true, false), 'stock', '')).toBe(false);
         expect(stockOnAudioCpp(caps(true), 'stock', '')).toBe(false);                   // an older backend
-        expect(stockOnAudioCpp(caps(true, true), 'rs-tw', '')).toBe(false);
     });
 
     it('moves Start and Stop to audio.cpp with it', () => {
         expect(liveEngineKeyOf('yue2', 'stock', caps(true, true), '')).toBe('audiocpp');
-        expect(liveEngineKeyOf('yue2', 'stock', caps(true, true), 'reader-a')).toBe('yue2');
+        expect(liveEngineKeyOf('yue2', 'stock', caps(true, true), 'reader-a')).toBe('audiocpp');
         expect(liveEngineKeyOf('yue2', 'stock', caps(true, false))).toBe('yue2');
         expect(liveEngineKeyOf('acestep', 'stock', caps(true, true), '')).toBe('acestep');
     });

@@ -1846,7 +1846,7 @@ class MusicCommandsMixin:
     @slow_command
     async def start_music_engine(self, engine: Any = None, backbone: Any = None) -> Dict[str, Any]:
         """Start an engine by hand (`engine`: yue2, acestep or audiocpp; the default when omitted;
-        also the way out of an `error` state). For yue2, `backbone` (`stock` or `rs-tw`)
+        also the way out of an `error` state). For yue2, `backbone` (`stock`)
         picks the backbone; without it the running one, else `[music] yue2_backbone`. Only
         one music engine is on the card at a time: the other is stopped when idle, and the
         start is refused (`engine_busy`) while it runs a job. Anything idle with no queue behind

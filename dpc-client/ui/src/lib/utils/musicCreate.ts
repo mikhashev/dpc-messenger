@@ -855,7 +855,6 @@ export function jobAttribution(job: Pick<MusicJob, 'params'> | null | undefined)
 }
 export const BACKBONE_CHOICES: readonly { key: string; label: string }[] = [
     { key: 'stock', label: 'Stock (m-a-p YuE2 3B)' },
-    { key: 'rs-tw', label: 'RS-TW finetune' },
     { key: 'rs-ftw-4.6b-v2', label: 'RS-FTW 4.6B v2 (audio.cpp)' },
     { key: 'rs-ftw-4.6b', label: 'RS-FTW 4.6B (audio.cpp)' },
 ];
@@ -897,26 +896,21 @@ export function backboneBlocked(caps: MusicCapabilities | null | undefined, back
 
 /** True when an Instrumental song gets yue2.cpp's instrumental adapter (core `choose_engine`: `engine_choice_rules`
  *  names YuE2 with an adapter), and an adapter job runs on yue2.cpp (`runner.yue2_on_audiocpp`). */
-function instrumentalTakesAdapter(caps: MusicCapabilities | null | undefined, instrumental?: boolean | null): boolean {
-    const rule = caps?.engine_choice_rules?.instrumental;
-    return !!instrumental && rule?.engine === 'yue2' && (rule.adapters?.length ?? 0) > 0;
-}
-
 /** Whether audio.cpp has its SheetSage2 package (the score of a cover, core `AudioCppServer.sheetsage2_problem`). */
 export function sheetsage2Present(caps: MusicCapabilities | null | undefined): boolean {
     return !!caps?.audiocpp?.packages?.some(p => p.family === 'sheetsage2' && p.present);
 }
 
-/** Whether a stock job runs on audio.cpp: its 3B package is here (core `runner.yue2_on_audiocpp`), no voice is
- *  chosen and an Instrumental song would not be given yue2.cpp's instrumental adapter. A cover (`jobType`
- *  'cover') takes no voice and no instrumental adapter, and needs audio.cpp's SheetSage2 package for its score; a
- *  same-style song (`jobType` 'same_style') likewise, and needs its YuE2 audio tokenizer package for its codes. */
+/** Whether a stock job runs on audio.cpp: its 3B package is here (core `runner.yue2_on_audiocpp`).
+ *  audio.cpp takes at most one AR + one NAR adapter per session (single voice or instrumental adapter).
+ *  A cover (`jobType` 'cover') also needs audio.cpp's SheetSage2 package; a same-style song (`jobType` 'same_style')
+ *  needs its YuE2 audio tokenizer package. */
 export function stockOnAudioCpp(caps: MusicCapabilities | null | undefined, backbone: string | null | undefined,
-                                voice?: string | null, instrumental?: boolean | null, jobType?: string | null): boolean {
+                                _voice?: string | null, _instrumental?: boolean | null, jobType?: string | null): boolean {
     if (backbone !== 'stock' || !caps?.engines?.yue2?.backbones?.stock?.audiocpp?.present) return false;
     if (jobType === 'cover') return sheetsage2Present(caps);
     if (jobType === 'same_style') return audioTokenizerPresent(caps);
-    return !voice && !instrumentalTakesAdapter(caps, instrumental);
+    return true;
 }
 
 /** The line under the backbone: which engine a song from this form runs on, and why not audio.cpp when it
@@ -980,11 +974,6 @@ export function runsOnText(caps: MusicCapabilities | null | undefined, backbone:
         if (onAudioCpp.present) return "Runs on yue2.cpp: audio.cpp's SheetSage2 package is not downloaded.";
     } else if (jobType === 'same_style') {
         if (onAudioCpp.present) return "Runs on yue2.cpp: audio.cpp's YuE2 audio tokenizer package is not downloaded.";
-    } else {
-        if (onAudioCpp.present && voice) return 'Runs on yue2.cpp: a voice is chosen, and voices work only there for now.';
-        if (onAudioCpp.present && instrumentalTakesAdapter(caps, instrumental)) {
-            return "Runs on yue2.cpp: an Instrumental song takes yue2.cpp's instrumental adapter, which audio.cpp does not load.";
-        }
     }
     if (caps?.audiocpp?.install?.binary_present === false) return 'Runs on yue2.cpp: the audio.cpp server is not installed.';
     const partly = stockPackage ? missingFilesText(stockPackage.missing_files, stockPackage.file_count) : '';
@@ -1024,8 +1013,8 @@ export function acestepWithdrawnReason(caps: MusicCapabilities | null | undefine
 }
 
 /** The detail line's tail when the answer depends on the backbone or an adapter: what runs on the other program than a song
- *  from text with the stock backbone does (`runs_on_by_backbone`, `runs_on_with_adapter`), e.g. ` · with RS-TW or an
- *  adapter: yue2.cpp`; empty when everything runs on `program` or the report has no such fields. */
+ *  from text with the stock backbone does (`runs_on_by_backbone`, `runs_on_with_adapter`), e.g. ` · with RS-FTW: audio.cpp`;
+ *  empty when everything runs on `program` or the report has no such fields. */
 function yue2OtherwiseText(caps: MusicCapabilities | null | undefined, program: string): string {
     const info = caps?.engines?.yue2;
     const other = new Map<string, string[]>();
@@ -1036,7 +1025,7 @@ function yue2OtherwiseText(caps: MusicCapabilities | null | undefined, program: 
         other.set(engine, names);
     };
     for (const [backbone, answer] of Object.entries(info?.runs_on_by_backbone ?? {})) {
-        add(answer?.engine, backbone.startsWith('rs-ftw') ? 'RS-FTW' : backbone === 'stock' ? 'the stock backbone' : 'RS-TW');
+        add(answer?.engine, backbone.startsWith('rs-ftw') ? 'RS-FTW' : backbone === 'stock' ? 'the stock backbone' : backbone);
     }
     add(info?.runs_on_with_adapter?.engine, 'an adapter');
     return [...other].map(([engine, names]) => ` · with ${names.join(' or ')}: ${engine}`).join('');
@@ -1065,7 +1054,7 @@ export function liveEngineKeyOf(selected: string, backbone: string | null | unde
 }
 
 /** The note under the voice choice while an audio.cpp backbone is picked. */
-export const AUDIOCPP_NO_VOICE_TEXT = 'RS-FTW runs on audio.cpp, which takes no voice adapter yet: pick Stock or RS-TW for a voice.';
+export const AUDIOCPP_NO_VOICE_TEXT = 'RS-FTW runs on audio.cpp, which takes no voice adapter yet: pick Stock for a voice.';
 export const ADAPTER_MUSIC_DEFAULT = 0.45;
 export const ADAPTER_SOUND_DEFAULT = 0.35;
 export const VOICE_NOTE = "Voice adapters are trained on real readers' voices without stated consent: for local listening only.";
@@ -1227,7 +1216,7 @@ export interface FromTextForm {
     seed: string | number | null;
     /** 'yue2' (the default), 'acestep' or 'acemusic'; a form without it is yue2. */
     engine?: EngineKey;
-    /** yue2 only: 'stock', 'rs-tw', or an audio.cpp backbone (`AUDIOCPP_BACKBONES`). */
+    /** yue2 only: 'stock', or an audio.cpp backbone (`AUDIOCPP_BACKBONES`). */
     backbone?: string;
     /** yue2 only: an adapter name, or '' for none (the default). */
     voice?: string;
