@@ -85,7 +85,8 @@ def test_a_build_that_lists_the_flag_gets_the_input_folder_as_its_only_read_fold
     assert engine.inputs_dir == tmp_path / "dpc" / "temp" / "audio-cpp"
     # never the DPC home or anything above the input folder
     assert str(tmp_path / "dpc") not in config["read_folders"] and len(config["read_folders"]) == 1
-    assert engine.details()["server_args"]["read_folders_limited"] is True
+    # Not probed until the server has started and answered `/health`.
+    assert engine.details()["server_args"]["read_folders_enforced"] is None
 
 
 @pytest.mark.parametrize("runner", [
@@ -100,7 +101,7 @@ def test_a_build_without_the_flag_or_that_cannot_be_asked_gets_no_read_folders_k
     config = _config_of(engine)
     assert "read_folders" not in config
     assert not engine.inputs_dir.exists()                 # nothing is made for a key that is not written
-    assert engine.details()["server_args"]["read_folders_limited"] is False
+    assert engine.details()["server_args"]["read_folders_enforced"] is None
 
 
 def test_the_flag_is_found_whichever_stream_lists_it(tmp_path):
@@ -112,7 +113,7 @@ def test_the_binary_is_asked_once_and_again_when_it_is_another_file(tmp_path):
     engine = _engine(tmp_path, runner)
     assert engine.supports_read_folders() is False and engine.supports_read_folders() is False
     assert len(runner.calls) == 1 and runner.calls[0][1:] == ["--help"]
-    assert engine.read_folders_limited is False
+    assert engine.read_folders_enforced is None
     # the person swaps in a newer build (another size and mtime): it is asked again
     engine.config.binary.write_bytes(b"a newer audiocpp_server, longer than the first one")
     runner.out = HELP_WITH
@@ -121,8 +122,8 @@ def test_the_binary_is_asked_once_and_again_when_it_is_another_file(tmp_path):
 
 def test_a_binary_not_yet_asked_has_no_answer_on_the_status(tmp_path):
     engine = _engine(tmp_path, HelpRunner())
-    assert engine.read_folders_limited is None
-    assert engine.details()["server_args"]["read_folders_limited"] is None
+    assert engine.read_folders_enforced is None
+    assert engine.details()["server_args"]["read_folders_enforced"] is None
 
 
 def test_a_build_without_the_flag_is_named_once_in_the_log(tmp_path, caplog):
@@ -147,6 +148,13 @@ async def test_a_start_writes_the_folder_in_the_config_and_the_flag_is_not_on_th
         assert start["config"]["read_folders"] == [str(engine.inputs_dir)]
         assert "--read-folder" not in start["argv"]       # one way only: the config, as the other options
         assert engine.inputs_dir.is_dir()
+        assert engine.read_folders_enforced is True
+        assert engine.details()["server_args"]["read_folders_enforced"] is True
+        probes = [json.loads(p.read_text(encoding="utf-8")) for p in sorted(rec.glob("*-read-folders-probe.json"))]
+        assert len(probes) == 1
+        probe_path = Path(probes[0]["path"])
+        assert probe_path.parent == engine.inputs_dir.parent and not probe_path.exists()
+        assert not list(rec.glob("*-tasks-run.json"))      # refused before running or loading a model
     finally:
         await engine.shutdown()
 
@@ -161,6 +169,29 @@ async def test_a_start_on_a_build_without_the_flag_writes_none(tmp_path, monkeyp
             await engine.start([_sep(tmp_path)])
         [start] = starts(rec)
         assert "read_folders" not in start["config"] and "--read-folder" not in start["argv"]
+        assert engine.read_folders_enforced is False
+        assert not list(rec.glob("*-tasks-run.json"))      # never probed a build without --read-folder
+        assert not list(rec.glob("*-read-folders-probe.json"))
+    finally:
+        await engine.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["no_read_folders", "read_folders_wrong_400"])
+async def test_a_server_that_does_not_return_the_exact_refusal_is_not_enforced_and_warns_once(
+        tmp_path, monkeypatch, caplog, mode):
+    rec = tmp_path / "rec"
+    fake_env(monkeypatch, rec, mode)
+    engine = _engine(tmp_path, HelpRunner(HELP_WITH))
+    try:
+        with caplog.at_level("WARNING"):
+            async with engine.in_use("a test"):
+                await engine.start([_sep(tmp_path)])
+            assert engine.read_folders_enforced is False
+            assert engine.details()["server_args"]["read_folders_enforced"] is False
+            await engine._probe_read_folders()            # second probe, same binary: warns only once
+        said = [r.getMessage() for r in caplog.records if "did not reject a request naming a file outside" in r.getMessage()]
+        assert len(said) == 1 and str(tmp_path) not in said[0]
     finally:
         await engine.shutdown()
 

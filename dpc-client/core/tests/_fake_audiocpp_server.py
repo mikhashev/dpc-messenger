@@ -254,7 +254,27 @@ def main():
 
     async def run(req):
         body = await req.json()
-        audio_in = (body.get("request") or {}).get("audio")
+        request = body.get("request") or {}
+        audio_in = request.get("audio")
+        # Enforce read_folders before recording a run or loading a model, matching the real server.
+        read_folders = config.get("read_folders")
+        if read_folders and "no_read_folders" not in modes:
+            opts = request.get("options") or {}
+            candidates = [("audio", audio_in), ("options.semantic_prefix_audio", opts.get("semantic_prefix_audio"))]
+            roots = [os.path.realpath(f) for f in read_folders]
+            for field, val in candidates:
+                if not isinstance(val, str) or not val.strip():
+                    continue
+                resolved = os.path.realpath(val)
+                inside = os.path.isabs(val) and any(
+                    os.path.commonpath([resolved, root]) == root for root in roots
+                )
+                if not inside:
+                    recorded("read-folders-probe", {"field": field, "model": body.get("model"), "path": val})
+                    if "read_folders_wrong_400" in modes:
+                        return error(400, f"{field} rejected for another reason", "invalid_request_error")
+                    return error(400, f"{field} names a file outside the folders this server may read",
+                                 "invalid_request_error")
         recorded("tasks-run", {**body, "_input_wav": wav_format(audio_in), "_input_frames": wav_frames(audio_in)}
                  if audio_in else body)
         model = body.get("model")
@@ -266,7 +286,6 @@ def main():
             return error(400, "input sample rate 44100 does not match the model's 16000", "invalid_request_error")
         if model not in loaded and not os.path.exists(registered[model]["path"] or ""):
             return error(500, f"model path does not exist: {registered[model]['path']}", "server_error")
-        request = body.get("request") or {}
         audio = request.get("audio")
         if audio is not None and not os.path.isfile(audio):
             return error(400, f"audio file not found: {audio}", "invalid_request_error")

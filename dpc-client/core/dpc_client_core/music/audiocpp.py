@@ -152,10 +152,11 @@ NOTHING_TO_REGISTER = ("audio.cpp has no model package to run: download one of t
 # app/server/api.md "read folders"). A build without it ignores the config's `read_folders` and lets a request read
 # any file, so DPC writes the key only for a build that lists the flag.
 READ_FOLDER_FLAG = "--read-folder"
+READ_FOLDERS_REFUSAL_TEXT = "names a file outside the folders this server may read"
 HELP_TIMEOUT_S = 10.0
 # What a request names as a file the server reads (app/cli/request.cpp `build_request_from_json`, app/cli/
-# request_read_folders.h `is_path_option`), and `semantic_prefix_audio`, which the server's own list lacks (YuE2's audio
-# tokenizer reads that WAV): DPC checks it as a path although the server would not.
+# request_read_folders.h `is_path_option`). `semantic_prefix_audio` is also in the fork's server list since 02f6428d;
+# DPC mirrors it defensively so a request naming a file outside the input folder is still caught here.
 _REQUEST_PATH_FIELDS = ("audio", "audio_path", "file", "source_audio", "target_voice", "prosody_ref", "style_ref",
                         "voice_ref")
 _PATH_OPTION_SUFFIXES = ("_file", "_files", "_path", "_paths", "_dir", "_dirs", "_root", "_gguf", "_lora", "_library")
@@ -896,10 +897,13 @@ class AudioCppServer(SupervisedEngine):
         self._api_key_enforced: Optional[bool] = None
         self._unenforced_logged: Optional[tuple] = None
         # Whether the binary lists `--read-folder` in its help, by `_binary_key` (`supports_read_folders`), the runner
-        # that asks it (a test passes its own), and the binary a missing-flag note was logged for.
+        # that asks it (a test passes its own), the binary a missing-flag note was logged for, and whether the running
+        # child actually enforced `read_folders` when probed after start (`_probe_read_folders`: True/False/None).
         self._read_folders_probe: Optional[Tuple[tuple, bool]] = None
         self._help_runner: Callable[..., Any] = default_runner
         self._read_folders_logged: Optional[tuple] = None
+        self._read_folders_enforced: Optional[bool] = None
+        self._read_folders_unenforced_logged: Optional[tuple] = None
 
     # -- what a supervisor supplies --------------------------------------------------
 
@@ -1019,9 +1023,10 @@ class AudioCppServer(SupervisedEngine):
         return folders
 
     @property
-    def read_folders_limited(self) -> Optional[bool]:
-        """Whether the server limits what a request may read (None: no start has asked the binary yet)."""
-        return self._read_folders_probe[1] if self._read_folders_probe is not None else None
+    def read_folders_enforced(self) -> Optional[bool]:
+        """Whether the running server enforces `read_folders` (True: rejected an outside probe path with the expected
+        400; False: build lacks `--read-folder` or did not reject it; None: not yet probed or no answer)."""
+        return self._read_folders_enforced
 
     def build_command(self, port: int) -> List[str]:
         self._log_override_once()
@@ -1030,6 +1035,7 @@ class AudioCppServer(SupervisedEngine):
         # A fresh key for every start: a restart never reuses the last child's.
         self._api_key = secrets.token_urlsafe(32)
         self._api_key_enforced = None
+        self._read_folders_enforced = None
         folders = self._read_folders_for_config()
         atomic_write_text(self.server_config_path,
                           json.dumps(self.server_config(port, models, self._api_key, folders), indent=1))
@@ -1134,8 +1140,9 @@ class AudioCppServer(SupervisedEngine):
 
     async def _after_healthy(self) -> None:
         """The base start's hook, run before the state says `running`: a listener of that change reads
-        `api_key_enforced` already answered, never the `None` of a probe not yet made."""
+        `api_key_enforced` and `read_folders_enforced` already answered, never the `None` of a probe not yet made."""
         await self._probe_api_key()
+        await self._probe_read_folders()
 
     def _client(self, timeout: float):
         """The shared HTTP client of every call: the key on each request as `Authorization: Bearer <key>` (`/health` needs
@@ -1176,6 +1183,40 @@ class AudioCppServer(SupervisedEngine):
                         else f"answered {status}, not 401, without one")
                 logger.warning("%s: this audio.cpp build does not enforce the API key (GET /v1/models %s); its routes "
                                "answer any local request, as before the key existed", self.DISPLAY, what)
+
+    async def _probe_read_folders(self) -> None:
+        """Once the server is up: for a build whose `--help` lists `--read-folder`, send one `POST /v1/tasks/run`
+        naming a nonexistent file beside `inputs_dir` (never inside it) and expect 400 with
+        `READ_FOLDERS_REFUSAL_TEXT`. Never probes a build without `--read-folder` so an older binary never loads a
+        model. Any other answer is one WARNING per binary, never fails the start, and never echoes the path or key."""
+        if not self.supports_read_folders():
+            self._read_folders_enforced = False
+            return
+        model_id = next(iter(self._registered), None)
+        if model_id is None:
+            self._read_folders_enforced = None
+            return
+        probe_path = self.inputs_dir.parent / "_dpc_read_folders_probe_missing.wav"
+        try:
+            async with self._client(timeout=5.0) as client:
+                resp = await client.post(
+                    f"{self.base_url}/v1/tasks/run",
+                    json={"model": model_id, "request": {"audio": str(probe_path)}},
+                )
+        except Exception as exc:
+            self._read_folders_enforced = None
+            logger.info("%s: asking whether the server enforces read_folders failed: %s", self.DISPLAY,
+                        type(exc).__name__)
+            return
+        enforced = resp.status_code == 400 and READ_FOLDERS_REFUSAL_TEXT in resp.text
+        self._read_folders_enforced = enforced
+        if not enforced:
+            stamp = self._binary_key()
+            if self._read_folders_unenforced_logged != stamp:
+                self._read_folders_unenforced_logged = stamp
+                logger.warning("%s: this audio.cpp build did not reject a request naming a file outside its "
+                               "read_folders (HTTP %s); DPC still sends only files in its own input folder (%s)",
+                               self.DISPLAY, resp.status_code, self.inputs_dir.name)
 
     def _binary_key(self) -> tuple:
         binary = self.config.binary
@@ -1247,12 +1288,12 @@ class AudioCppServer(SupervisedEngine):
     def details(self) -> Dict[str, Any]:
         """`get_music_engine_status`'s answer, with `server_args.api_key_enforced` (True: the server answered 401 to a
         request with no key; False: a build that ignores the key; None: no server up or no answer): the status of the
-        key, never the key; `server_args.read_folders_limited` likewise: True when the binary limits a request's files
-        to DPC's input folder (`read_folders`), False when it cannot, None before a start asked it. Not in
-        `server_args()` itself, which the records take."""
+        key, never the key; `server_args.read_folders_enforced` likewise: True when the running server rejected an
+        outside probe path with the expected 400, False when the build lacks `--read-folder` or did not reject it,
+        None before a probe or when no answer came back. Not in `server_args()` itself, which the records take."""
         out = super().details()
         out["server_args"] = {**(out.get("server_args") or {}), "api_key_enforced": self._api_key_enforced,
-                              "read_folders_limited": self.read_folders_limited}
+                              "read_folders_enforced": self._read_folders_enforced}
         return out
 
     def identity(self, *, model_sha256: bool = True,
