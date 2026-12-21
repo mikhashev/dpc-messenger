@@ -70,7 +70,7 @@ tracks **you** made in **this chat**; the owner's library and playlists are clos
 | `music_cancel_job` | `job_id`, optional `reason` | The job's new state. Only your own job, made in this chat |
 | `music_list_takes` | `job_id` | Each take: id, variant, length, loudness (LUFS), QA verdict, library track, file; for a job made from a library track, first the source track's loudness and true peak, and each take's difference from it in LU |
 | `music_list_library` | optional `query`, `limit` (default 50, at most 200) | JSON: tracks (id, title, artist, album, length, origin) and the person's playlists |
-| `music_get_lyrics` | `track_id` | The track's stored or local lyrics, one line per row, with source and language |
+| `music_get_lyrics` | `track_id` | The track's stored or local lyrics, one line per row, with source and language; a synced line starts with its `[mm:ss]`, and lines squeezed into the take's last second are flagged `<- not sung` |
 | `music_describe_track` | `track_id` / `take_id`, or `track_ids` / `take_ids` (at most 20), `refresh` | What it sounds like: vocals, genre, instruments, mood, BPM, key, style |
 | `music_playlist_add` | `playlist_id`, `track_ids` and/or `take_id` | How many tracks were added to the end of the playlist |
 | `music_inspect_track` | `track_id` or `take_id`, optional `start_s`, `end_s` | In numbers, what the spectrogram shows: clipped places, the top end, silences and dropouts; the loudness of the whole file; a take's QA verdict. No GPU |
@@ -98,7 +98,9 @@ with an adapter; `engine` is `audio.cpp` or `yue2.cpp`. For the describer,
 
 ### 2. Propose ONE job
 
-`music_propose_job` makes one job per call. The `type` decides what `params` holds.
+`music_propose_job` makes one job per call. The `type` decides what `params` holds, and it is
+required: an argument beside `params`, never inside it (a call without it, or with a `type` key in
+`params`, is refused and nothing is asked).
 
 | `type` | Makes | Key params |
 |---|---|---|
@@ -111,8 +113,23 @@ with an adapter; `engine` is `audio.cpp` or `yue2.cpp`. For the describer,
 
 Limits worth knowing before you ask:
 
-- **Duration.** For `yue2`, `duration_s` is a cap, not a length: the model ends the song on
-  its own. 30 to 360 s, default 180. For `acestep`, 10 to 600 s, default 120.
+- **Duration.** For `yue2`, `duration_s` is a cap, not a length: the model sings until the text
+  ends or the cap comes, whichever is first. 30 to 360 s, default 180. For `acestep`, 10 to 600 s,
+  default 120 (there it is the length asked for, and there is no cap to run into).
+  **A cap below what the text needs cuts the song**: the lines past it are never sung, and the
+  bridge, the last chorus and the outro are the ones lost. `music_capabilities` gives
+  `short_cap_estimate` (`intro_s` plus `seconds_per_line` for each sung line, tags and blank
+  lines not counted; a rough figure that may run long) with a `meaning` text beside it: it says
+  how long the text needs, it is not a minimum number of lines. Three places tell you:
+  `music_propose_job` answers with a warning when the lyrics need more than `duration_s` (the
+  estimate, the cap, that the lines past it are not sung and the cap that would fit; it warns
+  and still makes the job, cancel it with `music_cancel_job` to change the cap); the take's QC
+  line says `the take reached the N s cap ... the end of the lyrics may not be sung` when a take
+  ends within a second of its cap (advisory, the take still passes), and once the lyrics are
+  aligned it names the first line not sung; and `music_get_lyrics` gives each synced line its
+  `[mm:ss]` start and marks the lines squeezed into the take's last second as `<- not sung`. A
+  higher cap costs nothing when the text is shorter: the song ends when the text does, so give a
+  long text the cap it needs, up to 360 s, rather than the default.
 - **Takes.** `variants` is 1 to 4, default 2. YuE2's expected time is multiplied by it.
 - **YuE2's model.** `backbone` picks the YuE2 weights: `stock` by default, or another name
   `music_capabilities` lists under `engines.yue2.backbones` with `present: true` (`rs-tw`, a
@@ -187,7 +204,8 @@ presses Stop.
 
 There is one case where you must not wait. If you run on a **local model**, your own turn
 holds the card, and the job cannot start until the turn ends. `music_propose_job` then ends its
-answer with a hint to schedule a `check_back`, and `music_wait` answers at once with "queued; it
+answer that says to end the turn now (the job starts only when it ends) and to schedule a
+`check_back`, and `music_wait` answers at once with "queued; it
 starts after this turn ends". Do not poll. Schedule a return instead:
 
 ```
@@ -325,6 +343,10 @@ saved or hand-edited lyric, a `.lrc` sidecar, embedded tags, or a cached LRCLIB 
 **never sends a request to the internet** and never transcribes. If there is none you get
 `track <id> has no lyrics.`
 
+Synced lyrics come with the `[mm:ss]` each line starts at. A take that stopped at its cap leaves
+its last lines with no voice, and the alignment spreads them over the last second: those lines
+are marked `<- not sung`, with a note naming the first one.
+
 For acestep.cpp and ACE Music (`acemusic`) the language of sung lyrics is a param, `vocal_language` (a code such as `en`
 or `ru`; a code DPC does not know is refused with the list of accepted ones). Since commit
 `0b3d8633` DPC tells acestep.cpp the language instead of letting its model guess:
@@ -385,6 +407,7 @@ Failures read `⚠️ <doing> failed: <code>: <message>`.
 | `music_propose_job failed: unsupported: ... the acestep.cpp server binary is missing (...)` or `model file(s) missing in ...: ...` | That engine is not installed | Tell the owner what is missing; propose with the other engine if `music_capabilities` shows it `available`; missing model files the person installs from Create, a missing program is built by hand |
 | `unsupported: needs acestep.cpp or audio.cpp's ACE-Step: ...` | A repaint edit with neither program ready | The same; `remove_region` needs only ffmpeg |
 | `ffmpeg is not on PATH; an edit decodes the track with it (install ffmpeg)` | Edits need ffmpeg | Tell the owner to install it |
+| `music_propose_job: type is required ...` / `type is an argument beside params, not inside it` | `type` was left out, or written inside `params` | Call again with `type` and `params` as two arguments; nothing was asked |
 | `invalid_params: ...` (names the field) | A param is out of range or wrongly typed | Fix it from the message; nothing was asked |
 | `requester_queue_full: ... at most 2 at once` | You already have 2 jobs queued or running | `music_check` them; wait or cancel one |
 | `this request cannot be proposed from this chat right now. No job was made.` | A refusal in a turn someone other than the owner asked, or in a multi-node group | Say it cannot be done from here; do not probe |
