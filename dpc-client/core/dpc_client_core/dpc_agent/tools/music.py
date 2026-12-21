@@ -796,9 +796,10 @@ def _after_propose_hint(job: Dict[str, Any]) -> str:
         return ""
     if alias:
         return (f"This turn runs on the local model '{alias}' and holds the card, so the job starts "
-                f"after this turn ends. Do not wait for it now: schedule a check_back "
+                f"after this turn ends, and not before: music_wait and music_check would only say queued. "
+                f"End this turn now. A check_back is how you see the job: schedule one "
                 f"(schedule_task, task_type check_back, task_data with \"music_job_id\": "
-                f"\"{job.get('id')}\") in about {delay} s.")
+                f"\"{job.get('id')}\") in about {delay} s, then end the turn.")
     return (f"Use music_wait to wait for it, or schedule a check_back (task_data with "
             f"\"music_job_id\": \"{job.get('id')}\") in about {delay} s.")
 
