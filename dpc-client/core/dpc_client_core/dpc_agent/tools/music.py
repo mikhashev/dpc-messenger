@@ -573,6 +573,23 @@ def _eta_is_upper_bound(params: Dict[str, Any]) -> bool:
         return False
 
 
+def _short_cap_card_text(job_type: str, params: Dict[str, Any]) -> str:
+    """The short form of the agent's cut-song warning (`_short_cap_text`), for the approval card, or "": the
+    person sees it before the job is made and can refuse a song that will be cut off. Same figures
+    (`job_schemas.yue2_cap_warning`)."""
+    try:
+        warn = js.yue2_cap_warning(job_type, params)
+    except Exception:
+        return ""
+    if not warn:
+        return ""
+    fits = warn["cap_that_fits_s"]
+    hold = f"; a cap of {fits:g} s would hold it" if fits is not None else ""
+    return (f"The lyrics are longer than the cap: {warn['sung_lines']} sung lines need about "
+            f"{warn['estimate_s']:g} s by DPC's estimate and the cap is {warn['cap_s']:g} s, so the song will be "
+            f"cut off and its end not sung{hold}.")
+
+
 def _approval_about(job_type: str, params: Dict[str, Any]) -> str:
     """What the approval card asks (D47), in the person's terms: run one job on the GPU, its type,
     style, number of takes, sung or instrumental, engine, and about how long it takes on the card."""
@@ -595,8 +612,10 @@ def _approval_about(job_type: str, params: Dict[str, Any]) -> str:
     # reads it as an upper bound; no other engine has an estimate (follow-up 13, Zcode P3).
     on_card = (f"up to {int(round(eta))} s on the GPU" if eta and _eta_is_upper_bound(params)
                else f"about {int(round(eta))} s on the GPU" if eta else "time on the GPU not known")
-    return (f"Run a music job on the GPU: {job_type}, \"{style or '(no style)'}\", {takes}, {sung}{long}, "
+    line = (f"Run a music job on the GPU: {job_type}, \"{style or '(no style)'}\", {takes}, {sung}{long}, "
             f"{engine}, {on_card}")
+    short = _short_cap_card_text(job_type, params)
+    return f"{line}. {short}" if short else line
 
 
 # The lyrics as the approval card quotes them: their start, so the person sees what is sung.
@@ -720,9 +739,11 @@ def _song_about(job_type: str, params: Dict[str, Any]) -> str:
         uses.append("its lyrics")
     used = f", using {' and '.join(uses)}" if uses else ""
     engine = _ENGINE_WORDS.get(params.get("engine"), params.get("engine") or "default engine")
-    return (f"Run a music job on the GPU: {SONG_MODE_WORDS.get(job_type, job_type)} \"{params.get('source_title')}\" "
+    line = (f"Run a music job on the GPU: {SONG_MODE_WORDS.get(job_type, job_type)} \"{params.get('source_title')}\" "
             f"(library track {params.get('source_track_id')}){used}; style \"{style or '(none)'}\", "
             f"{variants} take{'' if variants == 1 else 's'}, {engine}")
+    short = _short_cap_card_text(job_type, params)
+    return f"{line}. {short}" if short else line
 
 
 def _song_parts(job_type: str, params: Dict[str, Any]) -> Dict[str, Any]:
@@ -739,7 +760,9 @@ def _song_parts(job_type: str, params: Dict[str, Any]) -> Dict[str, Any]:
 def _approval_parts(job_type: str, params: Dict[str, Any]) -> Dict[str, Any]:
     """The same request in parts, for the interface's card (`music` on schedule_approval_request):
     type, style, variants, instrumental and its twin has_lyrics, engine, duration_s, eta_seconds,
-    eta_is_upper_bound (YuE2: the time is a cap-based estimate, "up to"), and lyrics_excerpt (the lyrics' first APPROVAL_LYRICS_CHARS characters, only when there are
+    eta_is_upper_bound (YuE2: the time is a cap-based estimate, "up to"), short_cap_warning (one sentence, only
+    when a YuE2 song's lyrics need more than its cap: the person can refuse a song that will be cut off) and
+    lyrics_excerpt (the lyrics' first APPROVAL_LYRICS_CHARS characters, only when there are
     lyrics)."""
     try:
         eta = js.music_expected_s(params)
@@ -761,6 +784,9 @@ def _approval_parts(job_type: str, params: Dict[str, Any]) -> Dict[str, Any]:
     if lyrics:
         parts["lyrics_excerpt"] = (lyrics if len(lyrics) <= APPROVAL_LYRICS_CHARS
                                    else lyrics[:APPROVAL_LYRICS_CHARS - 1].rstrip() + "…")
+    short = _short_cap_card_text(job_type, params)
+    if short:
+        parts["short_cap_warning"] = short
     return parts
 
 

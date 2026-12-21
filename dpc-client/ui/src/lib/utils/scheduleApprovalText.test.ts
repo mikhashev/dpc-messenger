@@ -96,6 +96,13 @@ describe('duration and lyrics on the music card', () => {
     expect(sung.rows[1].value).toBe('la la la…');
     expect(approvalView({ ...base, music: { style: 's', instrumental: true } }).rows.map(r => r.label)).toEqual(['Request']);
   });
+  it('adds a Warning row only when core says the song will be cut off', () => {
+    const base = { task_type: 'music_job', when: 'now', about: '' };
+    const cut = approvalView({ ...base, music: { style: 's', has_lyrics: true, lyrics_excerpt: 'la', short_cap_warning: 'The lyrics are longer than the cap.' } });
+    expect(cut.rows.map(r => r.label)).toEqual(['Request', 'Lyrics', 'Warning']);
+    expect(cut.rows[2].value).toBe('The lyrics are longer than the cap.');
+    expect(approvalView({ ...base, music: { style: 's', has_lyrics: true, short_cap_warning: '  ' } }).rows.map(r => r.label)).toEqual(['Request']);
+  });
 });
 
 describe('the card for a region edit (ADR-051 row B4)', () => {
