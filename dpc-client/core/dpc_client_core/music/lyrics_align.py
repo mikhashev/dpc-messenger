@@ -1049,3 +1049,45 @@ def align_result_to_lyrics(
         section_anchors=section_anchors,
         used_segment_fallback=used_fallback,
     )
+
+
+# A sung line takes seconds. Lines whose starts lie closer together than this at the very end of a
+# take were not sung there: the alignment found no voice for them and spread them over what was
+# left (a take that stopped at its cap with the last chorus and the outro unsung had a dozen lines
+# in its last second). Half a second is under any sung line and over the 0.1 s spread.
+SQUEEZED_LINE_S = 0.5
+
+
+def trailing_unsung_lines(lines: Sequence[Mapping[str, Any]], duration_s: Optional[float] = None) -> List[int]:
+    """The indexes in `lines` (`mp.lyrics/1` lines, `{t_start, text}`) of the lines at the end of a take
+    that were squeezed together and so not sung, in order; empty when there are none or the lines are
+    not timed. A sung line is counted from its start to the next sung line's start, so a line that
+    starts less than `SQUEEZED_LINE_S` before the next one (or, the last line, before `duration_s`, the take's
+    length) is squeezed, and so is each line after it; a section tag after the first squeezed line goes
+    with them, one before it does not. The first index is the line the take reached last, or not at all.
+    Without `duration_s` the last line counts only when the one before it is squeezed. One function for the
+    QC line and for `music_get_lyrics`."""
+    sung = []   # (index in lines, start) of the lines that are not a section tag
+    for i, line in enumerate(lines):
+        if not isinstance(line, Mapping):
+            continue
+        t = _finite(line.get("t_start"))
+        if t is None:
+            return []   # not timed: nothing is known about where anything was sung
+        if is_section_header(str(line.get("text") or "")):
+            continue
+        sung.append((i, t))
+    if not sung:
+        return []
+    squeezed = [sung[k + 1][1] - sung[k][1] < SQUEEZED_LINE_S for k in range(len(sung) - 1)]
+    end = _finite(duration_s)
+    if end is not None and end > 0:
+        squeezed.append(end - sung[-1][1] < SQUEEZED_LINE_S)
+    else:
+        squeezed.append(bool(squeezed) and squeezed[-1])
+    first = len(sung)
+    while first > 0 and squeezed[first - 1]:
+        first -= 1
+    if first == len(sung):
+        return []
+    return list(range(sung[first][0], len(lines)))

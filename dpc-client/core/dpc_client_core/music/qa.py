@@ -93,6 +93,11 @@ LENGTH_EXACT_MIN_TOLERANCE_S = 2.0
 LENGTH_EXACT_TOLERANCE_FRACTION = 0.05
 LENGTH_CAP_MIN_S = 10.0
 LENGTH_CAP_MIN_FRACTION = 0.5       # the floor is never above half the cap (Zcode #176)
+# A cap-mode take this close to its cap stopped at the cap rather than where the song ended (a take of a
+# 180 s cap measured 180.0 s, the lyrics' end never sung): the codec's frames put a capped take within a
+# fraction of a second of the cap, and a song that ends by itself within a second of it is rare enough
+# that the advisory is worth a false alarm. Never a failure.
+LENGTH_CAP_REACHED_S = 1.0
 LENGTH_SAME_TOLERANCE_S = 0.001     # an edit take keeps the control's length (decision 23): a frame or so
 SOURCE_PEAK_TOLERANCE_DB = 0.1      # an edit take may sit this much over its source's peaks before it "adds" overs
 EDIT, COVER = "edit", "cover"       # the two takes that have a source to compare with (`compare_with_source`)
@@ -111,6 +116,7 @@ THRESHOLDS: Dict[str, Any] = {
     "length_exact_tolerance": f"max({LENGTH_EXACT_MIN_TOLERANCE_S:g} s, {LENGTH_EXACT_TOLERANCE_FRACTION:.0%})",
     "length_cap_min_s": LENGTH_CAP_MIN_S,
     "length_cap_min": f"min({LENGTH_CAP_MIN_S:g} s, {LENGTH_CAP_MIN_FRACTION:.0%} of the cap)",
+    "length_cap_reached_s": LENGTH_CAP_REACHED_S,
     "length_same_tolerance_s": LENGTH_SAME_TOLERANCE_S,
     "source_peak_tolerance_db": SOURCE_PEAK_TOLERANCE_DB,
 }
@@ -288,6 +294,11 @@ def length_gate(requested_s: Optional[float], received_s: Optional[float], mode:
             return _gate(js.GATE_FAIL, f"{received_s:.1f} s is under {floor:g} s, too short to be a song "
                                        f"for a {requested_s:g} s cap",
                          tolerance_s=LENGTH_EXACT_MIN_TOLERANCE_S, floor_s=round(floor, 2), **common)
+        if received_s >= requested_s - LENGTH_CAP_REACHED_S:
+            return _gate(js.GATE_PASS, f"{received_s:.1f} s: the take reached the {requested_s:g} s cap, so the "
+                                       "engine stopped at the cap and the end of the lyrics may not be sung "
+                                       "(advisory, not a failure)",
+                         tolerance_s=LENGTH_EXACT_MIN_TOLERANCE_S, cap_reached=True, **common)
         return _gate(js.GATE_PASS, f"{received_s:.1f} s within the {requested_s:g} s cap (the engine ends the song itself)",
                      tolerance_s=LENGTH_EXACT_MIN_TOLERANCE_S, **common)
     if abs(delta) > tol:
@@ -647,9 +658,13 @@ def compare_with_source(record: Mapping[str, Any], source: Optional[Mapping[str,
     return out
 
 
-def qa_summary(take: Mapping[str, Any]) -> Dict[str, Any]:
+def qa_summary(take: Mapping[str, Any], lyrics: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
     """What an agent or a list needs of a take's QA: `{verdict, failed, not_measured, text}`.
-    A take with no report (written before QA existed) is `not_measured` with that reason."""
+    A take with no report (written before QA existed) is `not_measured` with that reason. A take that
+    reached its length cap (the length gate's `cap_reached`) carries an advisory in `text`, never a change
+    of verdict: the lyrics may be cut. With the take's stored `lyrics` (`mp.lyrics/1`) the text also names
+    the first line the take did not reach, when the alignment shows lines squeezed into its last second
+    (`lyrics_align.trailing_unsung_lines`)."""
     report = take.get("qa_report")
     if not isinstance(report, Mapping):
         return {"verdict": js.QA_NOT_MEASURED, "failed": [], "not_measured": list(js.QA_GATES),
@@ -664,4 +679,44 @@ def qa_summary(take: Mapping[str, Any]) -> Dict[str, Any]:
         text = "QA passed"
     else:
         text = "QA not measured" + (": " + ", ".join(unknown) if unknown else "")
-    return {"verdict": verdict, "failed": failed, "not_measured": unknown, "text": text}
+    out = {"verdict": verdict, "failed": failed, "not_measured": unknown, "text": text}
+    length = gates.get("length") or {}
+    if length.get("cap_reached") is True:
+        out["cap_reached"] = True
+        out["text"] = f"{text}; {cap_reached_advisory(length, take, lyrics)}"
+    return out
+
+
+def cap_reached_advisory(length_gate_record: Mapping[str, Any], take: Mapping[str, Any],
+                         lyrics: Optional[Mapping[str, Any]]) -> str:
+    """The advisory words of a take that reached its cap: the cap, that the lyrics may be cut, and (when the
+    take's timed `lyrics` are known) the first line it did not reach."""
+    from .lyrics_align import trailing_unsung_lines
+    cap = length_gate_record.get("requested_s")
+    words = (f"advisory: the take reached the {cap:g} s cap, where the engine stopped, so the end of the "
+             "lyrics may not be sung" if isinstance(cap, (int, float)) else
+             "advisory: the take reached its cap, where the engine stopped, so the end of the lyrics may not be sung")
+    lines = (lyrics or {}).get("lines") if isinstance(lyrics, Mapping) else None
+    timed = (isinstance(lines, list) and bool(lines)
+             and all(isinstance(ln, Mapping) and isinstance(ln.get("t_start"), (int, float)) for ln in lines))
+    if not timed or lyrics.get("synced") is False:
+        return words + " (no timed lyrics are stored for the take to say which line)"
+    duration = (take.get("file") or {}).get("duration_s")
+    tail = trailing_unsung_lines(lines, duration)
+    if not tail:
+        return words + " (the alignment found no line squeezed into its end: the lyrics look sung to the last line)"
+    first = lines[tail[0]]
+    text_lines = [i for i in tail if not _is_tag(lines[i])]
+    return (words + f": by the alignment the first line not sung is \"{first.get('text')}\" at "
+            f"{_mmss(first.get('t_start'))}, and the {len(text_lines)} line(s) from there on are squeezed into the last second "
+            "(not sung, or cut off in their first words)")
+
+
+def _is_tag(line: Mapping[str, Any]) -> bool:
+    from .lyrics_align import is_section_header
+    return is_section_header(str(line.get("text") or ""))
+
+
+def _mmss(t: Any) -> str:
+    seconds = max(0.0, float(t)) if isinstance(t, (int, float)) and not isinstance(t, bool) else 0.0
+    return f"{int(seconds // 60)}:{int(seconds % 60):02d}"

@@ -2402,7 +2402,7 @@ class MusicCommandsMixin:
             file = take.get("file") or {}
             path = path_of_file_uri(file.get("uri"))
             out: Dict[str, Any] = {"status": "ok", "take_id": tid, "loudness_scope": "whole",
-                                   "qa_summary": qa_summary(take),
+                                   "qa_summary": qa_summary(take, await self._lyrics_of_a_capped_take(take)),
                                    **await self._music_grid_report(path, file.get("content_hash"), start_s, end_s)}
             record = take.get("loudness")
             if isinstance(record, dict) and isinstance(record.get("lufs_i"), (int, float)):
@@ -2839,9 +2839,22 @@ class MusicCommandsMixin:
                 "duration_s": file.get("duration_s"), "sample_rate": file.get("sample_rate"),
                 "channels": file.get("channels"), "content_hash": file.get("content_hash"),
                 "loudness": take.get("loudness"), "qa": take.get("qa"), "qa_report": take.get("qa_report"),
-                "qa_summary": qa_summary(take)}}
+                "qa_summary": qa_summary(take, await self._lyrics_of_a_capped_take(take))}}
         except Exception as exc:
             return _error(exc)
+
+    async def _lyrics_of_a_capped_take(self, take: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """The stored timed lyrics of a take whose length gate says it reached its cap (`qa.qa_summary` names the
+        first line it did not sing from them), else None. Stored only: nothing is requested or transcribed."""
+        gate = ((take.get("qa_report") or {}).get("gates") or {}).get("length") or {}
+        track_id = take.get("library_track_id")
+        if gate.get("cap_reached") is not True or not track_id:
+            return None
+        try:
+            return await (await self._music_lyrics()).load_stored(track_id)
+        except Exception:
+            logger.debug("music: the stored lyrics of %s were not read for the QA summary", track_id, exc_info=True)
+            return None
 
     @slow_command
     async def list_music_takes(self, job_id: Any = None) -> Dict[str, Any]:
