@@ -1725,18 +1725,21 @@ class MusicCommandsMixin:
                 field="describe_alias")
 
     def _music_describe_shadowed_alias(self, word: Any) -> Optional[str]:
-        """The loaded provider alias that the reserved describer word `audiocpp` hides, or None: `describe_alias`
-        `audiocpp` means Music Flamingo on audio.cpp, never a provider alias of that name, so such an alias is not
-        used as the describer whatever its provider is. `word` is the setting's text."""
-        if not isinstance(word, str) or word.strip().lower() != mp_describe.AUDIOCPP_ALIAS:
+        """The loaded provider alias that the reserved describer word `audiocpp` hides, or None. Under `describe_alias`
+        `audiocpp` (Music Flamingo on audio.cpp, never a provider alias of that name) and under `auto` (audio.cpp's
+        Music Flamingo, else the `music_flamingo` alias) such an alias is never the describer whatever its provider is,
+        and the only other way to name it is the reserved word itself; a named alias or `none` hides nothing. `word` is
+        the setting's text; None (not set) is `auto`, as `_music_describe_alias` reads it."""
+        text = "auto" if word is None else (word.strip().lower() if isinstance(word, str) else None)
+        if text not in (mp_describe.AUDIOCPP_ALIAS, "auto"):
             return None
         return next((name for name in self._music_settings_describe_providers()
                      if isinstance(name, str) and name.lower() == mp_describe.AUDIOCPP_ALIAS), None)
 
     @staticmethod
     def _music_describe_shadow_note(alias: str) -> str:
-        return (f"the provider alias {alias!r} is not the describer: the word {mp_describe.AUDIOCPP_ALIAS} is reserved "
-                "for Music Flamingo on audio.cpp; rename the alias to use it")
+        return (f"the provider alias {alias!r} is not reachable by the describer: the word "
+                f"{mp_describe.AUDIOCPP_ALIAS} is reserved for Music Flamingo on audio.cpp; rename the alias to use it")
 
     def _music_settings_check_instrumental_adapter(self, config: Mapping[str, Any]) -> None:
         """Refuse a `yue2_instrumental_adapter` the adapters folders do not hold. The reader
@@ -1810,7 +1813,10 @@ class MusicCommandsMixin:
                 raise MusicJobError("invalid_params", f"unknown [music] key(s): {', '.join(sorted(unknown))}",
                                     field="config")
             self._music_settings_check_describe_alias(config)
-            shadowed = self._music_describe_shadowed_alias(config.get("describe_alias"))
+            # The value in force after the save: the one sent, else the stored one (a key left out keeps it).
+            word = (config["describe_alias"] if "describe_alias" in config
+                    else self._music_config_value("describe_alias", "auto"))
+            shadowed = self._music_describe_shadowed_alias(word)
             await asyncio.to_thread(self._music_settings_check_instrumental_adapter, config)
             try:
                 await asyncio.to_thread(
@@ -1822,7 +1828,7 @@ class MusicCommandsMixin:
                 self._vocal_separator_instance.reload_config()
             warnings = [self._music_describe_shadow_note(shadowed)] if shadowed else []
             for warning in warnings:
-                logger.warning("music: describe_alias %s saved, but %s", mp_describe.AUDIOCPP_ALIAS, warning)
+                logger.warning("music: describe_alias %s saved, but %s", str(word).strip() or "auto", warning)
             return {"status": "ok", "message": " ".join(["Music settings saved."] + [f"Warning: {w}." for w in warnings]),
                     **({"warnings": warnings} if warnings else {}), **await asyncio.to_thread(getter)}
         except Exception as exc:
@@ -2115,7 +2121,7 @@ class MusicCommandsMixin:
             return {"status": "unsupported", "alias": None, "runs_on": None, "reason": exc.message + shadow}
         note = reason.split("; ", 1)[1] if self._music_describe_is_auto() and "; " in reason else ""
         return {"status": "supported", "alias": alias, "runs_on": js.RUNS_ON_LLAMA_SERVER,
-                "reason": f"{alias} {said}" + (f"; {note}" if note else "")}
+                "reason": f"{alias} {said}" + (f"; {note}" if note else "") + shadow}
 
     async def _music_describe_source(self, path: Path, content_hash: Optional[str], source_s: float, work_dir: Path,
                                      *, refresh: bool = False) -> Dict[str, Any]:
