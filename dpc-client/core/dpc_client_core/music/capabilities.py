@@ -1331,6 +1331,15 @@ class MusicCapabilities:
                                   "sound_default": js.YUE2_ADAPTER_SOUND_DEFAULT},
                 "synth_batch": "1 per variant, seed and lm_seed + variant index",
                 "short_cap_estimate": {"seconds_per_line": js.YUE2_SECONDS_PER_LINE, "intro_s": js.YUE2_INTRO_S},
+                "meaning": (
+                    "duration_s is a cap, not a length: YuE2 sings until the text ends or the cap comes, "
+                    "whichever is first. When the cap comes first the song is cut off and the lines past it are "
+                    "never sung. short_cap_estimate is how long the text needs: intro_s plus seconds_per_line for "
+                    "each sung line (not the section tags), a figure that may run long. Use it to pick a cap "
+                    "that is NOT below the text: a text of 16 sung lines needs about intro_s + 16 x "
+                    "seconds_per_line, and a duration_s under that loses the end. It is no minimum number of "
+                    "lines. A cap above what the text needs costs nothing, the song ends with the text. "
+                    "music_propose_job warns when the lyrics need more than the cap."),
             })
         return out
 
