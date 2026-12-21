@@ -668,7 +668,9 @@ class TestTheWayBack:
             return await describe_image(ctx, name)
 
         _tool(agent, "look", look)
-        agent.tools.get_timeout = lambda name: 0.8
+        # Past the swap's one second, so the next round asks after it on any machine; at 0.8 s the
+        # refusal hung on how long the way back took (team chat 1051, 1052).
+        agent.tools.get_timeout = lambda name: 1.1
         answer = await asyncio.wait_for(agent.process("look", "chat", message_source="ui"), 30)
 
         assert agent._last_trace.get("turn_end") is None and answer == "the answer"

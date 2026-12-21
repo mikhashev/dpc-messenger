@@ -192,7 +192,7 @@ def _isolated_card_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     home = tmp_path / "dpc-home"
     home.mkdir(exist_ok=True)
     monkeypatch.setattr(base_mod, "DPC_HOME", home)
-    monkeypatch.setattr(base_mod, "resolve_binary", lambda config: Path("llama-server.exe"))
+    monkeypatch.setattr(base_mod, "resolve_binary", lambda config: home / "llama-server.exe")
     monkeypatch.setattr(base_mod, "_total_vram_mib", lambda: None)
     monkeypatch.setattr(base_mod, "_free_vram_mib", lambda **_: 30000)
     monkeypatch.setattr(card_lease, "_LEASE_POLL_S", 0.005)

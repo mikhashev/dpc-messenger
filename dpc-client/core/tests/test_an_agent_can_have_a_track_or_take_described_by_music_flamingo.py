@@ -342,7 +342,7 @@ async def test_card_borrow_with_real_supervisors_llama_swaps_and_strata_refuses_
     dpc_home = tmp_path / "dpc-card"
     install_fake_engine(dpc_home)
     monkeypatch.setattr(base_mod, "DPC_HOME", dpc_home)
-    monkeypatch.setattr(base_mod, "resolve_binary", lambda config: Path("llama-server.exe"))
+    monkeypatch.setattr(base_mod, "resolve_binary", lambda config: dpc_home / "llama-server.exe")
     monkeypatch.setattr(base_mod, "_total_vram_mib", lambda: None)
     monkeypatch.setattr(base_mod, "_free_vram_mib", lambda **_: 30000)
     monkeypatch.setattr(base_mod, "_LAST_SWAP", None)
@@ -432,7 +432,7 @@ async def test_music_describe_batch_runs_in_single_borrow_with_progress_and_dedu
     dpc_home = tmp_path / "dpc-batch"
     install_fake_engine(dpc_home)
     monkeypatch.setattr(base_mod, "DPC_HOME", dpc_home)
-    monkeypatch.setattr(base_mod, "resolve_binary", lambda config: Path("llama-server.exe"))
+    monkeypatch.setattr(base_mod, "resolve_binary", lambda config: dpc_home / "llama-server.exe")
     monkeypatch.setattr(base_mod, "_total_vram_mib", lambda: None)
     monkeypatch.setattr(base_mod, "_free_vram_mib", lambda **_: 30000)
     monkeypatch.setattr(base_mod, "_LAST_SWAP", None)
