@@ -285,6 +285,11 @@ YUE2_ADAPTER_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._ -]{0,127}$")
 # says (49 lines took 235 s); a text of long lines does not.
 YUE2_SECONDS_PER_LINE = 8.0
 YUE2_INTRO_S = 25.0
+# Upper-bound GPU ETA pair (for `music_expected_s` / "up to N s on the GPU"), kept conservative so
+# the displayed bound stays above the largest measured pace (8.6 s per sung line including intro and
+# tail). The short-cap cut-off warning keeps the measured (8, 25) pair above.
+YUE2_ETA_SECONDS_PER_LINE = 10.0
+YUE2_ETA_INTRO_S = 20.0
 
 DURATION_LIMITS = {
     ENGINE_ACESTEP: (DURATION_MIN_S, DURATION_MAX_S, DURATION_DEFAULT_S),
@@ -621,11 +626,20 @@ def estimate_yue2_seconds(lyrics: Optional[str]) -> float:
     """About how long YuE2 needs to sing these lyrics: `YUE2_INTRO_S` plus
     `YUE2_SECONDS_PER_LINE` per sung line (section tags such as [verse] and blank lines do
     not count). An instrumental (None) is the intro alone: that is the short-cap warning's figure (an
-    instrumental gets no warning); the queue's ETA for an instrumental counts the nominal length
-    instead (`music_expected_s`). An estimate, never a refusal."""
+    instrumental gets no warning); the queue's ETA uses the conservative upper-bound pair
+    (`estimate_yue2_eta_seconds`) and counts the nominal length for an instrumental (`music_expected_s`).
+    An estimate, never a refusal."""
     if not lyrics:
         return YUE2_INTRO_S
     return YUE2_INTRO_S + YUE2_SECONDS_PER_LINE * yue2_sung_lines(lyrics)
+
+
+def estimate_yue2_eta_seconds(lyrics: Optional[str]) -> float:
+    """Conservative upper-bound audio length estimate for YuE2 GPU ETA (`music_expected_s`, shown as
+    "up to N s on the GPU"): `YUE2_ETA_INTRO_S` plus `YUE2_ETA_SECONDS_PER_LINE` per sung line."""
+    if not lyrics:
+        return YUE2_ETA_INTRO_S
+    return YUE2_ETA_INTRO_S + YUE2_ETA_SECONDS_PER_LINE * yue2_sung_lines(lyrics)
 
 
 def yue2_sung_lines(lyrics: str) -> int:
@@ -692,9 +706,11 @@ def yue2_wall_s(audio_s: float) -> float:
 
 def music_expected_s(params: Any) -> Optional[float]:
     """How long a `generate_from_text` job that has not started will hold the card, in wall seconds,
-    an estimate, or None for unknown (ADR-052 L10, "a job that has not started"): YuE2's text estimate
-    per variant (`estimate_yue2_seconds`, never more than the duration cap, which the song cannot
-    outrun), as wall time by `yue2_wall_s` (a fixed overhead plus the audio over a rate), times the variants.
+    an estimate, or None for unknown (ADR-052 L10, "a job that has not started"): YuE2's upper-bound
+    text estimate per variant (`estimate_yue2_eta_seconds`, the conservative (10, 20) pair so "up to"
+    stays an upper bound, while the short-cap cut-off warning keeps the measured (8, 25) pair in
+    `estimate_yue2_seconds`; never more than the duration cap, which the song cannot outrun), as wall
+    time by `yue2_wall_s` (a fixed overhead plus the audio over a rate), times the variants.
     An instrumental (no lyrics) has no lines to count: its song is the nominal length, the cap the job
     carries (`duration_s`, the form's value, `YUE2_DURATION_DEFAULT_S` = 180 s when absent; the
     instrumental adapter's README says "3-5 minutes"), not the intro alone (Mike, 2026-11-24, group #33).
@@ -709,7 +725,7 @@ def music_expected_s(params: Any) -> Optional[float]:
     lyrics = params.get("lyrics")
     if isinstance(lyrics, list):   # a song job's lines (`normalize_params_song`)
         lyrics = "\n".join(str(x) for x in lyrics)
-    audio_s = min(estimate_yue2_seconds(lyrics), cap) if lyrics else cap
+    audio_s = min(estimate_yue2_eta_seconds(lyrics), cap) if lyrics else cap
     return yue2_wall_s(audio_s) * variants
 
 
