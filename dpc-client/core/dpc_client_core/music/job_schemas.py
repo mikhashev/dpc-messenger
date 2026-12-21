@@ -275,10 +275,16 @@ YUE2_ADAPTER_SCALE_MIN, YUE2_ADAPTER_SCALE_MAX = 0.0, 2.0
 YUE2_ADAPTER_MUSIC_DEFAULT = 0.45
 YUE2_ADAPTER_SOUND_DEFAULT = 0.35
 YUE2_ADAPTER_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._ -]{0,127}$")
-# The short-cap estimate (the trial: six sung lines needed about 70 s; a 30 s cap was all
-# intro). An estimate for a warning, never a refusal.
-YUE2_SECONDS_PER_LINE = 10.0
-YUE2_INTRO_S = 20.0
+# The short-cap estimate. An estimate for a warning, never a refusal, kept a little long rather than short.
+# Measured 2026-12-21 on the synced lyrics and take lengths DPC stored for YuE2 takes from text: a take that
+# ended by itself needed 4.5-8.6 s per sung line in all (its length over its sung lines, intro and tail
+# included; yue2.cpp 4.5-8.6, audio.cpp 6.7-7.0), and the audio.cpp job that reached its cap (two takes) had
+# its sung lines 7.7-7.9 s apart (median) after a 22-23 s intro. The pace is the largest of those paces, 7.9 s,
+# rounded up to 8 s; the intro is the largest first-line start measured, 22.9 s, rounded up to 5 s. Before:
+# 10 s and 20 s (the first trial, six lines in about 70 s). A text of many short lines ends sooner than this
+# says (49 lines took 235 s); a text of long lines does not.
+YUE2_SECONDS_PER_LINE = 8.0
+YUE2_INTRO_S = 25.0
 
 DURATION_LIMITS = {
     ENGINE_ACESTEP: (DURATION_MIN_S, DURATION_MAX_S, DURATION_DEFAULT_S),

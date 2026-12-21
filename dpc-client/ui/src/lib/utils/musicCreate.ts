@@ -1151,8 +1151,8 @@ export function backbonePresent(caps: MusicCapabilities | null | undefined, back
 
 // -- the short-cap warning (yue2) ---------------------------------------------------
 
-export const YUE2_SECONDS_PER_LINE = 10;
-export const YUE2_INTRO_S = 20;
+export const YUE2_SECONDS_PER_LINE = 8;
+export const YUE2_INTRO_S = 25;
 
 /** About how long YuE2 needs to sing these lyrics: an intro plus a few seconds per sung
  *  line (section tags such as [verse] and blank lines do not count). The core's

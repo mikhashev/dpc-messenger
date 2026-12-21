@@ -47,8 +47,8 @@ def test_wall_time_is_an_overhead_plus_audio_over_a_rate_and_a_longer_song_is_fa
 def test_a_queued_jobs_estimate_is_the_wall_time_of_the_text_estimate_times_the_variants():
     lyrics = "[verse]\n" + "\n".join(f"line {i}" for i in range(6)) + "\n"
     params = {"engine": "yue2", "lyrics": lyrics, "duration_s": 360, "variants": 2}
-    # 20 s intro + 6 sung lines x 10 s = 80 s of song: 10.76 + 80 / 5.13 = 26.354 s per variant, two variants.
-    assert js.music_expected_s(params) == pytest.approx(52.71, abs=0.01)
+    # 25 s intro + 6 sung lines x 8 s = 73 s of song: 10.76 + 73 / 5.13 = 24.99 s per variant, two variants.
+    assert js.music_expected_s(params) == pytest.approx(49.98, abs=0.01)
     # The cap bounds the song: a 30 s cap never reads as a longer one (16.608 s, two variants).
     capped = {**params, "duration_s": 30}
     assert js.music_expected_s(capped) == pytest.approx(33.22, abs=0.01)
@@ -84,8 +84,8 @@ async def test_a_waiting_job_is_counted_by_the_waiter_behind_it_and_a_running_on
     await until(lambda: first.lease.granted)
     params = yue2_params(variants=2)
     expected = js.music_expected_s({**params, "engine": "yue2"})
-    # Two sung lines: 20 s intro + 20 s = 40 s of song: 10.76 + 40 / 5.13 = 18.56 s per variant, two variants.
-    assert expected == pytest.approx(37.12, abs=0.01)
+    # Two sung lines: 25 s intro + 16 s = 41 s of song: 10.76 + 41 / 5.13 = 18.75 s per variant, two variants.
+    assert expected == pytest.approx(37.50, abs=0.01)
     async with DualRig(home) as rig:
         job = rig.propose(params)
         await wait_until(lambda: rig.store.get_job(job["id"]).get("card_wait") is not None)

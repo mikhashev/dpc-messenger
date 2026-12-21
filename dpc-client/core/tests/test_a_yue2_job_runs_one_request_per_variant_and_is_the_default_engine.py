@@ -52,7 +52,7 @@ def test_yue2_is_the_default_engine_with_its_own_limits():
 
 def test_the_short_cap_estimate_counts_sung_lines_and_the_intro():
     lyrics = "[verse]\none\ntwo\n\n[chorus]\nthree\nfour\nfive\nsix\n"
-    assert js.estimate_yue2_seconds(lyrics) == js.YUE2_INTRO_S + 6 * js.YUE2_SECONDS_PER_LINE == 80
+    assert js.estimate_yue2_seconds(lyrics) == js.YUE2_INTRO_S + 6 * js.YUE2_SECONDS_PER_LINE == 73
     assert js.estimate_yue2_seconds(None) == js.YUE2_INTRO_S
 
 

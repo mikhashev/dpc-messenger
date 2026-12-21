@@ -816,8 +816,9 @@ def _short_cap_text(job: Dict[str, Any]) -> str:
     if fits is not None:
         advice = f"A duration_s of {fits:g} would fit the text."
     else:
-        advice = (f"Even the longest cap, {js.YUE2_DURATION_MAX_S:g} s, is below the estimate: shorten the "
-                  "lyrics or split the song into two jobs.")
+        advice = (f"Even the longest cap, {js.YUE2_DURATION_MAX_S:g} s, is below the estimate, which runs long on "
+                  f"short lines: ask for {js.YUE2_DURATION_MAX_S:g} s and read the take's QC line (it says when the "
+                  "cap was reached), or shorten the lyrics or split the song into two jobs.")
     return (f"⚠️ The lyrics are longer than the cap. {warn['sung_lines']} sung lines are about "
             f"{warn['estimate_s']:g} s by DPC's estimate ({js.YUE2_INTRO_S:g} s intro plus "
             f"{js.YUE2_SECONDS_PER_LINE:g} s a line; it may run long), and this job's duration_s cap is "

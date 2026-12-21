@@ -314,15 +314,15 @@ describe('the form mirrors the core limits', () => {
 describe('the YuE2 short-cap warning is an estimate from the sung lines', () => {
     const lyrics = '[verse]\none\ntwo\n\n[chorus]\nthree\nfour\nfive\nsix\n';
 
-    it('about 10 s per sung line plus a 20 s intro; tags and blank lines do not count', () => {
-        expect(estimateYue2Seconds(lyrics)).toBe(80);
-        expect(estimateYue2Seconds('')).toBe(20);
+    it('about 8 s per sung line plus a 25 s intro; tags and blank lines do not count', () => {
+        expect(estimateYue2Seconds(lyrics)).toBe(73);
+        expect(estimateYue2Seconds('')).toBe(25);
         expect(estimateYue2Seconds('a\r\nb', 12, 15)).toBe(39);
     });
 
     it('warns when the cap is under the estimate, and says it is an estimate', () => {
         const w = shortCapWarning({ engine: 'yue2', lyrics, instrumental: false, duration: 30 });
-        expect(w).toMatch(/estimate: about 80 s/);
+        expect(w).toMatch(/estimate: about 73 s/);
         expect(w).toMatch(/30 s looks short/);
         expect(shortCapWarning({ engine: 'yue2', lyrics, instrumental: false, duration: 180 })).toBe('');
         expect(shortCapWarning({ engine: 'acestep', lyrics, instrumental: false, duration: 30 })).toBe('');
