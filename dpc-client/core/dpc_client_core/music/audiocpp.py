@@ -1810,15 +1810,19 @@ class NoCard:
 
 
 def transcriber_slug(alias: str, cpu: bool = False) -> str:
-    """The alias as a file-name word, `-cpu` on a CPU server (a CPU twin's alias `x@cpu` already ends so), so two servers
-    of one alias, or a GPU alias and its CPU twin, never share a file; a GPU alias whose own name ends `-cpu` gets a
-    short hash, so it never shares one with another alias's CPU server."""
-    slug = re.sub(r"[^A-Za-z0-9._-]+", "-", str(alias)).strip("-.") or "whisper"
-    if not cpu and slug.endswith("-cpu"):
-        # A GPU alias that is itself named `x-cpu` would share `x`'s CPU server's files (config, log, inputs folder, and so
-        # the other's `sweep_inputs`): a short hash of the alias keeps them apart, and a twin's own `@cpu` is no such case.
-        return f"{slug}-{hashlib.sha256(str(alias).encode('utf-8')).hexdigest()[:6]}"
-    return slug + ("-cpu" if cpu and not slug.endswith("-cpu") else "")
+    """The alias as a file-name word, `-cpu` on a CPU server, so two servers of one alias, or a GPU alias and its CPU
+    twin, never share a file. A CPU twin's alias `x@cpu` (`whisper_provider.CPU_TWIN_SUFFIX`) is `x` with `-cpu`, so its
+    `@cpu` is not doubled. An alias whose own name ends `-cpu` (a GPU alias, or a CPU alias that is no twin) gets a short
+    hash of the alias before any `-cpu`, so it never shares one with another alias's CPU server: `x-cpu` on the GPU is not
+    `x`'s twin, and `x-cpu` on the CPU is neither of them."""
+    name = str(alias)
+    twin = cpu and name.endswith("@cpu")
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "-", name[:-len("@cpu")] if twin else name).strip("-.") or "whisper"
+    if not twin and slug.endswith("-cpu"):
+        # Such an alias would share `x`'s CPU server's files (config, log, inputs folder, and so the other's
+        # `sweep_inputs`): a short hash of the alias keeps them apart.
+        slug = f"{slug}-{hashlib.sha256(name.encode('utf-8')).hexdigest()[:6]}"
+    return slug + ("-cpu" if cpu else "")
 
 
 def _shares_with_music(holder: Any) -> bool:

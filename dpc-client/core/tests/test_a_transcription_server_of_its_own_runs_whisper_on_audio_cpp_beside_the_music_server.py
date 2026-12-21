@@ -420,3 +420,25 @@ async def test_a_server_that_does_not_start_is_the_did_not_start_error_before_an
             assert cpu or not engine.card_lease.granted         # a GPU server gave the card back
         finally:
             await engine.shutdown()
+
+
+# -- Anti's and Zcode's review of 506aed3f: a CPU alias named like a twin is not the twin ------------------------------
+
+
+@pytest.mark.parametrize("alias, cpu", [("x@cpu", True), ("x-cpu", True), ("x-cpu", False), ("x", False),
+                                        ("x", True), ("x-cpu@cpu", True), ("x cpu", True)])
+def test_every_alias_and_side_has_a_slug_of_its_own(alias, cpu):
+    pairs = [("x@cpu", True), ("x-cpu", True), ("x-cpu", False), ("x", False), ("x-cpu@cpu", True), ("x cpu", True)]
+    mine = ac.transcriber_slug(alias, cpu)
+    # `x` on the CPU and `x`'s twin `x@cpu` are one alias's CPU server (an alias is on one side at a time)
+    others = [ac.transcriber_slug(a, c) for a, c in pairs if (a, c) != (alias, cpu) and {a, alias} != {"x", "x@cpu"}]
+    assert mine not in others, (alias, cpu, mine, others)
+    assert ac.transcriber_slug(alias, cpu) == mine                       # stable
+
+
+def test_a_cpu_alias_named_like_a_twin_has_files_apart_from_the_twin():
+    twin = ac.transcriber_slug("x@cpu", True)
+    named = ac.transcriber_slug("x-cpu", True)
+    assert twin == "x-cpu" and named != twin and named.startswith("x-cpu-") and named.endswith("-cpu")
+    assert named != ac.transcriber_slug("x-cpu", False)                   # the same alias on the GPU, apart too
+    assert ac.transcriber_slug("y-cpu", True) != named                    # per alias
