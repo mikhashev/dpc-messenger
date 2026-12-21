@@ -346,8 +346,10 @@ def test_yue2_same_style_needs_the_audio_tokenizer_and_the_report_says_whether_a
     same = caps.report()["features"]["same_style"]
     assert same["default_engine"] == "yue2" and same["same_style_engines"]["yue2"]["status"] == "unsupported"
     assert "audio tokenizer is missing" in same["same_style_engines"]["yue2"]["reason"]
-    assert "acestep.cpp runs without it" in same["same_style_engines"]["yue2"]["reason"]
-    assert same["fallback_engine"] == "acestep" and same["status"] == "supported"
+    # ACE-Step's same style is withdrawn (2026-12-21): no second choice is offered, and with YuE2 refused it is off
+    assert "acestep" not in same["same_style_engines"]["yue2"]["reason"].lower()
+    assert list(same["same_style_engines"]) == ["yue2"] and same["fallback_engine"] is None
+    assert same["status"] == "unsupported"
     assert caps.unsupported_reason("generate_similar", {"engine": "yue2"}).startswith("yue2.cpp same style:")
     _install_tokenizer(models, mert=False)
     assert yue2.tokenizer_problem()                                     # MERT must be beside it

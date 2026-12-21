@@ -41,7 +41,7 @@ def test_a_same_style_song_names_a_backbone_that_can_continue_or_is_refused_on_t
     door = caps.unsupported_reason(js.GENERATE_SIMILAR, _same(backbone))
     assert "same-style song on backbone" in raised.value.message
     assert (tokenizer and "RS-FTW" in raised.value.message) or "audio tokenizer" in raised.value.message
-    assert raised.value.message.split("cannot run here: ")[1].split("; same style on acestep")[0] in door     # the door's words
+    assert raised.value.message.split("cannot run here: ")[1] in door     # the door's words
     assert caps.unsupported_reason(js.GENERATE_SIMILAR, _same(backbone)) is not None         # the door agrees
     assert tmp_path.name not in raised.value.message and "<user>" not in raised.value.message
 

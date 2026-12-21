@@ -95,7 +95,10 @@ def test_capabilities_expose_licence_metadata_and_configured_default():
     assert report["limits"]["generate_from_text"]["engine"] == "acestep"
     assert report["limits"]["generate_from_text"]["duration_s"] == {"min": 10, "max": 600, "default": 120}
     assert report["features"]["cover"]["default_engine"] == "acestep"
-    assert report["features"]["same_style"]["default_engine"] == "acestep"
+    # a setting that names ACE-Step still starts a cover on it, but same style is YuE2's alone (2026-12-21)
+    assert report["features"]["same_style"]["default_engine"] == "yue2"
+    assert report["limits"]["song"]["default_engine"] == {"generate_similar": "yue2", "cover": "acestep",
+                                                          "generate_from_lyrics": "yue2"}
 
     ace_info = report["engines"]["acestep"]
     yue_info = report["engines"]["yue2"]

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+    ACESTEP_SAME_STYLE_WITHDRAWN,
     MISSING_LYRICS,
     applyDescription,
     buildSimilarRequest,
@@ -15,6 +16,7 @@ import {
     keptValues,
     sectionFromRegion,
     offersAcestepCover,
+    sameStyleAcestepProblem,
     similarFieldOf,
     songSupport,
     sourceAudioProblem,
@@ -43,20 +45,24 @@ describe('the generate-similar dialog', () => {
         expect(captionFromKeep(f)).toContain('E minor');
     });
 
-    it('sends a same-style request on acestep with the kept values, lyrics mode and reference', () => {
+    it('sends a same-style request on yue2 with the kept values and lyrics mode, and refuses acestep for it (withdrawn)', () => {
         const f = emptySimilarForm(local);
         f.keepValues.genre = 'lo-fi';
         f.lyricsMode = 'new';
         f.lyricsTheme = ' rainy mornings ';
-        f.reference = 'audio';
-        f.engine = 'acestep';                       // the second engine, picked (yue2 is the default since 2026-11-26)
         const v = validateSimilarForm(f);
         expect(v.ok).toBe(true);
         if (!v.ok) return;
         expect(v.type).toBe('generate_similar');
         expect(v.trackId).toBe('trk_1');
-        expect(v.params).toEqual({ caption: 'lo-fi', variants: 2, engine: 'acestep', duration_s: 212, keep: { genre: 'lo-fi' },
-                                   lyrics_mode: 'new', lyrics_theme: 'rainy mornings', reference: 'audio' });
+        expect(v.params).toMatchObject({ caption: 'lo-fi', variants: 2, engine: 'yue2', keep: { genre: 'lo-fi' },
+                                         lyrics_mode: 'new', lyrics_theme: 'rainy mornings' });
+        // ACE-Step's same style was withdrawn (Mike's call, 2026-12-21): the form says so, whatever else is filled in
+        for (const reference of ['description', 'audio'] as const) {
+            const ace = validateSimilarForm({ ...f, engine: 'acestep', reference });
+            expect(ace.ok).toBe(false);
+            expect(!ace.ok && ace.errors.form).toBe(ACESTEP_SAME_STYLE_WITHDRAWN);
+        }
     });
 
     it('sends a cover on yue2 by default with the lead melody and no duration; acestep with the strength', () => {
@@ -125,11 +131,17 @@ describe('the generate-similar dialog', () => {
             },
         };
         const f = emptySimilarForm(local);
-        expect(songSupport(caps, f)).toEqual({ ok: false, reason: 'This core runs same style on acestep only.' });
+        expect(songSupport(caps, f)).toEqual({ ok: false, reason: 'This core does not report same style on yue2.' });
+        // ACE-Step's same style is withdrawn: the core's words when its report has them, ours when it does not
         f.engine = 'acestep';
-        expect(songSupport(caps, f).ok).toBe(true);
+        expect(songSupport(caps, f)).toEqual({ ok: false, reason: ACESTEP_SAME_STYLE_WITHDRAWN });
         f.reference = 'audio';
-        expect(songSupport(caps, f)).toEqual({ ok: false, reason: 'ffmpeg is not on PATH' });
+        expect(songSupport(caps, f)).toEqual({ ok: false, reason: ACESTEP_SAME_STYLE_WITHDRAWN });
+        const told = { ...caps, engines: { acestep: { runs_on_by_job: { generate_similar: { engine: null, reason: 'the core says so' } } } } };
+        expect(songSupport(told, f)).toEqual({ ok: false, reason: 'the core says so' });
+        expect(sameStyleAcestepProblem(told)).toBe('the core says so');
+        expect(sameStyleAcestepProblem(caps)).toBeNull();                         // an older core withdraws nothing in its report
+        // the neighbour: a cover on acestep is still supported
         const c = emptySimilarForm(local, 'cover');
         expect(songSupport(caps, c)).toEqual({ ok: false, reason: 'yue2.cpp cover: transcriber missing' });
         c.engine = 'acestep';
@@ -166,7 +178,7 @@ describe('the generate-similar dialog', () => {
         expect(off.ok && off.params.section_words_first).toBe(false);
         expect(off.ok && buildSimilarRequest({ ...f, sectionWordsFirst: false }, off.params).form?.section_words_first).toBe(false);
         const ace = validateSimilarForm({ ...f, engine: 'acestep' });
-        expect(ace.ok && 'section_words_first' in ace.params).toBe(false);
+        expect(ace.ok).toBe(false);                                           // withdrawn: no request carries it at all
         const cover = validateSimilarForm({ ...emptySimilarForm(local, 'cover'), caption: 'bossa', captionEdited: true });
         expect(cover.ok && 'section_words_first' in cover.params).toBe(false);
     });
@@ -234,8 +246,9 @@ describe('the generate-similar dialog', () => {
             fallback_engine: fallback, same_style_engines: { yue2: { status: yue2, reason: 'r' }, acestep: { status: 'supported' } } },
             describe: { status: 'supported', alias: 'music_flamingo', reason: 'ok' } } });
         expect(defaultSameStyleEngine(same('supported', null))).toBe('yue2');
-        expect(defaultSameStyleEngine(same('unsupported', 'acestep'))).toBe('acestep');
-        expect(defaultSameStyleEngine({ features: {} })).toBe('acestep');     // an older core: acestep only
+        expect(defaultSameStyleEngine(same('unsupported', 'acestep'))).toBe('yue2');   // ACE-Step's same style is withdrawn
+        expect(defaultSameStyleEngine({ features: {} })).toBe('yue2');
+        expect(defaultSameStyleEngine(null)).toBe('yue2');
         expect(defaultEngine(same('unsupported', 'acestep'), 'cover')).toBe('yue2');
         expect(describerOf(same('supported', null))).toEqual({ ok: true, alias: 'music_flamingo', reason: 'ok' });
         expect(describerOf(null).ok).toBe(false);
@@ -437,7 +450,7 @@ describe('a same-style song on another backbone (core generate_similar takes `ba
         const empty = validateSimilarForm(sameStyle(''));
         expect(empty.ok && 'backbone' in empty.params).toBe(false);
         const onAcestep = validateSimilarForm({ ...sameStyle('rs-ftw-4.6b-v2'), engine: 'acestep' as const });
-        expect(onAcestep.ok && 'backbone' in onAcestep.params).toBe(false);
+        expect(onAcestep.ok).toBe(false);                                     // withdrawn: nothing is sent
     });
 
     it('is judged by the backbone\'s own verdict, not the stock door', () => {

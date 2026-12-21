@@ -200,8 +200,9 @@ export interface EngineInfo extends MusicEngine {
     /** The credit the engine's licence asks the player to show (ACE Music: its section 3). */
     attribution?: EngineAttribution;
     /** ACE-Step and YuE2 (core `acestep_runs_on_by_job`, `yue2_runs_on`): where each job type runs now, `audio.cpp`, or
-     *  `acestep.cpp` / `yue2.cpp`. YuE2's is for the stock backbone and no adapter. An older core, and a peer's report,
-     *  has none. */
+     *  `acestep.cpp` / `yue2.cpp`; `engine` null for a job type ACE-Step no longer makes (same style, a song from a
+     *  track's lyrics), `reason` then the withdrawal's words. YuE2's is for the stock backbone and no adapter. An older
+     *  core, and a peer's report, has none. */
     runs_on_by_job?: Record<string, RunsOn>;
     /** YuE2 only (core `yue2_runs_on`): where a song from text runs on each backbone, with no adapter. */
     runs_on_by_backbone?: Record<string, RunsOn>;
@@ -211,7 +212,7 @@ export interface EngineInfo extends MusicEngine {
 
 /** One answer of the report's `runs_on*` fields: the program that does the work, and what makes it so. */
 export interface RunsOn {
-    engine: string;
+    engine: string | null;
     reason?: string;
 }
 
@@ -1013,6 +1014,13 @@ export function acestepProgramOf(caps: MusicCapabilities | null | undefined, job
  *  peer's) says yue2.cpp, the engine it always was. */
 export function yue2ProgramOf(caps: MusicCapabilities | null | undefined, jobType?: string | null): string {
     return caps?.engines?.yue2?.runs_on_by_job?.[jobType || TEXT_JOB_TYPE]?.engine === 'audio.cpp' ? 'audio.cpp' : 'yue2.cpp';
+}
+
+/** Why ACE-Step makes no `jobType` any more, in the core's words (`runs_on_by_job[jobType]` with a null `engine`), or
+ *  null when the report does not withdraw it (an older core, a type ACE-Step still makes). */
+export function acestepWithdrawnReason(caps: MusicCapabilities | null | undefined, jobType: string): string | null {
+    const entry = caps?.engines?.acestep?.runs_on_by_job?.[jobType];
+    return entry && entry.engine === null ? (entry.reason || 'ACE-Step no longer makes this') : null;
 }
 
 /** The detail line's tail when the answer depends on the backbone or an adapter: what runs on the other program than a song

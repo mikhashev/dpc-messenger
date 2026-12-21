@@ -2493,6 +2493,10 @@ class MusicCommandsMixin:
         the engine needs them). Lines given under `reuse` must be the stored ones, else
         `reuse_lyrics_differ` (Zcode #188, finding 1: the take inherits the source's licence only for its
         own lyrics); `lyrics_source` and a yue2 cover's `lyrics_times` are this door's to fill."""
+        try:
+            js.refuse_withdrawn_song(job_type, params)    # first: the engine is the answer, whatever the lyrics are
+        except js.ParamsError as exc:
+            raise MusicJobError("invalid_params", exc.message, field=exc.field)
         out = dict(params)
         out.pop("lyrics_source", None)
         out.pop("lyrics_times", None)

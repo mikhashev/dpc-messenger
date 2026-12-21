@@ -286,7 +286,7 @@ def test_the_refusal_names_what_is_missing_and_no_folder_of_this_machine(
     reason = _caps_with(engine, cpp).unsupported_reason(js.GENERATE_SIMILAR, {"engine": "yue2", "backbone": backbone})
     assert reason and all(w in reason for w in words), reason
     assert "C:\\" not in reason and "<user>" not in reason and tmp_path.name not in reason
-    assert "same style on acestep.cpp runs without it" in reason          # the second choice is still offered
+    assert "acestep" not in reason.lower()       # ACE-Step's same style is withdrawn (2026-12-21): no second choice
 
 
 def test_a_tokenizer_with_no_mert_beside_it_is_no_tokenizer(tmp_path, monkeypatch):

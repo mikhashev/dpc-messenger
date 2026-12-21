@@ -3,7 +3,7 @@
 `acestep_runs_on_audiocpp`), else on acestep.cpp's `cover` task as before. The source is the run's 48 kHz stereo WAV, the
 caption, lyrics, language, cover strength, kept bpm/key/time signature and seed are acestep.cpp's own, one run per variant
 at seed `seed + i`; the take is as long as the source and is titled, lined and recorded as a cover of it. Same style and a
-song from a track's lyrics stay on acestep.cpp. The server is `_fake_audiocpp_server.py` (mode `ace_step`).
+song from a track's lyrics are not ACE-Step's any more (withdrawn, Mike's call, 2026-12-21): the door refuses them. The server is `_fake_audiocpp_server.py` (mode `ace_step`).
 """
 
 import json
@@ -18,7 +18,7 @@ from dpc_client_core.music import provenance as mp_prov
 from dpc_client_core.music import similar
 from dpc_client_core.music.capabilities import EngineStatus, MusicCapabilities
 from dpc_client_core.music.identity import MediaTools
-from dpc_client_core.music.jobs import MusicJobStore
+from dpc_client_core.music.jobs import MusicJobError, MusicJobStore
 from dpc_client_core.music.library import MusicLibrary
 from dpc_client_core.music.qa import not_measured_record
 from dpc_client_core.music.runner import MusicJobRunner
@@ -247,15 +247,18 @@ async def test_a_package_that_differs_from_its_pin_fails_the_cover_before_the_st
     ("generate_from_lyrics", {"caption": "synthwave", "engine": "acestep", "variants": 1, "duration_s": 20,
                               "lyrics": LINES}),
 ], ids=["same style", "from lyrics"])
-async def test_same_style_and_a_song_from_the_lyrics_stay_on_acestep_cpp_with_the_reason(tmp_path, monkeypatch,
-                                                                                         job_type, params):
+async def test_same_style_and_a_song_from_the_lyrics_are_refused_on_acestep_with_the_reason_whoever_is_here(
+        tmp_path, monkeypatch, job_type, params):
     rec, home, audio = _rig_at(tmp_path, monkeypatch)
-    async with CoverRig(home, audio, monkeypatch, cpp_state="not_installed") as rig:
-        entry, _base = await rig.source()
-        job = rig.propose(job_type, entry, params)
-        # acestep.cpp is not here and audio.cpp does not carry this job: the door says acestep.cpp's reason.
-        assert job["state"] == js.UNSUPPORTED and job["state_reason"].startswith("acestep.cpp: ")
-        assert "audio.cpp" not in job["state_reason"] or "stand-in" in job["state_reason"]
+    for cpp_state in ("not_installed", "stopped"):      # acestep.cpp missing, and acestep.cpp there: the same answer
+        async with CoverRig(home, audio, monkeypatch, cpp_state=cpp_state) as rig:
+            entry, _base = await rig.source()
+            with pytest.raises(MusicJobError) as err:
+                rig.propose(job_type, entry, params)
+            assert err.value.code == "invalid_params" and err.value.field == "engine"
+            assert "no longer makes a same-style song or a song from a track's lyrics" in err.value.message
+            assert "YuE2 makes them" in err.value.message
+            assert rig.store.list_jobs() == []
     assert starts(rec) == []
 
 

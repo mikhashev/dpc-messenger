@@ -879,6 +879,7 @@ class MusicJobStore:
             raise MusicJobError("invalid_source", f"a {job_type} job needs the library track it starts from (track_id)",
                                 field="track_id")
         try:
+            js.refuse_withdrawn_song(job_type, params)    # a new job only: a stored record still reads (`check_params_song`)
             out = js.normalize_params_song(job_type, params, track_id=track_id, source=source)
         except js.SongParamsError as exc:
             raise MusicJobError(exc.code, exc.message, field=exc.field)

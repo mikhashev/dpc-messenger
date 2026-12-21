@@ -321,7 +321,7 @@ def _audio_at(tmp_path, monkeypatch, *, binary=True, package=True, precision="bf
     return home, make_engine(home)
 
 
-def test_the_report_names_audio_cpp_for_the_jobs_it_carries_and_acestep_cpp_for_the_rest(tmp_path, monkeypatch):
+def test_the_report_names_audio_cpp_for_the_jobs_it_carries_and_no_engine_for_the_withdrawn_ones(tmp_path, monkeypatch):
     _home, audio = _audio_at(tmp_path, monkeypatch)
     caps = _caps(audio)
     report = caps.report()
@@ -331,17 +331,17 @@ def test_the_report_names_audio_cpp_for_the_jobs_it_carries_and_acestep_cpp_for_
     runs_on = entry["runs_on_by_job"]
     assert {t: v["engine"] for t, v in runs_on.items()} == {
         "generate_from_text": "audio.cpp", "cover": "audio.cpp", "edit": "audio.cpp",
-        "generate_similar": "acestep.cpp", "generate_from_lyrics": "acestep.cpp"}
-    assert "acestep.cpp" in runs_on["generate_similar"]["reason"]
+        "generate_similar": None, "generate_from_lyrics": None}      # withdrawn from ACE-Step (2026-12-21)
+    assert runs_on["generate_similar"]["reason"] == js.ACESTEP_WITHDRAWN_WORDS
     # What the door says follows: the same engine, the same words.
     assert caps.unsupported_reason(js.GENERATE_FROM_TEXT, {"engine": "acestep", "lyrics": None, "style": "x"}) is None
     assert "ACE-Step 1.5 Turbo on audio.cpp, route repaint" in report["actions"]["regenerate_region"]["reason"]
     assert report["actions"]["regenerate_region"]["status"] == "supported"
     cover = report["features"]["cover"]["cover_engines"]["acestep"]
     assert cover["status"] == "supported" and "route cover" in cover["reason"] and "audio.cpp" in cover["reason"]
-    # Same style stays on acestep.cpp, whose own state it follows (here a stand-in that is installed).
-    same = report["features"]["same_style"]["same_style_engines"]["acestep"]
-    assert same["status"] == "supported" and "acestep.cpp" in same["reason"] and "audio.cpp" not in same["reason"]
+    # Same style is YuE2's alone: the report lists no ACE-Step entry for it, and the timbre reference is gone with it.
+    assert "acestep" not in report["features"]["same_style"]["same_style_engines"]
+    assert report["features"]["audio_reference"]["status"] == "unsupported"
 
 
 @pytest.mark.parametrize("binary,package,why_in_reason", [
@@ -355,7 +355,7 @@ def test_where_audio_cpp_cannot_the_report_follows_acestep_cpp_and_names_why_whe
     caps = _caps(audio)
     entry = caps.report()["engines"]["acestep"]
     assert (entry["state"], entry["id"]) == ("stopped", "acestep.cpp")      # acestep.cpp's own, as before
-    assert {v["engine"] for t, v in entry["runs_on_by_job"].items()} == {"acestep.cpp"}
+    assert {v["engine"] for t, v in entry["runs_on_by_job"].items() if v["engine"] is not None} == {"acestep.cpp"}
     assert why_in_reason in entry["runs_on_by_job"]["generate_from_text"]["reason"]
     assert str(tmp_path) not in json.dumps(caps.report()) and tmp_path.name not in json.dumps(caps.report())
     # Neither engine here: the reason says both.
@@ -367,7 +367,7 @@ def test_where_audio_cpp_cannot_the_report_follows_acestep_cpp_and_names_why_whe
     assert reason == entry["reason"]
 
 
-def test_audio_cpp_alone_is_enough_for_what_it_carries_and_not_for_what_stays_on_acestep_cpp(tmp_path, monkeypatch):
+def test_audio_cpp_alone_is_enough_for_what_it_carries_and_a_peers_steps_need_acestep_cpp(tmp_path, monkeypatch):
     _home, audio = _audio_at(tmp_path, monkeypatch)
     caps = _caps(audio, cpp_state="not_installed")
     report = caps.report()
@@ -376,8 +376,7 @@ def test_audio_cpp_alone_is_enough_for_what_it_carries_and_not_for_what_stays_on
     assert report["job_types"]["generate_from_text"]["status"] == "supported"
     assert report["job_types"]["cover"]["status"] == "supported"
     assert report["actions"]["fix_seam"]["status"] == "supported"
-    same = report["features"]["same_style"]["same_style_engines"]["acestep"]
-    assert same["status"] == "unsupported" and same["reason"].startswith("acestep.cpp: ")
+    assert "acestep" not in report["features"]["same_style"]["same_style_engines"]
     # A peer's step runs on acestep.cpp only, which is not here.
     steps = caps.peer_report(["acestep.generate", "acestep.cover", "acestep.repaint"])["steps"]
     assert {s: steps[s]["status"] for s in ("acestep.generate", "acestep.cover", "acestep.repaint")} == {

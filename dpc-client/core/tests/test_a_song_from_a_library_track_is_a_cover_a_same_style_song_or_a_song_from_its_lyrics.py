@@ -148,17 +148,18 @@ def test_the_door_refuses_a_web_tracks_audio_a_track_still_hashing_and_a_missing
     store = store_at(tmp_path)
     web = {"kind": "web", "content_hash": None, "duration_s": 200.0, "title": "A stream"}
     for job_type, params in (("cover", {"caption": "punk", "lyrics_mode": "none", "engine": "acestep"}),
-                             ("generate_similar", {"caption": "punk", "reference": "audio", "engine": "acestep"}),
+                             ("generate_similar", {"caption": "punk", "reference": "audio", "engine": "yue2"}),
                              ("generate_similar", {"caption": "punk"})):
         with pytest.raises(MusicJobError) as err:
             store.create_job(job_type, params, track_id=TRACK, base_version_id=VERSION, source=web)
         assert err.value.code == "web_source_pending_integration" and err.value.field == "track_id"
         assert "Yandex Music / SoundCloud integration" in err.value.message
-    # a same-style song from a web track's description needs no audio: allowed (SPEC: web tracks fully allowed)
-    ok = store.create_job("generate_similar", {"caption": "punk", "engine": "acestep"}, track_id=TRACK,
-                          base_version_id=VERSION, source=web)
-    assert ok["state"] == js.QUEUED and ok["prompt"] == "punk" and ok["params"]["source_kind"] == "web"
-    js.validate_job(ok)
+    # a same-style song from a web track's description on ACE-Step was allowed (it needed no audio); it is withdrawn
+    # (Mike's call, 2026-12-21), so the refusal is the engine's, not the web track's
+    with pytest.raises(MusicJobError) as gone:
+        store.create_job("generate_similar", {"caption": "punk", "engine": "acestep"}, track_id=TRACK,
+                         base_version_id=VERSION, source=web)
+    assert gone.value.code == "invalid_params" and gone.value.field == "engine"
     hashing = dict(LOCAL, content_hash=None)
     with pytest.raises(MusicJobError) as err:
         store.create_job("cover", {"caption": "punk", "lyrics_mode": "none", "engine": "acestep"}, track_id=TRACK,
@@ -176,8 +177,12 @@ def test_the_door_refuses_a_web_tracks_audio_a_track_still_hashing_and_a_missing
 def test_each_song_type_and_engine_says_whether_it_runs_with_the_reason():
     caps = MusicCapabilities(installed, ffmpeg_probe=lambda: True)
     report = caps.report()
-    for t in js.SONG_TYPES:
+    for t in (js.COVER, js.GENERATE_FROM_LYRICS):
         assert report["job_types"][t]["status"] == "supported", t
+    # Same style is YuE2's alone now: a single test probe cannot say its audio tokenizer is here, ACE-Step no longer stands in
+    same = report["job_types"][js.GENERATE_SIMILAR]
+    assert same["status"] == "unsupported" and "does not report the audio tokenizer" in same["reason"]
+    assert "acestep" not in same["reason"].lower()
     cover = report["features"]["cover"]["cover_engines"]
     assert cover["acestep"]["status"] == "supported" and "task cover" in cover["acestep"]["reason"]
     assert cover["yue2"]["status"] == "unsupported" and "transcriber" in cover["yue2"]["reason"]
@@ -185,14 +190,25 @@ def test_each_song_type_and_engine_says_whether_it_runs_with_the_reason():
     assert report["features"]["cover"]["default_engine"] == "yue2"
     assert report["features"]["cover"]["fallback_engine"] == "acestep"
     assert report["features"]["web_source_audio"]["status"] == "planned"
+    # ACE-Step's same style and song from lyrics are withdrawn (Mike's call, 2026-12-21): the report offers YuE2 alone for
+    # them, keeps both engines for a cover, and says why the timbre reference (ACE-Step's same style) is gone
     ref = report["features"]["audio_reference"]
-    assert ref["status"] == "supported" and "timbre" in ref["reason"] and ref["verified"] is False
+    assert ref["status"] == "unsupported" and "no longer makes a same-style song" in ref["reason"]
+    songs = report["limits"]["song"]
+    assert songs["engines"] == {"generate_similar": ["yue2"], "cover": ["yue2", "acestep"], "generate_from_lyrics": ["yue2"]}
+    assert songs["default_engine"] == {t: "yue2" for t in js.SONG_TYPES}
+    assert list(report["features"]["same_style"]["same_style_engines"]) == ["yue2"]
+    assert report["features"]["same_style"]["fallback_engine"] is None
     assert report["limits"]["song"]["relations"]["cover"] == "cover of"
     # a cover on yue2 is checked against yue2 (its transcriber); a reference without ffmpeg cannot decode
     assert caps.unsupported_reason("cover", {"engine": "yue2"}).startswith("yue2.cpp cover:")
     no_ffmpeg = MusicCapabilities(installed, ffmpeg_probe=lambda: False)
-    assert "ffmpeg" in no_ffmpeg.unsupported_reason("generate_similar", {"engine": "acestep", "reference": "audio"})
-    assert no_ffmpeg.unsupported_reason("generate_similar", {"engine": "acestep", "reference": "description"}) is None
+    assert "ffmpeg" in no_ffmpeg.unsupported_reason("generate_similar", {"engine": "yue2"})     # it reads the source's codes
+    for job_type in ("generate_similar", "generate_from_lyrics"):
+        for ref in ("audio", "description"):          # ACE-Step names the withdrawal, with or without ffmpeg
+            for caps_ in (caps, no_ffmpeg):
+                assert "no longer makes" in caps_.unsupported_reason(job_type, {"engine": "acestep", "reference": ref})
+    assert no_ffmpeg.unsupported_reason("generate_from_lyrics", {"engine": "yue2"}) is None
     off = MusicCapabilities(lambda: EngineStatus(state="not_installed", reason="ace-server missing"))
     assert off.report()["job_types"]["cover"]["status"] == "unsupported"
 
@@ -274,69 +290,74 @@ async def test_an_acestep_cover_sends_the_source_as_audio_and_makes_new_tracks_t
         assert not [n for n in files_in(rig.runner.generated_root / job["id"]) if n.endswith(".part")]
 
 
+# ACE-Step's same style and song from a track's lyrics were withdrawn (Mike's call, 2026-12-21: their quality is poor). The
+# door refuses them; a job queued before the withdrawal is refused by the runner, with the reason, and runs on no engine.
+WITHDRAWN = [
+    ("generate_similar", {"caption": "synthwave, warm pads", "reference": "audio", "engine": "acestep",
+                          "keep": {"bpm": 96, "key": "E minor", "timesig": "4", "genre": "synthwave"},
+                          "variants": 1, "duration_s": 20}),
+    ("generate_similar", {"caption": "lo-fi", "lyrics_mode": "new", "engine": "acestep",
+                          "lyrics_theme": "rainy mornings", "variants": 1}),
+    ("generate_from_lyrics", {"caption": "folk", "lyrics": LINES, "engine": "acestep", "variants": 1}),
+]
+WITHDRAWN_IDS = ["same style with an audio reference", "same style from a description", "from lyrics"]
+
+
 @pytest.mark.asyncio
-async def test_same_style_with_an_audio_reference_sends_the_kept_metadata_to_the_lm_and_the_source_as_ref_audio(
-        tmp_path, monkeypatch):
+@pytest.mark.parametrize("job_type, params", WITHDRAWN, ids=WITHDRAWN_IDS)
+async def test_a_same_style_song_or_a_song_from_lyrics_on_acestep_is_refused_at_the_door_and_makes_no_job(
+        tmp_path, monkeypatch, job_type, params):
     record = tmp_path / "posts"
     free_env(monkeypatch, record=record)
     install_fake_engine(tmp_path)
     async with SongRig(tmp_path) as rig:
         entry, _ = await rig.source()
-        job = rig.propose("generate_similar", entry, {"caption": "synthwave, warm pads", "reference": "audio",
-                                                      "engine": "acestep",
-                                                      "keep": {"bpm": 96, "key": "E minor", "timesig": "4",
-                                                               "genre": "synthwave"},
-                                                      "variants": 1, "duration_s": 20})
-        done = await rig.wait_for(job["id"], DONE)
-        assert done["state"] == js.REVIEW, done.get("state_reason")
-        lm = json.loads(rig.store.read_payload(job["id"], "lm.request.json"))
-        assert (lm["bpm"], lm["keyscale"], lm["timesignature"]) == (96, "E minor", "4")
-        assert lm["lyrics"] == "[Instrumental]" and lm["caption"] == "synthwave, warm pads" and lm["duration"] == 20
-        parts = json.loads(sorted(record.glob("*-synth-parts.json"))[-1].read_bytes())
-        assert parts["parts"] == ["request", "ref_audio"]
-        take = rig.store.list_takes(job["id"])[0]
-        assert take["title"] == "Same style as Night Drive (v1)" and take["qc"]["flow"] == "same_style"
-        side = sidecar_of(take)
-        assert side["relation"] == "same style as" and side["task_type"] == "text2music"
-        assert "timbre" in side["song"]["reference_role"] and side["audio_codes"]   # the LM's codes are the genome
-        assert rig.library.get_entry(take["library_track_id"])["source"]["lineage"]["relation"] == "same style as"
+        with pytest.raises(MusicJobError) as err:
+            rig.propose(job_type, entry, params)
+        assert err.value.code == "invalid_params" and err.value.field == "engine"
+        assert "no longer makes a same-style song or a song from a track's lyrics" in err.value.message
+        assert "YuE2 makes them" in err.value.message
+        assert rig.store.list_jobs() == [] and not rig.engine.alive() and not list(record.glob("*"))
 
 
 @pytest.mark.asyncio
-async def test_same_style_from_a_description_decodes_nothing_and_new_lyrics_go_to_the_lm_empty(tmp_path, monkeypatch):
+@pytest.mark.parametrize("job_type, params", WITHDRAWN, ids=WITHDRAWN_IDS)
+async def test_a_job_queued_on_acestep_before_the_withdrawal_is_refused_by_the_runner_and_never_run(
+        tmp_path, monkeypatch, job_type, params):
     record = tmp_path / "posts"
     free_env(monkeypatch, record=record)
     install_fake_engine(tmp_path)
     async with SongRig(tmp_path) as rig:
         entry, _ = await rig.source()
-        rig.runner._decode_control = lambda *a: (_ for _ in ()).throw(AssertionError("no decode for a description"))
-        job = rig.propose("generate_similar", entry, {"caption": "lo-fi", "lyrics_mode": "new", "engine": "acestep",
-                                                      "lyrics_theme": "rainy mornings", "variants": 1})
+        with monkeypatch.context() as before:
+            before.setattr(js, "refuse_withdrawn_song", lambda *a, **k: None)      # the door as it was
+            job = rig.propose(job_type, entry, params)
+        assert job["params"]["engine"] == "acestep"
         done = await rig.wait_for(job["id"], DONE)
-        assert done["state"] == js.REVIEW, done.get("state_reason")
-        lm = json.loads(rig.store.read_payload(job["id"], "lm.request.json"))
-        assert lm["lyrics"] == "" and lm["caption"] == "lo-fi, lyrics about rainy mornings"
-        assert not list(record.glob("*-synth-parts.json"))                         # a plain JSON /synth
-        side = sidecar_of(rig.store.list_takes(job["id"])[0])
-        # no audio and no lyrics of the source went in: its licence does not join the take's
-        assert all(c.get("role") != "parent" for c in side["licence"]["components"])
+        assert done["state"] == js.UNSUPPORTED and "no longer makes a same-style song" in done["state_reason"]
+        assert rig.store.list_takes(job["id"]) == [] and not rig.engine.alive() and not list(record.glob("*"))
+        # the record still reads, so the library and the jobs list do not break on it
+        js.validate_job(rig.store.get_job(job["id"]))
 
 
 @pytest.mark.asyncio
-async def test_a_song_from_the_lyrics_on_acestep_sings_the_lines_and_a_changed_source_is_refused(tmp_path, monkeypatch):
+async def test_a_cover_on_acestep_is_still_made_beside_the_withdrawn_types(tmp_path, monkeypatch):
+    free_env(monkeypatch)
+    install_fake_engine(tmp_path)
+    async with SongRig(tmp_path) as rig:
+        entry, _ = await rig.source()
+        job = rig.propose("cover", entry, {"caption": "folk", "lyrics": LINES, "engine": "acestep", "variants": 1})
+        assert job["state"] == js.QUEUED
+        done = await rig.wait_for(job["id"], DONE)
+        assert done["state"] == js.REVIEW, done.get("state_reason")
+
+
+@pytest.mark.asyncio
+async def test_a_changed_source_is_refused_before_any_engine_work(tmp_path, monkeypatch):
     free_env(monkeypatch)
     install_fake_engine(tmp_path)
     async with SongRig(tmp_path) as rig:
         entry, path = await rig.source()
-        job = rig.propose("generate_from_lyrics", entry, {"caption": "folk", "lyrics": LINES, "engine": "acestep",
-                                                          "variants": 1})
-        done = await rig.wait_for(job["id"], DONE)
-        assert done["state"] == js.REVIEW, done.get("state_reason")
-        assert json.loads(rig.store.read_payload(job["id"], "lm.request.json"))["lyrics"] == "\n".join(LINES)
-        take = rig.store.list_takes(job["id"])[0]
-        assert take["title"] == "From the lyrics of Night Drive (v1)"
-        assert sidecar_of(take)["relation"] == "new song from the lyrics of"
-
         # the source's hash at the proposal is not the library's now: refused before any engine work
         source = {"kind": "local", "content_hash": "md5:" + "f" * 32, "duration_s": 12.0, "title": "Night Drive"}
         stale = rig.store.create_job("cover", {"caption": "punk", "lyrics_mode": "none", "engine": "acestep"},
@@ -349,8 +370,7 @@ async def test_a_song_from_the_lyrics_on_acestep_sings_the_lines_and_a_changed_s
 @pytest.mark.asyncio
 @pytest.mark.parametrize("job_type, params", [
     ("cover", {"caption": "punk", "lyrics_mode": "none", "engine": "acestep"}),
-    ("generate_similar", {"caption": "synthwave", "reference": "audio", "lyrics_mode": "none", "variants": 1,
-                          "engine": "acestep"}),
+    ("cover", {"caption": "synthwave", "lyrics_mode": "none", "variants": 1, "engine": "acestep", "cover_strength": 0.5}),
 ])
 async def test_a_source_whose_bytes_changed_behind_the_librarys_back_is_refused_before_it_is_decoded_or_sent(
         tmp_path, monkeypatch, job_type, params):

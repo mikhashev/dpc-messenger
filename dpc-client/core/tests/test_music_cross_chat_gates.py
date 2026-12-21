@@ -288,13 +288,14 @@ async def test_a_foreign_turn_cannot_probe_stored_lyrics_when_lyrics_mode_is_omi
         assert len(rig.store.list_jobs()) == 1
 
         # Explicit non-reuse modes are not caught by the reuse+lyrics guard.
-        new_out = await call(reg, foreign, "music_propose_job", turn="turn-new", type=js.GENERATE_SIMILAR,
+        # (a cover: ACE-Step makes no same-style song or song from lyrics any more, 2026-12-21)
+        new_out = await call(reg, foreign, "music_propose_job", turn="turn-new", type=js.COVER,
                              params={"track_id": entry["id"], "caption": "synthwave", "engine": "acestep",
-                                     "lyrics_mode": "new", "lyrics": "fresh line"})
+                                     "lyrics_mode": "none"})
         assert new_out.startswith("Proposed (approved by the person)."), new_out
         assert len(person.asked) == asked_before + 1
 
-        rewrite_out = await call(reg, foreign, "music_propose_job", turn="turn-rewrite", type=js.GENERATE_SIMILAR,
+        rewrite_out = await call(reg, foreign, "music_propose_job", turn="turn-rewrite", type=js.COVER,
                                  params={"track_id": entry["id"], "caption": "synthwave", "engine": "acestep",
                                          "lyrics_mode": "rewrite", "lyrics": "fresh line"})
         assert rewrite_out == music_tools.PRE_CARD_REFUSAL_FOR_OTHERS, rewrite_out
@@ -1382,14 +1383,14 @@ async def test_owner_turn_in_multi_node_group_cannot_probe_stored_lyrics_with_re
             reg_ok = registry_for(ctx_ok)
             out_differ = await _exec(
                 reg_ok, ctx_ok, "music_propose_job", turn=f"turn-{conv}-differ",
-                type=js.GENERATE_SIMILAR,
+                type=js.COVER,
                 params={"track_id": entry["id"], "caption": "synthwave", "engine": "acestep",
                         "lyrics_mode": "reuse", "lyrics": "wrong guess"})
             assert "reuse_lyrics_differ" in out_differ, (conv, out_differ)
 
         out_match = await _exec(
             registry_for(owner_dm), owner_dm, "music_propose_job", turn="turn-dm-match",
-            type=js.GENERATE_SIMILAR,
+            type=js.COVER,
             params={"track_id": entry["id"], "caption": "synthwave", "engine": "acestep",
                     "lyrics_mode": "reuse", "lyrics": "secret verse\nsecret chorus"})
         assert out_match.startswith("Proposed (approved by the person)."), out_match

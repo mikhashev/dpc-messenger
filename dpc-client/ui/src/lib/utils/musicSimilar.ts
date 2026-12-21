@@ -10,7 +10,7 @@
 // capability report already says.
 
 import {
-    BACKBONE_CHOICES, audioTokenizerPresent, backboneBlocked, coverVerdict, runsOnAudioCpp, sameStyleVerdict, sheetsage2Present, type MusicJob, type MusicRequest,
+    BACKBONE_CHOICES, acestepWithdrawnReason, audioTokenizerPresent, backboneBlocked, coverVerdict, runsOnAudioCpp, sameStyleVerdict, sheetsage2Present, type MusicJob, type MusicRequest,
 } from './musicCreate';
 
 export type SongMode = 'same_style' | 'cover';
@@ -201,14 +201,20 @@ export function defaultCoverEngine(caps: any): SongEngine {
     return cover?.fallback_engine === 'acestep' || cover?.fallback_engine === 'yue2' ? cover.fallback_engine : d;
 }
 
-/** The same-style engine to start with, read like the cover's (`features.same_style`): yue2 when it runs, else
- *  the fallback (acestep when the audio tokenizer is missing). A core that does not report it runs acestep only. */
-export function defaultSameStyleEngine(caps: any): SongEngine {
-    const same = caps?.features?.same_style;
-    if (!same) return caps ? 'acestep' : 'yue2';
-    const d: SongEngine = same.default_engine === 'acestep' ? 'acestep' : 'yue2';
-    if (same.same_style_engines?.[d]?.status === 'supported') return d;
-    return same.fallback_engine === 'acestep' || same.fallback_engine === 'yue2' ? same.fallback_engine : d;
+/** The same-style engine to start with: yue2, the only one (ACE-Step's same style was withdrawn, Mike's call, 2026-12-21;
+ *  the core's `features.same_style.same_style_engines` lists yue2 alone). */
+export function defaultSameStyleEngine(_caps?: any): SongEngine {
+    return 'yue2';
+}
+
+/** The words for a same-style song on ACE-Step when the report does not carry them (an older core refuses it in its own). */
+export const ACESTEP_SAME_STYLE_WITHDRAWN =
+    "ACE-Step no longer makes a same-style song (its quality is poor): YuE2 makes it, and it is the default song engine.";
+
+/** Why ACE-Step is not offered for a same-style song, in the core's words (`engines.acestep.runs_on_by_job.generate_similar`),
+ *  or null when the report does not withdraw it. */
+export function sameStyleAcestepProblem(caps: any): string | null {
+    return acestepWithdrawnReason(caps, 'generate_similar');
 }
 
 /** The engine a mode starts with (`defaultCoverEngine`, `defaultSameStyleEngine`). */
@@ -267,13 +273,14 @@ export function songSupport(caps: any, form: SimilarForm): { ok: boolean; reason
         }
         return { ok: st.status === 'supported', reason: st.reason ?? '' };
     }
+    if (form.engine === 'acestep') return { ok: false, reason: sameStyleAcestepProblem(caps) ?? ACESTEP_SAME_STYLE_WITHDRAWN };
     const st = caps.job_types?.generate_similar;
     if (!st) return { ok: false, reason: 'This core does not report same-style songs.' };
     const per = caps.features?.same_style?.same_style_engines?.[form.engine];
     if (form.engine === 'yue2') {
         const problem = sourceAudioProblem(form, caps);
         if (problem) return { ok: false, reason: problem };
-        if (!per) return { ok: false, reason: 'This core runs same style on acestep only.' };
+        if (!per) return { ok: false, reason: 'This core does not report same style on yue2.' };
         // A named backbone is judged by the door's own rule for it (`features.same_style.same_style_by_backbone`); a
         // backbone whose file is not here is said first, as the picker says it.
         const backbone = form.backbone || 'stock';
@@ -318,6 +325,7 @@ export function validateSimilarForm(form: SimilarForm): SimilarValidation {
     const caption = (form.captionEdited ? form.caption : form.caption || captionFromKeep(form)).trim();
     // Same style on yue2 may leave the style to the describer (core describe.py): an empty caption is its request.
     const describerStyle = form.mode === 'same_style' && form.engine === 'yue2';
+    if (form.mode === 'same_style' && form.engine === 'acestep') errors.form = ACESTEP_SAME_STYLE_WITHDRAWN;
     if (!caption && !describerStyle)
         errors.caption = form.mode === 'cover' ? 'A target style is required.' : 'Describe the style, or keep an attribute with a value.';
     if (!Number.isInteger(form.variants) || form.variants < VARIANTS_MIN || form.variants > VARIANTS_MAX)

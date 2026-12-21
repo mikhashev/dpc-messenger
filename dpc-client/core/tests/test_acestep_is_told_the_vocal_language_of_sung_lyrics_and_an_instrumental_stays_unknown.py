@@ -18,6 +18,7 @@ from dpc_client_core.music import region_edit as re_
 from dpc_client_core.music import similar
 from dpc_client_core.music import vocal_language as vl
 from dpc_client_core.music.runner import build_lm_body, build_synth_body
+from dpc_client_core.music.jobs import MusicJobError
 from tests._acestep_helpers import Rig, files_in, free_env, from_text, install_fake_engine
 from tests.test_a_region_edit_runs_through_the_runner_into_sibling_takes_with_a_seam_report import (
     EditRig, sidecar_of as edit_sidecar_of)
@@ -240,23 +241,22 @@ async def test_a_russian_job_records_ru_as_sent_and_an_instrumental_goes_as_unkn
 
 
 @pytest.mark.asyncio
-async def test_a_russian_cover_and_same_style_song_run_with_ru(tmp_path, monkeypatch):
+async def test_a_russian_cover_runs_with_ru_and_same_style_on_acestep_is_refused(tmp_path, monkeypatch):
     free_env(monkeypatch)
     install_fake_engine(tmp_path)
     lines = RUSSIAN.split("\n")
     async with SongRig(tmp_path) as rig:
         entry, _ = await rig.source()
-        for job_type, extra, names in (
-            ("cover", {}, ("synth.request.json",)),
-            ("generate_similar", {"lyrics_mode": "reuse"}, ("lm.request.json", "synth.request.json")),
-        ):
-            job = rig.propose(job_type, entry, {"caption": "folk", "lyrics": lines, "engine": "acestep",
-                                                "variants": 1, **extra})
-            done = await rig.wait_for(job["id"], DONE)
-            assert done["state"] == js.REVIEW, done.get("state_reason")
-            for name in names:
-                assert json.loads(rig.store.read_payload(job["id"], name))["vocal_language"] == "ru", name
-            assert sidecar_of(rig.store.list_takes(job["id"])[0])["vocal_language_sent"] == "ru"
+        job = rig.propose("cover", entry, {"caption": "folk", "lyrics": lines, "engine": "acestep", "variants": 1})
+        done = await rig.wait_for(job["id"], DONE)
+        assert done["state"] == js.REVIEW, done.get("state_reason")
+        assert json.loads(rig.store.read_payload(job["id"], "synth.request.json"))["vocal_language"] == "ru"
+        assert sidecar_of(rig.store.list_takes(job["id"])[0])["vocal_language_sent"] == "ru"
+        # Same style on ACE-Step was withdrawn (Mike's call, 2026-12-21): refused at the door, no job is made.
+        with pytest.raises(MusicJobError, match="no longer makes a same-style song"):
+            rig.propose("generate_similar", entry, {"caption": "folk", "lyrics": lines, "engine": "acestep",
+                                                    "variants": 1, "lyrics_mode": "reuse"})
+        assert [j["id"] for j in rig.store.list_jobs()] == [job["id"]]
 
 
 @pytest.mark.asyncio
@@ -274,18 +274,14 @@ async def test_new_lyrics_the_lm_writes_take_the_source_tracks_language_when_dpc
         rig.runner._lyrics_get = lyrics_get
 
         async def sent(**extra):
-            job = rig.propose("generate_similar", entry, {"caption": "folk", "lyrics_mode": "new", "variants": 1,
-                                                          "engine": "acestep", **extra})
-            done = await rig.wait_for(job["id"], DONE)
-            assert done["state"] == js.REVIEW, done.get("state_reason")
-            bodies = [json.loads(rig.store.read_payload(job["id"], n)) for n in ("lm.request.json",
-                                                                                 "synth.request.json")]
-            assert bodies[0].get("vocal_language") == bodies[1].get("vocal_language")
-            return bodies[0].get("vocal_language")
+            # ACE-Step's same style is withdrawn (no job can name it), its code is not deleted yet: the rule that
+            # reads the source's language is asked directly, as the runner would have.
+            params = song("generate_similar", lyrics_mode="new", variants=1, **extra)
+            return await similar._source_language(rig.runner, rig.library, entry["id"], params)
 
         record["now"] = stored(FRENCH.split("\n"))
         assert await sent() == "fr" and asked == [entry["id"]]
-        assert await sent(vocal_language="de") == "de" and len(asked) == 1      # chosen: the source is not asked
+        assert await sent(vocal_language="de") is None and len(asked) == 1     # chosen: the source is not asked
         record["now"] = stored([UNTOLD], "spa")
         assert await sent() == "es"
         record["now"] = None
@@ -302,11 +298,8 @@ async def test_a_source_that_is_a_dpc_take_gives_the_language_its_own_record_say
         done = await rig.wait_for(first["id"], DONE)
         assert done["state"] == js.REVIEW, done.get("state_reason")
         entry = rig.library.get_entry(rig.store.list_takes(first["id"])[0]["library_track_id"])
-        job = rig.propose("generate_similar", entry, {"caption": "folk", "lyrics_mode": "new", "variants": 1,
-                                                      "engine": "acestep"})
-        done = await rig.wait_for(job["id"], DONE)
-        assert done["state"] == js.REVIEW, done.get("state_reason")
-        assert json.loads(rig.store.read_payload(job["id"], "lm.request.json"))["vocal_language"] == "it"
+        params = song("generate_similar", lyrics_mode="new", variants=1)
+        assert await similar._source_language(rig.runner, rig.library, entry["id"], params) == "it"
 
 
 # -- repaint ---------------------------------------------------------------------------------------

@@ -46,8 +46,12 @@ def test_every_job_type_and_edit_action_is_listed_with_a_status_and_a_reason():
     for planned in ("transcribe", "qc", "generate_from_melody"):
         assert report["job_types"][planned]["status"] == "planned"
     # the song types follow their engines (similar.py): a single installed probe answers for acestep
-    for song in ("generate_similar", "generate_from_lyrics", "cover"):
+    # ... but same style is YuE2's alone now (ACE-Step's was withdrawn, 2026-12-21), and a probe that does not report
+    # yue2.cpp's audio tokenizer cannot say it is here
+    for song in ("generate_from_lyrics", "cover"):
         assert report["job_types"][song]["status"] == "supported", song
+    assert report["job_types"]["generate_similar"]["status"] == "unsupported"
+    assert "audio tokenizer" in report["job_types"]["generate_similar"]["reason"]
     assert report["job_types"]["voice_clone"]["status"] == "unsupported"
     # QC is not a child job: it is folded into the take (mp.qc/1), so the job type stays planned and the
     # feature is supported, each with its own reason

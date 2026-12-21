@@ -128,7 +128,7 @@ from __future__ import annotations
 import json
 import math
 import re
-from typing import Any, Dict, Iterable, List, Mapping, Optional
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
 
 from .schemas import SchemaError
 
@@ -859,14 +859,41 @@ def fallback_params_from_text(params: Mapping[str, Any], engine: str) -> Dict[st
 
 GENERATE_SIMILAR, COVER, GENERATE_FROM_LYRICS = "generate_similar", "cover", "generate_from_lyrics"
 SONG_TYPES = (GENERATE_SIMILAR, COVER, GENERATE_FROM_LYRICS)
+# Same style and a song from a track's lyrics are withdrawn from ACE-Step (Mike's call, 2026-12-21: their quality is
+# poor): YuE2 makes them, and it is the default song engine. A cover, a song from text and the region edits stay on
+# ACE-Step. `SONG_ENGINES` is what a stored job record may name (old records stay readable); what the door takes and the
+# report offers is `song_engines_offered`. acestep.cpp's code for the pair is not deleted yet.
+ACESTEP_WITHDRAWN_SONG_TYPES = (GENERATE_SIMILAR, GENERATE_FROM_LYRICS)
+ACESTEP_WITHDRAWN_WORDS = ("ACE-Step no longer makes a same-style song or a song from a track's lyrics (their quality "
+                           "is poor): YuE2 makes them, and it is the default song engine (engine yue2)")
 SONG_ENGINES = {GENERATE_SIMILAR: (ENGINE_YUE2, ENGINE_ACESTEP), GENERATE_FROM_LYRICS: (ENGINE_YUE2, ENGINE_ACESTEP),
                 COVER: (ENGINE_YUE2, ENGINE_ACESTEP)}
+
+
+def acestep_withdrawn(job_type: str, engine: Any) -> bool:
+    """Whether `engine` is ACE-Step and `job_type` one it no longer makes (`ACESTEP_WITHDRAWN_SONG_TYPES`)."""
+    return engine == ENGINE_ACESTEP and job_type in ACESTEP_WITHDRAWN_SONG_TYPES
+
+
+def song_engines_offered(job_type: str) -> Tuple[str, ...]:
+    """The engines a new `job_type` job may name: `SONG_ENGINES` less what was withdrawn from it."""
+    return tuple(k for k in SONG_ENGINES[job_type] if not acestep_withdrawn(job_type, k))
+
+
+def refuse_withdrawn_song(job_type: str, params: Any) -> None:
+    """`ParamsError` on `engine` when a new song job names ACE-Step for a type withdrawn from it
+    (`ACESTEP_WITHDRAWN_WORDS`). The door asks it; a stored record is not refused (`check_params_song`)."""
+    if isinstance(params, Mapping) and job_type in SONG_ENGINES and acestep_withdrawn(job_type, params.get("engine")):
+        raise ParamsError("engine", ACESTEP_WITHDRAWN_WORDS)
+
+
 # Mike 2026-11-26: a cover runs on yue2.cpp's score chain by default; acestep.cpp `cover` is the second choice. The
 # same day, for Same style too: "For Cover or Same style add the choice of engine. We have two and YuE2 is the
 # default" (a continuation of a section of the source, music/similar.py; acestep.cpp text2music is the second).
 SONG_DEFAULT_ENGINE = {GENERATE_SIMILAR: ENGINE_YUE2, GENERATE_FROM_LYRICS: ENGINE_YUE2, COVER: ENGINE_YUE2}
 # What `[music] default_engine` may name: it is the song jobs' default engine too (`capabilities.report`), so only an
-# engine every song job type runs on (acemusic runs text to music only, ADR-058 decision 4).
+# engine every song job type runs on (acemusic runs text to music only, ADR-058 decision 4). A type ACE-Step was
+# withdrawn from (`ACESTEP_WITHDRAWN_SONG_TYPES`) takes `SONG_DEFAULT_ENGINE` when the setting names ACE-Step.
 DEFAULT_ENGINE_CHOICES = tuple(k for k in FROM_TEXT_ENGINES if all(k in v for v in SONG_ENGINES.values()))
 SONG_RELATIONS = {GENERATE_SIMILAR: "same style as", COVER: "cover of",
                   GENERATE_FROM_LYRICS: "new song from the lyrics of"}

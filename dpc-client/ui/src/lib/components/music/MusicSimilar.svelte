@@ -3,8 +3,8 @@
   Opened from "Same style…" / "Cover…" in the track header and "Similar…" in the mini-player, on the
   current track. One dialog with a mode switch:
 
-  - Same style (`generate_similar`): the engine (yue2.cpp by default, Mike 2026-11-26; acestep.cpp the second,
-    following the capability report until the person picks one), Keep checkboxes with the values the person
+  - Same style (`generate_similar`): the engine (YuE2, on the program the report names; ACE-Step's same style was
+    withdrawn, Mike 2026-12-21, so its choice is shown disabled with the core's reason), Keep checkboxes with the values the person
     types, the style description built from them until edited, lyrics none / new / reuse (the track's stored
     lyrics, the core fills them). On yue2 the opening section of the track (the first 30 s, or the waveform
     selection) is the song's prompt and is cut off each take, a checked Keep box left empty and an empty style
@@ -43,6 +43,7 @@
     describerOf,
     emptySimilarForm,
     offersAcestepCover,
+    sameStyleAcestepProblem,
     sectionFromRegion,
     similarFieldOf,
     songSupport,
@@ -86,6 +87,8 @@
   let sameStyleRunsOn = $derived(yue2Same
     ? runsOnText(caps, form.backbone, null, null, caps?.audiocpp?.packages?.find(p => p.family === 'yue2' && p.backbone === (form.backbone || 'stock')) ?? null, false, 'same_style')
     : '');
+  // ACE-Step makes no same-style song (Mike's call, 2026-12-21): its choice is shown disabled, with the core's reason.
+  let acestepSameStyleProblem = $derived(sameStyleAcestepProblem(caps));
   let describer = $derived(describerOf(caps));
   let selection = $derived(sectionFromRegion(region));
   let describing = $state(false);
@@ -229,7 +232,7 @@
         <span class="field-label">Engine</span>
         <select class="list-select" value={form.engine} onchange={pickEngine}>
           <option value="yue2">{yue2ProgramOf(caps, 'generate_similar')} · continues the track's opening</option>
-          <option value="acestep">{acestepProgramOf(caps, 'generate_similar')} · text2music</option>
+          <option value="acestep" disabled={acestepSameStyleProblem !== null}>{acestepSameStyleProblem !== null ? 'ACE-Step (withdrawn)' : `${acestepProgramOf(caps, 'generate_similar')} · text2music`}</option>
         </select>
       </label>
       {#if yue2Same}
@@ -255,6 +258,7 @@
                            : `Select ${SECTION.min}–${SECTION.max} s on the waveform to use it`}>Use selection</button>
       {/if}
     </div>
+    {#if acestepSameStyleProblem !== null}<p class="muted tiny" data-acestep-withdrawn>ACE-Step: {acestepSameStyleProblem}</p>{/if}
     {#if yue2Same}
       {#if sameStyleRunsOn}<p class="muted tiny" data-runs-on>{sameStyleRunsOn}</p>{/if}
       <p class="muted tiny">{YUE2_SAME_STYLE_NOTE}</p>

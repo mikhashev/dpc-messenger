@@ -279,13 +279,11 @@ ACE_STEP_CHANNELS = 2
 # steps (8, the turbo cap) are sent, as acestep.cpp's are (`job_schemas.FROM_TEXT_INFERENCE_STEPS`); the sampler, the
 # shift, the guidance and the planner's sampling are the engine's own and are not sent.
 # The ACE-Step job types that run on audio.cpp when it can: a new song from text, a cover (the `cover` route, no planner)
-# and the region edits regenerate_region and fix_seam (the `repaint` route; remove_region needs no engine). Same style and a
-# song from a track's lyrics stay on acestep.cpp: their lyrics may be left to the planner to write (acestep.cpp's LM does;
-# audio.cpp's planner writes the caption and metadata, not lyrics) and their reference audio is a timbre input that was
-# not wired here.
+# and the region edits regenerate_region and fix_seam (the `repaint` route; remove_region needs no engine). Same style and
+# a song from a track's lyrics are not ACE-Step's any more (`js.ACESTEP_WITHDRAWN_SONG_TYPES`, Mike's call, 2026-12-21: their
+# quality is poor): they run on no ACE-Step engine, audio.cpp's or acestep.cpp's.
 ACE_STEP_ON_AUDIOCPP_JOBS = (js.GENERATE_FROM_TEXT, js.COVER, "edit")
-ACE_STEP_STAYS_ON_ACESTEP_CPP = ("same style and a song from a track's lyrics are not moved to audio.cpp yet: they run "
-                                 "on acestep.cpp")
+ACE_STEP_WITHDRAWN = js.ACESTEP_WITHDRAWN_WORDS
 
 # SheetSage2, audio to a score (audio.cpp model_specs/sheetsage2.json: family `sheetsage2`, task `midi`, a recording in,
 # an ABC score artifact out). One package, in the original precision (`orig`): the spec offers no other and its docs
@@ -535,10 +533,11 @@ def ace_step_audiocpp_problem(job_type: str, engine: Any) -> Optional[str]:
     it does: the ONE rule the runner, the capability report, the form's "runs on" words and the door all ask, so the
     engine a job runs on, the one the report names and the reason of a refusal never disagree. audio.cpp runs it when the
     job type is one it carries (`ACE_STEP_ON_AUDIOCPP_JOBS`) and both its server and the chosen ACE-Step package are here
-    (`AudioCppServer.ace_step_problem`); otherwise acestep.cpp does, as before. No path in the words: the report
+    (`AudioCppServer.ace_step_problem`); otherwise acestep.cpp does, as before. A type withdrawn from ACE-Step
+    answers `ACE_STEP_WITHDRAWN`: no ACE-Step engine runs it. No path in the words: the report
     reaches peers. Blocking (a few `stat`s)."""
     if job_type not in ACE_STEP_ON_AUDIOCPP_JOBS:
-        return ACE_STEP_STAYS_ON_ACESTEP_CPP
+        return ACE_STEP_WITHDRAWN
     ask = getattr(engine, "ace_step_problem", None)
     if engine is None or not callable(ask):
         return "audio.cpp is not set up in this DPC"

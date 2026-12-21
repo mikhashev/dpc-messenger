@@ -8,7 +8,9 @@ run (`listen_only_source`, `track_not_ready`, `missing_lyrics`).
 
 **What each engine does** (read in the engines' source, ADR-051 B5):
 
-- `generate_similar` and `generate_from_lyrics` on acestep.cpp: text2music, `/lm` then `/synth`, the
+- `generate_similar` and `generate_from_lyrics` on acestep.cpp: **withdrawn** (Mike's call, 2026-12-21: their quality is
+  poor; `job_schemas.ACESTEP_WITHDRAWN_SONG_TYPES`). The door refuses them and `run_song_job` refuses a queued one; the
+  code below is not deleted yet. They were text2music, `/lm` then `/synth`, the
   from-text path (`MusicJobRunner._produce`). The caption is the person's (built from the kept
   attributes); a kept BPM, key and time signature go to the LM as its metadata (`bpm`, `keyscale`,
   `timesignature`), which it never overwrites. Lyrics: reuse sends the lines, none `[Instrumental]`, new
@@ -517,6 +519,11 @@ async def run_song_job(runner: Any, job: dict) -> None:
     key = params["engine"]
     out_dir = runner.generated_root / job_id
     source_wav = out_dir / SOURCE_PART
+    if js.acestep_withdrawn(job["type"], key):
+        # A job queued before the withdrawal (or one that reached the runner another way): refused with the reason,
+        # never run on acestep.cpp or audio.cpp.
+        await runner._refuse(job_id, js.ACESTEP_WITHDRAWN_WORDS)
+        return
     try:
         if key == js.ENGINE_YUE2:
             await runner.yue2_runs_on_audiocpp(job)
@@ -1135,7 +1142,7 @@ def check_song_context(params: Mapping[str, Any], style: Optional[str] = None,
         raise _JobFailure(f"context_exceeded: the text is {sent} bytes, about {numbers['prompt_tokens_est']} tokens, and "
                           f"the {params['duration_s']:g} s cap asks for {numbers['budget_tokens']} music positions; with "
                           f"the end token that is {-numbers['left']} over the {js.YUE2_CONTEXT} yue2.cpp holds (shorten "
-                          "the lyrics or the cap, or use acestep)")
+                          "the lyrics or the cap)")
     return numbers
 
 
@@ -1671,8 +1678,7 @@ async def _same_style_on_yue2(runner: Any, job: dict, prepared: _Prepared, engin
     await runner._start_engine(job_id, js.ENGINE_YUE2, engine, backbone=backbone, adapters=[])
     problem = getattr(engine, "tokenizer_problem", lambda: "the supervisor does not report an audio tokenizer")()
     if problem:
-        raise _JobFailure(f"yue2.cpp cannot read the source's codes: {problem}. Same style on acestep.cpp runs "
-                          "without it (engine acestep)")
+        raise _JobFailure(f"yue2.cpp cannot read the source's codes: {problem}")
     raw, cached = await _source_codes(runner, job, prepared, engine, engine_job)
     try:
         codes = parse_codes(raw)

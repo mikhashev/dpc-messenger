@@ -323,14 +323,19 @@ def test_qa_flags_a_cover_far_from_its_sources_length_and_passes_one_within_its_
 @pytest.mark.asyncio
 async def test_a_generate_from_lyrics_take_inherits_the_licence_only_for_the_tracks_stored_lyrics(
         tmp_path, monkeypatch):
-    free_env(monkeypatch)
-    install_fake_engine(tmp_path)
-    async with SongRig(tmp_path) as rig:
-        entry, _ = await rig.source()
+    # On YuE2: a song from a track's lyrics is no longer ACE-Step's (Mike's call, 2026-12-21).
+    rig = _yue2_rig(tmp_path, monkeypatch, "", tmp_path / "posts")
+    async with rig:
+        path = write_base(tmp_path / "music" / "Night Drive.wav", seconds=6.0)
+        entry = await rig.library.register_generated(str(path), job_id="job_" + "1" * 16, lineage={"variant": 1})
+        source = {"kind": "local", "content_hash": entry["content_hash"], "duration_s": 6.0, "title": "Night Drive"}
         parents = {}
         for basis in ("given", "stored"):
-            job = rig.propose("generate_from_lyrics", entry, {"caption": "folk", "lyrics": UNTAGGED, "engine": "acestep",
-                                                              "variants": 1, "lyrics_source": basis})
+            job = rig.store.create_job("generate_from_lyrics", {"caption": "folk", "lyrics": UNTAGGED, "variants": 1,
+                                                                "lyrics_source": basis},
+                                       track_id=entry["id"], base_version_id=VERSION, source=source)
+            assert job["params"]["engine"] == "yue2"
+            rig.runner.wake()
             done = await rig.wait_for(job["id"], DONE)
             assert done["state"] == js.REVIEW, done.get("state_reason")
             side = sidecar_of(rig.store.list_takes(job["id"])[0])

@@ -20,7 +20,7 @@ Three engines make songs, all started and stopped by DPC on the one GPU card:
 | Engine | Job-param word | Used for |
 |---|---|---|
 | yue2.cpp (YuE2) | `yue2` | Songs from text: the default engine. Also same style and cover |
-| acestep.cpp (ACE-Step) | `acestep` | Songs from text when asked, region repaints (`regenerate_region`, `fix_seam`), and the other engine for same style, cover and lyrics songs |
+| acestep.cpp or audio.cpp (ACE-Step) | `acestep` | Songs from text when asked, region repaints (`regenerate_region`, `fix_seam`), and the other engine for a cover. Not for same style or a song from a track's lyrics: ACE-Step's quality there is poor (Mike's call, 2026-12-21), so the core refuses `engine: acestep` on those two and YuE2 makes them |
 | ACE Music V1 Flash on audio.cpp | `acemusic` | Songs from text when asked, only those (no same style, cover or lyrics song yet); offered when the audio.cpp server and its ACE Music package are installed. Its licence asks for the credit "ACE Music" (https://acemusic.ai) wherever its music is made or played: name it when you tell the person about such a song |
 
 What the person sees: a **library** of tracks (watched folders, generated songs, playlists),

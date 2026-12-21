@@ -194,13 +194,10 @@ _REMOVE_WORDS = "the region faded to silence in DPC, length kept (decision 23); 
 # The song job types (music/similar.py): what each engine does for them, in the words the report gives.
 ENGINE_WORDS = {"acestep": "acestep.cpp", "yue2": "yue2.cpp"}
 SONG_WORDS = {
-    ("generate_similar", "acestep"): "acestep.cpp text2music (/lm, then /synth): the caption with the kept attributes; "
-                                     "kept BPM, key and time signature go to the LM as metadata",
     ("generate_similar", "yue2"): "yue2.cpp (the default same-style engine): the describer writes the source's style "
                                   "tags when asked, /tokenize reads the source's codes, then /synth opens on a "
                                   "section of them (the first 30 s by default) and writes on in the style; the "
                                   "section is cut off each take",
-    ("generate_from_lyrics", "acestep"): "acestep.cpp text2music with the track's lyrics (/lm, then /synth)",
     ("generate_from_lyrics", "yue2"): "yue2.cpp text-to-song with the track's lyrics (one /synth per variant)",
     ("cover", "acestep"): "acestep.cpp task cover: the source's audio and the target caption in one /synth, no LM; "
                           "the take is as long as the source",
@@ -234,10 +231,6 @@ def _without_path(reason: str, said: str = "its SheetSage2 transcriber is missin
 
 
 COVER_FALLBACK_WORDS = "a cover on acestep.cpp runs without it and needs no lyrics (engine acestep)"
-AUDIO_REFERENCE_WORDS = ("; the source's audio goes as acestep.cpp's ref_audio, a timbre reference (whether it steers "
-                         "the style beyond timbre is not verified)")
-# What a yue2 same-style refusal offers instead (Mike 2026-11-26: acestep.cpp text2music is the second choice).
-SAME_STYLE_FALLBACK_WORDS = "same style on acestep.cpp runs without it (engine acestep)"
 SAME_STYLE_UNVERIFIED_WORDS = ("; whether the source's sound carries into the continuation is not verified (its codes "
                                "re-rendered come out in the model's own voice)")
 
@@ -516,10 +509,14 @@ class MusicCapabilities:
 
     def acestep_runs_on_by_job(self) -> Dict[str, Dict[str, Any]]:
         """Where each ACE-Step job type runs now, for the form's "runs on" words: `{job_type: {engine, reason}}`,
-        `engine` `audio.cpp` or `acestep.cpp` (`js.RUNS_ON_ENGINES`'s words), `reason` what makes it so (the package is here, or what keeps the job on
-        acestep.cpp). Built from the one rule (`acestep_audiocpp_problem`), so the report, the runner and a refusal agree."""
+        `engine` `audio.cpp` or `acestep.cpp` (`js.RUNS_ON_ENGINES`'s words; None for a type withdrawn from ACE-Step,
+        `js.ACESTEP_WITHDRAWN_SONG_TYPES`), `reason` what makes it so (the package is here, or what keeps the job on
+        acestep.cpp, or the withdrawal). Built from the one rule (`acestep_audiocpp_problem`), so the report, the runner and a refusal agree."""
         out: Dict[str, Dict[str, Any]] = {}
         for job_type in (js.GENERATE_FROM_TEXT, js.COVER, "edit", js.GENERATE_SIMILAR, js.GENERATE_FROM_LYRICS):
+            if job_type in js.ACESTEP_WITHDRAWN_SONG_TYPES:
+                out[job_type] = {"engine": None, "reason": js.ACESTEP_WITHDRAWN_WORDS}    # runs nowhere: withdrawn
+                continue
             problem = self.acestep_audiocpp_problem(job_type)
             out[job_type] = ({"engine": js.RUNS_ON_AUDIOCPP,
                               "reason": f"{ACE_STEP_ENGINE_NAME}: the server and the package are here"}
@@ -935,7 +932,10 @@ class MusicCapabilities:
                            statuses: Optional[Mapping[str, EngineStatus]] = None,
                            params: Optional[Mapping[str, Any]] = None) -> Dict[str, str]:
         """`{status, reason}` of one song job type on one engine (`job_schemas.SONG_ENGINES`); a YuE2 cover with
-        `params` is judged for the backbone they name."""
+        `params` is judged for the backbone they name. ACE-Step is `unsupported` for the types withdrawn from it
+        (`job_schemas.ACESTEP_WITHDRAWN_WORDS`), whatever is installed."""
+        if js.acestep_withdrawn(job_type, key):
+            return {"status": UNSUPPORTED, "reason": js.ACESTEP_WITHDRAWN_WORDS}
         if key == js.ENGINE_ACESTEP and self._engines:
             engine = self.acestep_status_for(job_type)   # audio.cpp's or acestep.cpp's, by the runner's own rule
         else:
@@ -960,7 +960,7 @@ class MusicCapabilities:
             backbone = (params or {}).get("backbone") or js.YUE2_STOCK
             problem = self._same_style_problem(backbone)
             if problem:
-                return {"status": UNSUPPORTED, "reason": f"yue2.cpp same style: {problem}; {SAME_STYLE_FALLBACK_WORDS}"}
+                return {"status": UNSUPPORTED, "reason": f"yue2.cpp same style: {problem}"}
             d = self.describer_status()
             told = (f"; describer {d['alias'] or d['runs_on']}"
                     + (f" on {d['runs_on']}" if d["runs_on"] and d["alias"] else "")
@@ -972,15 +972,16 @@ class MusicCapabilities:
             return {"status": SUPPORTED, "reason": words + told + SAME_STYLE_UNVERIFIED_WORDS, "verified": False}
         words = (SONG_WORDS_AUDIOCPP.get((job_type, key)) if engine.engine_id == "audio.cpp" and key == js.ENGINE_ACESTEP
                  else None) or SONG_WORDS[(job_type, key)]
-        return {"status": SUPPORTED, "reason": words
-                + (AUDIO_REFERENCE_WORDS if needs_audio and job_type != js.COVER else "")}
+        return {"status": SUPPORTED, "reason": words}
 
     def song_type_status(self, job_type: str, params: Optional[Mapping[str, Any]] = None,
                          statuses: Optional[Mapping[str, EngineStatus]] = None) -> Dict[str, str]:
         """`{status, reason}` of a song job type: with `params`, on the engine they name (and its
         reference); without, supported when one of its engines is."""
-        keys = [params["engine"]] if params and params.get("engine") in js.SONG_ENGINES[job_type] \
-            else list(js.SONG_ENGINES[job_type])
+        if params and js.acestep_withdrawn(job_type, params.get("engine")):
+            return {"status": UNSUPPORTED, "reason": js.ACESTEP_WITHDRAWN_WORDS}
+        offered = js.song_engines_offered(job_type)
+        keys = [params["engine"]] if params and params.get("engine") in offered else list(offered)
         needs_audio = job_type == js.COVER or bool(params and params.get("reference") == "audio")
         reasons = []
         for key in keys:
@@ -992,9 +993,10 @@ class MusicCapabilities:
 
     def song_features(self, statuses: Optional[Mapping[str, EngineStatus]] = None, *,
                       default_engine: Optional[str] = None) -> Dict[str, Dict[str, Any]]:
-        """`features.audio_reference` (a same-style song with the source as acestep.cpp's timbre
-        reference), `features.cover`, per engine for the cover (`cover_engines`, the default and the fallback
-        engine with why; `cover_by_backbone`: the yue2 verdict per backbone), `features.same_style` in the same shape (`same_style_engines`: yue2 needs the audio
+        """`features.audio_reference` (a same-style song with the source as acestep.cpp's timbre reference:
+        `unsupported`, with the withdrawal's reason, `job_schemas.ACESTEP_WITHDRAWN_WORDS`), `features.cover`, per
+        engine for the cover (`cover_engines`, the default and the fallback engine with why; `cover_by_backbone`: the
+        yue2 verdict per backbone), `features.same_style` in the same shape (`same_style_engines`: yue2 needs the audio
         tokenizer, on audio.cpp or yue2.cpp, and says whether a describer is set up; `same_style_by_backbone`: the yue2
         verdict per backbone), `features.describe` (the describer, `describe.py`)
         and `features.web_source_audio` (planned: the streaming integration)."""
@@ -1013,14 +1015,14 @@ class MusicCapabilities:
         if cover[default]["status"] != SUPPORTED:
             fallback = next((k for k in js.SONG_ENGINES[js.COVER] if k != default
                              and cover[k]["status"] == SUPPORTED), None)
+        same_offered = js.song_engines_offered(js.GENERATE_SIMILAR)
         same = {k: self.song_engine_status(js.GENERATE_SIMILAR, k, needs_audio=False, statuses=statuses)
-                for k in js.SONG_ENGINES[js.GENERATE_SIMILAR]}
+                for k in same_offered}
         any_same = next((v for v in same.values() if v["status"] == SUPPORTED), None)
-        same_default = (configured if configured in js.SONG_ENGINES[js.GENERATE_SIMILAR]
-                        else js.SONG_DEFAULT_ENGINE[js.GENERATE_SIMILAR])
+        same_default = (configured if configured in same_offered else js.SONG_DEFAULT_ENGINE[js.GENERATE_SIMILAR])
         same_fallback = None
         if same[same_default]["status"] != SUPPORTED:
-            same_fallback = next((k for k in js.SONG_ENGINES[js.GENERATE_SIMILAR] if k != same_default
+            same_fallback = next((k for k in same_offered if k != same_default
                                   and same[k]["status"] == SUPPORTED), None)
         # The same verdict per YuE2 backbone, from the same rule (`_same_style_problem`); stock is the one `same_style_engines` gives.
         same_by_backbone = {b: (dict(same[js.ENGINE_YUE2]) if b == js.YUE2_STOCK else
@@ -1028,14 +1030,13 @@ class MusicCapabilities:
                                                         statuses=statuses, params={"backbone": b}))
                             for b in js.YUE2_BACKBONES}
         return {
-            "audio_reference": ref if ref["status"] != SUPPORTED else {
-                "status": SUPPORTED, "reason": AUDIO_REFERENCE_WORDS.lstrip("; "), "verified": False},
+            "audio_reference": ref,
             "cover": {**(any_cover or {"status": UNSUPPORTED,
                                        "reason": "; ".join(v["reason"] for v in cover.values())}),
                       "cover_engines": cover, "cover_by_backbone": by_backbone, "default_engine": default,
                       "fallback_engine": fallback,
                       "fallback_reason": cover[default]["reason"] if fallback else None},
-            # Same style per engine (Mike 2026-11-26: yue2 by default, acestep the second), the same shape as cover.
+            # Same style per engine, the same shape as cover: YuE2 alone since ACE-Step's was withdrawn (2026-12-21).
             "same_style": {**(any_same or {"status": UNSUPPORTED,
                                            "reason": "; ".join(v["reason"] for v in same.values())}),
                            "same_style_engines": same, "same_style_by_backbone": same_by_backbone,
@@ -1430,8 +1431,10 @@ class MusicCapabilities:
                     "library_format": js.LIBRARY_FORMAT,
                 },
                 "song": {
-                    "engines": {t: list(js.SONG_ENGINES[t]) for t in js.SONG_TYPES},
-                    "default_engine": {t: effective_default for t in js.SONG_TYPES},
+                    "engines": {t: list(js.song_engines_offered(t)) for t in js.SONG_TYPES},
+                    # A type ACE-Step was withdrawn from keeps YuE2 as its default whatever the setting says.
+                    "default_engine": {t: (effective_default if effective_default in js.song_engines_offered(t)
+                                           else js.SONG_DEFAULT_ENGINE[t]) for t in js.SONG_TYPES},
                     "lyrics_modes": {t: list(js.SONG_LYRICS_MODES[t]) for t in js.SONG_TYPES},
                     "relations": dict(js.SONG_RELATIONS),
                     "keep": list(js.KEEP_KEYS),
