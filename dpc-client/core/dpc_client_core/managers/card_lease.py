@@ -929,7 +929,7 @@ class _LeaseWaiter:
     __slots__ = ("lease", "what", "arrival", "queued_at", "give_up_at", "wait_s", "for_a_peer", "peer_id", "hold",
                  "opens_a_use", "expected_s", "event", "granted", "use", "made_the_grant", "grant_no",
                  "out", "asks", "said", "ticket", "vram_mib", "fitted_for", "beside",
-                 "unloaded_holder", "swapped_supervisors")
+                 "unloaded_holder", "swapped_supervisors", "borrow_by")
 
     def __init__(self, lease: CardLease, what: str, wait_s: Optional[float], opens_a_use: bool,
                  expected_s: Optional[float], ticket: Optional[_Ticket] = None,
@@ -976,6 +976,8 @@ class _LeaseWaiter:
         self.ticket = ticket
         self.unloaded_holder = False
         self.swapped_supervisors: set = set()
+        # A card-borrow's bound (`_borrow_for`), fixed the first time the request may borrow.
+        self.borrow_by: Optional[float] = None
 
     def bound_words(self) -> str:
         return "until cancelled" if math.isinf(self.give_up_at) else f"up to {self.wait_s:g} s"
@@ -1026,7 +1028,7 @@ def _blockers(waiter: _LeaseWaiter) -> List[Tuple[str, Any, Optional[str]]]:
         # A supervisor's place that came earlier waits for this lease (every lease excludes every
         # supervisor), so a new use does not jump it either (L5, S2).
         found.extend(("place", place, None) for place in _sup._CARD_QUEUE
-                     if waiter.for_a_peer or place.arrival < waiter.arrival)
+                     if (waiter.for_a_peer or place.arrival < waiter.arrival) and not _its_own_way_back(place, waiter))
         return found
     found.extend(("holder", sup, state) for sup, state in _sup._live_claims())
     found.extend(("holder", other, other.state) for other in _granted_leases()
@@ -1036,8 +1038,17 @@ def _blockers(waiter: _LeaseWaiter) -> List[Tuple[str, Any, Optional[str]]]:
                  and _goes_before(other, waiter))
     # Every place in the card queue is an owner's, and every lease excludes every supervisor.
     found.extend(("place", place, None) for place in _sup._CARD_QUEUE
-                 if waiter.for_a_peer or place.arrival < waiter.arrival)
+                 if (waiter.for_a_peer or place.arrival < waiter.arrival) and not _its_own_way_back(place, waiter))
     return found
+
+
+def _its_own_way_back(place: Any, waiter: _LeaseWaiter) -> bool:
+    """`place` is the way back of the very request `waiter` was asked under: a turn that gave its alias
+    up for a description (`_borrow_for`) gets it back after the description, and the description
+    (another item of the same call, say) does not wait for it."""
+    hold = waiter.hold
+    first = place.requests[0] if place.requests else None
+    return hold is not None and first is not None and first.way_back and first.hold is hold
 
 
 def _mark_waiter_unloaded(waiter: _LeaseWaiter) -> None:
@@ -1479,10 +1490,13 @@ def _refuse(waiter: _LeaseWaiter, refusal: LeaseRefusal) -> LeaseRefusal:
 
 def _holder_it_stands_on(waiter: _LeaseWaiter, blockers: List[Tuple[str, Any, Optional[str]]]) -> Any:
     """The holder in the way that the request itself stands on, or None: a supervisor's alias it
-    holds or borrowed, or a lease with an open use under the same hold."""
+    holds or borrowed, or a lease with an open use under the same hold. Its own alias given up for
+    this very lease (`_borrow_for`) is not one: the request waits for its stop."""
     hold = waiter.hold
     if hold is None or not getattr(hold, "live", False):
         return None
+    borrow = getattr(hold, "borrow", None)
+    gave_up_for_this = borrow is not None and borrow.alias == waiter.lease.alias
     for kind, what, _state in blockers:
         if kind != "holder":
             continue
@@ -1491,18 +1505,53 @@ def _holder_it_stands_on(waiter: _LeaseWaiter, blockers: List[Tuple[str, Any, Op
                 continue
         elif not _stands_on_supervisor(hold, what.alias):
             continue
+        elif gave_up_for_this and what.alias == hold.alias:
+            continue
         return what
     return None
 
 
-def _refusal_for_a_self_wait(waiter: _LeaseWaiter, blockers: List[Tuple[str, Any, Optional[str]]]
-                             ) -> Optional[LeaseRefusal]:
-    """`LeaseWouldWaitOnItself` when the request stands on a holder in its way."""
+def _borrow_for(waiter: _LeaseWaiter, holder: Any, blockers: List[Tuple[str, Any, Optional[str]]]
+                ) -> Optional[str]:
+    """The card-borrow of a lease (ADR-044, amendment 2026-11-02, the card queue, rule 9, second
+    sentence; `llama_server_supervisor.why_a_lease_may_not_borrow`): a request inside
+    `a_card_borrow()` that stands on `holder` through its own alias may give it up for this lease's
+    description, as a describer's alias may, when the lease swaps engines out (`waits_for_engines`).
+    The bound is the request's one deadline, fixed here once; `holder` is stopped as soon as nobody
+    but this request keeps it busy (`lease_borrows_the_card`), and the turn's next round gets its
+    alias back from its way back. None when the borrow stands, begun now or waiting for the holder;
+    else the end of the refusal's "why" (empty for a call that was never a candidate)."""
+    if _a_lease(holder) or not waiter.lease.waits_for_engines:
+        return ""
+    others = [what.alias for kind, what, _state in blockers if kind == "holder" and what is not holder]
+    ahead = any(kind == "waiter" for kind, _what, _state in blockers)
+    why = _sup.why_a_lease_may_not_borrow(holder, others, ahead)
+    if why is not None:
+        return why
+    if waiter.borrow_by is None:
+        waiter.borrow_by = _sup.card_borrow_bound()
+        if waiter.borrow_by < waiter.give_up_at:
+            waiter.give_up_at = waiter.borrow_by
+            waiter.wait_s = max(0.0, waiter.borrow_by - _clock())
+    if _sup.lease_borrows_the_card(holder, waiter.lease, waiter.arrival, waiter.give_up_at,
+                                   on_unloaded=lambda: _mark_waiter_unloaded(waiter)) is not None:
+        waiter.swapped_supervisors.add(holder)
+    return None
+
+
+def _refusal_for_a_self_wait(waiter: _LeaseWaiter, blockers: List[Tuple[str, Any, Optional[str]]],
+                             may_borrow: bool = True) -> Optional[LeaseRefusal]:
+    """`LeaseWouldWaitOnItself` when the request stands on a holder in its way, unless it may give
+    that holder up for this lease's description (`_borrow_for`). A background call never waits, so
+    it never borrows (`may_borrow` False)."""
     what = _holder_it_stands_on(waiter, blockers)
     if what is None:
         return None
+    why = _borrow_for(waiter, what, blockers) if may_borrow else ""
+    if why is None:
+        return None
     return _refuse(waiter, LeaseWouldWaitOnItself(
-        f"{waiter.lease.display} would wait for '{what.alias}', which this very request stands on; "
+        f"{waiter.lease.display} would wait for '{what.alias}', which this very request stands on{why}; "
         "refused at once instead of waiting on itself",
         what.alias, what.ENGINE,
     ))
@@ -1728,7 +1777,7 @@ async def _enter(lease: CardLease, what: str, *, wait_s: Optional[float], backgr
     if not blockers:
         _proceed(waiter)
         return waiter.use
-    refusal = _refusal_for_a_self_wait(waiter, blockers)
+    refusal = _refusal_for_a_self_wait(waiter, blockers, may_borrow=not background)
     if refusal is not None:
         raise refusal
     if _shared_holders(waiter, blockers):
@@ -1740,7 +1789,7 @@ async def _enter(lease: CardLease, what: str, *, wait_s: Optional[float], backgr
         if not blockers:
             _proceed(waiter)
             return waiter.use
-        refusal = _refusal_for_a_self_wait(waiter, blockers)
+        refusal = _refusal_for_a_self_wait(waiter, blockers, may_borrow=not background)
         if refusal is not None:
             raise refusal
     if background:

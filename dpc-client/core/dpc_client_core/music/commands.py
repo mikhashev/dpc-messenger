@@ -425,6 +425,15 @@ def _error(exc: Exception) -> Dict[str, Any]:
     return {"status": "error", "code": "internal", "message": str(exc)}
 
 
+def _card_busy_for_a_description(refusal: Exception) -> str:
+    """`card_busy`'s words for a description the card was not borrowed for: the refusal, and what to do instead.
+    The Music Player's describe waits for the card outside the turn, and the description it keeps is read here at
+    once, with no card."""
+    return (f"the card was not borrowed from this turn's model for the description: {refusal}. Ask the person to "
+            "describe it from the Music Player, which waits for the card, and the description it keeps returns here "
+            "at once; or ask for it again in a later turn")
+
+
 _UNSET: Any = object()
 
 
@@ -2170,8 +2179,10 @@ class MusicCommandsMixin:
         The package's sha256 is checked against its pin first (hashed once per size and mtime). It follows
         `_music_transcribe_on_audiocpp`'s way with the card: a job's own use of it (`card_lease.asked_beside`) is
         joined, another music engine is waited for and stopped, a cancel or a timed-out request stops the server
-        without the unload, and beside a job on another engine the server is stopped when the run ends. `DescribeError`:
-        `no_describer` when the server or the package is missing or is not the pinned file, `failed` for the rest."""
+        without the unload, and beside a job on another engine the server is stopped when the run ends. Inside a turn's
+        `a_card_borrow()` the lease borrows the card from the turn's own alias (`card_lease._borrow_for`). `DescribeError`:
+        `no_describer` when the server or the package is missing or is not the pinned file, `card_busy` when the card
+        was not borrowed (the turn's limit, its deadline, another holder or a request waiting), `failed` for the rest."""
         from ..managers import card_lease
 
         try:
@@ -2250,6 +2261,11 @@ class MusicCommandsMixin:
                     raise
                 finally:
                     await stop_before_the_use_ends()
+        except (card_lease.LeaseWouldWaitOnItself, card_lease.LeaseWaitedTooLong) as exc:
+            # A turn's description borrows the card from the turn's own alias (rule 9, `card_lease._borrow_for`);
+            # a borrow refused (the turn's limit, its deadline, another holder or a request waiting) is the card's
+            # answer, not the describer's failure, and says what can be done instead.
+            raise mp_describe.DescribeError("card_busy", _card_busy_for_a_description(exc)) from exc
         except MusicEngineError as exc:
             raise mp_describe.DescribeError("failed", f"audio.cpp: {exc.message}") from exc
         finally:
@@ -2285,7 +2301,8 @@ class MusicCommandsMixin:
         is the describer's record (`describe.py`: `answer`, `alias`, `model`, `windows`, `cached`) and `suggestion`
         what the form fills (the style line, and each Keep value the description gives). Errors: `invalid_params`,
         `invalid_source` (no such track, its file missing), `track_not_ready` (still being hashed),
-        `no_describer`, `no_audio`, `decode_failed`, `failed` (the answer was not the schema's)."""
+        `no_describer`, `no_audio`, `decode_failed`, `failed` (the answer was not the schema's), `card_busy` (asked in
+        a turn whose card was not borrowed for it)."""
         try:
             tid = _need_str(track_id, "track_id", "invalid_params")
             if not isinstance(refresh, bool):

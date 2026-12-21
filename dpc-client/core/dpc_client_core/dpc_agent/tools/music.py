@@ -59,7 +59,7 @@ import re
 import time
 from typing import Any, Dict, Iterable, List, Optional
 
-from ...managers.llama_server_supervisor import current_card_hold
+from ...managers.llama_server_supervisor import MAX_CARD_BORROWS_PER_TURN, current_card_hold
 from ...music import job_schemas as js
 from ...music import region_edit as re_
 from ...music.lyrics_align import is_section_header, trailing_unsung_lines
@@ -2161,8 +2161,12 @@ def get_tools() -> List[ToolEntry]:
                "instruments, mood, BPM, key, time signature, and style. Description only — never a quality "
                "score or ranking. Prefer passing a list (track_ids / take_ids) when inspecting several "
                "items so they run in a single GPU swap. On a cache miss this borrows the GPU (~9.5 GB VRAM) "
-               "and restores the turn's model afterwards (cached descriptions return immediately without "
-               "using the GPU).",
+               "from your turn's local model, which stops for the description and comes back for your next "
+               "step (cached descriptions return immediately without using the GPU). A turn borrows at most "
+               f"{MAX_CARD_BORROWS_PER_TURN} times. When the card cannot be borrowed (that limit, the turn's "
+               "time for the card, or another request on the card) the answer is card_busy: ask the person to "
+               "describe it from the Music Player, whose kept description then returns here at once, or ask "
+               "again in a later turn.",
                {"track_id": {"type": "string",
                              "description": "A single library track id (give track_id or take_id, not both)."},
                 "take_id": {"type": "string",

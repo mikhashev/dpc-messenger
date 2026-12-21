@@ -371,10 +371,13 @@ another language or a missing package goes to Whisper); `qwen3_asr` never serves
 
 `music_describe_track` asks the audio model (Music Flamingo) what a track or take sounds
 like: vocals, genre, instruments, mood, BPM, key, style. It describes; it never scores or
-ranks. On a cache miss it **borrows the GPU** (about 9.5 GB) and gives the card back to your
-turn's model afterwards; a cached description returns at once and uses no GPU. Pass lists
-(`track_ids`, `take_ids`) for several items so they share one swap. `refresh: true` re-runs
-it. It needs a describer: Music Flamingo 2601 on audio.cpp (`[music] describe_alias auto`, the default, when
+ranks. On a cache miss it **borrows the GPU** (about 9.5 GB) from your turn's local model:
+that model stops, the describer runs (Music Flamingo on audio.cpp, or a describer alias), and
+your next step brings your model back. A cached description returns at once and uses no GPU.
+Pass lists (`track_ids`, `take_ids`) for several items so they share one borrow: a turn
+borrows at most twice. When the card cannot be borrowed (that limit, the turn's time for the
+card, another engine on the card or a request waiting for it) the answer is `card_busy`, and
+nothing was described. `refresh: true` re-runs it. It needs a describer: Music Flamingo 2601 on audio.cpp (`[music] describe_alias auto`, the default, when
 the server and the package are here; `audiocpp` insists on it) or an audio-capable provider (`music_flamingo` when
 loaded, or the alias named); without one you get `no_describer`. When someone other than the
 owner asked, the owner is asked first, with the GPU cost on the card.
@@ -417,6 +420,7 @@ Failures read `⚠️ <doing> failed: <code>: <message>`.
 | `music_wait refused: this turn has used its wait budget` | 900 s of waiting spent | `music_check` or `check_back` |
 | `⚠️ <tool>: the music service did not answer within 20 s.` | The service call timed out | Retry once with `music_check` |
 | `describing ... failed: no_describer: ...` | No audio describer provider | Tell the owner; skip the description |
+| `describing ... failed: card_busy: the card was not borrowed from this turn's model ...` | Your turn could not lend the card to the describer: it has borrowed twice already, its time for the card ran out, or another engine or request stands in the way | Ask the person to describe it from the Music Player (it waits for the card, and the kept description then returns to you at once), or ask again in a later turn; do not retry in this turn |
 
 ---
 
