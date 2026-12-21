@@ -670,7 +670,12 @@ class SupervisedEngine:
         await self._check_host_resources_before_start(previous_unloaded=previous_unloaded)
         self._port = port
         cmd = self.build_command(port)
-        self._open_log(cmd)
+        try:
+            self._open_log(cmd)
+        except BaseException:
+            # No child, and none will come: what `build_command` wrote for it (audio.cpp's API key file) goes now.
+            self._end_child(None)
+            raise
         # Busy for the card while it boots (L1): no contender marks a booting engine.
         self.card_lease.mark_starting()
         self._set_state("starting")
@@ -678,6 +683,7 @@ class SupervisedEngine:
             proc = await self._spawn(cmd)
         except OSError as exc:
             self._close_log()
+            self._end_child(None)
             reason = f"{self.DISPLAY} did not start: {exc}"
             self._set_state("error", reason)
             raise MusicEngineError("start_failed", reason) from exc
@@ -685,6 +691,7 @@ class SupervisedEngine:
             # A cancel inside the spawn: no child came back, so none is counted, and the state must not
             # stay `starting` for it (Zcode, follow-up 10 review, P2). Not a failure of the engine: `stopped`.
             self._close_log()
+            self._end_child(None)
             self._set_state("stopped", f"{self.DISPLAY} start was cancelled before its child came up")
             raise
         self._proc = proc
@@ -814,6 +821,8 @@ class SupervisedEngine:
         self._set_state("error", reason)
 
     def _end_child(self, proc: Any) -> None:
+        """A child has ended, or (`proc` None) a start gave up before any child came: what an engine keeps for its
+        child goes (audio.cpp: the config file with the API key)."""
         pid, code = getattr(proc, "pid", None), getattr(proc, "returncode", None)
         if isinstance(pid, int) and code is not None:
             _procreg.get_registry().end(pid, code)

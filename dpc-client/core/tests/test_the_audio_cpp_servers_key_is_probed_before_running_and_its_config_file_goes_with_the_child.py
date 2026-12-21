@@ -136,3 +136,109 @@ def test_nothing_to_register_names_the_packages_a_start_registers():
 ])
 def test_the_fake_servers_415_rule_is_the_real_ones(content_type, accepted):
     assert is_json_type(content_type) is accepted
+
+
+# -- Anti's and Zcode's review of 506aed3f: a start that never had a child leaves no key behind -----------------------
+
+
+import asyncio  # noqa: E402
+
+from dpc_client_core.music.engine_base import MusicEngineError  # noqa: E402
+
+
+def _fails_at(engine, monkeypatch, where, exc):
+    seen = {}
+
+    def open_log(cmd):
+        seen["config"] = engine.server_config_path.is_file()       # the key file is there when the start goes on
+        if where == "log":
+            raise exc
+        return real_open_log(cmd)
+
+    async def spawn(cmd):
+        seen["config"] = engine.server_config_path.is_file()
+        raise exc
+    real_open_log = engine._open_log
+    monkeypatch.setattr(engine, "_open_log", open_log)
+    if where == "spawn":
+        monkeypatch.setattr(engine, "_spawn", spawn)
+    return seen
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("where, exc", [
+    ("log", OSError("the log folder is read-only")), ("log", RuntimeError("anything else")),
+    ("spawn", OSError("no such binary")), ("spawn", asyncio.CancelledError()),
+])
+async def test_a_start_that_fails_before_its_child_removes_the_key_file(tmp_path, monkeypatch, where, exc):
+    fake_env(monkeypatch, tmp_path / "rec")
+    home = tmp_path / "dpc"
+    install_binary(home)
+    engine = make_engine(home)
+    seen = _fails_at(engine, monkeypatch, where, exc)
+    try:
+        with pytest.raises((MusicEngineError, RuntimeError, OSError, asyncio.CancelledError)):
+            async with engine.in_use("a test"):
+                await engine.start([_sep(tmp_path)])
+        assert seen["config"] is True
+        assert not engine.server_config_path.exists() and engine._api_key is None
+        # a stop with no child afterwards changes nothing, and the next start works and writes its own
+        monkeypatch.undo()
+        fake_env(monkeypatch, tmp_path / "rec")
+        await engine.stop()
+        await _run_one(engine, tmp_path)
+        assert engine._api_key in engine.server_config_path.read_text(encoding="utf-8")
+    finally:
+        await engine.shutdown()
+    assert not engine.server_config_path.exists()
+
+
+@pytest.mark.asyncio
+async def test_a_temp_file_of_the_config_a_hard_kill_left_is_swept_at_the_start(tmp_path, monkeypatch):
+    fake_env(monkeypatch, tmp_path / "rec")
+    home = tmp_path / "dpc"
+    install_binary(home)
+    engine = make_engine(home)
+    folder = engine.server_config_path.parent
+    folder.mkdir(parents=True, exist_ok=True)
+    left = folder / f".{engine.server_config_path.name}-abc123.tmp"
+    left.write_text('{"api_key": "old"}', encoding="utf-8")
+    other = folder / ".another_file.json-abc123.tmp"                 # not ours: left alone
+    other.write_text("x", encoding="utf-8")
+    try:
+        await _run_one(engine, tmp_path)
+        assert not left.exists() and other.exists()
+    finally:
+        await engine.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answers, enforced, warned", [
+    ([503, 401], True, False),                      # a one-off server error, then the key's 401: no warning
+    ([500, 200], False, True),                      # then an answer without the key: the warning
+    ([404], False, True),                           # not a server error: not asked again
+])
+async def test_a_server_error_to_the_key_probe_is_asked_once_more(tmp_path, monkeypatch, caplog, answers, enforced,
+                                                                    warned):
+    fake_env(monkeypatch, tmp_path / "rec")
+    monkeypatch.setattr(ac, "KEY_PROBE_RETRY_S", 0.0)
+    home = tmp_path / "dpc"
+    install_binary(home)
+    engine = make_engine(home)
+    real_get = httpx.AsyncClient.get
+    left = list(answers)
+    asked = []
+
+    async def get(self, url, *a, **kw):
+        if url.endswith("/v1/models") and "Authorization" not in (self.headers or {}):
+            asked.append(url)
+            return _Answer(left.pop(0))
+        return await real_get(self, url, *a, **kw)
+    monkeypatch.setattr(httpx.AsyncClient, "get", get)
+    try:
+        with caplog.at_level(logging.WARNING, logger="dpc_client_core.music.audiocpp"):
+            await _run_one(engine, tmp_path)
+        assert engine._api_key_enforced is enforced and len(asked) == len(answers)
+        assert any("does not enforce the API key" in r.getMessage() for r in caplog.records) is warned
+    finally:
+        await engine.shutdown()

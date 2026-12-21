@@ -82,6 +82,7 @@ import asyncio
 import base64
 import binascii
 import contextlib
+import glob
 import hashlib
 import json
 import logging
@@ -120,6 +121,8 @@ MAX_LOADED_MODELS = 1
 LOG_NAME = "audiocpp-server.log"
 IDENTITY_CACHE = "audiocpp_identity_cache.json"
 SERVER_CONFIG_NAME = "audiocpp_server.json"
+# The pause before the key probe asks again after a 5xx (`_probe_api_key`).
+KEY_PROBE_RETRY_S = 0.2
 # An unload before a stop or a yield: the server waits for a running inference first (api.md
 # "POST /v1/tasks/unload_models"). A yield and the idle stop wait for the job's use to end, and a cancel
 # stops without the unload (`_stop_locked`), so no dropped run is left behind it: a bound, not a wait.
@@ -847,9 +850,27 @@ class AudioCppServer(SupervisedEngine):
             logger.warning("audio.cpp: could not remove %s after the server ended", self.server_config_path.name,
                            exc_info=True)
 
+    def _sweep_config_temps(self) -> None:
+        """Remove the temp files a write of the config left (`atomic_write_text` names them `.<name>-*.tmp` beside it):
+        a hard kill between their creation and the replace leaves one holding an old key. Only this engine writes its
+        config, and only in its start, under the start lock, so none of them is a write under way. Never raises."""
+        path = self.server_config_path
+        try:
+            found = list(path.parent.glob(f".{glob.escape(path.name)}-*.tmp"))
+        except OSError:
+            return
+        for stale in found:
+            try:
+                stale.unlink()
+            except FileNotFoundError:
+                pass
+            except OSError:
+                logger.warning("audio.cpp: could not remove a leftover %s", stale.name, exc_info=True)
+
     def build_command(self, port: int) -> List[str]:
         self._log_override_once()
         models = self._models_for_start()
+        self._sweep_config_temps()
         # A fresh key for every start: a restart never reuses the last child's.
         self._api_key = secrets.token_urlsafe(32)
         self._api_key_enforced = None
@@ -975,6 +996,11 @@ class AudioCppServer(SupervisedEngine):
         try:
             async with httpx.AsyncClient(timeout=5.0, trust_env=False) as client:
                 status = (await client.get(f"{self.base_url}/v1/models")).status_code
+                if status >= 500:
+                    # A server error says nothing about the key: asked once more before it is called a build that
+                    # ignores the key.
+                    await asyncio.sleep(KEY_PROBE_RETRY_S)
+                    status = (await client.get(f"{self.base_url}/v1/models")).status_code
         except Exception as exc:
             self._api_key_enforced = None
             logger.info("%s: asking whether the server enforces its API key failed: %s", self.DISPLAY,
