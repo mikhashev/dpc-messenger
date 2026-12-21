@@ -62,6 +62,7 @@ from typing import Any, Dict, Iterable, List, Optional
 from ...managers.llama_server_supervisor import current_card_hold
 from ...music import job_schemas as js
 from ...music import region_edit as re_
+from ...music.lyrics_align import is_section_header, trailing_unsung_lines
 from ...process_registry import SPAWN_ORIGIN, get_registry
 from .registry import ToolContext, ToolEntry
 
@@ -1263,7 +1264,8 @@ def music_list_library(ctx: ToolContext, query: Optional[str] = None,
 
 @_guarded("music_get_lyrics")
 def music_get_lyrics(ctx: ToolContext, track_id: str) -> str:
-    """A library track's stored or local lyrics (no LRCLIB request, D50)."""
+    """A library track's stored or local lyrics (no LRCLIB request, D50); synced lines come with their
+    `[mm:ss]` start, and the lines squeezed together at the very end are flagged as not sung."""
     if _chat_scoped_music(ctx):
         refused = _verify_track_in_this_chat(ctx, track_id, f"reading the lyrics of {track_id}")
         if refused:
@@ -1275,11 +1277,28 @@ def music_get_lyrics(ctx: ToolContext, track_id: str) -> str:
     lyrics = answer.get("lyrics")
     if not lyrics:
         return f"track {track_id} has no lyrics."
-    lines = [str(line.get("text", "")) for line in lyrics.get("lines") or []]
+    stored = [line for line in lyrics.get("lines") or [] if isinstance(line, dict)]
     head = f"lyrics of {track_id} (source {lyrics.get('source')}"
     if lyrics.get("language"):
         head += f", language {lyrics['language']}"
-    return head + "):\n" + "\n".join(lines)
+    # Synced lines come with the second each one starts at; the lines squeezed together at the very end
+    # are the ones the take never sang (`trailing_unsung_lines`, the rule the QC line uses too).
+    unsung = set(trailing_unsung_lines(stored))
+    shown = []
+    for i, line in enumerate(stored):
+        text = str(line.get("text", ""))
+        start = line.get("t_start")
+        if isinstance(start, (int, float)) and not isinstance(start, bool):
+            minutes, seconds = divmod(int(max(0.0, start)), 60)
+            text = f"[{minutes:02d}:{seconds:02d}] {text}" + ("  <- not sung" if i in unsung else "")
+        shown.append(text)
+    body = head + "):\n" + "\n".join(shown)
+    if unsung:
+        first = stored[min(unsung)]
+        count = len([i for i in unsung if not is_section_header(str(stored[i].get("text", "")))])
+        body += (f"\n⚠️ {count} line(s) from \"{first.get('text', '')}\" on start within the last second of the "
+                 "take: the take ended before them, so they were not sung (or only their first words were).")
+    return body
 
 
 _DESCRIBE_BATCH_MAX = 20
@@ -2103,7 +2122,9 @@ def get_tools() -> List[ToolEntry]:
                                          f"at most {LIBRARY_LIMIT_MAX})."}},
                [], music_list_library),
         _entry("music_get_lyrics",
-               "A library track's lyrics, from what DPC has stored or found locally. Never asks the internet.",
+               "A library track's lyrics, from what DPC has stored or found locally. Never asks the internet. "
+               "Synced lyrics come with the [mm:ss] each line starts at, and lines squeezed into the "
+               "take's last second are flagged as not sung (a take cut at its duration cap).",
                {"track_id": {"type": "string", "description": "A library track id."}},
                ["track_id"], music_get_lyrics),
         _entry("music_describe_track",
