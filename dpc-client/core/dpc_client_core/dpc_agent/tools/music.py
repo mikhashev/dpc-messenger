@@ -802,6 +802,30 @@ def _after_propose_hint(job: Dict[str, Any]) -> str:
             f"\"music_job_id\": \"{job.get('id')}\") in about {delay} s.")
 
 
+def _short_cap_text(job: Dict[str, Any]) -> str:
+    """The warning an agent reads when the job's lyrics need more than its `duration_s` cap, or "".
+    YuE2 sings until the text ends or the cap comes, whichever is first, so the lines past the cap
+    are never sung (a take that stops at the cap with the last chorus unsung). Said in the propose
+    answer, at the moment the agent decides; the figures are `job_schemas.yue2_cap_warning`'s."""
+    warn = js.yue2_cap_warning(job.get("type") or js.GENERATE_FROM_TEXT, job.get("params"))
+    if not warn:
+        return ""
+    fits = warn["cap_that_fits_s"]
+    if fits is not None:
+        advice = f"A duration_s of {fits:g} would fit the text."
+    else:
+        advice = (f"Even the longest cap, {js.YUE2_DURATION_MAX_S:g} s, is below the estimate: shorten the "
+                  "lyrics or split the song into two jobs.")
+    return (f"⚠️ The lyrics are longer than the cap. {warn['sung_lines']} sung lines are about "
+            f"{warn['estimate_s']:g} s by DPC's estimate ({js.YUE2_INTRO_S:g} s intro plus "
+            f"{js.YUE2_SECONDS_PER_LINE:g} s a line; it may run long), and this job's duration_s cap is "
+            f"{warn['cap_s']:g} s. YuE2 stops at the cap, so the lines past it are not sung: the song is cut "
+            f"off, and its ending is lost. {advice} A higher cap costs nothing when the text is shorter: "
+            f"YuE2 ends the song when the text ends. To change it, cancel this job (music_cancel_job "
+            f"{job.get('id')}) and propose it again in your next turn (a turn proposes one job) with the new "
+            "duration_s.")
+
+
 @_guarded("music_propose_job")
 def music_propose_job(ctx: ToolContext, type: str = js.GENERATE_FROM_TEXT, params: Any = None,
                       idempotency_key: Optional[str] = None, request: Any = None,
@@ -1031,6 +1055,9 @@ def music_propose_job(ctx: ToolContext, type: str = js.GENERATE_FROM_TEXT, param
     if eta is not None:
         bound = "up to" if _eta_is_upper_bound(job.get("params") or {}) else "about"
         lines.append(f"expected time on the card: {bound} {int(round(eta))} s once it starts")
+    short = _short_cap_text(job)
+    if short:
+        lines.append(short)
     hint = _after_propose_hint(job)
     if hint:
         lines.append(hint)

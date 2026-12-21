@@ -619,9 +619,46 @@ def estimate_yue2_seconds(lyrics: Optional[str]) -> float:
     instead (`music_expected_s`). An estimate, never a refusal."""
     if not lyrics:
         return YUE2_INTRO_S
+    return YUE2_INTRO_S + YUE2_SECONDS_PER_LINE * yue2_sung_lines(lyrics)
+
+
+def yue2_sung_lines(lyrics: str) -> int:
+    """How many lines of these lyrics are sung: the non-blank ones that are not a section tag."""
     lines = [ln.strip() for ln in lyrics.splitlines()]
-    sung = [ln for ln in lines if ln and not (ln.startswith("[") and ln.endswith("]"))]
-    return YUE2_INTRO_S + YUE2_SECONDS_PER_LINE * len(sung)
+    return len([ln for ln in lines if ln and not (ln.startswith("[") and ln.endswith("]"))])
+
+
+# The cap that fits a text is asked for in steps of this many seconds (the form's duration field).
+YUE2_CAP_STEP_S = 10
+
+
+def yue2_cap_warning(job_type: str, params: Any) -> Optional[Dict[str, Any]]:
+    """The short-cap warning's figures for a YuE2 job whose lyrics need more than its `duration_s` cap,
+    else None: `{sung_lines, estimate_s, cap_s, cap_that_fits_s}`. YuE2 stops at the cap, so the lines
+    past it are never sung. `cap_that_fits_s` is the estimate rounded up to `YUE2_CAP_STEP_S`, or None
+    when even `YUE2_DURATION_MAX_S` is below it. Only the jobs whose `duration_s` is the song's own
+    length cap are looked at: a song from text, from a track's lyrics and a same-style song (a cover
+    is as long as its source). ACE-Step and ACE Music make the length asked for, so they have no
+    such warning. An estimate, never a refusal (`estimate_yue2_seconds`)."""
+    if job_type not in (GENERATE_FROM_TEXT, GENERATE_FROM_LYRICS, GENERATE_SIMILAR):
+        return None
+    if not isinstance(params, Mapping) or engine_of(params) != ENGINE_YUE2:
+        return None
+    lyrics = params.get("lyrics")
+    if isinstance(lyrics, list):   # a song job's lines (`normalize_params_song`)
+        lyrics = "\n".join(str(x) for x in lyrics)
+    if not isinstance(lyrics, str) or not lyrics.strip():
+        return None
+    try:
+        cap = float(params.get("duration_s") or YUE2_DURATION_DEFAULT_S)
+    except (TypeError, ValueError):
+        return None
+    estimate = estimate_yue2_seconds(lyrics)
+    if estimate <= cap:
+        return None
+    fits = math.ceil(estimate / YUE2_CAP_STEP_S) * YUE2_CAP_STEP_S
+    return {"sung_lines": yue2_sung_lines(lyrics), "estimate_s": estimate, "cap_s": cap,
+            "cap_that_fits_s": fits if fits <= YUE2_DURATION_MAX_S else None}
 
 
 # YuE2's wall time for a song: a fixed overhead plus the audio divided by a rate (ADR-052 L10; slice S4
