@@ -1760,6 +1760,14 @@ def _written_section_s(raw: bytes, requested_s: float) -> float:
         else requested_s
 
 
+def section_codes_request(style: str, seed: int, wav: Path) -> Dict[str, Any]:
+    """The `request` that has the YuE2 session turn `wav`, the section's own WAV, into its codes (`stop_after` `prefix`,
+    `semantic_prefix_audio`). `wav` is the one file it names: in the engine's scratch folder (`engine.work_dir`), which
+    lies in the folder the server may read from (`AudioCppServer.read_folders`), and absolute."""
+    return {"lyrics": "", "seed": int(seed),
+            "options": {"style": style, "stop_after": "prefix", "semantic_prefix_audio": str(wav)}}
+
+
 async def _section_codes_on_audiocpp(runner: Any, job: dict, prepared: _Prepared, engine: Any, style: str,
                                      backbone: str) -> Tuple[bytes, bool]:
     """The codes of the job's section, from its payload `tokenize.result.json`, else from the ones kept for the same
@@ -1806,8 +1814,7 @@ async def _section_codes_on_audiocpp(runner: Any, job: dict, prepared: _Prepared
                 raw = None
         if raw is None:
             await runner._check(job_id)
-            request = {"lyrics": "", "seed": int(prepared.seed),
-                       "options": {"style": style, "stop_after": "prefix", "semantic_prefix_audio": str(wav)}}
+            request = section_codes_request(style, int(prepared.seed), wav)
             result = await runner._engine_call(job_id, engine, engine.run_task(
                 ac.yue2_model_id(backbone), request,
                 timeout_s=transcribe_timeout_s(runner.engine_job_timeout_s, section_s)))

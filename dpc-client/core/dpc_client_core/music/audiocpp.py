@@ -43,6 +43,9 @@ Windows, SIGTERM elsewhere, then a kill), the states, the idle stop, `in_use` an
   run, so the runner drops the request and stops the child without the unload (it would wait for the
   abandoned run), and the card is free at once. The input WAV a cancelled run may still hold open is
   removed after the stop; `temp/audio-cpp/input-*.wav` left by a crash is swept at every start.
+- **The server may read only DPC's input folder** (`read_folders`, `supports_read_folders`): every file a request names
+  is in `inputs_dir` (a source is converted there, `work_dir` is inside it), and the config's `read_folders` says so for a
+  build whose `--help` lists `--read-folder`; `request_path_problems` is the same rule on DPC's side (docs/CONFIGURATION.md).
 
 **Settings** (`[music]`, read on every start):
 
@@ -102,7 +105,7 @@ from .capabilities import AUDIOCPP_KEY
 from .engine_base import (
     LOOPBACK, START_TIMEOUT_S, MusicEngineError, SettingsReader, SupervisedEngine, exe_name, upload_timeout_s,
 )
-from .identity import MediaTools
+from .identity import MediaTools, default_runner
 from .store import atomic_write_text, music_dir_of
 
 logger = logging.getLogger(__name__)
@@ -143,6 +146,92 @@ NOTHING_TO_REGISTER = ("audio.cpp has no model package to run: download one of t
                        "RoFormer, ACE Music V1 Flash, ACE-Step 1.5 Turbo, a YuE2 package, SheetSage2, Qwen3-ASR, GigaAM, "
                        "ROSVOT or Music Flamingo) with its Download button in the Music Player's engine settings, "
                        "beside the audio.cpp fields")
+
+
+# The flag that names a build which can limit the files a request reads (the fork's `audiocpp_server --help` lists it;
+# app/server/api.md "read folders"). A build without it ignores the config's `read_folders` and lets a request read
+# any file, so DPC writes the key only for a build that lists the flag.
+READ_FOLDER_FLAG = "--read-folder"
+HELP_TIMEOUT_S = 10.0
+# What a request names as a file the server reads (app/cli/request.cpp `build_request_from_json`, app/cli/
+# request_read_folders.h `is_path_option`), and `semantic_prefix_audio`, which the server's own list lacks (YuE2's audio
+# tokenizer reads that WAV): DPC checks it as a path although the server would not.
+_REQUEST_PATH_FIELDS = ("audio", "audio_path", "file", "source_audio", "target_voice", "prosody_ref", "style_ref",
+                        "voice_ref")
+_PATH_OPTION_SUFFIXES = ("_file", "_files", "_path", "_paths", "_dir", "_dirs", "_root", "_gguf", "_lora", "_library")
+_PATH_OPTION_NAMES = frozenset({
+    "source_audio", "target_voice", "prosody_ref", "style_ref", "voice_ref", "reference_audio", "continuation_audio",
+    "voice_samples", "speaker_probabilities", "lora", "g2p_dict", "ref_image", "video", "semantic_prefix_audio"})
+
+
+def is_path_option(key: str) -> bool:
+    """Whether a request option is read as a file by the server, as `RequestReadFolders::is_path_option` decides (a
+    family prefix such as `yue2.` is ignored), plus `semantic_prefix_audio`."""
+    name = str(key).rsplit(".", 1)[-1]
+    return name.endswith(_PATH_OPTION_SUFFIXES) or name in _PATH_OPTION_NAMES
+
+
+def _option_pieces(value: str) -> List[str]:
+    """The files one path option can name: the value whole, a JSON array of paths (Ming's `speaker_embedding_file`), or
+    its comma-separated pieces (`voice_samples`); the server accepts the value only when every reading stays inside."""
+    text = value.strip()
+    if text.startswith("["):
+        try:
+            parsed = json.loads(text)
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, list):
+            return [str(p) if isinstance(p, str) else "" for p in parsed]
+    pieces = [p.strip() for p in value.split(",")]
+    return [value] + pieces if len(pieces) > 1 else [value]
+
+
+def _lies_inside(path: str, folders: Sequence[Path]) -> bool:
+    try:
+        resolved = Path(path).resolve()
+    except (OSError, ValueError, RuntimeError):
+        return False
+    for folder in folders:
+        try:
+            if resolved.is_relative_to(Path(folder).resolve()):
+                return True
+        except (OSError, ValueError, RuntimeError):
+            continue
+    return False
+
+
+def request_path_problems(request: Mapping[str, Any], folders: Sequence[Path]) -> List[str]:
+    """The fields of a `/v1/tasks/run` `request` that name a file the server may not be asked to read: a path that is
+    not absolute (the model that opens it may resolve it against another folder than the server's check does) or lies
+    outside every one of `folders`. Names the fields, never the paths (the answer reaches a reason shown on a job).
+    `[]` when every path of the request is inside. The rules are the server's own for `--read-folder`."""
+    problems: List[str] = []
+
+    def check(field: str, value: Any) -> None:
+        if not isinstance(value, str) or not value.strip():
+            return   # the server ignores an empty value
+        for piece in _option_pieces(value):
+            if piece and (not os.path.isabs(piece) or not _lies_inside(piece, folders)):
+                problems.append(field)
+                return
+
+    for name in _REQUEST_PATH_FIELDS:
+        value = request.get(name)
+        if isinstance(value, Mapping):   # voice_ref as {"type": "path", "path": ...}
+            if value.get("type") == "path":
+                check(f"{name}.path", value.get("path"))
+        else:
+            check(name, value)
+    artifacts = request.get("artifacts")
+    for index, artifact in enumerate(artifacts if isinstance(artifacts, list) else []):
+        if isinstance(artifact, Mapping) and artifact.get("payload") is None and "path" in artifact:
+            check(f"artifacts[{index}].path", artifact["path"])
+    options = request.get("options")
+    for key, value in (options.items() if isinstance(options, Mapping) else []):
+        if is_path_option(key):
+            for item in (value if isinstance(value, list) else [value]):
+                check(f"options.{key}", item)
+    return problems
 
 
 
@@ -806,6 +895,11 @@ class AudioCppServer(SupervisedEngine):
         self._api_key: Optional[str] = None
         self._api_key_enforced: Optional[bool] = None
         self._unenforced_logged: Optional[tuple] = None
+        # Whether the binary lists `--read-folder` in its help, by `_binary_key` (`supports_read_folders`), the runner
+        # that asks it (a test passes its own), and the binary a missing-flag note was logged for.
+        self._read_folders_probe: Optional[Tuple[tuple, bool]] = None
+        self._help_runner: Callable[..., Any] = default_runner
+        self._read_folders_logged: Optional[tuple] = None
 
     # -- what a supervisor supplies --------------------------------------------------
 
@@ -814,17 +908,22 @@ class AudioCppServer(SupervisedEngine):
         return music_dir_of(self.dpc_home) / SERVER_CONFIG_NAME
 
     def server_config(self, port: int, models: Sequence[ModelRegistration] = (),
-                      api_key: Optional[str] = None) -> Dict[str, Any]:
+                      api_key: Optional[str] = None, read_folders: Optional[Sequence[Path]] = None) -> Dict[str, Any]:
         """The config the server starts from: `models` registered lazily, one resident model, no idle unload of
         its own, no UI and no model management, so no `/v1/ui/...` route and no `/v1/models/load` answers
         (app/server/README.md "Loading and memory", "Choose a server mode"), and `api_key` when there is one: every
         route but `GET /health` then needs `Authorization: Bearer <api_key>` (README "API key"). The key goes in the
-        config file only (the command line is logged and in the process registry)."""
+        config file only (the command line is logged and in the process registry). `read_folders`, when given, is the
+        config's `read_folders`: the only folders a request may name a file in (api.md; each must exist when the server
+        starts). A build that does not know the key ignores it, so `build_command` passes it only for a build that lists
+        `--read-folder`."""
         config = {"host": LOOPBACK, "port": port, "lazy_load": True, "max_loaded_models": MAX_LOADED_MODELS,
                   "idle_unload_ms": 0, "ui": False, "ui_management": False, "log_request_body": False,
                   "models": [m.as_config() for m in models]}
         if api_key:
             config["api_key"] = api_key
+        if read_folders:
+            config["read_folders"] = [str(f) for f in read_folders]
         return config
 
     @staticmethod
@@ -866,6 +965,64 @@ class AudioCppServer(SupervisedEngine):
             except OSError:
                 logger.warning("audio.cpp: could not remove a leftover %s", stale.name, exc_info=True)
 
+    # -- the files a request may read (api.md "read folders") -------------------------------
+
+    def read_folders(self) -> List[Path]:
+        """The folders the server may be asked to read from: this engine's input folder, which holds every file DPC
+        sends (`run_task` converts a source into a WAV there, and `work_dir` gives the callers that cut a file of their
+        own a folder inside it), and nothing else. Never the DPC home (it holds `node.key`), a person's music folder or a
+        conversation folder: a source is decoded into the input folder before the call, whatever folder it came from.
+        Absolute; need not exist yet (`_read_folders_for_config` makes it)."""
+        return [self.inputs_dir]
+
+    def supports_read_folders(self) -> bool:
+        """Whether this binary can limit a request's files: its `--help` lists `--read-folder` (a build without it
+        ignores the config's `read_folders` and lets a request read any file). Asked once per binary (`_binary_key`: path,
+        size, mtime) and kept; a binary that cannot be asked (it does not run, it is not an audio.cpp, no answer in
+        `HELP_TIMEOUT_S`) counts as one without. Blocking (a start of the binary, about 30 ms): `_start_locked` asks it in a
+        thread before the config is written."""
+        key = self._binary_key()
+        if self._read_folders_probe is not None and self._read_folders_probe[0] == key:
+            return self._read_folders_probe[1]
+        why = ""
+        try:
+            done = self._help_runner([str(self.config.binary), "--help"], timeout=HELP_TIMEOUT_S)
+            said = [o.decode("utf-8", errors="replace") if isinstance(o, bytes) else str(o or "")
+                    for o in (done.stdout, done.stderr)]
+            listed = any(READ_FOLDER_FLAG in text for text in said)
+            if done.returncode != 0:
+                listed, why = False, f"exit code {done.returncode}"
+        except subprocess.TimeoutExpired:
+            listed, why = False, f"no answer in {HELP_TIMEOUT_S:g} s"
+        except OSError as exc:
+            listed, why = False, exc.__class__.__name__
+        self._read_folders_probe = (key, listed)
+        if not listed and self._read_folders_logged != key:
+            self._read_folders_logged = key
+            logger.warning("%s: this audio.cpp build does not list %s%s, so its server may read any file a request "
+                           "names; DPC sends only files in its own input folder (%s)", self.DISPLAY, READ_FOLDER_FLAG,
+                           f" ({why})" if why else "", self.inputs_dir.name)
+        return listed
+
+    def _read_folders_for_config(self) -> Optional[List[Path]]:
+        """What the config's `read_folders` carries: `read_folders()`, made first (the server fails to start on a folder
+        that is not there), for a build that supports them; None for one that does not. Blocking."""
+        if not self.supports_read_folders():
+            return None
+        folders = self.read_folders()
+        for folder in folders:
+            try:
+                folder.mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                raise MusicEngineError("start_failed", f"the folder {self.DISPLAY}'s server may read from could not be "
+                                                       f"made ({exc.__class__.__name__})") from None
+        return folders
+
+    @property
+    def read_folders_limited(self) -> Optional[bool]:
+        """Whether the server limits what a request may read (None: no start has asked the binary yet)."""
+        return self._read_folders_probe[1] if self._read_folders_probe is not None else None
+
     def build_command(self, port: int) -> List[str]:
         self._log_override_once()
         models = self._models_for_start()
@@ -873,8 +1030,9 @@ class AudioCppServer(SupervisedEngine):
         # A fresh key for every start: a restart never reuses the last child's.
         self._api_key = secrets.token_urlsafe(32)
         self._api_key_enforced = None
+        folders = self._read_folders_for_config()
         atomic_write_text(self.server_config_path,
-                          json.dumps(self.server_config(port, models, self._api_key), indent=1))
+                          json.dumps(self.server_config(port, models, self._api_key, folders), indent=1))
         self._restrict_to_owner(self.server_config_path)
         self._registered = {m.id: m for m in models}
         backend = ["--backend", self.config.backend] if getattr(self.config, "backend", None) else []
@@ -968,6 +1126,8 @@ class AudioCppServer(SupervisedEngine):
             raise MusicEngineError("not_installed", NOTHING_TO_REGISTER)
         # No run of this backend is in flight (it would hold its input): what is there was left by a crash.
         await asyncio.to_thread(self.sweep_inputs, "at the start")
+        # The binary is asked about `--read-folder` here, off the loop; `build_command` reads the answer kept.
+        await asyncio.to_thread(self.supports_read_folders)
         await super()._start_locked(previous_unloaded=previous_unloaded)
 
     # -- the API key (app/server/README.md "API key", request_guard.h) -------------------
@@ -1087,9 +1247,12 @@ class AudioCppServer(SupervisedEngine):
     def details(self) -> Dict[str, Any]:
         """`get_music_engine_status`'s answer, with `server_args.api_key_enforced` (True: the server answered 401 to a
         request with no key; False: a build that ignores the key; None: no server up or no answer): the status of the
-        key, never the key. Not in `server_args()` itself, which the records take."""
+        key, never the key; `server_args.read_folders_limited` likewise: True when the binary limits a request's files
+        to DPC's input folder (`read_folders`), False when it cannot, None before a start asked it. Not in
+        `server_args()` itself, which the records take."""
         out = super().details()
-        out["server_args"] = {**(out.get("server_args") or {}), "api_key_enforced": self._api_key_enforced}
+        out["server_args"] = {**(out.get("server_args") or {}), "api_key_enforced": self._api_key_enforced,
+                              "read_folders_limited": self.read_folders_limited}
         return out
 
     def identity(self, *, model_sha256: bool = True,
@@ -1593,7 +1756,7 @@ class AudioCppServer(SupervisedEngine):
 
     @property
     def inputs_dir(self) -> Path:
-        return Path(self.dpc_home) / "temp" / "audio-cpp"
+        return _absolute(Path(self.dpc_home) / "temp" / "audio-cpp")
 
     def _input_wav(self) -> Path:
         folder = self.inputs_dir
@@ -1685,6 +1848,13 @@ class AudioCppServer(SupervisedEngine):
                 temp = self._input_wav()
                 await asyncio.to_thread(decode_to_wav, Path(source), temp, rate=rate, channels=channels, tools=tools)
                 body_request["audio"] = str(temp)
+            # Every file the request names is in a folder the server may read (`read_folders`), whether or not this build
+            # enforces it: a path DPC sends from anywhere else is a bug, caught here with the field named.
+            outside = request_path_problems(body_request, self.read_folders())
+            if outside:
+                raise MusicEngineError("invalid_params", f"the request names a file outside {self.DISPLAY}'s input "
+                                                         f"folder ({', '.join(outside)}); DPC sends only files it has "
+                                                         "copied or converted there")
             body: Dict[str, Any] = {"model": model_id, "request": body_request}
             if busy_timeout_ms is not None:
                 body["busy_timeout_ms"] = int(busy_timeout_ms)
@@ -1735,6 +1905,12 @@ class AudioCppServer(SupervisedEngine):
         names = [str(u) for u in unloaded] if isinstance(unloaded, list) else []
         logger.info("audio.cpp: unloaded %s", ", ".join(names) if names else "nothing (no model was loaded)")
         return names
+
+
+def _absolute(path: Path) -> Path:
+    """`path` made absolute against the working folder, with no `..` left: the server resolves a relative path against
+    its own folders, not DPC's, and checks a read folder only by its absolute spelling."""
+    return Path(os.path.abspath(path))
 
 
 def _no_package(name: str, package: PackagePrecision) -> str:
@@ -1895,7 +2071,7 @@ class AudioCppTranscriber(AudioCppServer):
 
     @property
     def inputs_dir(self) -> Path:
-        return Path(self.dpc_home) / "temp" / f"audio-cpp-whisper-{self._slug}"
+        return _absolute(Path(self.dpc_home) / "temp" / f"audio-cpp-whisper-{self._slug}")
 
     def _models_for_start(self) -> List[ModelRegistration]:
         """Whisper only: nothing of the music packages is registered here."""
