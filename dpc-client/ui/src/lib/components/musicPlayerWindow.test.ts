@@ -129,3 +129,22 @@ describe('the window follows the Agent map pattern', () => {
         expect(player).toContain('{$musicLibrary.message}');
     });
 });
+
+describe('the title bar carries a Create button (owner, 2026-12-21)', () => {
+    it('sits just left of the settings gear and calls the same openCreate as the controls row', () => {
+        const bar = player.indexOf('class="view-btn create-btn"');
+        const gear = player.indexOf('onclick={toggleSettings}');
+        expect(bar).toBeGreaterThan(0);
+        expect(gear).toBeGreaterThan(bar);
+        expect(player.slice(bar, gear).split('</button>').length).toBe(2); // only the Create button lies between
+        expect(player).toContain('onclick={openCreate}\n            title="Create a new song');
+        expect(player).toContain('onclick={openCreate} title="Make a song from your own text">Create</button>');
+        expect(player).toContain("function openCreate() {\n    view = 'create';");
+        // The one place that sets view = 'create' from a button is the shared handler; no duplicate inline copy.
+        expect(player).not.toContain("onclick={() => (view = 'create')}");
+    });
+
+    it('shows only in the full window and not while Create is already open', () => {
+        expect(player).toContain("{#if !minimised && view !== 'create'}\n          <button\n            type=\"button\"\n            class=\"view-btn create-btn\"");
+    });
+});

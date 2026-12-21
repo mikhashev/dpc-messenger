@@ -19,7 +19,7 @@ describe('the Create panel is opened from the controls row and Listen stays the 
         expect(player).toContain("let view = $state<'listen' | 'create'>('listen');");
         expect(player).toContain("view = 'listen';");
         // Mike 2026-11-22: not in the window header beside minimise/close.
-        expect(player).toContain(`onclick={() => (view = 'create')} title="Make a song from your own text">Create</button>`);
+        expect(player).toContain(`onclick={openCreate} title="Make a song from your own text">Create</button>`);
         expect(player).toContain('title="Back to listening"\n            >Listen</button>'.replace(/\n/g, player.includes('\r\n') ? '\r\n' : '\n'));
         expect(player).not.toContain("{view === 'create' ? 'Listen' : 'Create'}");
         expect(player).toContain('<MusicCreate onopensettings={openSettings} onopencover={openCoverFromJob} />');

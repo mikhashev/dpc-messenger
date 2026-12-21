@@ -233,6 +233,10 @@
 
   // Listen is the default view; Create is opened from the controls row, Listen from the header.
   let view = $state<'listen' | 'create'>('listen');
+  /** Opens the Create panel: the title bar's Create and the controls row's Create both call this. */
+  function openCreate() {
+    view = 'create';
+  }
   // The generate-similar dialog's mode while it is open on the current track (null: closed).
   let similarMode = $state<SongMode | null>(null);
   // "Open in form" on a cover job: the dialog opens on that job's source track with the form filled from its parameters.
@@ -1164,6 +1168,14 @@
             >Listen</button>
           {/if}
         {/if}
+        {#if !minimised && view !== 'create'}
+          <button
+            type="button"
+            class="view-btn create-btn"
+            onclick={openCreate}
+            title="Create a new song from your own text: opens the Create panel"
+          >Create</button>
+        {/if}
         {#if !minimised}
           <button
             type="button"
@@ -1267,7 +1279,7 @@
                 {@render transport(false)}
                 <div class="modes">{@render modeButtons(false)}</div>
                 <button type="button" class="small-btn" onclick={() => (commentSignal += 1)} disabled={!cur} title="Comment at the current position (C)">Comment</button>
-                <button type="button" class="small-btn" onclick={() => (view = 'create')} title="Make a song from your own text">Create</button>
+                <button type="button" class="small-btn" onclick={openCreate} title="Make a song from your own text">Create</button>
                 <button type="button" class="small-btn" onclick={() => cur && exportTrackFile(cur.id, cur.title)} disabled={!cur || cur.missing || exportRunning(cur?.id)}
                   title="Save this track as {exportFormatName($musicExportPreset)} in the export folder ({presetShortLabel($musicExportPreset)}; {$musicExportLimit ? 'limited to −1 dBTP when it peaks above' : 'peaks not limited'})">Export</button>
                 {@render presetSelect('Export preset for this track')}
@@ -1640,6 +1652,8 @@
   }
   .view-btn:hover { background: #1d2a3d; }
   .view-btn.on { background: #1d2a3d; }
+  .view-btn.create-btn { background: #58a6ff; border-color: #58a6ff; color: #0d1117; font-weight: 600; margin-right: 4px; padding: 3px 10px; font-size: 12px; }
+  .view-btn.create-btn:hover { background: #79b8ff; }
   .view-btn:focus-visible, .mp-button:focus-visible { outline: 2px solid #58a6ff; outline-offset: 1px; }
   .mp-button {
     width: 40px;
