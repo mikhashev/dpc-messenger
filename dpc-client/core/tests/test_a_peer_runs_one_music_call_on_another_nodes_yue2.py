@@ -774,7 +774,7 @@ async def test_a_peer_agents_job_on_another_nodes_engine_asks_its_owners_card_an
         params = {"lyrics": None, "style": "warm piano, slow", "variants": 1, "duration_s": 30}
         compute = {"kind": "remote_node", "node_id": OWNER}
 
-        out = await call(reg, ctx, "music_propose_job", params=params, compute=compute)
+        out = await call(reg, ctx, "music_propose_job", type="generate_from_text", params=params, compute=compute)
         assert out.startswith("Proposed (approved by the person)."), out
         [asked] = person.asked
         assert asked["task_type"] == "music_job" and f"on the GPU of node {OWNER}" in asked["about"]
@@ -786,10 +786,10 @@ async def test_a_peer_agents_job_on_another_nodes_engine_asks_its_owners_card_an
         # A node that does not share YuE2: refused before the card, nothing asked.
         service.p2p_coordinator = SimpleNamespace(peer_music_reports=lambda: {
             OWNER: {**REPORT, "steps": {"yue2.synth": {"status": "not_shared"}}}})
-        out = await call(reg, ctx, "music_propose_job", turn="turn-2", params=params, compute=compute)
+        out = await call(reg, ctx, "music_propose_job", type="generate_from_text", turn="turn-2", params=params, compute=compute)
         assert "does not share YuE2" in out and "Nothing was asked" in out, out
         assert len(person.asked) == 1 and len(rig.store.list_jobs()) == 1
-        out = await call(reg, ctx, "music_propose_job", turn="turn-3", params=params,
+        out = await call(reg, ctx, "music_propose_job", type="generate_from_text", turn="turn-3", params=params,
                          compute={"kind": "remote_node", "node_id": "elsewhere"})
         assert "compute.node_id" in out and len(person.asked) == 1
     core_tools._pending_schedule_approvals.clear()

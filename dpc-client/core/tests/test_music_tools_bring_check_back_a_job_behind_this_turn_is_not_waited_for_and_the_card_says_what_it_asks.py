@@ -175,7 +175,7 @@ async def _running_job_waiting_behind(rig, home, holder_alias):
     `holder_alias`: the store's own transitions, as the runner and its _CardWait write them."""
     ctx = make_ctx(home, MusicService(home, rig, Person(True)))
     reg = registry_for(ctx)
-    await call(reg, ctx, "music_propose_job", params=from_text())
+    await call(reg, ctx, "music_propose_job", type="generate_from_text", params=from_text())
     [job] = rig.store.list_jobs()
     from dpc_client_core.music.runner import LM_PAYLOAD
     rig.store.write_payload(job["id"], LM_PAYLOAD, b"{}", endpoint="/lm")
@@ -296,7 +296,7 @@ async def test_a_music_job_card_asks_to_run_a_music_job_with_approve_and_refuse(
         ctx = make_ctx(home, service)
         ctx.reply_telegram_chat_id = "77"
         ctx._event_loop = asyncio.get_running_loop()
-        out = await call(registry_for(ctx), ctx, "music_propose_job",
+        out = await call(registry_for(ctx), ctx, "music_propose_job", type="generate_from_text",
                          params=from_text(style="slow piano", variants=2))
 
         [(text, buttons)] = service.bot.sent

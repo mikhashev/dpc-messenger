@@ -827,15 +827,29 @@ def _short_cap_text(job: Dict[str, Any]) -> str:
 
 
 @_guarded("music_propose_job")
-def music_propose_job(ctx: ToolContext, type: str = js.GENERATE_FROM_TEXT, params: Any = None,
+def music_propose_job(ctx: ToolContext, type: Optional[str] = None, params: Any = None,
                       idempotency_key: Optional[str] = None, request: Any = None,
                       title: Optional[str] = None, compute: Any = None) -> str:
-    """Propose one music job, after the person approves it. `compute` runs it on an engine another
+    """Propose one music job, after the person approves it. `type` is required: a call that leaves it
+    out is refused, not read as generate_from_text. `compute` runs it on an engine another
     node shares (a `compute_sources` entry, ADR-054 Amendment 1): the same card asks the person."""
+    kinds = ', '.join((js.GENERATE_FROM_TEXT, EDIT, js.SEPARATE_VOCALS) + js.SONG_TYPES)
+    # A `type` written inside params is the common slip (the schema shows `type` beside params): said
+    # in those words, whether or not the right one is also given.
+    peek = params
+    if isinstance(peek, str):
+        try:
+            peek = json.loads(peek)
+        except ValueError:
+            peek = None
+    if isinstance(peek, dict) and "type" in peek:
+        return (f"⚠️ music_propose_job: type is an argument beside params, not inside it: call it with "
+                f"type (one of {kinds}) and params as two arguments. Nothing was proposed.")
+    if type is None:
+        return (f"⚠️ music_propose_job: type is required, an argument beside params: one of {kinds}. "
+                "Nothing was proposed.")
     if type not in (js.GENERATE_FROM_TEXT, EDIT, js.SEPARATE_VOCALS) + js.SONG_TYPES:
-        return (f"⚠️ music_propose_job: type must be one of "
-                f"{', '.join((js.GENERATE_FROM_TEXT, EDIT, js.SEPARATE_VOCALS) + js.SONG_TYPES)}; "
-                "nothing was proposed.")
+        return f"⚠️ music_propose_job: type must be one of {kinds}; nothing was proposed."
     if isinstance(compute, str):
         try:
             compute = json.loads(compute)
@@ -2057,7 +2071,7 @@ def get_tools() -> List[ToolEntry]:
                     "properties": {"kind": {"type": "string", "enum": [js.COMPUTE_REMOTE_NODE]},
                                    "node_id": {"type": "string"}},
                 }},
-               ["params"], music_propose_job, timeout_sec=PROPOSE_TOOL_TIMEOUT_S),
+               ["type", "params"], music_propose_job, timeout_sec=PROPOSE_TOOL_TIMEOUT_S),
         _entry("music_check",
                "One look at a music job: its state, what holds the GPU it waits for, and its takes "
                "(take_id, file) when it is done. To come back to a job later, use check_back." + CHECK_BACK_ONLY_LINE,

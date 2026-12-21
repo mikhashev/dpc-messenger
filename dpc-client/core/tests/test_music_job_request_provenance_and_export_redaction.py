@@ -302,7 +302,7 @@ async def test_music_propose_job_populates_message_id_from_spawn_origin_and_keep
         tc = {"id": "c-req", "type": "function", "function": {
             "name": "music_propose_job",
             "arguments": json.dumps({
-                "params": from_text(variants=1),
+                "type": "generate_from_text", "params": from_text(variants=1),
                 "request": {
                     "title": "Electric Horizon",
                     "text": "Write an upbeat electronic song called Electric Horizon.",
@@ -330,7 +330,7 @@ async def test_music_propose_job_populates_message_id_from_spawn_origin_and_keep
         # Turn with message_id and NO explicit request arg -> still records request.message_id
         tc2 = {"id": "c-min", "type": "function", "function": {
             "name": "music_propose_job",
-            "arguments": json.dumps({"params": from_text(variants=1, style="ambient minimal")}),
+            "arguments": json.dumps({"type": "generate_from_text", "params": from_text(variants=1, style="ambient minimal")}),
         }}
         res2 = await asyncio.wait_for(loop_mod._execute_with_timeout(
             reg, tc2, ctx.agent_root / "logs", reg.get_timeout("music_propose_job"), ctx=ctx,
@@ -354,7 +354,7 @@ async def test_music_propose_job_populates_message_id_from_spawn_origin_and_keep
             registry_for(foreign_ctx),
             {"id": "c-for", "type": "function", "function": {
                 "name": "music_propose_job",
-                "arguments": json.dumps({"params": from_text(variants=1), "request": {"bad_key": 1}}),
+                "arguments": json.dumps({"type": "generate_from_text", "params": from_text(variants=1), "request": {"bad_key": 1}}),
             }},
             other_root / "logs", 30, ctx=foreign_ctx,
             agent_id=AGENT, session_id="group-foreign", turn_id="turn-f1", message_id="msg-f1",
@@ -1018,7 +1018,7 @@ async def test_music_propose_job_overwrites_or_strips_model_supplied_message_id(
         tc_overwrite = {"id": "c-spoof-1", "type": "function", "function": {
             "name": "music_propose_job",
             "arguments": json.dumps({
-                "params": from_text(variants=1),
+                "type": "generate_from_text", "params": from_text(variants=1),
                 "request": {
                     "title": "Jazz Cut",
                     "asked": {"style": "jazz"},
@@ -1041,7 +1041,7 @@ async def test_music_propose_job_overwrites_or_strips_model_supplied_message_id(
         tc_strip = {"id": "c-spoof-2", "type": "function", "function": {
             "name": "music_propose_job",
             "arguments": json.dumps({
-                "params": from_text(variants=1, style="ambient pad"),
+                "type": "generate_from_text", "params": from_text(variants=1, style="ambient pad"),
                 "request": {
                     "title": "Ambient Cut",
                     "asked": {"style": "ambient"},
@@ -1065,7 +1065,7 @@ async def test_music_propose_job_overwrites_or_strips_model_supplied_message_id(
         tc_strip_only = {"id": "c-spoof-3", "type": "function", "function": {
             "name": "music_propose_job",
             "arguments": json.dumps({
-                "params": from_text(variants=1, style="minimal pulse"),
+                "type": "generate_from_text", "params": from_text(variants=1, style="minimal pulse"),
                 "request": {"message_id": "forged-only"},
             }),
         }}

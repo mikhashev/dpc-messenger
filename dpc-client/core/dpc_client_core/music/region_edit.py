@@ -157,7 +157,7 @@ def normalize_params_edit(action: str, params: Any, region: Any, *, duration_s: 
         raise EditError("params must be an object", "params")
     extra = sorted(set(params) - set(_PARAM_KEYS) - set(_SOURCE_KEYS))
     if extra:
-        raise EditError(f"params has undeclared key(s) for an edit: {', '.join(extra)}", extra[0])
+        raise EditError(f"unknown param(s) for edit: {', '.join(extra)}", extra[0])
     intent = _range(region, "region")
     if intent is None:
         raise EditError("an edit job needs a region {t_start, t_end}", "region")

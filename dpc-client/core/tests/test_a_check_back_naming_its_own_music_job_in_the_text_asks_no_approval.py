@@ -30,7 +30,7 @@ async def _setup(home, rig):
     ctx = make_ctx(home, service)
     ctx._agent = QueueAgent(ctx.agent_root)
     reg = registry_for(ctx)
-    await call(reg, ctx, "music_propose_job", params=from_text())
+    await call(reg, ctx, "music_propose_job", type="generate_from_text", params=from_text())
     [job] = rig.store.list_jobs()
     assert len(person.asked) == 1  # the job's own card
     return person, ctx, reg, job
@@ -78,7 +78,7 @@ async def test_two_own_jobs_named_in_the_text_are_asked_about(home):
     """Several matches are no exemption: which one the agent meant is not core's guess."""
     async with Rig(home, start_runner=False) as rig:
         person, ctx, reg, job = await _setup(home, rig)
-        await call(reg, ctx, "music_propose_job", turn="turn-2", params=from_text(style="second"))
+        await call(reg, ctx, "music_propose_job", type="generate_from_text", turn="turn-2", params=from_text(style="second"))
         second = [j for j in rig.store.list_jobs() if j["id"] != job["id"]][0]
         out = await _check_back(reg, ctx, {"text": f"check {job['id']} and {second['id']}"})
         assert out.startswith("✓ Scheduled task"), out
