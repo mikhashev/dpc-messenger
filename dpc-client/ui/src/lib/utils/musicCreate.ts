@@ -942,21 +942,6 @@ export function runsOnText(caps: MusicCapabilities | null | undefined, backbone:
         }
         return 'Runs on audio.cpp.';
     }
-    if (backbone !== 'stock') {
-        // RS-TW sings on yue2.cpp only (core `_cover_problem`). Not installed: the backbone picker says so, and the
-        // line stays silent as it does for RS-FTW. A core without the per-backbone verdict is read by the stock door.
-        if (jobType === 'cover') {
-            if (backbonePresent(caps, backbone!) === false) return '';
-            const door = verdict ?? caps?.features?.cover?.cover_engines?.yue2;
-            if (door && door.status !== 'supported') return door.reason || 'A cover cannot run here.';
-        }
-        if (jobType === 'same_style') {
-            if (backbonePresent(caps, backbone!) === false) return '';
-            const door = verdict ?? caps?.features?.same_style?.same_style_engines?.yue2;
-            if (door && door.status !== 'supported') return door.reason || 'A same-style song cannot run here.';
-        }
-        return 'Runs on yue2.cpp.';
-    }
     if (jobType === 'cover') {
         // One rule with the door (core `_cover_problem`), first: a shut door says why, audio.cpp's packages or not.
         const door = verdict ?? caps?.features?.cover?.cover_engines?.yue2;

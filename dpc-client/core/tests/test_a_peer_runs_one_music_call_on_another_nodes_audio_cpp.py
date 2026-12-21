@@ -180,6 +180,12 @@ def test_peer_calls_on_audio_cpp_plain_adapter_cancel_and_owner_stop(tmp_path, m
         pass
 
     async def scenario():
+        async def _wait_for_run(before: int, bound: float = 15.0) -> None:
+            deadline = asyncio.get_running_loop().time() + bound
+            while len(list(rec.glob("*-tasks-run.json"))) <= before:
+                assert asyncio.get_running_loop().time() < deadline, "fake server did not record the run in time"
+                await asyncio.sleep(0.02)
+
         try:
             out = await pc.run_yue2_synth(engines, engine, params, body, folder, timeout_s=30.0, poll_s=0.05)
             assert out["engine"] == "audio.cpp" and out["precision"] == "q8_0"
@@ -187,8 +193,9 @@ def test_peer_calls_on_audio_cpp_plain_adapter_cancel_and_owner_stop(tmp_path, m
             assert out["identity"]["adapters"][0]["name"] == "voice-a"
 
             # 2. Owner stop mid-run -> CallCancelledByOwner (NOT generic error).
+            # Keep slow_run longer than the server's graceful stop window (~15 s) so it cannot return 200 first.
             monkeypatch.setenv("FAKE_AUDIOCPP_MODE", "yue2,slow_run")
-            monkeypatch.setenv("FAKE_AUDIOCPP_SLOW_S", "5")
+            monkeypatch.setenv("FAKE_AUDIOCPP_SLOW_S", "30")
             await engine.stop("ui_stop")
             params_plain, body_plain, _ = pc.rebuild_call(
                 caps, engine, pc.YUE2_SYNTH,
@@ -197,9 +204,10 @@ def test_peer_calls_on_audio_cpp_plain_adapter_cancel_and_owner_stop(tmp_path, m
             )
             f2 = tmp_path / "call2"
             f2.mkdir()
+            before_owner = len(list(rec.glob("*-tasks-run.json")))
             task_owner = asyncio.create_task(
                 pc.run_yue2_synth(engines, engine, params_plain, body_plain, f2, timeout_s=30.0, poll_s=0.05))
-            await asyncio.sleep(0.8)
+            await _wait_for_run(before_owner)
             await engine.stop("ui_stop")
             with pytest.raises(pc.CallCancelledByOwner):
                 await task_owner
@@ -213,10 +221,11 @@ def test_peer_calls_on_audio_cpp_plain_adapter_cancel_and_owner_stop(tmp_path, m
                 if cancelled.is_set():
                     raise _PeerCancelled("peer left")
 
+            before_peer = len(list(rec.glob("*-tasks-run.json")))
             task_peer = asyncio.create_task(
                 pc.run_yue2_synth(engines, engine, params_plain, body_plain, f3,
                                   timeout_s=30.0, poll_s=0.05, check=check_cancel))
-            await asyncio.sleep(0.8)
+            await _wait_for_run(before_peer)
             cancelled.set()
             with pytest.raises(_PeerCancelled):
                 await task_peer

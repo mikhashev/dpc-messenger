@@ -132,13 +132,14 @@ Limits worth knowing before you ask:
   long text the cap it needs, up to 360 s, rather than the default.
 - **Takes.** `variants` is 1 to 4, default 2. YuE2's expected time is multiplied by it.
 - **YuE2's model.** `backbone` picks the YuE2 weights: `stock` by default, or another name
-  `music_capabilities` lists under `engines.yue2.backbones` with `present: true` (`rs-tw`, a
-  fine-tune with its own non-commercial licence; `rs-ftw-4.6b-v2` and `rs-ftw-4.6b`, the larger
-  RS-FTW fine-tunes, CC BY-NC-SA 4.0). Which program runs it follows the backbone: an RS-FTW backbone
-  always runs on audio.cpp (a song from text, from a track's lyrics, a cover or same style, with no
-  adapter); `rs-tw` and every adapter stay on yue2.cpp. `stock` runs on audio.cpp when its 3B package is
-  downloaded there (`engines.yue2.backbones.stock.audiocpp.present`) and the song names no adapter;
-  otherwise on yue2.cpp. On audio.cpp a cover also needs the SheetSage2 package (the score) and same
+  `music_capabilities` lists under `engines.yue2.backbones` with `present: true` (`rs-ftw-4.6b-v2`
+  and `rs-ftw-4.6b`, the larger RS-FTW fine-tunes, CC BY-NC-SA 4.0; `rs-tw` is retired for new jobs,
+  though stored records keep it and its `cc-by-nc-sa-4.0` licence). Which program runs it follows the
+  backbone and adapter set: an RS-FTW backbone always runs on audio.cpp (a song from text, from a
+  track's lyrics, a cover or same style). `stock` runs on audio.cpp when its 3B package is downloaded
+  there (`engines.yue2.backbones.stock.audiocpp.present`) and the adapters fit within 1 AR + 1 NAR
+  per session (for example, one voice or one instrumental adapter); multi-adapter stacking (>1 per
+  half) stays on yue2.cpp. On audio.cpp a cover also needs the SheetSage2 package (the score) and same
   style the audio tokenizer's package: an RS-FTW cover or same-style song without it is refused, a
   `stock` one falls back to yue2.cpp when that can do it. `cot` is `full` (default), `melody` or `off`.
   `adapters` is a list of at most 4 `{name, music, sound}`, names from `engines.yue2.adapters`;
@@ -459,9 +460,9 @@ Failures read `⚠️ <doing> failed: <code>: <message>`.
 - **Only YuE2 on peer nodes.** A `generate_from_text` job on `yue2` can run on another node's
   engine through `compute` (a `compute_sources` entry of `music_capabilities`,
   [ADR-054](../decisions/054-a-peer-runs-music-jobs-on-another-nodes-engines-through-a-remote-music-provider.md));
-  every other job type, ACE-Step and ACE Music run on this node's engines only. A peer runs
-  YuE2 on its yue2.cpp: an RS-FTW backbone (audio.cpp) is refused for a peer: name `stock` or `rs-tw`
-  there.
+  every other job type, ACE-Step and ACE Music run on this node's engines only. A peer can run
+  YuE2 on its `audio.cpp` or `yue2.cpp` (`stock`, `rs-ftw-4.6b-v2`, `rs-ftw-4.6b`, with up to
+  1 AR + 1 NAR adapter on `audio.cpp`; `rs-tw` is retired for new jobs).
 - **No file posting among the twelve.** `chat_post_file` is a separate tool: it can post a take
   into the chat as an audio attachment, and only when the person asks for it.
 - **No scoring.** `music_describe_track`, `music_inspect_track` and QA describe or measure; none of them says which take is best.
