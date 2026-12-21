@@ -19,8 +19,8 @@ Three engines make songs, all started and stopped by DPC on the one GPU card:
 
 | Engine | Job-param word | Used for |
 |---|---|---|
-| yue2.cpp (YuE2) | `yue2` | Songs from text: the default engine. Also same style and cover |
-| acestep.cpp or audio.cpp (ACE-Step) | `acestep` | Songs from text when asked, region repaints (`regenerate_region`, `fix_seam`), and the other engine for a cover. Not for same style or a song from a track's lyrics: ACE-Step's quality there is poor (Mike's call, 2026-12-21), so the core refuses `engine: acestep` on those two and YuE2 makes them |
+| YuE2 | `yue2` | Songs from text: the default engine. Also same style, cover and a song from a track's lyrics. Runs on yue2.cpp or on audio.cpp, by backbone (see "YuE2's model") |
+| ACE-Step | `acestep` | Songs from text when asked, covers and region repaints (`regenerate_region`, `fix_seam`). Runs on audio.cpp (ACE-Step 1.5 Turbo) when its server and package are here, else on acestep.cpp. Not offered for same style or a song from a track's lyrics: DPC refuses those on `acestep`, and YuE2 makes them |
 | ACE Music V1 Flash on audio.cpp | `acemusic` | Songs from text when asked, only those (no same style, cover or lyrics song yet); offered when the audio.cpp server and its ACE Music package are installed. Its licence asks for the credit "ACE Music" (https://acemusic.ai) wherever its music is made or played: name it when you tell the person about such a song |
 
 What the person sees: a **library** of tracks (watched folders, generated songs, playlists),
@@ -87,6 +87,15 @@ Call `music_capabilities` first. Read `default_engine`, each engine's `state`
 `stopped` is fine: DPC starts the engine when a job runs. `not_installed` names what is
 missing; do not propose a job for that engine (see "Errors").
 
+The same report says which program will run a job. For ACE-Step, `engines.acestep.runs_on_by_job`
+gives, per job type, `{engine, reason}` with `engine` `audio.cpp` or `acestep.cpp` and the reason
+(the package is here, or what keeps the job on acestep.cpp); `engine` is null for same style and a
+song from a track's lyrics, which ACE-Step no longer makes, and the reason says so. For YuE2,
+`engines.yue2.runs_on_by_job` gives the same per job type for the stock backbone with no adapter,
+`runs_on_by_backbone` for a song from text on each backbone, and `runs_on_with_adapter` for one
+with an adapter; `engine` is `audio.cpp` or `yue2.cpp`. For the describer,
+`features.describe.runs_on` is `audio.cpp` or `llama-server`.
+
 ### 2. Propose ONE job
 
 `music_propose_job` makes one job per call. The `type` decides what `params` holds.
@@ -95,9 +104,9 @@ missing; do not propose a job for that engine (see "Errors").
 |---|---|---|
 | `generate_from_text` | A new song | `style` (required), `lyrics` (with `[verse]` / `[chorus]` tags; `null` for an instrumental), `variants` 1-4, `duration_s`, `engine`, `seed`, `vocal_language`; on `yue2` also `backbone`, `cot`, `adapters` (below); on `acemusic` the style and lyrics together are at most 4096 characters |
 | `edit` | Takes that change one region of a library track | `track_id`, `action`, `region` {`t_start`, `t_end`} in seconds, `text` (what is wrong there) |
-| `generate_similar` | A new song in the style of a library track | `track_id`, `caption`, `keep`, `lyrics_mode`; on `yue2` also `source_section`, `keep_from_source`, `section_words_first` (true by default: the words Whisper hears in the section are sung before the lyrics; each take is cut where the lyrics' first line begins and the takes are ranked by how many of their words are heard) |
+| `generate_similar` | A new song in the style of a library track (YuE2 only) | `track_id`, `caption`, `keep`, `lyrics_mode`; on `yue2` also `source_section`, `keep_from_source`, `section_words_first` (true by default: the words the lyrics transcriber hears in the section, Whisper unless `[music] lyrics_transcriber` is `gigaam_asr`, are sung before the lyrics; each take is cut where the lyrics' first line begins and the takes are ranked by how many of their words are heard) |
 | `cover` | Same melody, new arrangement | `track_id`, `caption` (the target style, required), `lyrics_mode` |
-| `generate_from_lyrics` | A new song from a track's lyrics | `track_id`, `caption` |
+| `generate_from_lyrics` | A new song from a track's lyrics (YuE2 only) | `track_id`, `caption` |
 | `separate_vocals` | Vocal and accompaniment FLAC stems of a local track (Mel-Band RoFormer on audio.cpp when its package is installed, else on the Python venv; `music_capabilities` names which, `separate_vocals.engine`) | `track_id` (required, local library track id; no `variants`) |
 
 Limits worth knowing before you ask:
@@ -108,18 +117,20 @@ Limits worth knowing before you ask:
 - **YuE2's model.** `backbone` picks the YuE2 weights: `stock` by default, or another name
   `music_capabilities` lists under `engines.yue2.backbones` with `present: true` (`rs-tw`, a
   fine-tune with its own non-commercial licence; `rs-ftw-4.6b-v2` and `rs-ftw-4.6b`, the larger
-  RS-FTW fine-tunes, CC BY-NC-SA 4.0, which run on audio.cpp: a song from text, from a track's
-  lyrics or a cover of it, on this node, with no adapter). `stock` runs on audio.cpp too when its 3B package is
-  downloaded there (`engines.yue2.backbones.stock.audiocpp.present`) and the song is from text, from
-  lyrics or a cover with no adapter; otherwise on yue2.cpp, as before. A cover on audio.cpp also needs its
-  SheetSage2 package (the score); an RS-FTW cover without it is refused, a stock one falls back to yue2.cpp
-  when that can transcribe. `cot` is `full` (default), `melody` or `off`.
+  RS-FTW fine-tunes, CC BY-NC-SA 4.0). Which program runs it follows the backbone: an RS-FTW backbone
+  always runs on audio.cpp (a song from text, from a track's lyrics, a cover or same style, with no
+  adapter); `rs-tw` and every adapter stay on yue2.cpp. `stock` runs on audio.cpp when its 3B package is
+  downloaded there (`engines.yue2.backbones.stock.audiocpp.present`) and the song names no adapter;
+  otherwise on yue2.cpp. On audio.cpp a cover also needs the SheetSage2 package (the score) and same
+  style the audio tokenizer's package: an RS-FTW cover or same-style song without it is refused, a
+  `stock` one falls back to yue2.cpp when that can do it. `cot` is `full` (default), `melody` or `off`.
   `adapters` is a list of at most 4 `{name, music, sound}`, names from `engines.yue2.adapters`;
   a voice adapter is for local listening only (its note says so), and an instrumental takes
   the instrumental adapter by rule. A backbone whose file is missing, or an adapter the folder
   does not hold, is refused before the person is asked. None of the three exist on `acestep`.
-- **Edit actions.** `regenerate_region` and `fix_seam` repaint the region on **acestep.cpp**
-  (the GPU) and make 2 takes. `remove_region` fades the region to silence in DPC's own code,
+- **Edit actions.** `regenerate_region` and `fix_seam` repaint the region on the GPU, on
+  audio.cpp's ACE-Step when its server and package are here, else on **acestep.cpp**, and make
+  2 takes. `remove_region` fades the region to silence in DPC's own code,
   makes 1 take and uses no GPU. A region is at most **30 s** and at least 50 ms, and must lie
   inside the track. The track is never changed: every take is a new file. You cannot ask for
   `cut_with_shift` (a removal that shortens the track); that is the person's word only.
@@ -297,7 +308,8 @@ and in a multi-node group, because playlists belong to the owner's personal libr
 2. `music_propose_job` with `type: "edit"`, `params: {"track_id": "trk_...", "action":
    "regenerate_region", "region": {"t_start": 70, "t_end": 76}, "text": "the vocal cracks;
    keep the same line, clean"}`. The card names `regenerate 1:10.0-1:16.0`, 2 takes,
-   acestep.cpp repaint. A region over 30 s is refused before the card.
+   acestep.cpp repaint (the card says "acestep.cpp repaint" whichever program runs it). A region
+   over 30 s is refused before the card.
 3. The two takes are new files beside the original. Say so: the original is untouched.
 
 **A cover.** `music_list_library` for the source; `music_propose_job` with `type: "cover"`,
@@ -323,6 +335,13 @@ or `ru`; a code DPC does not know is refused with the list of accepted ones). Si
   takes the source track's language if it knows it.
 - It is refused on `yue2` ("vocal_language is an acestep or acemusic param; yue2.cpp takes no
   language input") and on an instrumental. Leave it out there.
+
+**Who hears the words.** `[music] lyrics_transcriber` is `whisper` (default), `qwen3_asr` or
+`gigaam_asr`; it governs only the player's lyrics (Transcribe, Align, Auto-align and same style's
+section words), and it is the person's setting, not yours. With `qwen3_asr` or `gigaam_asr` the
+vocals are separated first and a missing server or package is a refusal. With `gigaam_asr`, Align,
+Auto-align and same style's section words also hear on GigaAM (Russian and English lyrics only;
+another language or a missing package goes to Whisper); `qwen3_asr` never serves them.
 
 ---
 
@@ -364,7 +383,7 @@ Failures read `⚠️ <doing> failed: <code>: <message>`.
 | What you see | Meaning | Do |
 |---|---|---|
 | `music_propose_job failed: unsupported: ... the acestep.cpp server binary is missing (...)` or `model file(s) missing in ...: ...` | That engine is not installed | Tell the owner what is missing; propose with the other engine if `music_capabilities` shows it `available`; missing model files the person installs from Create, a missing program is built by hand |
-| `unsupported: needs acestep.cpp: ...` | A repaint edit with no acestep.cpp | The same; `remove_region` needs only ffmpeg |
+| `unsupported: needs acestep.cpp or audio.cpp's ACE-Step: ...` | A repaint edit with neither program ready | The same; `remove_region` needs only ffmpeg |
 | `ffmpeg is not on PATH; an edit decodes the track with it (install ffmpeg)` | Edits need ffmpeg | Tell the owner to install it |
 | `invalid_params: ...` (names the field) | A param is out of range or wrongly typed | Fix it from the message; nothing was asked |
 | `requester_queue_full: ... at most 2 at once` | You already have 2 jobs queued or running | `music_check` them; wait or cancel one |
@@ -388,8 +407,10 @@ Failures read `⚠️ <doing> failed: <code>: <message>`.
   programs are still built by hand. DPC starts and stops them. You cannot install either. Paths:
   [CONFIGURATION.md `[music]`](../CONFIGURATION.md#music). On Linux and macOS acestep.cpp has no
   recipe yet and reports `not_installed`.
-- **Vocal separation and `acemusic` run on audio.cpp so far.** DPC starts, watches and stops the audio.cpp
-  server (`audiocpp_server`, [ADR-058](../decisions/058-dpcs-audio-models-run-on-one-engine-audio-cpp.md))
+- **Several models run on audio.cpp.** Vocal separation, `acemusic`, ACE-Step (songs from text, covers
+  and repaints), YuE2 (by backbone, above), the describer (Music Flamingo) and speech to text for the
+  lyrics all run there. DPC starts, watches and stops the audio.cpp server (`audiocpp_server`,
+  [ADR-058](../decisions/058-dpcs-audio-models-run-on-one-engine-audio-cpp.md))
   like the other music engines: it shows in the engine status as `audiocpp`, holds the card as
   `music:audiocpp`, keeps one model loaded, and unloads it when it lets go of the card. A
   `separate_vocals` job runs on it when the server binary and the Mel-Band RoFormer package are both
@@ -398,18 +419,22 @@ Failures read `⚠️ <doing> failed: <code>: <message>`.
   it with the ACE Music V1 Flash package, one request per variant; without the server or the package
   `acemusic` is `not_installed` and says which. Each package is loaded at the precision the person chose
   (`audiocpp_mel_band_roformer_precision`: `f16` default or `q8_0`; `audiocpp_ace_music_precision`:
-  `q8_0` default, `q4_0` or `f16`); the person downloads a missing package with its Download button in
-  the Music Player's engine settings (or "Install model files" in Create for ACE Music), through the
-  consent dialog with its size, expected VRAM and licence. You cannot download a package or change the
+  `q8_0` default, `q4_0` or `f16`; `audiocpp_ace_step_precision`: `bf16` default or `q8_0`;
+  `audiocpp_yue2_precision`: `q8_0` default or `bf16`; `audiocpp_qwen3_asr_precision` and
+  `audiocpp_gigaam_asr_precision` for the speech models); the person downloads a missing package with its
+  Download button in the Music Player's engine settings (or "Install model files" in Create for ACE Music),
+  through the consent dialog with its size, expected VRAM and licence. You cannot download a package or change the
   precision: when a reason names a missing package, tell the person where the button is. DPC does not
-  download the audio.cpp server itself yet. YuE2 and speech to text move to it in later steps. Its other
+  download the audio.cpp server itself yet. Its other
   keys are `audiocpp_binary`, `audiocpp_port` (9993), `audiocpp_idle_stop_s` and `audiocpp_models_dir`
   ([CONFIGURATION.md `[music]`](../CONFIGURATION.md#music)); it takes WAV only at the model's own
   rate, so DPC converts input with ffmpeg first (44.1 kHz stereo for the separator).
 - **Only YuE2 on peer nodes.** A `generate_from_text` job on `yue2` can run on another node's
   engine through `compute` (a `compute_sources` entry of `music_capabilities`,
   [ADR-054](../decisions/054-a-peer-runs-music-jobs-on-another-nodes-engines-through-a-remote-music-provider.md));
-  every other job type and acestep.cpp run on this node's engines only.
+  every other job type, ACE-Step and ACE Music run on this node's engines only. A peer runs
+  YuE2 on its yue2.cpp: an RS-FTW backbone (audio.cpp) is refused for a peer: name `stock` or `rs-tw`
+  there.
 - **No file posting among the twelve.** `chat_post_file` is a separate tool: it can post a take
   into the chat as an audio attachment, and only when the person asks for it.
 - **No scoring.** `music_describe_track`, `music_inspect_track` and QA describe or measure; none of them says which take is best.
