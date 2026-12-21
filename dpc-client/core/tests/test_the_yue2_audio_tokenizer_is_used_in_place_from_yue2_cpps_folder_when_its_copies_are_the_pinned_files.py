@@ -6,6 +6,7 @@ counts as present (no download offered) when either copy matches the pin."""
 
 import dataclasses
 import hashlib
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -198,7 +199,17 @@ def test_a_relative_yue2_models_folder_is_made_absolute_and_its_copies_are_hashe
     # a same-size copy with other bytes under the relative folder is not counted present by the fetcher
     config = {**_config(home), "yue2_models_dir": "rel/yue2" if relative else str(where)}
     assert pinned.missing(config) == []
-    _put(where / "serveurperso", HEAD_NAME, bytes(len(HEAD_BYTES)))
+    bad = _put(where / "serveurperso", HEAD_NAME, bytes(len(HEAD_BYTES)))
+    # Windows mtime ticks (~15.6 ms): advance mtime_ns so _matches_pin sees the overwrite rather than the cache.
+    st = bad.stat()
+    os.utime(bad, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000_000))
+    assert [f.name for f in pinned.missing(config)] == [HEAD_NAME]
+    # Sibling: a different-size overwrite invalidates the cache without changing mtime_ns.
+    good = _put(where / "serveurperso", HEAD_NAME, HEAD_BYTES)
+    st = good.stat()
+    os.utime(good, ns=(st.st_atime_ns, st.st_mtime_ns + 10_000_000_000))
+    assert pinned.missing(config) == []
+    _put(where / "serveurperso", HEAD_NAME, bytes(len(HEAD_BYTES) + 7))
     assert [f.name for f in pinned.missing(config)] == [HEAD_NAME]
 
 
