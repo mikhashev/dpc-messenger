@@ -194,6 +194,14 @@ export function downloadState(
     return keys.some(k => f[k] !== s[k]) ? 'unsaved' : 'ready';
 }
 
+/** The warnings a written save carries (core `save_music_settings`: `warnings`, e.g. a provider alias the reserved
+ *  describer word `audiocpp` hides): the non-empty strings, [] when the answer has none. The keys were still saved. */
+export function saveWarnings(data: unknown): string[] {
+    const list = (data as { warnings?: unknown } | null | undefined)?.warnings;
+    if (!Array.isArray(list)) return [];
+    return list.filter((w): w is string => typeof w === 'string' && w.trim() !== '').map(w => w.trim());
+}
+
 /** Enter in a text or number field commits it (a composing IME's Enter does not). */
 export function commitsOnEnter(e: { key: string; isComposing?: boolean }, el: { tagName?: string; type?: string } | null): boolean {
     if (e.key !== 'Enter' || e.isComposing) return false;
@@ -209,8 +217,8 @@ export interface AutosaveDeps {
     /** Sends the settings (only the keys that differ from the stored copy go out). */
     save(draft: MusicSettings): Promise<MusicAnswer<Record<string, any>>>;
     onSaving(on: boolean): void;
-    /** These keys were written: "Saved" shows beside them. */
-    onSaved(keys: string[], sent: Readonly<Record<string, unknown>>): void;
+    /** These keys were written: "Saved" shows beside them, with the save answer's `warnings` (`saveWarnings`). */
+    onSaved(keys: string[], sent: Readonly<Record<string, unknown>>, warnings: string[]): void;
     /** The core refused: the message shows beside these keys, and their values stay in the form. */
     onRefused(keys: string[], message: string): void;
     /** These keys start a new try: any earlier refusal or "Saved" beside them goes. */
@@ -271,7 +279,7 @@ export function createAutosave(deps: AutosaveDeps) {
             const a = await deps.save(draftForKeys(stored, form, send));
             if (a.ok) {
                 for (const k of send) refusedAt.delete(k);
-                deps.onSaved(send, Object.fromEntries(send.map(k => [k, asRecord(form)[k]])));
+                deps.onSaved(send, Object.fromEntries(send.map(k => [k, asRecord(form)[k]])), saveWarnings(a.data));
             } else if (a.field && send.includes(a.field)) {
                 // The core named the key at fault and wrote nothing: that key shows the refusal, the others go again.
                 refuse([a.field], a.message, form);

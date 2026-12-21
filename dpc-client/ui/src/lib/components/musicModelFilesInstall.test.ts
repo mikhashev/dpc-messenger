@@ -73,7 +73,7 @@ describe('the music settings\' audio.cpp packages', () => {
 
     it('a save reads the engines again, so the package line follows a precision chosen anew', () => {
         // the autosave sends through saveMusicSettingsForm; its saved handler reads the engines again
-        expect(settings).toMatch(/save: saveMusicSettingsForm,[\s\S]{0,400}onSaved: \(keys, sent\) => \{[\s\S]{0,700}void loadMusicJobs\(\);/);
+        expect(settings).toMatch(/save: saveMusicSettingsForm,[\s\S]{0,400}onSaved: \(keys, sent, said\) => \{[\s\S]{0,1100}void loadMusicJobs\(\);/);
     });
 });
 

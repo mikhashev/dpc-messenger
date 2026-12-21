@@ -75,6 +75,8 @@
   let errors = $state<Record<string, string>>({});
   /** The keys whose "Saved" is showing. */
   let saved = $state<Record<string, boolean>>({});
+  /** The warnings the save of each key answered with (`saveWarnings`): shown until the key is edited again. */
+  let warnings = $state<Record<string, string[]>>({});
   /** The keys queued or in flight: a Download that depends on one waits. */
   let busyKeys = $state<string[]>([]);
   /** The keys whose follow-up reload of the jobs is still running (one entry per save; a Download that
@@ -144,6 +146,9 @@
     const next = { ...errors };
     for (const k of keys) delete next[k];
     errors = next;
+    const warned = { ...warnings };
+    for (const k of keys) delete warned[k];
+    warnings = warned;
     // A new edit ends the earlier "Saved" beside the key.
     const shown = { ...saved };
     for (const k of keys) {
@@ -160,8 +165,14 @@
     save: saveMusicSettingsForm,
     onSaving: () => {},
     onBusy: (keys) => { if (!destroyed) busyKeys = keys; },
-    onSaved: (keys, sent) => {
+    onSaved: (keys, sent, said) => {
       showSaved(keys);
+      // The keys were written; what the core warned about stays beside them until they are edited again.
+      if (!destroyed && said.length) {
+        const next = { ...warnings };
+        for (const k of keys) next[k] = said;
+        warnings = next;
+      }
       // The keys now stand at what was sent: a value put back before the load lands is an edit, not the old copy.
       lastLoaded = markSent(lastLoaded, sent, keys);
       // The core stores a value normalised (a path stripped): the form takes it, or Download would wait for ever.
@@ -269,6 +280,8 @@
 {#snippet note(key: string)}
   {#if errors[key]}
     <span class="field-error" role="alert">{errors[key]}</span>
+  {:else if warnings[key]?.length}
+    <span class="warn-text" role="status" data-save-warning>Saved. {#each warnings[key] as w, i (i)}Warning: {w}. {/each}</span>
   {:else if saved[key]}
     <span class="saved" role="status">Saved</span>
   {/if}
@@ -639,6 +652,7 @@
   p { margin: 0; }
   .field-error { margin: 0; font-size: 12px; color: #f5a5a5; }
   .saved { font-size: 12px; color: #3fb68b; }
+  .warn-text { font-size: 12px; color: #f0c674; }
 
   .form-row { display: flex; gap: 12px; align-items: flex-start; flex-wrap: wrap; }
   .field { display: flex; flex-direction: column; gap: 4px; flex: 1 1 200px; min-width: 0; }

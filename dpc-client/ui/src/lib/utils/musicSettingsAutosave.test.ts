@@ -2,7 +2,7 @@ import { describe, it, expect } from 'vitest';
 import { emptyMusicSettings, musicSettingsPayload, type MusicSettings } from './musicSettings';
 import {
     adoptSaved, audioCppDownloadKeys, commitsOnEnter, createAutosave, createSerialRunner, downloadState, draftForKeys,
-    fixFirstText, isMissingNumber, markSent, mergeLoaded, NUMBER_NEEDED_TEXT,
+    fixFirstText, isMissingNumber, markSent, mergeLoaded, NUMBER_NEEDED_TEXT, saveWarnings,
 } from './musicSettingsAutosave';
 import type { MusicAnswer } from './musicPlayer';
 import settingsCard from '../components/music/MusicSettings.svelte?raw';
@@ -659,5 +659,48 @@ describe('review #954: the card and the player are wired to those rules (source 
     it('P3: minimising and closing the player go through the card\'s Close first', () => {
         expect(player).toMatch(/async function close\(\) \{\s*if \(!\(await settingsClosedFirst\(\)\)\) return;/);
         expect(player).toMatch(/if \(!minimised && !\(await settingsClosedFirst\(\)\)\) return;/);
+    });
+});
+
+// Review of c4330b9b..b740a7b9 (Zcode): the save of describe_alias audiocpp answers with `warnings` when a provider alias
+// of that name is hidden by the reserved word (1c43700e); the card did not read them.
+describe('a save answered with warnings', () => {
+    const NOTE = "the provider alias 'audiocpp' is not the describer: the word audiocpp is reserved for Music Flamingo on audio.cpp; rename the alias to use it";
+
+    it('saveWarnings reads the answer\'s list, and nothing from an answer without one', () => {
+        expect(saveWarnings({ status: 'ok', warnings: [NOTE] })).toEqual([NOTE]);
+        // neighbours: no key, an empty list, a non-list, blanks and non-strings, no answer
+        expect(saveWarnings({ status: 'ok' })).toEqual([]);
+        expect(saveWarnings({ warnings: [] })).toEqual([]);
+        expect(saveWarnings({ warnings: NOTE })).toEqual([]);
+        expect(saveWarnings({ warnings: ['  ', 3, null, ` ${NOTE} `] })).toEqual([NOTE]);
+        expect(saveWarnings(undefined)).toEqual([]);
+    });
+
+    it('onSaved gets the save\'s warnings with the saved keys; a save without them gets []', async () => {
+        const seen: [string[], string[]][] = [];
+        let answer: Record<string, any> = { status: 'ok', warnings: [NOTE] };
+        let stored = emptyMusicSettings();
+        const form = emptyMusicSettings();
+        const auto = createAutosave({
+            stored: () => stored, form: () => ({ ...form }),
+            save: async (draft) => { stored = { ...stored, ...musicSettingsPayload(stored, draft) } as MusicSettings; return { ok: true, data: answer }; },
+            onSaving: () => {}, onSaved: (keys, _sent, warnings) => seen.push([keys, warnings]), onRefused: () => {}, onCleared: () => {},
+        });
+        form.describe_alias = 'audiocpp';
+        await auto.commit('describe_alias');
+        answer = { status: 'ok' };
+        form.describe_alias = 'auto';
+        await auto.commit('describe_alias');
+        expect(seen).toEqual([[['describe_alias'], [NOTE]], [['describe_alias'], []]]);
+    });
+
+    it('the card shows the warnings beside the saved field until it is edited again (source guards)', () => {
+        const card = settingsCard.replace(/\r\n/g, '\n');
+        expect(card).toMatch(/onSaved: \(keys, sent, said\) => \{[\s\S]*?for \(const k of keys\) next\[k\] = said;\s*warnings = next;/);
+        expect(card).toMatch(/\{:else if warnings\[key\]\?\.length\}\s*<span class="warn-text" role="status" data-save-warning>Saved\. \{#each warnings\[key\] as w, i \(i\)\}Warning: \{w\}\. \{\/each\}<\/span>/);
+        expect(card).toMatch(/function clearErrors[\s\S]*?const warned = \{ \.\.\.warnings \};\s*for \(const k of keys\) delete warned\[k\];\s*warnings = warned;/);
+        // the describe field renders that note
+        expect(card).toMatch(/commit\('describe_alias'\)[\s\S]*?\{@render note\('describe_alias'\)\}/);
     });
 });
