@@ -146,3 +146,107 @@ def test_the_resolver_hashes_a_file_once_per_size_and_mtime(tmp_path, pinned, mo
     for _ in range(3):
         engine.package_path(HEAD.package)
     assert len(opened) == 1
+
+
+# -- Anti's and Zcode's review of 7003562a: the packages table, the fetcher and the registration agree ---------------
+
+
+def _row(engine):
+    return next(p for p in engine.packages() if p["family"] == FAMILY)
+
+
+@pytest.mark.parametrize("cut", [HEAD_BYTES[:-3], b""])       # a partial file, an empty one
+def test_a_cut_file_in_audio_cpps_folder_does_not_hide_a_good_copy_and_the_table_agrees(tmp_path, pinned, cut):
+    home, engine, yue2, own = _rig(tmp_path)
+    head, mert = _both_in(yue2 / "serveurperso")
+    _put(own / HEAD.package.parent, HEAD_NAME, cut)
+    assert engine.package_path(HEAD.package) == head and engine.package_path(ac.YUE2_MERT) == mert
+    row = _row(engine)
+    assert row["present"] is True and row["missing_files"] == [] and pinned.missing(_config(home)) == []
+    assert engine.package_install_info(FAMILY)["model_files_present"] is True
+
+
+def test_a_cut_file_with_no_copy_is_offered_for_download_and_the_table_agrees(tmp_path, pinned):
+    home, engine, yue2, own = _rig(tmp_path)
+    mine = _put(own / HEAD.package.parent, HEAD_NAME, HEAD_BYTES[:-3])
+    _put(yue2 / "serveurperso", MERT_NAME, MERT_BYTES)
+    assert engine.package_path(HEAD.package) == mine
+    row = _row(engine)
+    assert row["present"] is False and [m["name"] for m in row["missing_files"]] == [HEAD_NAME]
+    assert [f.name for f in pinned.missing(_config(home))] == [HEAD_NAME]
+    # the neighbour: the own file of the pinned size, other bytes, still wins (`package_pin_problem` names it)
+    _put(own / HEAD.package.parent, HEAD_NAME, bytes(len(HEAD_BYTES)))
+    _put(yue2 / "serveurperso", HEAD_NAME, HEAD_BYTES)
+    assert engine.package_path(HEAD.package) == own / HEAD.package
+    assert engine.package_pin_problem(FAMILY, HEAD) is not None
+
+
+@pytest.mark.parametrize("relative", [True, False])
+def test_a_relative_yue2_models_folder_is_made_absolute_and_its_copies_are_hashed(tmp_path, pinned, monkeypatch,
+                                                                                  relative):
+    home = tmp_path / "dpc"
+    install_binary(home)
+    monkeypatch.chdir(tmp_path)
+    where = tmp_path / "rel" / "yue2"
+    engine = make_engine(home, {"yue2_models_dir": "rel/yue2" if relative else str(where)})
+    head, mert = _both_in(where / "serveurperso")
+    path = engine.package_path(HEAD.package)
+    assert path.is_absolute() and path == head
+    options = dict(engine.yue2_registration("rs-ftw-4.6b-v2", audio_tokenizer=True).session_options)
+    assert Path(options[ac.YUE2_AUDIO_TOKENIZER_OPTION]).is_absolute()
+    assert Path(options[ac.YUE2_MERT_OPTION]) == mert
+    # a same-size copy with other bytes under the relative folder is not counted present by the fetcher
+    config = {**_config(home), "yue2_models_dir": "rel/yue2" if relative else str(where)}
+    assert pinned.missing(config) == []
+    _put(where / "serveurperso", HEAD_NAME, bytes(len(HEAD_BYTES)))
+    assert [f.name for f in pinned.missing(config)] == [HEAD_NAME]
+
+
+def test_a_relative_audio_cpp_models_folder_is_named_absolute_to_the_server(tmp_path, monkeypatch):
+    home = tmp_path / "dpc"
+    install_binary(home)
+    monkeypatch.chdir(tmp_path)
+    engine = make_engine(home, {"audiocpp_models_dir": "models-here"})
+    assert engine.package_path(ac.ROSVOT_PACKAGE) == tmp_path / "models-here" / ac.ROSVOT_PACKAGE
+    assert make_engine(home).package_path(ac.ROSVOT_PACKAGE) == ac.default_models_dir(home) / ac.ROSVOT_PACKAGE
+
+
+def test_yue2_cpps_folder_itself_is_looked_in_last(tmp_path, pinned):
+    home, engine, yue2, own = _rig(tmp_path)
+    root_head, root_mert = _both_in(yue2)
+    assert engine.package_path(HEAD.package) == root_head and engine.package_path(ac.YUE2_MERT) == root_mert
+    assert _row(engine)["missing_files"] == [] and pinned.missing(_config(home)) == []
+    converted = _put(yue2 / "converted", HEAD_NAME, HEAD_BYTES)           # a subfolder's copy comes first
+    assert engine.package_path(HEAD.package) == converted
+
+
+def test_a_running_server_and_the_table_read_the_same_yue2_folder_after_it_changed(tmp_path, pinned):
+    home = tmp_path / "dpc"
+    install_binary(home)
+    first, second = tmp_path / "first", tmp_path / "second"
+    values = {"audiocpp_port": "0", "yue2_models_dir": str(first)}
+
+    def config():
+        return ac.read_config(lambda s, k, f=None: values.get(k, f), home)
+    engine = make_engine(home, values)
+    engine._config_source = config
+    _both_in(second / "serveurperso")
+    engine.alive = lambda: True                    # a running server keeps `self.config`; the table reads the settings
+    values["yue2_models_dir"] = str(second)
+    assert engine.config.yue2_models_dir == first                          # the server's own config is the old one
+    row = _row(engine)
+    assert row["present"] is True and row["missing_files"] == []
+    assert engine.package_install_info(FAMILY)["model_files_present"] is True
+    # and back: the copy is not in the folder the settings name now
+    values["yue2_models_dir"] = str(first)
+    row = _row(engine)
+    assert row["present"] is False and [m["name"] for m in row["missing_files"]] == [HEAD_NAME, MERT_NAME]
+
+
+def test_a_files_verdict_is_kept_per_pin(tmp_path, pinned):
+    path = _put(tmp_path, HEAD_NAME, HEAD_BYTES)
+    pin = pinned.PRECISIONS[ac.YUE2_AUDIO_TOKENIZER_PRECISION]
+    other = dataclasses.replace(pin, sha256="0" * 64)
+    assert mmf._matches_pin(path, other) is False
+    assert mmf._matches_pin(path, pin) is True          # the first verdict is not read for another pin
+    assert mmf._matches_pin(path, other) is False

@@ -1085,19 +1085,24 @@ class AudioCppServer(SupervisedEngine):
 
     def package_path(self, package: Path) -> Path:
         """A model package's file under `[music] audiocpp_models_dir`; for the YuE2 audio tokenizer's two files, when that
-        folder has none, yue2.cpp's copy that is the pinned file (`music_model_fetcher.yue2_cpp_copy`: `serveurperso/`,
-        then `converted/`, of `[music] yue2_models_dir`), used in place and never copied. The folder's own file wins when
-        it is there, so a differing one is named by `package_pin_problem` as before. Blocking the first time a copy is
-        seen (it is hashed once per size and mtime)."""
-        own = self.config.models_dir / package
-        if package in _YUE2_AUDIO_TOKENIZER_FILES and not own.is_file():
-            from ..managers import music_model_fetcher as mmf
+        folder has none in place, yue2.cpp's copy that is the pinned file (`music_model_fetcher.yue2_cpp_copy`:
+        `serveurperso/`, then `converted/`, then the folder itself, of `[music] yue2_models_dir`), used in place and never
+        copied. The folder's own file wins when it has the pinned size, the fetcher's own test (`has_pinned_size`), so a
+        same-size differing one is named by `package_pin_problem` as before, and a cut one does not hide a good copy that
+        the fetcher counts as present. Both folders are read from the settings of now (`_settings_now`, as `packages`
+        reads them) and made absolute: audio.cpp resolves a relative path against its own model root, not DPC's working
+        folder. Blocking the first time a copy is seen (it is hashed once per size and mtime)."""
+        from ..managers import music_model_fetcher as mmf
+        now = self._settings_now()
+        own = mmf.absolute_folder(now.models_dir) / package
+        if package in _YUE2_AUDIO_TOKENIZER_FILES:
             models = mmf.for_package(YUE2_AUDIO_TOKENIZER_FAMILY)
             pinned = (models.PRECISIONS[YUE2_AUDIO_TOKENIZER_PRECISION] if package == YUE2_AUDIO_TOKENIZER_HEAD
                       else models.COMPANIONS[package.as_posix()])
-            copy = mmf.yue2_cpp_copy(pinned, self.config.yue2_models_dir)
-            if copy is not None:
-                return copy
+            if not mmf.has_pinned_size(own, pinned):
+                copy = mmf.yue2_cpp_copy(pinned, now.yue2_models_dir)
+                if copy is not None:
+                    return copy
         return own
 
     def package_present(self, precision: PackagePrecision) -> bool:

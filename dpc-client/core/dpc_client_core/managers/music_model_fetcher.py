@@ -174,18 +174,36 @@ class PinnedFile:
 
 YUE2_AUDIO_TOKENIZER_FAMILY = "yue2_audio_tokenizer"
 # The folders of yue2.cpp's models folder whose copies of the audio tokenizer's two files audio.cpp uses in place, in the
-# order they are tried (`music/yue2.py` TOKENIZER_FILES names the same two before the folder itself).
-YUE2_CPP_COPY_FOLDERS: Tuple[str, ...] = ("serveurperso", "converted")
-# `(path, size, mtime_ns)` -> whether the file hashed to its pin: a file is hashed once per size and mtime, not at every look.
-_COPY_VERDICTS: Dict[Tuple[str, int, int], bool] = {}
+# order they are tried: `music/yue2.py` TOKENIZER_FILES' order, the folder itself ("") last.
+YUE2_CPP_COPY_FOLDERS: Tuple[str, ...] = ("serveurperso", "converted", "")
+# `(path, size, mtime_ns, pinned sha256)` -> whether the file hashed to that pin: a file is hashed once per size and mtime
+# for each pin, not at every look.
+_COPY_VERDICTS: Dict[Tuple[str, int, int, str], bool] = {}
+
+
+def absolute_folder(folder: Any) -> Path:
+    """`folder` (a setting's path) made absolute against DPC's working folder, without following links: what DPC's own
+    checks read, and what a child that resolves a relative path against its own folder must be given."""
+    return Path(os.path.abspath(os.path.expanduser(str(folder))))
 
 
 def yue2_cpp_copy_paths(pinned: PinnedFile, yue2_models_dir: Any) -> List[Path]:
     """Where yue2.cpp's own copy of `pinned` may be, in the order tried (nothing without its folder): the file's name
-    under each of `YUE2_CPP_COPY_FOLDERS` in `yue2_models_dir`."""
+    under each of `YUE2_CPP_COPY_FOLDERS` in `yue2_models_dir`, made absolute (`absolute_folder`)."""
     if not yue2_models_dir:
         return []
-    return [Path(yue2_models_dir) / sub / Path(pinned.target).name for sub in YUE2_CPP_COPY_FOLDERS]
+    root = absolute_folder(yue2_models_dir)
+    return [root / sub / Path(pinned.target).name if sub else root / Path(pinned.target).name
+            for sub in YUE2_CPP_COPY_FOLDERS]
+
+
+def has_pinned_size(path: Path, pinned: PinnedFile) -> bool:
+    """Whether `path` is a file of the pinned size: what counts as in place in a package's own folder (`_present`, and
+    audio.cpp's `package_path`, which must agree with it)."""
+    try:
+        return path.is_file() and path.stat().st_size == pinned.size
+    except OSError:
+        return False
 
 
 def _matches_pin(path: Path, pinned: PinnedFile) -> bool:
@@ -197,7 +215,7 @@ def _matches_pin(path: Path, pinned: PinnedFile) -> bool:
         return False
     if not path.is_file() or st.st_size != pinned.size:
         return False
-    key = (str(path), st.st_size, st.st_mtime_ns)
+    key = (str(path), st.st_size, st.st_mtime_ns, pinned.sha256)
     verdict = _COPY_VERDICTS.get(key)
     if verdict is None:
         digest = hashlib.sha256()
@@ -747,12 +765,8 @@ class MusicModelSet:
     # -- the reads ---------------------------------------------------------------------
 
     def _present(self, pinned: PinnedFile, folder: Path, config: Optional[Dict[str, Any]] = None) -> bool:
-        target = folder / pinned.target
-        try:
-            if target.is_file() and target.stat().st_size == pinned.size:
-                return True
-        except OSError:
-            pass
+        if has_pinned_size(folder / pinned.target, pinned):
+            return True
         for rel in self._elsewhere(pinned.role, config, pinned):
             if rel == pinned.target:
                 continue
