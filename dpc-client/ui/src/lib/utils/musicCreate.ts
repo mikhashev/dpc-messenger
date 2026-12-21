@@ -199,9 +199,20 @@ export interface EngineInfo extends MusicEngine {
     install?: EngineInstall;
     /** The credit the engine's licence asks the player to show (ACE Music: its section 3). */
     attribution?: EngineAttribution;
-    /** ACE-Step only (core `acestep_runs_on_by_job`): where each job type runs now, `audio.cpp` or `acestep.cpp`.
-     *  An older core, and a peer's report, has none. */
-    runs_on_by_job?: Record<string, { engine: string; reason?: string }>;
+    /** ACE-Step and YuE2 (core `acestep_runs_on_by_job`, `yue2_runs_on`): where each job type runs now, `audio.cpp`, or
+     *  `acestep.cpp` / `yue2.cpp`. YuE2's is for the stock backbone and no adapter. An older core, and a peer's report,
+     *  has none. */
+    runs_on_by_job?: Record<string, RunsOn>;
+    /** YuE2 only (core `yue2_runs_on`): where a song from text runs on each backbone, with no adapter. */
+    runs_on_by_backbone?: Record<string, RunsOn>;
+    /** YuE2 only: where a song from text runs on the stock backbone with an adapter. */
+    runs_on_with_adapter?: RunsOn;
+}
+
+/** One answer of the report's `runs_on*` fields: the program that does the work, and what makes it so. */
+export interface RunsOn {
+    engine: string;
+    reason?: string;
 }
 
 export interface EngineAttribution {
@@ -767,10 +778,12 @@ export function aceMusicPrecisionLabel(caps: MusicCapabilities | null | undefine
 }
 
 /** The line beside the form's heading for an engine choice: ACE Music's names the chosen precision, ACE-Step's the
- *  program and the precision a song from text runs at (`aceStepDetail`). */
+ *  program and the precision a song from text runs at (`aceStepDetail`), YuE2's the program it runs on and what differs
+ *  with a backbone or an adapter (`yue2Detail`). */
 export function engineChoiceDetail(choice: { key: EngineKey; detail: string },
                                    caps: MusicCapabilities | null | undefined): string {
     if (choice.key === 'acestep') return aceStepDetail(caps);
+    if (choice.key === 'yue2') return yue2Detail(choice, caps);
     return choice.key === 'acemusic' ? aceMusicDetail(aceMusicPrecisionLabel(caps)) : choice.detail;
 }
 
@@ -805,10 +818,11 @@ export function installModelFilesName(engineLabel: string, offer: EngineInstallO
     return `audio.cpp ${pkg.name}${precision ? ` ${precision}` : ''} package`;
 }
 
-/** An engine choice's name in the picker and on the buttons: ACE-Step names the program that runs a song from text
+/** An engine choice's name in the picker and on the buttons: ACE-Step and YuE2 name the program that runs a song from text
  *  now (`runs_on_by_job`), the rest are as `ENGINE_CHOICES` has them. */
 export function engineChoiceLabel(choice: { key: EngineKey; label: string },
                                   caps: MusicCapabilities | null | undefined): string {
+    if (choice.key === 'yue2') return choice.label.replace(/\(yue2\.cpp\)$/, `(${yue2ProgramOf(caps)})`);
     return choice.key === 'acestep' ? choice.label.replace(/\(acestep\.cpp\)$/, `(${acestepProgramOf(caps)})`) : choice.label;
 }
 
@@ -992,6 +1006,42 @@ export function acestepRunsOnAudioCpp(caps: MusicCapabilities | null | undefined
 /** The engine program ACE-Step's `jobType` runs on, as a person reads it: `audio.cpp` or `acestep.cpp`. */
 export function acestepProgramOf(caps: MusicCapabilities | null | undefined, jobType?: string | null): string {
     return acestepRunsOnAudioCpp(caps, jobType) ? 'audio.cpp' : 'acestep.cpp';
+}
+
+/** The engine program YuE2's `jobType` (a song from text when none is named) runs on with the stock backbone and no
+ *  adapter, as the core's `runs_on_by_job` says: `audio.cpp` or `yue2.cpp`. A report without the table (an older core, a
+ *  peer's) says yue2.cpp, the engine it always was. */
+export function yue2ProgramOf(caps: MusicCapabilities | null | undefined, jobType?: string | null): string {
+    return caps?.engines?.yue2?.runs_on_by_job?.[jobType || TEXT_JOB_TYPE]?.engine === 'audio.cpp' ? 'audio.cpp' : 'yue2.cpp';
+}
+
+/** The detail line's tail when the answer depends on the backbone or an adapter: what runs on the other program than a song
+ *  from text with the stock backbone does (`runs_on_by_backbone`, `runs_on_with_adapter`), e.g. ` · with RS-TW or an
+ *  adapter: yue2.cpp`; empty when everything runs on `program` or the report has no such fields. */
+function yue2OtherwiseText(caps: MusicCapabilities | null | undefined, program: string): string {
+    const info = caps?.engines?.yue2;
+    const other = new Map<string, string[]>();
+    const add = (engine: string | null | undefined, name: string) => {
+        if (!engine || engine === program) return;
+        const names = other.get(engine) ?? [];
+        if (!names.includes(name)) names.push(name);
+        other.set(engine, names);
+    };
+    for (const [backbone, answer] of Object.entries(info?.runs_on_by_backbone ?? {})) {
+        add(answer?.engine, backbone.startsWith('rs-ftw') ? 'RS-FTW' : backbone === 'stock' ? 'the stock backbone' : 'RS-TW');
+    }
+    add(info?.runs_on_with_adapter?.engine, 'an adapter');
+    return [...other].map(([engine, names]) => ` · with ${names.join(' or ')}: ${engine}`).join('');
+}
+
+/** YuE2's line: the program `runs_on_by_job` names for a song from text, the 3B backbone and, on audio.cpp, the
+ *  precision of its package (`backbones.stock.audiocpp.precision`), then what runs on the other program (`yue2OtherwiseText`). */
+function yue2Detail(choice: { detail: string }, caps: MusicCapabilities | null | undefined): string {
+    const program = yue2ProgramOf(caps);
+    const precision = caps?.engines?.yue2?.backbones?.stock?.audiocpp?.precision;
+    const quant = program === 'audio.cpp' && precision ? precision.toUpperCase() : 'Q8';
+    const own = program === 'yue2.cpp' ? choice.detail : `${program} · YuE2 3B ${quant} · one run per variant · FLAC`;
+    return own + yue2OtherwiseText(caps, program);
 }
 
 /** The engine whose live state the Create panel shows and whose Start and Stop it presses: audio.cpp's for ACE Music

@@ -32,7 +32,7 @@ def test_the_map_is_runs_on_by_job_and_its_values_are_the_one_vocabulary(tmp_pat
     assert all(v["engine"] in js.RUNS_ON_ENGINES and v["reason"] for v in by_job.values())
     assert js.RUNS_ON_ENGINES == ("audio.cpp", "llama-server", "acestep.cpp", "yue2.cpp")
     # Neighbour: nowhere else in the report is there a `runs_on_by_job`, and the other engines carry neither field.
-    assert [k for k, v in report["engines"].items() if "runs_on_by_job" in v] == ["acestep"]
+    assert [k for k, v in report["engines"].items() if "runs_on_by_job" in v] == ["yue2", "acestep"]    # YuE2's: same shape
     assert [k for k, v in report["engines"].items() if "runs_on" in v] == []
 
 

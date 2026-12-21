@@ -55,7 +55,7 @@
     type SongSource,
   } from '$lib/utils/musicSimilar';
   import {
-    BACKBONE_CHOICES, VOCAL_LANGUAGES, VOCAL_LANGUAGE_AUTO, VOCAL_LANGUAGE_AUTO_SOURCE, acestepProgramOf, backboneBlocked, runsOnText, vocalLanguageLabel,
+    BACKBONE_CHOICES, VOCAL_LANGUAGES, VOCAL_LANGUAGE_AUTO, VOCAL_LANGUAGE_AUTO_SOURCE, acestepProgramOf, backboneBlocked, runsOnText, vocalLanguageLabel, yue2ProgramOf,
   } from '$lib/utils/musicCreate';
 
   let { source, mode = 'same_style', region = null, initial = null, onclose, oncreate }: {
@@ -228,7 +228,7 @@
       <label class="field">
         <span class="field-label">Engine</span>
         <select class="list-select" value={form.engine} onchange={pickEngine}>
-          <option value="yue2">yue2.cpp · continues the track's opening</option>
+          <option value="yue2">{yue2ProgramOf(caps, 'generate_similar')} · continues the track's opening</option>
           <option value="acestep">{acestepProgramOf(caps, 'generate_similar')} · text2music</option>
         </select>
       </label>
@@ -341,7 +341,7 @@
       <label class="field">
         <span class="field-label">Engine</span>
         <select class="list-select" value={form.engine} onchange={pickEngine}>
-          <option value="yue2">yue2.cpp · SheetSage2 score</option>
+          <option value="yue2">{yue2ProgramOf(caps, 'cover')} · SheetSage2 score</option>
           <option value="acestep">{acestepProgramOf(caps, 'cover')} · cover</option>
         </select>
       </label>

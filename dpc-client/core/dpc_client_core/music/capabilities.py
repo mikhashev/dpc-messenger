@@ -83,6 +83,7 @@ ENGINE_LICENCE_SUMMARIES: Dict[str, str] = {
 }
 ACE_MUSIC_ENGINE_NAME = "ACE Music V1 Flash (audio.cpp)"
 ACE_STEP_ENGINE_NAME = "ACE-Step 1.5 Turbo (audio.cpp)"
+YUE2_AUDIOCPP_NAME = "YuE2 (audio.cpp)"
 
 
 def yue2_audiocpp_model_entry(backbone: str, precision: str, file: Optional[str] = None) -> Dict[str, Any]:
@@ -474,7 +475,7 @@ class MusicCapabilities:
         if not st.available:
             return cpp
         return EngineStatus(state=st.state, key=js.ENGINE_YUE2, supervised=True, version=st.version, models=st.models,
-                            card_wait=st.card_wait, engine_id="audio.cpp", name="YuE2 (audio.cpp)",
+                            card_wait=st.card_wait, engine_id="audio.cpp", name=YUE2_AUDIOCPP_NAME,
                             reason=f"backbone {', '.join(ready)} on audio.cpp; yue2.cpp: {cpp.reason}")
 
     def acestep_cpp_status(self) -> EngineStatus:
@@ -524,6 +525,71 @@ class MusicCapabilities:
                               "reason": f"{ACE_STEP_ENGINE_NAME}: the server and the package are here"}
                              if problem is None else {"engine": js.RUNS_ON_ACESTEP_CPP, "reason": _without_path(problem)})
         return out
+
+    def yue2_runs_on(self) -> Dict[str, Any]:
+        """Where YuE2 runs now, in ACE-Step's shape and words (`acestep_runs_on_by_job`): `{runs_on_by_job,
+        runs_on_by_backbone, runs_on_with_adapter}`, each entry `{engine, reason}` with `engine` `audio.cpp` or `yue2.cpp`
+        (`js.RUNS_ON_ENGINES`'s words). The answer depends on the job's backbone and adapters, so it is given for each:
+        `runs_on_by_job` for a job of that type with the stock backbone and no adapter (what the forms send), `runs_on_by_backbone`
+        for a song from text on that backbone with no adapter, `runs_on_with_adapter` for a song from text on the stock
+        backbone with an adapter. The engine is the runner's own rule (`runner.yue2_on_audiocpp`) asked once per case, not a
+        copy of it; the reason says what makes it so, from the same problems the door reads. No path: the report
+        reaches peers."""
+        from . import runner   # runner imports this module
+        audiocpp = self._engines.get(AUDIOCPP_KEY)
+
+        def entry(job_type: str, params: Mapping[str, Any], why_not: Callable[[], Optional[str]],
+                  here: str) -> Dict[str, Any]:
+            case = {"engine": js.ENGINE_YUE2, **params}
+            try:
+                on_audiocpp = runner.yue2_on_audiocpp(job_type, case, audiocpp)
+            except Exception:
+                logger.warning("music: asking whether YuE2 runs on audio.cpp failed", exc_info=True)
+                on_audiocpp = False
+            if on_audiocpp:
+                return {"engine": js.RUNS_ON_AUDIOCPP, "reason": here}
+            try:
+                problem = why_not()
+            except Exception:
+                logger.warning("music: asking why YuE2 does not run on audio.cpp failed", exc_info=True)
+                problem = None
+            return {"engine": js.RUNS_ON_YUE2_CPP, "reason": _without_path(problem or "audio.cpp does not run it")}
+
+        stock = {"backbone": js.YUE2_STOCK}
+        by_job = {
+            js.GENERATE_FROM_TEXT: entry(js.GENERATE_FROM_TEXT, stock, lambda: self._text_on_audiocpp_problem(js.YUE2_STOCK),
+                                         f"{YUE2_AUDIOCPP_NAME}: the server and the package are here"),
+            js.GENERATE_FROM_LYRICS: entry(js.GENERATE_FROM_LYRICS, stock,
+                                           lambda: self._text_on_audiocpp_problem(js.YUE2_STOCK),
+                                           f"{YUE2_AUDIOCPP_NAME}: the server and the package are here"),
+            js.COVER: entry(js.COVER, stock, lambda: self._cover_on_audiocpp_problem(js.YUE2_STOCK),
+                            f"{YUE2_AUDIOCPP_NAME}: the server, SheetSage2's package and the package are here"),
+            js.GENERATE_SIMILAR: entry(js.GENERATE_SIMILAR, stock,
+                                       lambda: self._same_style_on_audiocpp_problem(js.YUE2_STOCK),
+                                       f"{YUE2_AUDIOCPP_NAME}: the server, the audio tokenizer's package and the package "
+                                       "are here"),
+        }
+        by_backbone = {
+            b: entry(js.GENERATE_FROM_TEXT, {"backbone": b},
+                     (lambda b=b: self._text_on_audiocpp_problem(b)) if b in js.YUE2_AUDIOCPP_BACKBONES
+                     else (lambda b=b: f"the {b} backbone is yue2.cpp's own; audio.cpp has no package for it"),
+                     f"{YUE2_AUDIOCPP_NAME}: the {b} backbone runs on audio.cpp only")
+            for b in js.YUE2_BACKBONES
+        }
+        with_adapter = entry(js.GENERATE_FROM_TEXT, {**stock, "adapters": [{"name": "adapter"}]},
+                             lambda: "audio.cpp loads no adapter", f"{YUE2_AUDIOCPP_NAME}: with an adapter")
+        return {"runs_on_by_job": by_job, "runs_on_by_backbone": by_backbone, "runs_on_with_adapter": with_adapter}
+
+    def _text_on_audiocpp_problem(self, backbone: str) -> Optional[str]:
+        """Why a YuE2 song from text (or from lyrics) with `backbone` cannot run on audio.cpp: the server, or that
+        backbone's package (`AudioCppServer.yue2_problem`), as `runner.yue2_on_audiocpp` asks it. None when it can."""
+        engine = self._engines.get(AUDIOCPP_KEY)
+        if engine is None:
+            return "audio.cpp is not set up in this DPC"
+        ask = getattr(engine, "yue2_problem", None)
+        if not callable(ask):
+            return "audio.cpp does not report its YuE2 package"
+        return ask(backbone)
 
     def _ace_music_status(self) -> EngineStatus:
         """ACE Music's status: audio.cpp's, under ACE Music's name and key, or `not_installed` with the reason
@@ -1288,6 +1354,7 @@ class MusicCapabilities:
                 **self._form_info(k),
                 **self._install_info(k),
                 **({"runs_on_by_job": self.acestep_runs_on_by_job()} if k == js.ENGINE_ACESTEP and self._engines else {}),
+                **(self.yue2_runs_on() if k == js.ENGINE_YUE2 and self._engines else {}),
             }
         vocal_separator_entry: Optional[Dict[str, Any]] = None
         if self._vocal_separator is not None:
