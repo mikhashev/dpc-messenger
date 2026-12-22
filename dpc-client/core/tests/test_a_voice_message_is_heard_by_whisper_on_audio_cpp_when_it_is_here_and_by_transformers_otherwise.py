@@ -18,7 +18,7 @@ import weakref
 
 import pytest
 
-from dpc_client_core.managers import card_lease as cl
+from dpc_client_core.managers import audiocpp_fetcher, card_lease as cl
 from dpc_client_core.music import audiocpp as ac
 from dpc_client_core.music.identity import MediaTools
 from dpc_client_core.providers import whisper_provider as wp
@@ -47,8 +47,11 @@ def ffmpeg(monkeypatch):
     monkeypatch.setattr(ac, "AudioCppTranscriber", FakeTranscriber)
 
 
-def audiocpp_here(tmp_path, monkeypatch, *, binary=True, package=True, modes=""):
+def audiocpp_here(tmp_path, monkeypatch, *, binary=True, package=True, modes="", card_backend=None):
+    """audio.cpp installed in a home of the test's own. `card_backend` is the `--backend` DPC's pinned build is given where a
+    card is seen: None (cuda, the Windows build) on every host the suite runs on; `vulkan` is the Linux build."""
     home = tmp_path / "dpc"
+    monkeypatch.setattr(audiocpp_fetcher, "server_backend", lambda card: card_backend if card else "cpu")
     if binary:
         install_binary(home)
     if package:

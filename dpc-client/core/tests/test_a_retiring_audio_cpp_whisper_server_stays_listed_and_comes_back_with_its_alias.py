@@ -245,14 +245,15 @@ async def test_a_retired_provider_object_is_not_warm_and_a_server_being_retired_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("config,location,device", [
-    ({"device": "cuda"}, "vram", "cuda"),
-    ({"device": "mps"}, "unified", "metal"),                          # Metal memory is the machine's, as the transformers path says
-    ({"device": "cpu"}, "ram", "cpu"),
+@pytest.mark.parametrize("config,card_backend,location,device", [
+    ({"device": "cuda"}, None, "vram", "cuda"),
+    ({"device": "cuda"}, "vulkan", "vram", "vulkan"),                       # DPC's Linux build has no CUDA backend
+    ({"device": "mps"}, None, "unified", "metal"),                          # Metal memory is the machine's, as the transformers path says
+    ({"device": "cpu"}, None, "ram", "cpu"),
 ])
 async def test_the_loaded_models_list_labels_a_servers_memory_by_the_backend_it_runs_on(
-        tmp_path, monkeypatch, config, location, device):
-    audiocpp_here(tmp_path, monkeypatch)
+        tmp_path, monkeypatch, config, card_backend, location, device):
+    audiocpp_here(tmp_path, monkeypatch, card_backend=card_backend)
     p = provider(monkeypatch, **config)
     try:
         await p.transcribe(str(a_voice(tmp_path)))
