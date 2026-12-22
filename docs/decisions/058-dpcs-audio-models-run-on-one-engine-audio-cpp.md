@@ -354,6 +354,8 @@ through the same steps, into `<DPC home>/bin/audio.cpp/<tag>/<platform>/`. The c
    - Windows x64: CUDA 13.3 with its runtime. The server imports `cufft64_12.dll` from the runtime archive, so both
      are needed even on the CPU; with the card hidden and no CUDA toolkit on the PATH the installed server lists its CPU
      device (2026-12-22). The cost: 0.86 GB on a machine with no NVIDIA card.
+     A card older than the RTX 20 series or a driver older than 580 cannot run this CUDA build; `nvidia-smi` is asked
+     once per process, and the server then starts with `--backend cpu` and one WARNING.
    - macOS: Metal on Apple Silicon (cross-built, never run on a real Mac), the CPU on Intel.
    - Linux x64: `vulkan-portable`. `cuda12.8-colab` is not usable on an ordinary machine: it links `libcuda`, NCCL and the
      CUDA 12.8 runtime under `/usr/local/cuda`, and no archive of the release carries NCCL. The plain Vulkan and CPU

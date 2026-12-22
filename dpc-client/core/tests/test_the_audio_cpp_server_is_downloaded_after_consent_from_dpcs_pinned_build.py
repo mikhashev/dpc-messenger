@@ -39,11 +39,24 @@ def on(monkeypatch, system, machine, glibc="glibc 2.39"):
     monkeypatch.setattr(audiocpp, "BINARY_NAME", fetcher.server_binary_name())   # read from the real host at import
 
 
+def cards(monkeypatch, *answer):
+    """What nvidia-smi says of the cards here: `(driver, compute capability)` each."""
+    monkeypatch.setattr(fetcher, "_nvidia_cards", lambda: list(answer))
+    fetcher.cuda_problem.cache_clear()
+
+
+@pytest.fixture(autouse=True)
+def _forget_the_card():
+    yield
+    fetcher.cuda_problem.cache_clear()
+
+
 @pytest.fixture
 def home(tmp_path, monkeypatch):
     dpc = tmp_path / "dpc-home"
     dpc.mkdir()
     monkeypatch.setattr(fetcher, "DPC_HOME", dpc)
+    cards(monkeypatch, ("596.86", "12.0"))   # never the host's own nvidia-smi
 
     def _no_network(*a, **kw):
         raise AssertionError("the network was reached inside the test")
@@ -171,6 +184,44 @@ def test_the_pinned_build_is_started_on_the_backend_it_has(monkeypatch, home, sy
     assert config_of(home).backend == backend
     # An override is a build DPC knows nothing of: no backend is passed, as before.
     assert config_of(home, audiocpp_binary=str(home / "own" / "srv")).backend is None
+
+
+OLD_GTX, OLD_DRIVER, GOOD = ("596.86", "6.1"), ("579.99", "8.9"), ("580.65.06", "7.5")
+
+
+@pytest.mark.parametrize("answer,backend", [
+    ([OLD_GTX], "cpu"), ([OLD_DRIVER], "cpu"),
+    ([GOOD], None),                           # the oldest card and driver that work
+    ([OLD_GTX, GOOD], None),                  # one good card is enough
+    ([], None), ([("[N/A]", "7.5")], None),   # no answer, or one that cannot be read: tried on the card, as before
+])
+def test_a_card_or_driver_too_old_for_the_cuda_build_runs_it_on_the_cpu(monkeypatch, home, caplog, answer, backend):
+    on(monkeypatch, "win32", "AMD64")
+    monkeypatch.setattr(fetcher, "card_seen", lambda: True)
+    cards(monkeypatch, *answer)
+    assert config_of(home).backend == backend and config_of(home).backend == backend
+    said = [r for r in caplog.records if "runs on the CPU" in r.getMessage()]
+    assert len(said) == (1 if backend == "cpu" else 0), "said once, not at every read of the settings"
+    # Whisper's `device: auto` follows: a CPU server that holds no card.
+    monkeypatch.setattr(wp, "_audiocpp_source", lambda: config_of(home))
+    monkeypatch.setattr(wp, "_card_seen", lambda: True)
+    assert wp._audiocpp_auto_target() == (backend == "cpu", backend)
+
+
+def test_an_old_card_does_not_move_the_vulkan_build_off_it(monkeypatch, home):
+    on(monkeypatch, "linux", "x86_64")
+    cards(monkeypatch, OLD_GTX)
+    assert fetcher.server_backend(True) == "vulkan"
+
+
+@pytest.mark.parametrize("code,out,answer", [
+    (0, b"596.86, 12.0\r\n580.65.06, 7.5\r\n", [("596.86", "12.0"), GOOD]),
+    (6, b"No devices were found", []), (0, b"", [])])
+def test_nvidia_smi_is_read_card_by_card(monkeypatch, code, out, answer):
+    from dpc_client_core.music import identity
+    done = type("Done", (), {"returncode": code, "stdout": out})()
+    monkeypatch.setattr(identity, "default_runner", lambda cmd, timeout: done)
+    assert fetcher._nvidia_cards() == answer
 
 
 @pytest.mark.parametrize("hidden,which,seen", [

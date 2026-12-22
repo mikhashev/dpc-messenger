@@ -1186,7 +1186,7 @@ is missing, a start is refused with that hint, and voice messages stay on the tr
 
 | This machine | Build | Download / on disk | Runs on |
 |---|---|---|---|
-| Windows x64 | `windows-x64-cuda13.3` and its CUDA runtime | 0.86 / 1.13 GB | CUDA where an NVIDIA card is seen (RTX 20 series and newer), else the CPU |
+| Windows x64 | `windows-x64-cuda13.3` and its CUDA runtime | 0.86 / 1.13 GB | CUDA with an NVIDIA card of the RTX 20 series or newer and driver 580 or newer, else the CPU |
 | macOS, Apple Silicon | `macos-arm64-metal` | 0.05 / 0.12 GB | Metal. Cross-built, not yet run on a real Mac |
 | macOS, Intel | `macos-x64-cpu` | 0.05 / 0.13 GB | the CPU. Built with the instruction set of the build machine, so an older Mac may not run it |
 | Linux x64 | `ubuntu-x64-vulkan-portable` | 0.09 / 0.25 GB | Vulkan where an NVIDIA card is seen, else the CPU. Needs glibc 2.38 (Ubuntu 24.04, Debian 13, Fedora 39), `libgomp1`, and for a card `libvulkan1` |

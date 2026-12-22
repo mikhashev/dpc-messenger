@@ -15,6 +15,8 @@ confirms (`model_download_service.py`); a start only refuses while the pin is mi
 (`music/audiocpp.py` `read_config`).
 """
 
+import functools
+import logging
 import os
 import platform as _platform
 import shutil
@@ -26,6 +28,8 @@ from typing import Any, Callable, Dict, List, Optional
 
 from . import local_engine_pin_fetcher as _base
 from .local_engine_pin_fetcher import DPC_HOME, _is_pin, install_with_staging_swap
+
+logger = logging.getLogger(__name__)
 
 AUDIOCPP_RELEASE_TAG = "v0.9.8-dpc.1"
 AUDIOCPP_RELEASE_BASE = "https://github.com/mikhashev/audio.cpp/releases/download"
@@ -98,6 +102,12 @@ INSTALLED_BYTES: Dict[str, int] = {
 }
 INSTALLED_BYTES_MEASURED_ON = "2026-12-22"
 
+# What the Windows build's CUDA backend needs, moved with the tag: the oldest compute capability the
+# fork's release.yml builds it for (7.5, the RTX 20 series) and the oldest driver branch NVIDIA lists
+# for CUDA 13.
+CUDA_COMPUTE_CAPABILITY = (7, 5)
+CUDA_DRIVER = 580
+
 # The newest glibc symbol the Linux build asks for (Ubuntu 24.04, Debian 13, Fedora 39 have it).
 LINUX_GLIBC = (2, 38)
 
@@ -155,15 +165,59 @@ def card_seen() -> bool:
     return shutil.which("nvidia-smi") is not None
 
 
+def _nvidia_cards() -> List[tuple]:
+    """`(driver, compute capability)` of each NVIDIA card as `nvidia-smi` prints them; [] when it does not say."""
+    try:
+        from ..music.identity import default_runner   # imported at the call: music imports this module
+        done = default_runner(["nvidia-smi", "--query-gpu=driver_version,compute_cap", "--format=csv,noheader"],
+                              timeout=5.0)
+        text = done.stdout.decode("utf-8", "replace") if isinstance(done.stdout, bytes) else (done.stdout or "")
+        rows = [[part.strip() for part in line.split(",")] for line in text.splitlines()]
+        return [(row[0], row[1]) for row in rows if len(row) == 2] if done.returncode == 0 else []
+    except Exception as exc:
+        logger.info("audio.cpp: nvidia-smi did not say which card is here: %s", type(exc).__name__)
+        return []
+
+
+def _too_old_for_cuda(cards: List[tuple]) -> Optional[str]:
+    """Why none of `cards` can run the pinned build's CUDA backend; None when one can, or when an
+    answer cannot be read (the start is then tried on the card, as with no answer at all)."""
+    seen = []
+    for driver, capability in cards:
+        try:
+            branch = int(driver.split(".")[0])
+            major, minor = (int(part) for part in capability.split("."))
+        except ValueError:
+            return None
+        if branch >= CUDA_DRIVER and (major, minor) >= CUDA_COMPUTE_CAPABILITY:
+            return None
+        seen.append(f"driver {driver}, compute capability {capability}")
+    if not seen:
+        return None
+    return (f"its CUDA backend needs an RTX 20 series card or newer and NVIDIA driver {CUDA_DRIVER} or newer; "
+            f"here: {'; '.join(seen)}")
+
+
+@functools.lru_cache(maxsize=1)
+def cuda_problem() -> Optional[str]:
+    """Why the pinned build cannot use the NVIDIA card seen here, said once in the log; None when it can.
+    Asked of `nvidia-smi` once per process: a driver changes with a restart of the machine."""
+    problem = _too_old_for_cuda(_nvidia_cards())
+    if problem:
+        logger.warning("audio.cpp runs on the CPU: %s", problem)
+    return problem
+
+
 def server_backend(card: bool) -> Optional[str]:
     """The `--backend` the pinned build is started with, `card` saying whether an NVIDIA card may be
-    here. None passes none: the server's own default, cuda, which only the Windows build has."""
+    here. None passes none: the server's own default, cuda, which only the Windows build has; a card or
+    driver too old for it (`cuda_problem`) runs on the CPU."""
     build = _build_for_this_machine()
     if build == MACOS_ARM64:
         return "metal"
     if build == LINUX_X64:
         return "vulkan" if card else "cpu"
-    if build == WINDOWS_X64 and card:
+    if build == WINDOWS_X64 and card and not cuda_problem():
         return None
     return "cpu"
 
@@ -233,14 +287,16 @@ def install_pin(progress: Optional[Callable[[int, int], None]] = None) -> Path:
 
 DOWNLOAD_NAME = "audio.cpp"
 PURPOSE = ("Running DPC's audio models on this machine: songs, vocal separation, lyrics transcription, "
-           "descriptions of music, and Whisper for voice messages. Each model is a download of its own.")
+           "descriptions of music, and Whisper for voice messages. Each model is a download of its own."
+           + (f" On an NVIDIA card it needs an RTX 20 series card or newer and driver {CUDA_DRIVER} or newer; "
+              "without them it runs on the CPU, which is much slower." if sys.platform == "win32" else ""))
 CONSEQUENCE_IF_DECLINED = (
     "The music models that run on audio.cpp stay unavailable; voice messages are transcribed by the "
     "transformers Whisper, if it is installed."
 )
 LICENCE = {
     "key": "apache-2.0",
-    "url": "https://github.com/mikhashev/audio.cpp/blob/v0.9.8-dpc.1/LICENSE",
+    "url": f"https://github.com/mikhashev/audio.cpp/blob/{AUDIOCPP_RELEASE_TAG}/LICENSE",
     "note": "Apache License 2.0; the Windows download also carries NVIDIA's CUDA runtime libraries, "
             "under NVIDIA's CUDA Toolkit licence",
 }
