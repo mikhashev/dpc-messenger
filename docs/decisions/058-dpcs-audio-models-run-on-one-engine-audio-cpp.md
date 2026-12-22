@@ -339,3 +339,30 @@ Mike's calls, team chat 926-942, 2026-12-20; conditions from the reviewers Anti 
 5. **The CPU twin** runs the same server with `--backend cpu` and holds no lease, as does an alias with `device: cpu`, or `auto` on a host with no NVIDIA card. `auto` is Metal on a Mac and the server's default (CUDA) where a card is seen; `mps` is Metal.
 6. Keys audio.cpp's Whisper lacks (`task=translate`, a `temperature` set to anything but 0, `temperature_fallback`, `compression_ratio_threshold`, `logprob_threshold`, `no_speech_threshold`, `condition_on_prev_tokens` other than their defaults) send that call to the transformers Whisper with a WARNING naming the key, and the voice settings show the reason (`audiocpp_fallbacks`). Mike's call, team chat 975.
 7. **A failure of audio.cpp at a call** (the server does not start, times out, answers an error or something malformed) stops that server and the call is heard by the transformers Whisper, with one WARNING and the same line in the voice settings until audio.cpp hears a call again. A cancel, a refusal of the card's line, a stopping backend and the explained refusal of `auto` stay errors; a file ffmpeg cannot convert is heard by the transformers Whisper and does not stop the server itself (on a card, the lease may still ask the idle server to yield to the transformers model). Mike's call, team chat 975; the conditions are Zcode's and Anti's (team chat 972, 973, 983).
+
+## Amendment 2026-12-22 — DPC pins its own audio.cpp build and the person downloads it from the app
+
+The build of the amendment of 2026-12-17 exists: release `v0.9.8-dpc.1` of `mikhashev/audio.cpp` (commit `d83cc383`).
+`managers/audiocpp_fetcher.py` pins it by tag, archive name, sha256 and size, beside the llama.cpp and Strata pins and
+through the same steps, into `<DPC home>/bin/audio.cpp/<tag>/<platform>/`. The choices below are the implementer's (CC).
+
+1. **Consent.** The download `audio.cpp` is offered by "Download audio.cpp server" in the engine settings
+   (`install_music_model_files` with `audiocpp`), never by a job or a voice message. A start refuses while the server is
+   missing and names the button. `[music] audiocpp_binary` wins over the pin and is never replaced.
+2. **One build per platform, whether or not a card is seen**, so a card added or hidden never makes an installed pin
+   missing; the card decides `--backend` at each start.
+   - Windows x64: CUDA 13.3 with its runtime. The server imports `cufft64_12.dll` from the runtime archive, so both
+     are needed even on the CPU; with the card hidden and no CUDA toolkit on the PATH the installed server lists its CPU
+     device (2026-12-22). The cost: 0.86 GB on a machine with no NVIDIA card.
+   - macOS: Metal on Apple Silicon (cross-built, never run on a real Mac), the CPU on Intel.
+   - Linux x64: `vulkan-portable`. `cuda12.8-colab` is not usable on an ordinary machine: it links `libcuda`, NCCL and the
+     CUDA 12.8 runtime under `/usr/local/cuda`, and no archive of the release carries NCCL. The plain Vulkan and CPU
+     builds use the build machine's instruction set; the portable ones carry a CPU library per set. The trade-off: Vulkan
+     instead of CUDA on an NVIDIA card, unmeasured with DPC's models, and glibc 2.38, which Ubuntu 22.04 and Debian 12 lack.
+3. **The retained pin.** audio.cpp does not join the rollback and pruning of llama.cpp and Strata yet: there is no older
+   pin to keep, and pruning must first know every server that runs from the folder (the music server and one per
+   Whisper alias). A passed start is already recorded in the marker (`start_passed_at`), so this pin can be the retained
+   one when a second one arrives; that change brings the rest.
+
+Open: a general CUDA server for Linux in the fork's release, a run on a real Mac and of the Vulkan build, and the
+removal of the old engines (THE-OLD-AUDIO-ENGINES-STAY-AFTER-AUDIO-CPP-REPLACES-THEM).

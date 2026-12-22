@@ -408,7 +408,7 @@ Failures read `⚠️ <doing> failed: <code>: <message>`.
 
 | What you see | Meaning | Do |
 |---|---|---|
-| `music_propose_job failed: unsupported: ... the acestep.cpp server binary is missing (...)` or `model file(s) missing in ...: ...` | That engine is not installed | Tell the owner what is missing; propose with the other engine if `music_capabilities` shows it `available`; missing model files the person installs from Create, a missing program is built by hand |
+| `music_propose_job failed: unsupported: ... the acestep.cpp server binary is missing (...)` or `model file(s) missing in ...: ...` | That engine is not installed | Tell the owner what is missing; propose with the other engine if `music_capabilities` shows it `available`; missing model files the person installs from Create, the audio.cpp server from the engine settings; acestep.cpp and yue2.cpp are built by hand |
 | `unsupported: needs acestep.cpp or audio.cpp's ACE-Step: ...` | A repaint edit with neither program ready | The same; `remove_region` needs only ffmpeg |
 | `ffmpeg is not on PATH; an edit decodes the track with it (install ffmpeg)` | Edits need ffmpeg | Tell the owner to install it |
 | `music_propose_job: type is required ...` / `type is an argument beside params, not inside it` | `type` was left out, or written inside `params` | Call again with `type` and `params` as two arguments; nothing was asked |
@@ -430,9 +430,10 @@ Failures read `⚠️ <doing> failed: <code>: <message>`.
 - **No keeping, discarding, rejecting or exporting by an agent.** The A/B review's Keep and
   Discard, "accept as a new version", and the MP3 / Opus export are the person's actions in
   the window. There is no accept-as-v2.
-- **No engine program installer yet.** The person can install an engine's model files from
+- **You cannot install an engine.** The person can install an engine's model files from
   the Create panel ("Install model files", with consent); the acestep.cpp and yue2.cpp
-  programs are still built by hand. DPC starts and stops them. You cannot install either. Paths:
+  programs are still built by hand, and the audio.cpp server is a download of its own (below). DPC starts
+  and stops them. You cannot install any of them. Paths:
   [CONFIGURATION.md `[music]`](../CONFIGURATION.md#music). On Linux and macOS acestep.cpp has no
   recipe yet and reports `not_installed`.
 - **Several models run on audio.cpp.** Vocal separation, `acemusic`, ACE-Step (songs from text, covers
@@ -452,8 +453,11 @@ Failures read `⚠️ <doing> failed: <code>: <message>`.
   `audiocpp_gigaam_asr_precision` for the speech models); the person downloads a missing package with its
   Download button in the Music Player's engine settings (or "Install model files" in Create for ACE Music),
   through the consent dialog with its size, expected VRAM and licence. You cannot download a package or change the
-  precision: when a reason names a missing package, tell the person where the button is. DPC does not
-  download the audio.cpp server itself yet. Its other
+  precision: when a reason names a missing package, tell the person where the button is. The server itself is
+  downloaded the same way, with "Download audio.cpp server" beside the audio.cpp fields of the engine settings;
+  while it is missing the reason reads `audio.cpp is not installed: the person downloads the audio.cpp server (about
+  ... GB) with its Download button in the Music Player's engine settings, beside the audio.cpp fields`, or says why
+  this machine has no build. Pass that on; do not retry the job until the person has done it. Its other
   keys are `audiocpp_binary`, `audiocpp_port` (9993), `audiocpp_idle_stop_s` and `audiocpp_models_dir`
   ([CONFIGURATION.md `[music]`](../CONFIGURATION.md#music)); it takes WAV only at the model's own
   rate, so DPC converts input with ffmpeg first (44.1 kHz stereo for the separator).
