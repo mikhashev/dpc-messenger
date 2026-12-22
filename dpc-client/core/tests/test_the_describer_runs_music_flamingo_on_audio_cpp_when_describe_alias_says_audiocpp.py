@@ -1,8 +1,9 @@
-"""The describer on audio.cpp (ADR-058; card THE-MUSIC-DESCRIBER-RUNS-ON-A-SEPARATE-LLAMA-SERVER-WHERE-AUDIO-CPP-RUNS-
-MUSIC-FLAMINGO-2601): `[music] describe_alias audiocpp` runs Describe source and same style on Music Flamingo 2601, the
-audio.cpp package `music_flamingo_2601`, through `POST /v1/tasks/run` with a 16 kHz mono WAV and `options.instruct` and
-`options.max_tokens` (src/models/audio_flamingo/session.cpp); the answer is `text` only. Every other value keeps the
-llama-server alias as it was; audio.cpp is never a silent fallback and the alias is never one for a missing package.
+"""The describer on audio.cpp (ADR-058; card THE-OLD-AUDIO-ENGINES-STAY-AFTER-AUDIO-CPP-REPLACES-THEM, slice 2):
+Describe source and same style run solely on Music Flamingo 2601, the audio.cpp package `music_flamingo_2601`, through
+`POST /v1/tasks/run` with a 16 kHz mono WAV and `options.instruct` and `options.max_tokens`
+(src/models/audio_flamingo/session.cpp); the answer is `text` only. The llama-server describer path has been retired:
+`auto` and `audiocpp` both use audio.cpp (never a provider alias), off words disable it, and a legacy/custom provider
+alias in `config.ini` is left untouched while Describe stays disabled with an explicit reason.
 
 The server is `_fake_audiocpp_server.py`, a real child process answering as Music Flamingo does; ffmpeg is a recorded
 stand-in; no model is read.
@@ -357,36 +358,72 @@ async def test_a_package_that_is_not_the_pinned_file_is_refused_at_the_run_with_
         await engine.shutdown()
 
 
-# -- the other values keep the alias ----------------------------------------------------------------------------
+# -- legacy/custom alias in config.ini: disabled, never rewritten, never substituted ----------------------------
 
 
 @pytest.mark.asyncio
-async def test_a_named_alias_keeps_the_llama_server_alias_even_when_audio_cpp_is_ready(tmp_path, monkeypatch):
+@pytest.mark.parametrize("legacy", ["music_flamingo", "my_audio_llm"])
+async def test_a_legacy_alias_in_config_ini_disables_describe_without_rewriting_or_falling_back(
+        tmp_path, monkeypatch, legacy):
+    from dpc_client_core.settings import Settings
+    home = tmp_path / "dpc"
+    monkeypatch.setenv("DPC_HOME", str(home))
+    settings = Settings(home)
+    settings.set("music", "describe_alias", legacy)
+    before_bytes = (home / "config.ini").read_bytes()
+
+    record = tmp_path / "record"
+    fake_env(monkeypatch, record, "")
+    ffmpeg = _Ffmpeg()
+    monkeypatch.setattr(ac.MediaTools, "discover", staticmethod(lambda: MediaTools(ffmpeg="ffmpeg", runner=ffmpeg)))
+    decoded = []
+    monkeypatch.setattr(describe, "ffmpeg_window_decoder", lambda *a, **k: _a_decoder(decoded))
+    install_binary(home)
+    path = a_package(home, FLAMINGO[0], data=f"stand-in {FLAMINGO[1]}".encode())
+    pin_stand_in(monkeypatch, path, FLAMINGO[1], FLAMINGO[2])
+    engine = make_engine(home)
+    src = tmp_path / "Two Strings.wav"
+    src.write_bytes(wav16(n=1600))
+    entry = {"id": TRACK, "content_hash": HASH, "duration_s": 237.4, "title": "Two Strings"}
     llama = _Llama()
-    service, engine, record, *_ = _setup(tmp_path, monkeypatch, values={"describe_alias": "music_flamingo"},
-                                         providers={"music_flamingo": llama})
+    service = _Service(home, {}, {"music_flamingo": llama, legacy: llama}, _Library(src, entry), engine)
+    service.settings = settings
     try:
-        assert engine.music_flamingo_problem() is None                       # audio.cpp is ready, and not chosen
+        assert engine.music_flamingo_problem() is None                       # audio.cpp IS ready, and must not be used
+        assert settings.get_music_settings()["describe_alias"] == legacy     # returned verbatim for the UI
+
+        alias, why = service._music_describe_alias()
+        assert alias is None
+        assert legacy in why and "retired" in why and "auto" in why
+
         status = service._music_describer_status()
-        assert status["alias"] == "music_flamingo" and status["runs_on"] == "llama-server"
-        assert "audio.cpp" not in status["reason"]
+        assert status == {"status": "unsupported", "alias": None, "runs_on": None, "reason": why}
+
         out = await service.describe_music_track(track_id=TRACK)
-        assert out["status"] == "ok" and out["description"]["alias"] == "music_flamingo"
-        assert len(llama.calls) == 2 and not record.exists()                 # audio.cpp was never started
+        assert out["status"] == "error" and out["code"] == "no_describer"
+        assert legacy in out["message"] and "retired" in out["message"] and "auto" in out["message"]
+
+        job = await service._music_describe_for_job(src, HASH, 237.4, tmp_path / "w")
+        assert job["status"] == "skipped" and legacy in job["reason"] and "retired" in job["reason"]
+
+        assert llama.calls == []
+        assert not record.exists() or _runs(record) == []
+        assert (home / "config.ini").read_bytes() == before_bytes            # config.ini was never rewritten
     finally:
         await engine.shutdown()
 
 
-# -- auto chooses audio.cpp where it can, and says why where it does not (Mike's call, team chat 1010) -----------------
+# -- auto and audiocpp are equivalent: both use audio.cpp only ---------------------------------------------------
 
 
 @pytest.mark.asyncio
-async def test_auto_chooses_audio_cpp_when_the_server_and_the_package_are_here_even_with_a_llama_alias(tmp_path, monkeypatch):
+@pytest.mark.parametrize("word", ["auto", "audiocpp", " AudioCpp "])
+async def test_auto_and_audiocpp_use_audio_cpp_when_ready_even_with_a_llama_alias(tmp_path, monkeypatch, word):
     llama = _Llama()
-    service, engine, record, *_ = _setup(tmp_path, monkeypatch, values={"describe_alias": "auto"},
+    service, engine, record, *_ = _setup(tmp_path, monkeypatch, values={"describe_alias": word},
                                          providers={"music_flamingo": llama})
     try:
-        assert service._music_describe_alias()[0] == "audiocpp" and "describe_alias auto" in service._music_describe_alias()[1]
+        assert service._music_describe_alias()[0] == "audiocpp"
         status = service._music_describer_status()
         assert status["status"] == "supported" and status["alias"] is None and status["runs_on"] == "audio.cpp"
         out = await service.describe_music_track(track_id=TRACK)
@@ -397,106 +434,67 @@ async def test_auto_chooses_audio_cpp_when_the_server_and_the_package_are_here_e
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("word", ["auto", "audiocpp"])
 @pytest.mark.parametrize("what,said", [("package", "no Music Flamingo 2601 package"),
                                        ("binary", "audio.cpp is not installed")], ids=["no package", "no server"])
-async def test_auto_falls_back_to_the_alias_and_the_report_says_why_audio_cpp_was_not_used(tmp_path, monkeypatch, what, said):
+async def test_auto_and_audiocpp_disable_describe_without_audio_cpp_even_with_a_llama_alias(
+        tmp_path, monkeypatch, word, what, said):
     llama = _Llama()
     service, engine, record, *_ = _setup(
-        tmp_path, monkeypatch, values={"describe_alias": "auto"}, providers={"music_flamingo": llama},
+        tmp_path, monkeypatch, values={"describe_alias": word}, providers={"music_flamingo": llama},
         packages=() if what == "package" else (FLAMINGO,), binary=what != "binary")
     try:
         alias, why = service._music_describe_alias()
-        assert alias == "music_flamingo" and said in why and str(tmp_path) not in why
-        status = service._music_describer_status()
-        assert status["status"] == "supported" and status["alias"] == "music_flamingo" and status["runs_on"] == "llama-server"
-        assert "audio.cpp" in status["reason"] and said in status["reason"] and str(tmp_path) not in status["reason"]
-        out = await service.describe_music_track(track_id=TRACK)
-        assert out["status"] == "ok" and out["description"]["alias"] == "music_flamingo" and len(llama.calls) == 2
-        assert not record.exists() or _runs(record) == []                    # audio.cpp was never started
-    finally:
-        await engine.shutdown()
-
-
-@pytest.mark.asyncio
-async def test_auto_with_neither_audio_cpp_nor_an_alias_has_no_describer_and_names_both_gaps(tmp_path, monkeypatch):
-    service, engine, record, *_ = _setup(tmp_path, monkeypatch, values={"describe_alias": "auto"}, packages=())
-    try:
-        alias, why = service._music_describe_alias()
-        assert alias is None and "no music_flamingo provider is loaded" in why and "no Music Flamingo 2601 package" in why
+        assert alias is None and said in why and "audio.cpp" in why and str(tmp_path) not in why
         status = service._music_describer_status()
         assert status["status"] == "unsupported" and status["alias"] is None and status["runs_on"] is None
-        assert (await service.describe_music_track(track_id=TRACK))["code"] == "no_describer"
-    finally:
-        await engine.shutdown()
-
-
-@pytest.mark.asyncio
-async def test_auto_describes_with_the_alias_when_the_run_refuses_the_package_and_the_report_keeps_the_reason(
-        tmp_path, monkeypatch, caplog):
-    llama = _Llama()
-    service, engine, record, *_ = _setup(tmp_path, monkeypatch, values={"describe_alias": "auto"}, pin=False,
-                                         providers={"music_flamingo": llama})
-    try:
-        assert service._music_describe_alias()[0] == "audiocpp"             # present by name: the hash is read at the run
-        with caplog.at_level("WARNING", logger="dpc_client_core.music.commands"):
-            out = await service.describe_music_track(track_id=TRACK)
-        assert out["status"] == "ok" and out["description"]["alias"] == "music_flamingo" and len(llama.calls) == 2
-        assert not record.exists() or _runs(record) == []
-        assert sum("refused under describe_alias auto" in r.getMessage() for r in caplog.records) == 1
-        status = service._music_describer_status()                          # the refusal stays until the file changes
-        assert status["alias"] == "music_flamingo" and "differs from the one DPC pins" in status["reason"]
-        assert str(tmp_path) not in status["reason"].replace("music-flamingo-2601-q8_0.gguf", "")
-        # Replaced by another file, the package is asked again.
-        path = engine.package_path(ac.MUSIC_FLAMINGO_PRECISIONS[ac.MUSIC_FLAMINGO_PRECISION].package)
-        path.write_bytes(b"another file")
-        assert service._music_describe_alias()[0] == "audiocpp"
-    finally:
-        await engine.shutdown()
-
-
-@pytest.mark.asyncio
-async def test_auto_with_a_refused_package_and_no_alias_is_the_refusal_not_a_silent_nothing(tmp_path, monkeypatch):
-    service, engine, record, *_ = _setup(tmp_path, monkeypatch, values={"describe_alias": "auto"}, pin=False)
-    try:
         out = await service.describe_music_track(track_id=TRACK)
-        assert out["status"] == "error" and out["code"] == "no_describer"
-        assert "differs from the one DPC pins" in out["message"]
+        assert out["status"] == "error" and out["code"] == "no_describer" and said in out["message"]
+        assert llama.calls == []                                             # never falls back to the llama alias
+        assert not record.exists() or _runs(record) == []
     finally:
         await engine.shutdown()
 
 
 @pytest.mark.asyncio
-async def test_audiocpp_stays_strict_with_a_refused_package_and_a_llama_alias_loaded(tmp_path, monkeypatch):
+@pytest.mark.parametrize("word", ["auto", "audiocpp"])
+async def test_auto_and_audiocpp_stay_strict_with_a_refused_package_and_a_llama_alias_loaded(
+        tmp_path, monkeypatch, word):
     llama = _Llama()
-    service, engine, record, *_ = _setup(tmp_path, monkeypatch, values={"describe_alias": "audiocpp"}, pin=False,
+    service, engine, record, *_ = _setup(tmp_path, monkeypatch, values={"describe_alias": word}, pin=False,
                                          providers={"music_flamingo": llama})
     try:
         out = await service.describe_music_track(track_id=TRACK)
         assert out["status"] == "error" and out["code"] == "no_describer" and "differs from the one DPC pins" in out["message"]
         assert llama.calls == []
+        assert not record.exists() or _runs(record) == []
         assert service._music_describe_alias()[0] == "audiocpp"             # still named, the refusal is the run's
     finally:
         await engine.shutdown()
 
 
 @pytest.mark.asyncio
-async def test_the_word_is_read_in_any_case_and_none_turns_the_describer_off(tmp_path, monkeypatch):
-    service, engine, record, *_ = _setup(tmp_path, monkeypatch, values={"describe_alias": " AudioCpp "})
+@pytest.mark.parametrize("off_word", ["", "none", "NONE", "off", "Off", "false", "0"])
+async def test_off_words_turn_the_describer_off(tmp_path, monkeypatch, off_word):
+    service, engine, record, *_ = _setup(tmp_path, monkeypatch, values={"describe_alias": off_word})
     try:
-        assert service._music_describe_alias()[0] == "audiocpp"
-        off = _Service(tmp_path / "dpc", {"describe_alias": "none"}, {}, service._lib, engine)
-        assert off._music_describe_alias()[0] is None and "turned off" in off._music_describe_alias()[1]
+        alias, why = service._music_describe_alias()
+        assert alias is None and "turned off" in why
+        assert service._music_describer_status()["status"] == "unsupported"
+        out = await service.describe_music_track(track_id=TRACK)
+        assert out["status"] == "error" and out["code"] == "no_describer" and "turned off" in out["message"]
+        assert not record.exists() or _runs(record) == []
     finally:
         await engine.shutdown()
 
 
-def test_the_settings_form_accepts_audiocpp_and_still_refuses_a_ghost():
+def test_the_settings_form_accepts_auto_audiocpp_and_off_words_and_refuses_aliases():
     host = _Service(Path("C:/Users/<user>/dpc"), {}, {"music_flamingo": object()}, None, None)
-    host._music_settings_check_describe_alias({"describe_alias": "audiocpp"})
-    host._music_settings_check_describe_alias({"describe_alias": "AUDIOCPP"})
-    host._music_settings_check_describe_alias({"describe_alias": "music_flamingo"})
-    with pytest.raises(Exception, match="auto, none or audiocpp"):
-        host._music_settings_check_describe_alias({"describe_alias": "ghost"})
+    for ok_word in ("auto", "AUTO", "audiocpp", "AUDIOCPP", "none", "off", "false", "0"):
+        host._music_settings_check_describe_alias({"describe_alias": ok_word})
+    for bad_word in ("music_flamingo", "ghost", ""):
+        with pytest.raises(Exception, match="retired"):
+            host._music_settings_check_describe_alias({"describe_alias": bad_word})
 
 
 def test_a_report_without_a_where_it_runs_says_none_and_a_llama_alias_says_llama_server():

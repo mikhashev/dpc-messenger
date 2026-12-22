@@ -1019,7 +1019,7 @@ An empty default means the key is written blank and the feature stays off until 
 | `audiocpp_yue2_precision` | `q8_0` | The precision of the YuE2 packages audio.cpp makes songs with (backbones rs-ftw-4.6b-v2 and rs-ftw-4.6b): q8_0 (5.60 GB, peak VRAM 6.3 GiB for 60 s with v2) or bf16 (9.54 GB, VRAM unmeasured). Read at every job; downloaded with its Download button in the Music Player's engine settings |
 | `agent_queue_max` | `2` | An agent's music jobs queued or running at once, read at every propose |
 | `turn_jobs_max` | `1` | An agent's music jobs per turn, read at every propose |
-| `describe_alias` | `auto` | The provider that describes a same-style song's source (auto = Music Flamingo 2601 on audio.cpp when its server and package are here and usable, else music_flamingo when loaded; audiocpp = audio.cpp only, never an alias in its place; none = off; or a provider alias) |
+| `describe_alias` | `auto` | Whether to describe a same-style song\'s source with Music Flamingo 2601 on audio.cpp: auto (on; audiocpp is accepted as an alias for auto) or none (off; "", off, false, 0 also turn it off). The llama-server describer has been retired; any legacy provider alias leaves Describe disabled until set to auto |
 | `export_dir` | *(empty)* | The MP3/Opus export root. Empty = <DPC home>/exports/music; an absolute path, never a filesystem root |
 
 #### `[oauth]`

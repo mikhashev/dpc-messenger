@@ -2,8 +2,8 @@
 <!--
   Four sections: Player (export folder, stream, library check), Engines (each engine's binary, folders,
   port, idle stop and device, the audio.cpp packages with their precisions and Download, the vocal
-  separator, the job limits), Lyrics (Lyrics transcription, Auto-align, LRCLIB) and Describe (the
-  provider). Nothing is saved by a button: a select or a checkbox saves as it changes, a text or number
+  separator, the job limits), Lyrics (Lyrics transcription, Auto-align, LRCLIB) and Describe (Auto / Off).
+  Nothing is saved by a button: a select or a checkbox saves as it changes, a text or number
   field when it loses focus, and a brief "Saved" appears beside it; a refusal shows beside the field
   and the field keeps what was typed.
 
@@ -36,10 +36,13 @@
     saveMusicSettingsForm,
   } from '$lib/services/musicJobs';
   import {
+    DESCRIBE_MODES,
     ENGINE_DEVICES,
     LYRICS_TRANSCRIBERS,
     YUE2_BACKBONES,
+    describeLegacyWarning,
     emptyMusicSettings,
+    isLegacyDescribeAlias,
     type MusicSettings,
   } from '$lib/utils/musicSettings';
   import {
@@ -231,6 +234,14 @@
   let acServer = $derived(audioCppServerOffer(caps));
   let acDownloadBusy = $state<string | null>(null);
   let acDownloadError = $state('');
+  let legacyDescribeWarning = $derived(
+    isLegacyDescribeAlias(settingsDraft.describe_alias)
+      ? describeLegacyWarning(
+          settingsDraft.describe_alias,
+          caps?.features?.describe?.status === 'unsupported' ? caps.features.describe.reason : null,
+        )
+      : '',
+  );
   // The YuE2 rows share one precision setting: one choice cell spans them.
   let firstYue2 = $derived(acPackages.findIndex(p => p.family === 'yue2'));
   let yue2Rows = $derived(acPackages.filter(p => p.family === 'yue2').length);
@@ -578,9 +589,19 @@
   <div class="ms-section" data-settings-section="describe">
     <div class="form-row">
       <div class="field">
-        <label class="field-label" for="ms-describe-alias">Describe provider</label>
-        <input id="ms-describe-alias" class="text-input" type="text" placeholder="auto" bind:value={settingsDraft.describe_alias} onchange={() => commit('describe_alias')} />
-        <span class="muted tiny">the alias that describes a same-style song's source: auto, none, audiocpp (Music Flamingo 2601 on audio.cpp), or a loaded provider</span>
+        <label class="field-label" for="ms-describe-alias">Describe source</label>
+        <select id="ms-describe-alias" class="list-select" bind:value={settingsDraft.describe_alias} onchange={() => commit('describe_alias')}>
+          {#if isLegacyDescribeAlias(settingsDraft.describe_alias)}
+            <option value={settingsDraft.describe_alias} disabled>{settingsDraft.describe_alias} (retired)</option>
+          {/if}
+          {#each DESCRIBE_MODES as option (option.value)}
+            <option value={option.value}>{option.label}</option>
+          {/each}
+        </select>
+        <span class="muted tiny">describes a same-style song's source with Music Flamingo 2601 on audio.cpp (download it under Engines), or Off — applies at once</span>
+        {#if legacyDescribeWarning}
+          <span class="warn-text" role="status" data-describe-legacy-warning>{legacyDescribeWarning}</span>
+        {/if}
         {@render note('describe_alias')}
       </div>
     </div>

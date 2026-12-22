@@ -7,14 +7,14 @@ takes sensible and its scores flat (10 of 10 on every take, ai-studio `measureme
 so nothing here scores, orders or judges. The answer fills what the person did not type: the style when the caption
 is empty, and each Keep box checked with no value (`params.keep_from_source`). A typed value always wins.
 
-**The describer** is what `[music] describe_alias` (`DPC_MUSIC_DESCRIBE_ALIAS`) chooses: `auto` (the default) is
-Music Flamingo 2601 on audio.cpp where its server and package are here and usable, else the alias `music_flamingo`
-when that is a loaded provider, else none; `audiocpp` is audio.cpp only (never an alias instead); `none` (or `off`)
-turns it off; any other word names a provider alias. An alias must be an
-audio-capable llama-server alias (`supports_audio`, `generate_with_audio`), the judge's engine (`qc.py`); its first
-call starts the child through the card lease like any local engine, so it waits for a card a running engine holds.
+**The describer** runs solely on Music Flamingo 2601 on audio.cpp (ADR-058; the llama-server describer path has been
+retired). `[music] describe_alias` (`DPC_MUSIC_DESCRIBE_ALIAS`) chooses: `auto` (the default; `audiocpp` is accepted as
+an alias for `auto`) to describe with Music Flamingo 2601 on audio.cpp, or `none` (`""`, `off`, `false`, `0` also turn
+it off). A legacy or custom provider alias in `config.ini` (such as `music_flamingo`) is never rewritten and never
+silently replaced with `auto`: Describe stays disabled (`no_describer`) with a reason instructing the person to set
+`auto`.
 
-**On audio.cpp** (`[music] describe_alias` `auto` where it is usable, or `audiocpp`; ADR-058): the describer is Music Flamingo 2601, the audio.cpp
+**On audio.cpp** (ADR-058): the describer is Music Flamingo 2601, the audio.cpp
 package `music_flamingo_2601` (`audiocpp.py`), asked through `POST /v1/tasks/run` with a 16 kHz mono WAV and
 `options.instruct` (the question) and `options.max_tokens`; it answers `text`. `AudioCppDescriber` quacks as the
 provider `describe_audio` reads, so the windows, the two turns, the parse and the cache are the same. What audio.cpp
@@ -83,7 +83,7 @@ logger = logging.getLogger(__name__)
 DESCRIBE_SCHEMA = "dpc.music-describe/2"
 DESCRIBE_PAYLOAD = "describe.result.json"
 DESCRIBE_DIR_NAME = "describe"
-DEFAULT_DESCRIBE_ALIAS = "music_flamingo"
+DESCRIBE_MODES = ("auto", "none")
 DESCRIBE_OFF_WORDS = ("", "none", "off", "false", "0")
 DESCRIBE_SCHEMA_NAME = "music_source_description"
 DONE, FAILED, SKIPPED = "done", "failed", "skipped"
@@ -110,8 +110,9 @@ DEFAULT_CONTEXT = 16384
 WINDOW_S = 120.0
 MAX_WINDOWS = 3
 DECODE_RATE = 16000                # what the audio encoder hears (a Whisper-type encoder at 16 kHz mono)
-# The describer on audio.cpp (module docstring). `describe_alias audiocpp` names it by this word, and a record's `alias` says it (the report's `alias` is None).
+# The describer on audio.cpp (module docstring). `describe_alias audiocpp` is accepted as an alias for `auto`, and a record's `alias` says it (the report's `alias` is None).
 AUDIOCPP_ALIAS = "audiocpp"
+DESCRIBE_AUTO_WORDS = ("auto", AUDIOCPP_ALIAS)
 # What the package's file is called in a record's `model` (`audiocpp.MUSIC_FLAMINGO_PACKAGE`).
 AUDIOCPP_MODEL = "music-flamingo-2601-q8_0"
 # The model's audio limit is 20 minutes (`audiocpp.MUSIC_FLAMINGO_MAX_AUDIO_S`, 1200 * 16000 samples) and its text
@@ -716,8 +717,7 @@ async def describe_audio(provider: Any, alias: str, source: Path, *, source_s: f
     supports = getattr(provider, "supports_audio", None)
     generate = getattr(provider, "generate_with_audio", None)
     if not callable(supports) or not callable(generate) or not supports():
-        raise DescribeError("no_audio", f"alias {alias!r} takes no audio (a llama-server alias with mmproj_kind audio "
-                                        "is the describer's engine)")
+        raise DescribeError("no_audio", f"describer {alias!r} does not accept audio")
     decode = decode or ffmpeg_window_decoder()
     windows = plan_windows(float(source_s), _context_of(provider))
     whole = len(windows) == 1 and windows[0][0] == 0.0

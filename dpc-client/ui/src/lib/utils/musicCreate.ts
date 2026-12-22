@@ -386,7 +386,9 @@ export interface MusicCapabilities {
                  /** Same style on yue2: the status per engine, and for each YuE2 backbone (core
                   *  `MusicCapabilities._same_style_problem`, the rule the job's refusal uses too). */
                  same_style?: { same_style_engines?: Record<string, { status: string; reason?: string }>;
-                                same_style_by_backbone?: Record<string, { status: string; reason?: string }> } };
+                                same_style_by_backbone?: Record<string, { status: string; reason?: string }> };
+                 /** The describer's status (core `MusicCapabilities.describer_status`). */
+                 describe?: { status: string; alias?: string | null; runs_on?: string | null; reason?: string } };
     /** Each comment / edit action's `{status, reason}` (SPEC §7 `actions`). */
     actions?: Record<string, { status: string; reason: string }>;
     limits?: { generate_from_text?: Partial<FromTextLimits> & Record<string, any>; edit?: Record<string, any> };

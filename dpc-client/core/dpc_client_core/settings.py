@@ -777,7 +777,7 @@ class Settings:
             'audiocpp_yue2_precision': 'q8_0',  # The precision of the YuE2 packages audio.cpp makes songs with (backbones rs-ftw-4.6b-v2 and rs-ftw-4.6b): q8_0 (5.60 GB, peak VRAM 6.3 GiB for 60 s with v2) or bf16 (9.54 GB, VRAM unmeasured). Read at every job; downloaded with its Download button in the Music Player's engine settings
             'agent_queue_max': '2',  # An agent's music jobs queued or running at once, read at every propose
             'turn_jobs_max': '1',  # An agent's music jobs per turn, read at every propose
-            'describe_alias': 'auto',  # The provider that describes a same-style song's source (auto = Music Flamingo 2601 on audio.cpp when its server and package are here and usable, else music_flamingo when loaded; audiocpp = audio.cpp only, never an alias in its place; none = off; or a provider alias)
+            'describe_alias': 'auto',  # Whether to describe a same-style song\'s source with Music Flamingo 2601 on audio.cpp: auto (on; audiocpp is accepted as an alias for auto) or none (off; "", off, false, 0 also turn it off). The llama-server describer has been retired; any legacy provider alias leaves Describe disabled until set to auto
             'export_dir': ''  # The MP3/Opus export root. Empty = <DPC home>/exports/music; an absolute path, never a filesystem root
         }
 
@@ -2061,9 +2061,22 @@ class Settings:
             MEL_BAND_ROFORMER_PRECISIONS, QWEN3_ASR_DEFAULT_PRECISION, QWEN3_ASR_PRECISIONS, YUE2_DEFAULT_PRECISION,
             YUE2_PRECISION_WORDS,
         )
+        from .music.describe import DESCRIBE_AUTO_WORDS, DESCRIBE_OFF_WORDS
         from .music.lyrics import DEFAULT_LYRICS_TRANSCRIBER, LYRICS_TRANSCRIBERS
         from .music.job_schemas import YUE2_BACKBONE_DEFAULT, YUE2_CPP_BACKBONES as YUE2_BACKBONES
         backbone = self._music_form_text('yue2_backbone') or YUE2_BACKBONE_DEFAULT
+        raw_describe = self.get('music', 'describe_alias', None)
+        if raw_describe is None:
+            describe_alias = 'auto'
+        else:
+            trimmed_describe = str(raw_describe).strip()
+            low_describe = trimmed_describe.lower()
+            if low_describe in DESCRIBE_AUTO_WORDS:
+                describe_alias = 'auto'
+            elif low_describe in DESCRIBE_OFF_WORDS:
+                describe_alias = 'none'
+            else:
+                describe_alias = trimmed_describe
         return {
             # acestep.cpp (read at each start of that engine)
             "acestep_binary": self._music_form_text('acestep_binary'),
@@ -2101,8 +2114,8 @@ class Settings:
             # the agent job limits (read at every propose; `_music_positive_int`: at least 1)
             "agent_queue_max": self._music_form_positive('agent_queue_max', 2),
             "turn_jobs_max": self._music_form_positive('turn_jobs_max', 1),
-            # the describer of a same-style song ('auto', 'none', or a loaded provider alias)
-            "describe_alias": self._music_form_text('describe_alias') or 'auto',
+            # the describer of a same-style song ('auto', 'none', or a legacy alias kept verbatim)
+            "describe_alias": describe_alias,
             # live lyrics keys
             "auto_align_lyrics": self._music_form_flag('auto_align_lyrics', True),
             "lyrics_transcriber": self._music_form_choice('lyrics_transcriber', LYRICS_TRANSCRIBERS, DEFAULT_LYRICS_TRANSCRIBER),
@@ -2231,9 +2244,18 @@ class Settings:
                     raise ValueError(f"music.{key} must be a whole number of at least 1.")
                 values[key] = str(given)
         if describe_alias is not None:
-            if not isinstance(describe_alias, str) or not describe_alias.strip():
-                raise ValueError("music.describe_alias must be 'auto', 'none', 'audiocpp', or a provider alias.")
-            values['describe_alias'] = describe_alias.strip()
+            from .music.describe import DESCRIBE_AUTO_WORDS, DESCRIBE_OFF_WORDS
+            if not isinstance(describe_alias, str):
+                raise ValueError("music.describe_alias must be 'auto' or 'none' (the llama-server describer has been "
+                                 "retired; 'audiocpp' is accepted as 'auto').")
+            low = describe_alias.strip().lower()
+            if low in DESCRIBE_AUTO_WORDS:
+                values['describe_alias'] = 'auto'
+            elif low and low in DESCRIBE_OFF_WORDS:
+                values['describe_alias'] = 'none'
+            else:
+                raise ValueError("music.describe_alias must be 'auto' or 'none' (the llama-server describer has been "
+                                 "retired; 'audiocpp' is accepted as 'auto').")
         for key, given in (('auto_align_lyrics', auto_align_lyrics), ('lrclib_enabled', lrclib_enabled),
                            ('stream_ranges_linux', stream_ranges_linux)):
             if given is not None:

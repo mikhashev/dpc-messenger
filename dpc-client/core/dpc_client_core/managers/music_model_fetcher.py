@@ -1105,7 +1105,7 @@ AUDIOCPP_MUSIC_FLAMINGO_2601_MODELS = AudioCppPackageSet(
     download_name="audiocpp-music-flamingo-2601-models",
     purpose=("Describing a track's style, instruments, tempo and mood with Music Flamingo 2601 on audio.cpp, for Describe "
              "source and same style"),
-    consequence=("Describe source and same style keep describing with the llama-server alias, where one is set up, "
+    consequence=("Describe source stays unavailable and same style uses only the style you type "
                  "until its package is downloaded."),
     licence={"key": "nvidia-oneway-noncommercial",
              "url": (f"https://huggingface.co/{MUSIC_FLAMINGO_CARD_REPO}/blob/{MUSIC_FLAMINGO_CARD_REVISION}/"

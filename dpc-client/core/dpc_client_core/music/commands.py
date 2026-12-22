@@ -112,16 +112,16 @@ resolves a take to its file path and facts without the job's request. A caller t
 "Stop X" on a job waiting for the card is the existing `stop_local_engine` command with the
 holder's alias from `job.card_wait.holders`; nothing here stops another engine.
 
-**The describer of a same-style song** (`music/describe.py`, Mike 2026-11-26 option 3 "both"): the audio alias
-`[music] describe_alias` names (`DPC_MUSIC_DESCRIBE_ALIAS`; `auto`, the default, runs it on audio.cpp's Music Flamingo
-2601 when the server and the package are here and usable, else `music_flamingo` when that alias is a loaded provider,
-the report saying why audio.cpp was not used; `none` turns it off; `audiocpp` is strictly audio.cpp: when it cannot run
-the describer is off with the reason, no fallback to a llama-server alias behind the person's back; any other word is
-that alias) describes a source for Same style. `describe_music_track {track_id, refresh?}` is the
-form's "Describe source": it decodes the track's file, asks the describer once (or answers the description kept for
-the same audio hash, unless `refresh`), keeps it by the hash and answers `{description, suggestion}` (the style line
-and the Keep values the form fills, for the person to edit before Create). A same-style job on yue2.cpp asks the same
-function through the runner and reuses that kept description. Never a rank: it describes.
+**The describer of a same-style song** (`music/describe.py`, Mike 2026-11-26 option 3 "both", ADR-058): Music Flamingo
+2601 on audio.cpp describes a source for Same style (`[music] describe_alias` / `DPC_MUSIC_DESCRIBE_ALIAS`: `auto`, the
+default, with `audiocpp` accepted as an alias for `auto`; `none`, `""`, `off`, `false` or `0` turns it off). The
+llama-server describer path has been retired: a legacy or custom provider alias in `config.ini` is left untouched and
+keeps Describe disabled (`no_describer`) with a reason instructing the person to set `auto`.
+`describe_music_track {track_id, refresh?}` is the form's "Describe source": it decodes the track's file, asks the
+describer once (or answers the description kept for the same audio hash, unless `refresh`), keeps it by the hash and
+answers `{description, suggestion}` (the style line and the Keep values the form fills, for the person to edit before
+Create). A same-style job on yue2.cpp asks the same function through the runner and reuses that kept description.
+Never a rank: it describes.
 
 **Lyrics preparation** (`prepare_music_lyrics {text, language?, choices?, engine?}`, music/lyrics_prep.py): read-only,
 changes nothing, stores nothing. It answers `{report}`: syllables per line, a meter check per section, the
@@ -1695,47 +1695,25 @@ class MusicCommandsMixin:
     # panel's engine-start keys, job limits, describer alias and live lyrics keys, and the
     # player's export/stream/poll keys. `default_engine` keeps its own command above (its
     # answer carries the capability report). Two checks only this layer can do run before the
-    # settings writer: `describe_alias` against the loaded providers, and
+    # settings writer: `describe_alias` (`auto`, `audiocpp`, or off words), and
     # `yue2_instrumental_adapter` against the adapters folders the reader scans.
 
-    def _music_settings_describe_providers(self) -> Dict[str, Any]:
-        """The loaded providers, as `_music_describe_alias` reads them ({} when none)."""
-        return dict(getattr(getattr(self, "llm_manager", None), "providers", None) or {})
-
     def _music_settings_check_describe_alias(self, config: Mapping[str, Any]) -> None:
-        """Refuse a `describe_alias` no loaded provider answers to. The reader treats an
-        unknown alias as "no describer" and Same style skips the description, so the form
-        stops the typo here instead; `auto` and the off words pass (they name no alias)."""
+        """Refuse a `describe_alias` other than `auto` (or its alias `audiocpp`) or an
+        off word (`none`, `off`, `false`, `0`). The llama-server describer path has been
+        retired; legacy aliases stay readable in `config.ini` with Describe disabled,
+        but cannot be saved from the form."""
         if "describe_alias" not in config:
             return
-        text = str(config.get("describe_alias") or "").strip()
-        if (text.lower() in mp_describe.DESCRIBE_OFF_WORDS or text.lower() == "auto"
-                or text.lower() == mp_describe.AUDIOCPP_ALIAS):
+        raw = config.get("describe_alias")
+        low = raw.strip().lower() if isinstance(raw, str) else ""
+        if low in mp_describe.DESCRIBE_AUTO_WORDS or (low and low in mp_describe.DESCRIBE_OFF_WORDS):
             return
-        providers = self._music_settings_describe_providers()
-        if text not in providers:
-            raise MusicJobError(
-                "invalid_params",
-                f"music.describe_alias names {text!r}, which is not a loaded provider "
-                f"(loaded: {', '.join(sorted(providers)) or 'none'}); use auto, none or audiocpp.",
-                field="describe_alias")
-
-    def _music_describe_shadowed_alias(self, word: Any) -> Optional[str]:
-        """The loaded provider alias that the reserved describer word `audiocpp` hides, or None. Under `describe_alias`
-        `audiocpp` (Music Flamingo on audio.cpp, never a provider alias of that name) and under `auto` (audio.cpp's
-        Music Flamingo, else the `music_flamingo` alias) such an alias is never the describer whatever its provider is,
-        and the only other way to name it is the reserved word itself; a named alias or `none` hides nothing. `word` is
-        the setting's text; None (not set) is `auto`, as `_music_describe_alias` reads it."""
-        text = "auto" if word is None else (word.strip().lower() if isinstance(word, str) else None)
-        if text not in (mp_describe.AUDIOCPP_ALIAS, "auto"):
-            return None
-        return next((name for name in self._music_settings_describe_providers()
-                     if isinstance(name, str) and name.lower() == mp_describe.AUDIOCPP_ALIAS), None)
-
-    @staticmethod
-    def _music_describe_shadow_note(alias: str) -> str:
-        return (f"the provider alias {alias!r} is not reachable by the describer: the word "
-                f"{mp_describe.AUDIOCPP_ALIAS} is reserved for Music Flamingo on audio.cpp; rename the alias to use it")
+        raise MusicJobError(
+            "invalid_params",
+            f"music.describe_alias cannot be {raw!r}: the llama-server describer has been retired; "
+            f"use 'auto' ({ac.MUSIC_FLAMINGO_NAME} on audio.cpp) or 'none' (off).",
+            field="describe_alias")
 
     def _music_settings_check_instrumental_adapter(self, config: Mapping[str, Any]) -> None:
         """Refuse a `yue2_instrumental_adapter` the adapters folders do not hold. The reader
@@ -1796,8 +1774,8 @@ class MusicCommandsMixin:
         `get_music_settings` answers; a key left out keeps its stored value. A key this form
         does not own, or a value its reader would silently replace, is refused with the key
         named and nothing is written — the two checks this layer can do (`describe_alias`
-        against the loaded providers, `yue2_instrumental_adapter` against the adapters
-        folders) run before `settings.set_music_settings` validates the rest."""
+        against the allowed audio.cpp/off values, `yue2_instrumental_adapter` against the
+        adapters folders) run before `settings.set_music_settings` validates the rest."""
         try:
             if not isinstance(config, dict):
                 raise _bad("invalid_params", "config", "an object of [music] keys")
@@ -1809,10 +1787,6 @@ class MusicCommandsMixin:
                 raise MusicJobError("invalid_params", f"unknown [music] key(s): {', '.join(sorted(unknown))}",
                                     field="config")
             self._music_settings_check_describe_alias(config)
-            # The value in force after the save: the one sent, else the stored one (a key left out keeps it).
-            word = (config["describe_alias"] if "describe_alias" in config
-                    else self._music_config_value("describe_alias", "auto"))
-            shadowed = self._music_describe_shadowed_alias(word)
             await asyncio.to_thread(self._music_settings_check_instrumental_adapter, config)
             try:
                 await asyncio.to_thread(
@@ -1820,11 +1794,7 @@ class MusicCommandsMixin:
                     **{k: v for k, v in config.items() if k != "status"})
             except (ValueError, TypeError) as exc:
                 raise MusicJobError("invalid_params", str(exc), field="config") from exc
-            warnings = [self._music_describe_shadow_note(shadowed)] if shadowed else []
-            for warning in warnings:
-                logger.warning("music: describe_alias %s saved, but %s", str(word).strip() or "auto", warning)
-            return {"status": "ok", "message": " ".join(["Music settings saved."] + [f"Warning: {w}." for w in warnings]),
-                    **({"warnings": warnings} if warnings else {}), **await asyncio.to_thread(getter)}
+            return {"status": "ok", "message": "Music settings saved.", **await asyncio.to_thread(getter)}
         except Exception as exc:
             return _error(exc)
 
@@ -2023,47 +1993,30 @@ class MusicCommandsMixin:
     # -- the describer of a same-style song (music/describe.py) -------------------------------
 
     def _music_describe_alias(self) -> Tuple[Optional[str], str]:
-        """`(alias, reason)` of the describer `[music] describe_alias` chooses: `mp_describe.AUDIOCPP_ALIAS` when it is
-        Music Flamingo 2601 on audio.cpp, an alias of a loaded provider, or `(None, why)` when there is none.
-        `audiocpp` is strict: audio.cpp or nothing, with the reason, never an alias behind the person's back. `auto`
-        (the default) is audio.cpp's Music Flamingo 2601 where its server and package are here and usable (Mike's call,
-        team chat 1010), else `music_flamingo` when that alias is loaded, with the reason audio.cpp was not used in
-        the words. A named alias is that alias."""
+        """`(alias, reason)` of the describer `[music] describe_alias` chooses: `mp_describe.AUDIOCPP_ALIAS` when
+        Music Flamingo 2601 on audio.cpp is enabled and usable, or `(None, why)` when turned off, missing, or set to
+        a retired llama-server provider alias. `auto` (the default) and `audiocpp` mean the same thing. A legacy or
+        custom alias in `config.ini` is never rewritten and never silently substituted with `auto`."""
         raw = self._music_config_value("describe_alias", "auto")
         text = str(raw).strip() if raw is not None else "auto"
-        providers = dict(getattr(getattr(self, "llm_manager", None), "providers", None) or {})
-        if text.lower() in mp_describe.DESCRIBE_OFF_WORDS:
+        low = text.lower()
+        if low in mp_describe.DESCRIBE_OFF_WORDS:
             return None, "the describer is turned off ([music] describe_alias none)"
-        if text.lower() == mp_describe.AUDIOCPP_ALIAS:
+        if low in mp_describe.DESCRIBE_AUTO_WORDS:
             problem = self._music_describe_audiocpp_problem()
             if problem:
-                return None, (f"the describer is set to audio.cpp ([music] describe_alias {mp_describe.AUDIOCPP_ALIAS}), "
-                              f"which cannot run: {problem}")
+                return None, (f"the describer needs {ac.MUSIC_FLAMINGO_NAME} on audio.cpp "
+                              f"([music] describe_alias {low}), which cannot run: {problem}")
             return mp_describe.AUDIOCPP_ALIAS, (f"{ac.MUSIC_FLAMINGO_NAME} on audio.cpp "
-                                                f"([music] describe_alias {mp_describe.AUDIOCPP_ALIAS})")
-        if text.lower() == "auto":
-            problem = self._music_describe_audiocpp_problem()
-            if not problem:
-                return mp_describe.AUDIOCPP_ALIAS, (f"{ac.MUSIC_FLAMINGO_NAME} on audio.cpp "
-                                                     "([music] describe_alias auto)")
-            not_used = f"audio.cpp's {ac.MUSIC_FLAMINGO_NAME} is not used: {problem.rstrip('.')}"
-            if mp_describe.DEFAULT_DESCRIBE_ALIAS in providers:
-                return mp_describe.DEFAULT_DESCRIBE_ALIAS, f"{mp_describe.DEFAULT_DESCRIBE_ALIAS} (the default); {not_used}"
-            return None, (f"no describer: [music] describe_alias is auto and no {mp_describe.DEFAULT_DESCRIBE_ALIAS} "
-                          f"provider is loaded; {not_used}")
-        if text not in providers:
-            return None, f"the describe alias {text!r} is not a loaded provider"
-        return text, f"{text} ([music] describe_alias)"
-
-    def _music_describe_is_auto(self) -> bool:
-        raw = self._music_config_value("describe_alias", "auto")
-        return (str(raw).strip().lower() if raw is not None else "auto") == "auto"
+                                                f"([music] describe_alias {low})")
+        return None, (f"[music] describe_alias is {text!r}, but the llama-server describer has been retired; "
+                      f"Describe now runs only on {ac.MUSIC_FLAMINGO_NAME} on audio.cpp — "
+                      f"set describe_alias to 'auto' to use it (or 'none' to turn it off)")
 
     def _music_describe_audiocpp_problem(self) -> Optional[str]:
         """Why the describer cannot run on audio.cpp here, without paths, or None when the server and Music Flamingo
-        2601's package are both here (`AudioCppServer.music_flamingo_problem`), and a run has not refused the package as
-        it stands (`_music_describe_audiocpp_refused`: the pinned file's hash is checked at the run, not here, because
-        hashing the package would block the capability report)."""
+        2601's package are both here (`AudioCppServer.music_flamingo_problem`). The pinned file's hash is checked at
+        the run, not here, because hashing the package would block the capability report."""
         try:
             engine = self._music_engine_set().find(AUDIOCPP_KEY)
         except Exception:
@@ -2075,75 +2028,24 @@ class MusicCommandsMixin:
         except Exception:
             logger.debug("music: checking audio.cpp for the describer failed", exc_info=True)
             return "audio.cpp could not be checked"
-        if problem:
-            return problem
-        refused = self.__dict__.get("_music_describe_audiocpp_refused")
-        if refused:
-            try:
-                stat = engine.package_path(ac.MUSIC_FLAMINGO_PRECISIONS[ac.MUSIC_FLAMINGO_PRECISION].package).stat()
-                same = (stat.st_size, stat.st_mtime_ns) == refused[1]
-            except OSError:
-                same = False
-            if same:
-                return refused[0]
-            self.__dict__.pop("_music_describe_audiocpp_refused", None)   # the file changed: ask again
-        return None
-
-    def _music_describe_audiocpp_refuse(self, engine: Any, problem: str) -> None:
-        """Keep a run's refusal of the package (`problem`) until the file changes, so the next choice and the report say
-        it instead of asking the same hash again. No audio.cpp (None) has no package file to remember."""
-        if engine is None:
-            return
-        try:
-            stat = engine.package_path(ac.MUSIC_FLAMINGO_PRECISIONS[ac.MUSIC_FLAMINGO_PRECISION].package).stat()
-        except OSError:
-            return
-        self.__dict__["_music_describe_audiocpp_refused"] = (problem.rstrip("."), (stat.st_size, stat.st_mtime_ns))
-
-    def _music_describer(self) -> Tuple[Any, str]:
-        """The describer's provider and alias, or `DescribeError` naming why there is none. A describer on audio.cpp is
-        no provider: `_music_describe_source` runs it by itself (`_music_describe_on_audiocpp`)."""
-        alias, reason = self._music_describe_alias()
-        if alias is None:
-            raise mp_describe.DescribeError("no_describer", reason)
-        if alias == mp_describe.AUDIOCPP_ALIAS:
-            raise mp_describe.DescribeError("no_describer", "the describer runs on audio.cpp, not as a provider")
-        provider = dict(getattr(getattr(self, "llm_manager", None), "providers", None) or {}).get(alias)
-        supports = getattr(provider, "supports_audio", None)
-        try:
-            ok = bool(callable(supports) and supports())
-        except Exception:
-            ok = False
-        if not ok:
-            raise mp_describe.DescribeError("no_audio", f"the describe alias {alias!r} takes no audio (a llama-server "
-                                                        "alias with mmproj_kind audio is the describer's engine)")
-        return provider, alias
+        return problem or None
 
     def _music_describer_status(self) -> Dict[str, Any]:
         """The capability report's `features.describe` (`MusicCapabilities.describer_status`). On audio.cpp `alias` is
-        None (it is no provider's alias) and `runs_on` says `audio.cpp`; under `auto` the reason names why audio.cpp is
-        not used when an alias describes instead."""
+        None (it is no provider's alias) and `runs_on` says `audio.cpp`."""
         said = ("describes the source (genre, tags, instruments, vocals, tempo, key, time signature, mood); it never "
                 "ranks a take")
         alias, reason = self._music_describe_alias()
-        shadowed = self._music_describe_shadowed_alias(self._music_config_value("describe_alias", "auto"))
-        shadow = f"; {self._music_describe_shadow_note(shadowed)}" if shadowed else ""
         if alias == mp_describe.AUDIOCPP_ALIAS:
             return {"status": "supported", "alias": None, "runs_on": js.RUNS_ON_AUDIOCPP,
-                    "reason": f"{ac.MUSIC_FLAMINGO_NAME} on audio.cpp {said}{shadow}"}
-        try:
-            _provider, alias = self._music_describer()
-        except mp_describe.DescribeError as exc:
-            return {"status": "unsupported", "alias": None, "runs_on": None, "reason": exc.message + shadow}
-        note = reason.split("; ", 1)[1] if self._music_describe_is_auto() and "; " in reason else ""
-        return {"status": "supported", "alias": alias, "runs_on": js.RUNS_ON_LLAMA_SERVER,
-                "reason": f"{alias} {said}" + (f"; {note}" if note else "") + shadow}
+                    "reason": f"{ac.MUSIC_FLAMINGO_NAME} on audio.cpp {said}"}
+        return {"status": "unsupported", "alias": None, "runs_on": None, "reason": reason}
 
     async def _music_describe_source(self, path: Path, content_hash: Optional[str], source_s: float, work_dir: Path,
                                      *, refresh: bool = False) -> Dict[str, Any]:
         """A `done` description of the audio at `path` (`describe.describe_audio`): the one kept for its hash unless
-        `refresh`, else asked of the describer and kept (a description whose free answer came back blank is not
-        kept, `describe.free_answer_blank`). One at a time. `DescribeError` when it cannot be made."""
+        `refresh`, else asked of Music Flamingo 2601 on audio.cpp and kept (a description whose free answer came back
+        blank is not kept, `describe.free_answer_blank`). One at a time. `DescribeError` when it cannot be made."""
         home = self.settings.dpc_home_dir
         lock = self.__dict__.setdefault("_music_describe_lock", asyncio.Lock())
         async with lock:
@@ -2151,26 +2053,10 @@ class MusicCommandsMixin:
                 kept = await asyncio.to_thread(mp_describe.read_cached, home, content_hash)
                 if kept is not None:
                     return {**kept, "cached": True}
-            doc = None
-            if self._music_describe_alias()[0] == mp_describe.AUDIOCPP_ALIAS:
-                try:
-                    doc = await self._music_describe_on_audiocpp(Path(path), content_hash, source_s, work_dir)
-                except mp_describe.DescribeError as exc:
-                    # Under `auto` a package the run refuses (not the pinned file) is the describer's absence, not the
-                    # describer's failure: the alias describes, as it did before audio.cpp could, and the refusal stays
-                    # in the report until the file changes. `audiocpp` is strict and raises.
-                    if exc.code != "no_describer" or not self._music_describe_is_auto():
-                        raise
-                    engine = self._music_engine_set().find(AUDIOCPP_KEY)
-                    self._music_describe_audiocpp_refuse(engine, exc.message.split("which cannot run: ", 1)[-1])
-                    if self._music_describe_alias()[0] in (None, mp_describe.AUDIOCPP_ALIAS):
-                        raise
-                    logger.warning("music: Describe on audio.cpp was refused under describe_alias auto, "
-                                   "describing with %s: %s", self._music_describe_alias()[0], exc.message)
-            if doc is None:
-                provider, alias = self._music_describer()
-                doc = await mp_describe.describe_audio(provider, alias, Path(path), source_s=source_s,
-                                                       content_hash=content_hash, work_dir=work_dir)
+            alias, reason = self._music_describe_alias()
+            if alias is None:
+                raise mp_describe.DescribeError("no_describer", reason)
+            doc = await self._music_describe_on_audiocpp(Path(path), content_hash, source_s, work_dir)
             if content_hash:
                 try:
                     await asyncio.to_thread(mp_describe.write_cached, home, doc)
@@ -2180,8 +2066,8 @@ class MusicCommandsMixin:
 
     async def _music_describe_on_audiocpp(self, path: Path, content_hash: Optional[str], source_s: float,
                                           work_dir: Path) -> Dict[str, Any]:
-        """The description of the audio at `path` by Music Flamingo 2601 on audio.cpp (`[music] describe_alias
-        audiocpp`): `describe.describe_audio` over an `AudioCppDescriber`, all inside one use of audio.cpp's lease
+        """The description of the audio at `path` by Music Flamingo 2601 on audio.cpp (`[music] describe_alias auto`
+        or `audiocpp`): `describe.describe_audio` over an `AudioCppDescriber`, all inside one use of audio.cpp's lease
         `music:audiocpp` and one start of the server, so the model is loaded once for every window and both turns.
         The package's sha256 is checked against its pin first (hashed once per size and mtime). It follows
         `_music_transcribe_on_audiocpp`'s way with the card: a job's own use of it (`card_lease.asked_beside`) is
@@ -2204,7 +2090,8 @@ class MusicCommandsMixin:
             problem = await asyncio.to_thread(engine.package_pin_problem, ac.MUSIC_FLAMINGO_PACKAGE_KEY, precision)
         if problem:
             raise mp_describe.DescribeError(
-                "no_describer", f"the describer is set to audio.cpp, which cannot run: {problem.rstrip('.')}")
+                "no_describer", f"the describer needs {ac.MUSIC_FLAMINGO_NAME} on audio.cpp, which cannot run: "
+                                f"{problem.rstrip('.')}")
         registration = engine.music_flamingo_registration()
         purpose = "music Describe source"
         holder = card_lease.asked_beside()   # the job whose use of the card this call is part of, if any

@@ -370,3 +370,12 @@ through the same steps, into `<DPC home>/bin/audio.cpp/<tag>/<platform>/`. The c
 
 Open: a general CUDA server for Linux in the fork's release, a run on a real Mac and of the Vulkan build, and the
 removal of the old engines (THE-OLD-AUDIO-ENGINES-STAY-AFTER-AUDIO-CPP-REPLACES-THEM).
+
+## Amendment 2026-12-22 — The llama-server describer path is retired
+
+Second retirement slice of `THE-OLD-AUDIO-ENGINES-STAY-AFTER-AUDIO-CPP-REPLACES-THEM` (team chat 1200 and 1202):
+
+1. **audio.cpp only.** Describe source and same-style descriptions run solely on Music Flamingo 2601 on `audio.cpp` (`music_flamingo_2601`). The `llama-server` describer fallback (`music_flamingo` and custom provider aliases) and the shadowed-alias warning plumbing are removed.
+2. **`[music] describe_alias` kept in place.** Working values are `auto` (on; `audiocpp` is accepted as an alias for `auto`) and `none` (off; `""`, `off`, `false`, `0` also turn it off). A legacy or custom value already in `config.ini` (such as `music_flamingo`) is never rewritten and never silently replaced with `auto`: Describe stays disabled (`no_describer`) with a reason explaining that the `llama-server` describer was retired and instructing the person to set `describe_alias` to `auto`. The Music Settings UI shows an **Auto / Off** selector and displays any legacy value with that warning.
+3. **Unchanged.** `supports_audio`, `generate_with_audio`, `mmproj_kind: audio`, `qc_judge_alias` (the stage-2 audio judge in `music/qc.py`), and any user `music_flamingo` alias in `providers.json` are untouched.
+4. **Release notes.** Users who previously described tracks with a custom `llama-server` alias move to Music Flamingo 2601 on `audio.cpp` by selecting **Auto** (or setting `describe_alias = auto`) and downloading the package under Engines.

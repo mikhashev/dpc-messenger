@@ -84,6 +84,39 @@ export const LYRICS_TRANSCRIBERS: readonly { value: string; label: string }[] = 
     { value: 'gigaam_asr', label: 'GigaAM v4 (audio.cpp, Russian and English)' },
 ];
 
+/** The Describe modes offered by the settings select (core `music/describe.py` DESCRIBE_MODES). */
+export const DESCRIBE_MODES: readonly { value: string; label: string }[] = [
+    { value: 'auto', label: 'Auto (Music Flamingo 2601 on audio.cpp)' },
+    { value: 'none', label: 'Off' },
+];
+
+/** Values treated as Off when read from `[music] describe_alias` (core `music/describe.py` DESCRIBE_OFF_WORDS). */
+export const DESCRIBE_OFF_WORDS: readonly string[] = ['', 'none', 'off', 'false', '0'];
+
+/** Normalise `[music] describe_alias` for the settings form: `auto` and `audiocpp` map to `'auto'`,
+ *  off-words map to `'none'`, and any legacy/custom provider alias is preserved verbatim so it is
+ *  never silently rewritten or overwritten when saving unrelated fields. */
+export function normaliseDescribeAlias(raw: unknown): string {
+    if (typeof raw !== 'string') return 'auto';
+    const trimmed = raw.trim();
+    const low = trimmed.toLowerCase();
+    if (low === 'auto' || low === 'audiocpp') return 'auto';
+    if (DESCRIBE_OFF_WORDS.includes(low)) return 'none';
+    return trimmed;
+}
+
+/** True when `value` holds a retired/custom llama-server provider alias rather than `'auto'` or `'none'`. */
+export function isLegacyDescribeAlias(value: string): boolean {
+    return value !== 'auto' && value !== 'none';
+}
+
+/** Warning shown beside the Describe select when `config.ini` holds a legacy/custom alias. */
+export function describeLegacyWarning(alias: string, capsReason?: string | null): string {
+    if (!isLegacyDescribeAlias(alias)) return '';
+    if (typeof capsReason === 'string' && capsReason.trim()) return capsReason.trim();
+    return `config.ini has describe_alias = "${alias}", but the llama-server describer has been retired so Describe is off — pick Auto to use Music Flamingo 2601 on audio.cpp, or Off to leave it disabled.`;
+}
+
 /** The reader's own defaults, shown while the form waits for the command's answer. */
 export function emptyMusicSettings(): MusicSettings {
     return {
@@ -158,7 +191,7 @@ export function normaliseMusicSettings(data: any): MusicSettings {
         audiocpp_yue2_precision: choice('audiocpp_yue2_precision', YUE2_PRECISIONS, base.audiocpp_yue2_precision),
         agent_queue_max: figure('agent_queue_max', base.agent_queue_max, 1),
         turn_jobs_max: figure('turn_jobs_max', base.turn_jobs_max, 1),
-        describe_alias: text('describe_alias', base.describe_alias),
+        describe_alias: normaliseDescribeAlias(data?.describe_alias),
         auto_align_lyrics: flag('auto_align_lyrics', base.auto_align_lyrics),
         lrclib_enabled: flag('lrclib_enabled', base.lrclib_enabled),
         lyrics_transcriber: choice('lyrics_transcriber', LYRICS_TRANSCRIBERS.map((t) => t.value), base.lyrics_transcriber),

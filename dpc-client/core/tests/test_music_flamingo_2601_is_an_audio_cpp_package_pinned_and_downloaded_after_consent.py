@@ -71,7 +71,8 @@ def test_its_name_is_one_the_front_end_picks_up_and_the_dialog_says_what_it_is()
     assert "Describe source" in purpose and "same style" in purpose
     assert "10418 MiB" in purpose and "unmeasured" not in purpose      # measured live on 2026-12-21
     assert "10.25 GiB" in purpose                                       # the declared 10500 MiB, as the dialog says sizes
-    assert "llama-server" in SET.CONSEQUENCE_IF_DECLINED
+    assert "llama-server" not in SET.CONSEQUENCE_IF_DECLINED
+    assert "Describe source" in SET.CONSEQUENCE_IF_DECLINED
 
 
 def test_its_licence_says_non_commercial_and_the_page_is_the_card_at_the_pinned_revision():

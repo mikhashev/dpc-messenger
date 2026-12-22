@@ -147,10 +147,83 @@ def _write_wav(path: Path, seconds: float = 2.0, freq: float = 440.0) -> Path:
     return path
 
 
+class _FakeAudioCppEngine:
+    """Fake audio.cpp engine running Music Flamingo 2601 under a real `CardLease`."""
+
+    KEY = "audiocpp"
+
+    def __init__(self, answer=None):
+        import contextlib
+        from dpc_client_core.managers import card_lease
+        self.answer = dict(answer or ANSWER)
+        self.calls = []
+        self._alive = False
+        self._cm = contextlib.asynccontextmanager
+        self.card_lease = card_lease.CardLease(
+            "music:audiocpp", kind="music", engine="audio.cpp", display="audio.cpp",
+            vram_mib=10500, yield_cost="engine", on_yield=self._on_yield,
+            waits_for_engines=True,
+        )
+
+    async def _on_yield(self, reason="swap"):
+        if not self._alive:
+            return "nothing_to_give"
+        await self.stop(reason)
+        return "let_go"
+
+    def music_flamingo_problem(self):
+        return None
+
+    def package_pin_problem(self, *_a, **_kw):
+        return None
+
+    def music_flamingo_registration(self):
+        return {"id": "music_flamingo_2601"}
+
+    def alive(self):
+        return self._alive
+
+    def in_use(self, what="music Describe source", **acquire_kw):
+        @self._cm
+        async def _use():
+            acquire_kw.setdefault("wait_s", None)
+            async with self.card_lease.use(what, **acquire_kw):
+                yield
+        return _use()
+
+    async def start(self, models=None):
+        self._alive = True
+
+    async def stop(self, reason="ui_stop", keep_the_card=False):
+        self._alive = False
+        if not keep_the_card:
+            self.card_lease.release_when_empty(f"fake audio.cpp stop ({reason})", holds=self.alive)
+
+    async def run_task(self, _model_id, request, **_kw):
+        instruct = (request.get("options") or {}).get("instruct", "")
+        self.calls.append((instruct, request))
+        if "JSON object only" in instruct:
+            return {"text": json.dumps(self.answer), "timing": {"wall_ms": 1.0}}
+        return {"text": "A driving retro synthwave track with clear female vocals over analog bass.",
+                "timing": {"wall_ms": 1.0}}
+
+
+def _install_audiocpp_engine(service, engine):
+    from dpc_client_core.music import audiocpp as ac
+    from dpc_client_core.music.engines import MusicEngines
+    base = service._music_engine_set() if hasattr(service, "_music_engine_set") else None
+    existing = dict(base._engines) if base is not None else {}
+    default = base.default if base is not None else ac.KEY
+    service._music_engines_instance = MusicEngines({**existing, ac.KEY: engine}, default=default)
+    return engine
+
+
 class _DescribingService(MusicService):
-    def __init__(self, home_dir, rig, person, providers):
+    def __init__(self, home_dir, rig, person, engine=None):
         super().__init__(home_dir, rig, person)
-        self.llm_manager = SimpleNamespace(providers=providers)
+        self.llm_manager = SimpleNamespace(providers={})
+        if engine is not None:
+            _install_audiocpp_engine(self, engine)
 
 
 def _create_failed_qa_unpromoted_take(rig, wav_path: Path, *, content_hash: str,
@@ -199,7 +272,7 @@ def _create_failed_qa_unpromoted_take(rig, wav_path: Path, *, content_hash: str,
 @pytest.mark.asyncio
 async def test_unpromoted_failed_qa_take_is_described_without_exposing_qc(home, monkeypatch):
     monkeypatch.setattr(mp_describe, "ffmpeg_window_decoder", lambda *a, **k: _copy_decoder())
-    describer = _FakeDescriber()
+    describer = _FakeAudioCppEngine()
     async with Rig(home, start_runner=False) as rig:
         wav = _write_wav(home / "music" / "generated" / "unpromoted.wav")
         _job, take = _create_failed_qa_unpromoted_take(
@@ -207,7 +280,7 @@ async def test_unpromoted_failed_qa_take_is_described_without_exposing_qc(home, 
         )
         assert take["library_track_id"] is None
 
-        svc = _DescribingService(home, rig, Person(True), {"music_flamingo": describer})
+        svc = _DescribingService(home, rig, Person(True), describer)
         ctx = make_ctx(home, svc)
         reg = registry_for(ctx)
 
@@ -236,7 +309,7 @@ async def test_unpromoted_failed_qa_take_is_described_without_exposing_qc(home, 
 @pytest.mark.asyncio
 async def test_library_track_and_shared_content_hash_cache_and_refresh(home, monkeypatch):
     monkeypatch.setattr(mp_describe, "ffmpeg_window_decoder", lambda *a, **k: _copy_decoder())
-    describer = _FakeDescriber()
+    describer = _FakeAudioCppEngine()
     async with Rig(home, start_runner=False) as rig:
         audio_hash = "sha256:" + "b" * 64
         wav = _write_wav(home / "music" / "generated" / "shared.wav")
@@ -245,7 +318,7 @@ async def test_library_track_and_shared_content_hash_cache_and_refresh(home, mon
         rig.library._entries[entry["id"]]["content_hash"] = audio_hash
         _job, take = _create_failed_qa_unpromoted_take(rig, wav, content_hash=audio_hash, duration_s=25.0)
 
-        svc = _DescribingService(home, rig, Person(True), {"music_flamingo": describer})
+        svc = _DescribingService(home, rig, Person(True), describer)
         ctx = make_ctx(home, svc)
         reg = registry_for(ctx)
 
@@ -363,17 +436,14 @@ async def test_card_borrow_with_real_supervisors_llama_swaps_and_strata_refuses_
                 rig, wav, content_hash="sha256:" + "c" * 64, duration_s=10.0,
             )
 
-            # 1. Under a llama-server hold with swap ON, an excluding music_flamingo supervisor
+            # 1. Under a llama-server hold with swap ON, audio.cpp's Music Flamingo lease
             #    enters card-borrow cleanly without CardHeldError self-wait or LeaseWouldWaitOnItself.
             a = _llama("qwen27")
-            b = _llama("music_flamingo")
-            b.EXCLUSIVE_ON_THE_CARD = True
             _ACTIVE_SUPERVISORS["qwen27"] = a
-            _ACTIVE_SUPERVISORS["music_flamingo"] = b
             await a.ensure_running()
 
-            describer = _FakeDescriber(supervisor=b)
-            svc = _DescribingService(dpc_home, rig, Person(True), {"music_flamingo": describer})
+            describer = _FakeAudioCppEngine()
+            svc = _DescribingService(dpc_home, rig, Person(True), describer)
             ctx = make_ctx(dpc_home, svc)
             reg = registry_for(ctx)
 
@@ -384,23 +454,20 @@ async def test_card_borrow_with_real_supervisors_llama_swaps_and_strata_refuses_
                 assert "CardHeldError" not in out and "LeaseWouldWaitOnItself" not in out
                 # The turn can take the way back to its own alias afterwards
                 await asyncio.wait_for(a.ensure_running(), 5)
+            await describer.stop()
             await a.stop()
-            await b.stop()
             _ACTIVE_SUPERVISORS.clear()
 
             # 2. Under a StrataSupervisor hold (DROPS_PARKED_ON_STOP = True):
             #    - Cache hit succeeds immediately without touching the GPU.
-            #    - Cache miss (refresh=True) borrows the card cleanly (flash -> music_flamingo -> flash)
+            #    - Cache miss (refresh=True) borrows the card cleanly (flash -> music:audiocpp -> flash)
             #      reporting parked_dropped honestly, without CardHeldError or LeaseWouldWaitOnItself.
             holder = _strata(tmp_path / "strata-holder", "flash")
-            b2 = _llama("music_flamingo")
-            b2.EXCLUSIVE_ON_THE_CARD = True
             _ACTIVE_SUPERVISORS["flash"] = holder
-            _ACTIVE_SUPERVISORS["music_flamingo"] = b2
             await holder.ensure_running()
 
-            describer2 = _FakeDescriber(supervisor=b2)
-            svc2 = _DescribingService(dpc_home, rig, Person(True), {"music_flamingo": describer2})
+            describer2 = _FakeAudioCppEngine()
+            svc2 = _DescribingService(dpc_home, rig, Person(True), describer2)
             ctx2 = make_ctx(dpc_home, svc2)
             reg2 = registry_for(ctx2)
 
@@ -418,8 +485,8 @@ async def test_card_borrow_with_real_supervisors_llama_swaps_and_strata_refuses_
                 assert base_mod.last_swap()["parked_dropped"] is True
                 assert hold2.borrows_used == 1
                 await asyncio.wait_for(holder.ensure_running(), 5)
+            await describer2.stop()
             await holder.stop()
-            await b2.stop()
     finally:
         _ACTIVE_SUPERVISORS.clear()
         base_mod.bind_local_engine_settings(None)
@@ -439,15 +506,6 @@ async def test_music_describe_batch_runs_in_single_borrow_with_progress_and_dedu
     monkeypatch.setattr(base_mod, "_SWAP_POLL_S", 0.005)
     monkeypatch.setattr(mp_describe, "ffmpeg_window_decoder", lambda *a, **k: _copy_decoder())
     free_env(monkeypatch)
-
-    swaps = []
-    real_note = LlamaServerSupervisor._note_swap
-
-    def _rec_swap(self, holder, *args, **kwargs):
-        swaps.append((holder.alias, self.alias))
-        real_note(self, holder, *args, **kwargs)
-
-    monkeypatch.setattr(LlamaServerSupervisor, "_note_swap", _rec_swap)
 
     from dpc_client_core.settings import Settings
     settings = Settings(tmp_path / "settings")
@@ -471,14 +529,11 @@ async def test_music_describe_batch_runs_in_single_borrow_with_progress_and_dedu
             )
 
             holder = _strata(tmp_path / "strata-batch", "flash")
-            b = _llama("music_flamingo")
-            b.EXCLUSIVE_ON_THE_CARD = True
             _ACTIVE_SUPERVISORS["flash"] = holder
-            _ACTIVE_SUPERVISORS["music_flamingo"] = b
             await holder.ensure_running()
 
-            describer = _FakeDescriber(supervisor=b)
-            svc = _DescribingService(dpc_home, rig, Person(True), {"music_flamingo": describer})
+            describer = _FakeAudioCppEngine()
+            svc = _DescribingService(dpc_home, rig, Person(True), describer)
             progress = []
             ctx = make_ctx(dpc_home, svc)
             ctx.emit_progress_fn = progress.append
@@ -498,15 +553,13 @@ async def test_music_describe_batch_runs_in_single_borrow_with_progress_and_dedu
                 assert out.count("---") == 2
                 assert len(describer.calls) == 6  # 2 prompts per item x 3 unique items
                 assert hold.borrows_used == 1
-                assert swaps == [("flash", "music_flamingo")]
                 await asyncio.wait_for(holder.ensure_running(), 5)
 
-            assert swaps == [("flash", "music_flamingo"), ("music_flamingo", "flash")]
             assert any("(1/3)" in p for p in progress)
             assert any("(2/3)" in p for p in progress)
             assert any("(3/3)" in p for p in progress)
+            await describer.stop()
             await holder.stop()
-            await b.stop()
     finally:
         _ACTIVE_SUPERVISORS.clear()
         base_mod.bind_local_engine_settings(None)
@@ -562,12 +615,13 @@ async def test_music_describe_batch_validation_and_stop_mid_batch(home):
 async def test_adr053_flags_and_cross_chat_isolation(tmp_path, monkeypatch):
     _user_home, dpc_home = await _seed_world(tmp_path, monkeypatch)
     monkeypatch.setattr(mp_describe, "ffmpeg_window_decoder", lambda *a, **k: _copy_decoder())
-    describer = _FakeDescriber()
+    describer = _FakeAudioCppEngine()
 
     async with Rig(dpc_home) as rig:
         person = Person(True)
         service = _MultiChatService(dpc_home, rig, person)
-        service.llm_manager = SimpleNamespace(providers={"music_flamingo": describer})
+        service.llm_manager = SimpleNamespace(providers={})
+        _install_audiocpp_engine(service, describer)
         data = await _populate_world(rig, dpc_home, service)
         take_dm, trk_dm = data["take_dm"], data["trk_dm"]
         trk_folder = data["trk_folder"]
