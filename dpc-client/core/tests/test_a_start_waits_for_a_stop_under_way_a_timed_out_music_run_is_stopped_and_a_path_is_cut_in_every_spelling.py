@@ -136,6 +136,8 @@ async def _timing_out(tmp_path, monkeypatch, *, modes, slow_model=None):
         monkeypatch.setenv("FAKE_AUDIOCPP_SLOW_MODEL", slow_model)
     svc, tid, record, engine = await _setup(tmp_path, monkeypatch, transcriber="gigaam_asr", modes=modes)
     monkeypatch.setattr(ac, "upload_timeout_s", lambda size: 0.0)
+    # The fake server runs on the CPU, where the separation has a limit of its own (minutes, by the track's length).
+    monkeypatch.setattr(ac, "mel_band_roformer_cpu_timeout_s", lambda duration_s: 0.0)
     monkeypatch.setattr(engine_base, "STOP_GRACE_S", 1.0)   # the fake finishes its 30 s run before it stops: the kill ends it
     monkeypatch.setattr(engine, "_load_timeout_s", lambda model_id: 0.5 if model_id == slow_model else 30.0)
     seen = []
