@@ -1,15 +1,12 @@
-"""ADR-058, VOCAL-SEPARATION-RUNS-IN-A-PYTHON-VENV-WITH-TORCH-THAT-AUDIO-CPP-MAKES-UNNECESSARY: a
-`separate_vocals` job runs on audio.cpp when its server binary and the Mel-Band RoFormer package are
-here, and on the Python venv otherwise (the fallback stays until THE-OLD-AUDIO-ENGINES-STAY-AFTER-
-AUDIO-CPP-REPLACES-THEM).
+"""ADR-058: a `separate_vocals` job runs solely on audio.cpp (Mel-Band RoFormer); the former Python venv
+fallback was retired.
 
 On audio.cpp: the package is registered in the server's config as family `mel_band_roformer`, task `sep`
-(model management off) and loads at the run; the track reaches the
-server as a 44.1 kHz stereo WAV (ffmpeg, a recorded stand-in that writes the header it was asked for);
-its named outputs `vocals` and `instrumental` become the takes with stems `vocal` and `accompaniment`;
-the provenance names audio.cpp, its commit, the package by name and sha256, and the MIT weights; the
-job holds audio.cpp's lease `music:audiocpp`, never the venv's. The server is `_fake_audiocpp_server.py`,
-a real child process (mode `separation`: it answers a `sep` run as Mel-Band RoFormer does).
+(model management off) and loads at the run; the track reaches the server as a 44.1 kHz stereo WAV
+(ffmpeg, a recorded stand-in that writes the header it was asked for); its named outputs `vocals` and
+`instrumental` become the takes with stems `vocal` and `accompaniment`; the provenance names audio.cpp,
+its commit, the package by name and sha256, and the MIT weights; the job holds audio.cpp's lease
+`music:audiocpp`. The server is `_fake_audiocpp_server.py`, a real child process (mode `separation`).
 """
 
 import asyncio
@@ -28,7 +25,6 @@ from dpc_client_core.managers import music_model_fetcher as mmf
 from dpc_client_core.music import audiocpp as ac
 from dpc_client_core.music import job_schemas as js
 from dpc_client_core.music import provenance as mp_prov
-from dpc_client_core.music import vocal_separator as vs
 from dpc_client_core.music.capabilities import EngineStatus, MusicCapabilities
 from dpc_client_core.music.identity import MediaTools
 from dpc_client_core.music.jobs import MusicJobStore
@@ -64,54 +60,6 @@ class HeaderFfmpeg:
         return subprocess.CompletedProcess(cmd, 0, b"", b"")
 
 
-class VenvSeparator:
-    """The Python venv's separator: counts its uses; `installed` says whether its venv is here, `device` is
-    `[music] vocal_separator_device`."""
-
-    def __init__(self, tmp_path: Path, installed: bool = True, device: str = "auto"):
-        self.config = vs.VocalSeparatorConfig(tmp_path / "py", tmp_path / "m", device=device)
-        self.card_lease = SimpleNamespace(name="music:vocal_separator")
-        self.installed, self.uses, self.separated = installed, [], []
-
-    def uses_gpu(self):
-        return self.config.device != "cpu"
-
-    def alive(self):
-        return False
-
-    def installed_problem(self):
-        return None if self.installed else "the vocal separator Python venv is missing"
-
-    def status(self):
-        state = "stopped" if self.installed else "not_installed"
-        return EngineStatus(state=state, reason="ready" if self.installed else self.installed_problem(),
-                            engine_id=vs.ENGINE_ID, name=vs.ENGINE_NAME, key=vs.KEY, supervised=True)
-
-    def install_info(self):
-        return {"binary_present": self.installed, "model_files_present": True, "download_name": "vocal-separator-models"}
-
-    def in_use(self, what, **_kw):
-        self.uses.append(what)
-
-        class _CM:
-            async def __aenter__(self_cm):
-                return None
-
-            async def __aexit__(self_cm, *args):
-                return False
-        return _CM()
-
-    async def separate(self, input_path: Path, out_dir: Path, *, check=None):
-        self.separated.append(input_path)
-        v, a = out_dir / "vocal.wav", out_dir / "accompaniment.wav"
-        _wav(v)
-        _wav(a)
-        return vs.SeparationResult(
-            vocal_wav=v, accompaniment_wav=a, device_used="cuda", engine_version="0.49.1", torch_version="2.13.0",
-            wall_s=0.1, peak_vram_mib=0.0, model_file=vs.MODEL_FILENAME, model_bytes=123,
-            model_sha256="sha256:" + "d" * 64, yaml_file=vs.YAML_FILENAME, yaml_sha256="e" * 64)
-
-
 def _package(models_dir: Path, monkeypatch=None) -> Path:
     """The default package; with `monkeypatch`, pinned as it is, so a job's sha256 check passes."""
     path = models_dir / ac.MEL_BAND_ROFORMER_PACKAGE
@@ -122,7 +70,7 @@ def _package(models_dir: Path, monkeypatch=None) -> Path:
     return path
 
 
-async def _job_and_runner(tmp_path: Path, monkeypatch, engine, sep, **runner_kw):
+async def _job_and_runner(tmp_path: Path, monkeypatch, engine, **runner_kw):
     """A library track, a queued `separate_vocals` job on it, and a runner with `engine` as audio.cpp."""
     monkeypatch.setattr(mp_prov, "_DEVICE_CACHE", {"gpu": "Test GPU", "driver": "580.0", "source": "test"})
     without_tools(monkeypatch)
@@ -138,7 +86,7 @@ async def _job_and_runner(tmp_path: Path, monkeypatch, engine, sep, **runner_kw)
     entry = lib.get_entry(tid)
     engines = {js.ENGINE_YUE2: SimpleNamespace(alive=lambda: False), ac.KEY: engine}
     caps = MusicCapabilities(lambda: EngineStatus(state="stopped", reason="ok", supervised=True),
-                             engines=engines, vocal_separator=sep, ffmpeg_probe=lambda: True)
+                             engines=engines, ffmpeg_probe=lambda: True)
     store = MusicJobStore(home, capabilities=caps)
     store.open()
     job = store.create_job(js.SEPARATE_VOCALS, {}, track_id=tid, base_version_id="v0",
@@ -157,7 +105,7 @@ async def _job_and_runner(tmp_path: Path, monkeypatch, engine, sep, **runner_kw)
             "stage": 1, "verdict": "passed", "gates": {g: {"status": "pass", "detail": "ok"} for g in js.QA_GATES},
             "advisory": {}, "measurements": {}, "thresholds": {}, "measured_by": "test",
             "measured_at": "2026-12-17T00:00:00Z"}},
-        vocal_separator=sep, **runner_kw)
+        **runner_kw)
     return svc, store, caps, runner, job
 
 
@@ -188,13 +136,12 @@ async def test_on_audio_cpp_the_outputs_become_the_two_takes_with_their_stems_an
     package = _package(tmp_path / "elsewhere" if models_setting else ac.default_models_dir(home), monkeypatch)
     ffmpeg = HeaderFfmpeg()
     monkeypatch.setattr(ac.MediaTools, "discover", staticmethod(lambda: MediaTools(ffmpeg="ffmpeg", runner=ffmpeg)))
-    sep = VenvSeparator(tmp_path)
-    svc, store, caps, runner, job = await _job_and_runner(tmp_path, monkeypatch, engine, sep)
+    svc, store, caps, runner, job = await _job_and_runner(tmp_path, monkeypatch, engine)
     try:
         status = caps.job_type_status(js.SEPARATE_VOCALS)
         assert status["status"] == "supported" and status["engine"] == "audiocpp" and status["uses_card"] is True
-        assert "vocal_separator_device cpu moves it to the Python venv" in status["reason"]
-        assert runner.has_pending_card_jobs() is True  # on the card: the venv's device is auto
+        assert "Mel-Band RoFormer" in status["reason"]
+        assert runner.has_pending_card_jobs() is True  # always on the card
         stubs = _flac_stubs()
         with stubs[0], stubs[1]:
             await runner.run_job(job["id"])
@@ -238,7 +185,6 @@ async def test_on_audio_cpp_the_outputs_become_the_two_takes_with_their_stems_an
             own = {c["role"]: c["licence"] for c in r["licence"]["components"] if c["role"] != "parent"}
             assert own == {"engine": "apache-2.0", "weights": "mit"}  # the track's own licence is its parent's part
             assert str(tmp_path) not in json.dumps(r) and tmp_path.name not in json.dumps(r)  # names, never paths
-        assert sep.uses == [] and sep.separated == []  # the venv's lease and worker are never touched
 
         assert store.keep_take(takes[0]["id"])["decision"] == js.ACCEPTED
         assert store.keep_take(takes[1]["id"])["decision"] == js.ACCEPTED
@@ -258,14 +204,13 @@ async def test_an_audio_cpp_error_fails_the_job_with_the_servers_message(tmp_pat
     engine = make_engine(home)
     _package(ac.default_models_dir(home), monkeypatch)
     monkeypatch.setattr(ac.MediaTools, "discover", staticmethod(lambda: MediaTools(ffmpeg="ffmpeg", runner=HeaderFfmpeg())))
-    sep = VenvSeparator(tmp_path)
-    svc, store, _caps, runner, job = await _job_and_runner(tmp_path, monkeypatch, engine, sep)
+    svc, store, _caps, runner, job = await _job_and_runner(tmp_path, monkeypatch, engine)
     try:
         await runner.run_job(job["id"])
         failed = store.get_job(job["id"])
         assert failed["state"] == js.FAILED
         assert "input sample rate 44100 does not match the model's 16000" in failed["state_reason"]
-        assert store.list_takes(job["id"]) == [] and sep.separated == []  # no fallback after a run on audio.cpp
+        assert store.list_takes(job["id"]) == []
         assert not (runner.generated_root / job["id"] / "stems.part").exists()
     finally:
         await engine.shutdown()
@@ -283,8 +228,7 @@ async def test_a_cancel_during_the_run_ends_the_job_and_stops_the_server_so_the_
     engine = make_engine(home)
     _package(ac.default_models_dir(home), monkeypatch)
     monkeypatch.setattr(ac.MediaTools, "discover", staticmethod(lambda: MediaTools(ffmpeg="ffmpeg", runner=HeaderFfmpeg())))
-    sep = VenvSeparator(tmp_path)
-    svc, store, _caps, runner, job = await _job_and_runner(tmp_path, monkeypatch, engine, sep)
+    svc, store, _caps, runner, job = await _job_and_runner(tmp_path, monkeypatch, engine)
     try:
         task = asyncio.ensure_future(runner.run_job(job["id"]))
         for _ in range(400):  # until the run reached the server (the run itself waits 3 s there)
@@ -308,7 +252,7 @@ async def test_a_cancel_during_the_run_ends_the_job_and_stops_the_server_so_the_
         await svc.stop_music_library()
 
 
-# -- the fallback ------------------------------------------------------------------------------
+# -- without audio.cpp or its package -----------------------------------------------------------
 
 
 @pytest.mark.asyncio
@@ -316,7 +260,7 @@ async def test_a_cancel_during_the_run_ends_the_job_and_stops_the_server_so_the_
     (False, True, "audio.cpp is not installed"),
     (True, False, "audio.cpp has no Mel-Band RoFormer package (F16); download it with its Download button"),
 ], ids=["no audio.cpp", "audio.cpp without the package"])
-async def test_without_audio_cpp_or_its_package_the_python_venv_separates_and_the_report_says_why(
+async def test_without_audio_cpp_or_its_package_separation_is_unsupported_and_refused(
         tmp_path, monkeypatch, binary, package, why):
     rec = tmp_path / "rec"
     fake_env(monkeypatch, rec)
@@ -326,81 +270,18 @@ async def test_without_audio_cpp_or_its_package_the_python_venv_separates_and_th
     if package:
         _package(ac.default_models_dir(home))
     engine = make_engine(home)
-    sep = VenvSeparator(tmp_path)
-    svc, store, caps, runner, job = await _job_and_runner(tmp_path, monkeypatch, engine, sep)
-    try:
-        status = caps.job_type_status(js.SEPARATE_VOCALS)
-        assert status["status"] == "supported" and status["engine"] == "vocal_separator"
-        assert status["reason"].startswith("Python venv (") and why in status["reason"]
-        assert str(tmp_path) not in status["reason"] and tmp_path.name not in status["reason"]
-        stubs = _flac_stubs()
-        with stubs[0], stubs[1]:
-            await runner.run_job(job["id"])
-        assert store.get_job(job["id"])["state"] == js.REVIEW
-        takes = store.list_takes(job["id"])
-        assert [(t["stem"], t["engine"]) for t in takes] == [(js.STEM_VOCAL, vs.ENGINE_ID),
-                                                             (js.STEM_ACCOMPANIMENT, vs.ENGINE_ID)]
-        assert len(sep.separated) == 1 and sep.uses == [f"music job {job['id']}"]
-        assert not engine.alive() and not list(rec.glob("*-tasks-run.json"))  # audio.cpp never started
-    finally:
-        await engine.shutdown()
-        await svc.stop_music_library()
-
-
-@pytest.mark.asyncio
-async def test_with_neither_engine_the_job_is_refused_naming_both(tmp_path, monkeypatch):
-    home = tmp_path / "dpc"
-    engine = make_engine(home)
-    sep = VenvSeparator(tmp_path, installed=False)
-    svc, store, caps, runner, job = await _job_and_runner(tmp_path, monkeypatch, engine, sep)
-    try:
-        status = caps.job_type_status(js.SEPARATE_VOCALS)
-        assert status["status"] == "unsupported" and status["engine"] is None
-        assert "Python venv is missing" in status["reason"] and "audio.cpp is not installed" in status["reason"]
-        await runner.run_job(job["id"])
-        refused = store.get_job(job["id"])
-        assert refused["state"] == js.UNSUPPORTED
-        assert "Python venv is missing" in refused["state_reason"] and "audio.cpp is not installed" in refused["state_reason"]
-    finally:
-        await engine.shutdown()
-        await svc.stop_music_library()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("installed", [True, False], ids=["the venv is installed", "no venv"])
-async def test_device_cpu_keeps_separation_off_audio_cpp_and_the_report_says_what_the_runner_does(
-        tmp_path, monkeypatch, installed):
-    from dpc_client_core.music.capabilities import SEPARATION_ON_CPU, SEPARATION_ON_CPU_WITHOUT_VENV
-    rec = tmp_path / "rec"
-    fake_env(monkeypatch, rec, "separation")
-    home = tmp_path / "dpc"
-    install_binary(home)
-    engine = make_engine(home)
-    _package(ac.default_models_dir(home), monkeypatch)   # audio.cpp could run it: the setting decides
-    sep = VenvSeparator(tmp_path, installed=installed, device="cpu")
-    svc, store, caps, runner, job = await _job_and_runner(tmp_path, monkeypatch, engine, sep)
+    svc, store, caps, runner, job = await _job_and_runner(tmp_path, monkeypatch, engine)
     try:
         report = caps.report()
         status = report["job_types"]["separate_vocals"]
-        # The report reaches peers. The folder name too: json.dumps escapes a Windows path's backslashes.
+        assert status["status"] == "unsupported" and status["engine"] is None and status["uses_card"] is False
+        assert why in status["reason"]
         assert str(tmp_path) not in json.dumps(report) and tmp_path.name not in json.dumps(report)
-        stubs = _flac_stubs()
-        with stubs[0], stubs[1]:
-            await runner.run_job(job["id"])
-        done = store.get_job(job["id"])
-        if installed:
-            assert (status["status"], status["engine"], status["uses_card"]) == ("supported", "vocal_separator", False)
-            assert status["reason"].startswith(f"Python venv ({SEPARATION_ON_CPU})")
-            assert done["state"] == js.REVIEW and len(sep.separated) == 1
-            assert [t["engine"] for t in store.list_takes(job["id"])] == [vs.ENGINE_ID, vs.ENGINE_ID]
-            assert runner.has_pending_card_jobs() is False
-        else:
-            assert status == {"status": "unsupported", "engine": None, "uses_card": False,
-                              "reason": SEPARATION_ON_CPU_WITHOUT_VENV}
-            assert done["state"] == js.UNSUPPORTED and done["state_reason"] == SEPARATION_ON_CPU_WITHOUT_VENV
-            assert "tools/music/install_vocal_separator.py" in done["state_reason"]
-            assert sep.separated == []
-        assert not engine.alive() and starts(rec) == []   # audio.cpp is never started for it
+        await runner.run_job(job["id"])
+        refused = store.get_job(job["id"])
+        assert refused["state"] == js.UNSUPPORTED
+        assert why in refused["state_reason"]
+        assert not engine.alive() and starts(rec) == []
     finally:
         await engine.shutdown()
         await svc.stop_music_library()
@@ -419,8 +300,7 @@ async def test_a_mel_band_package_that_differs_from_its_pin_fails_the_job_before
     if not pinned:
         path.write_bytes(b"GGUF other weights under the same name")
     monkeypatch.setattr(ac.MediaTools, "discover", staticmethod(lambda: MediaTools(ffmpeg="ffmpeg", runner=HeaderFfmpeg())))
-    sep = VenvSeparator(tmp_path)
-    svc, store, _caps, runner, job = await _job_and_runner(tmp_path, monkeypatch, engine, sep)
+    svc, store, _caps, runner, job = await _job_and_runner(tmp_path, monkeypatch, engine)
     try:
         stubs = _flac_stubs()
         with stubs[0], stubs[1]:
@@ -429,7 +309,7 @@ async def test_a_mel_band_package_that_differs_from_its_pin_fails_the_job_before
         if pinned:
             assert done["state"] == js.REVIEW and len(starts(rec)) == 1
         else:
-            assert done["state"] == js.FAILED and starts(rec) == [] and sep.separated == []
+            assert done["state"] == js.FAILED and starts(rec) == []
             assert done["state_reason"].startswith("the Mel-Band RoFormer package (F16) differs from the one DPC pins")
             assert tmp_path.name not in done["state_reason"]
     finally:
@@ -459,7 +339,7 @@ def test_the_models_folder_setting_is_saved_read_and_names_the_package(tmp_path,
         settings.set_music_settings(audiocpp_models_dir=5)
 
 
-def test_the_agents_approval_card_states_the_card_when_audio_cpp_separates_whatever_the_device(
+def test_the_agents_approval_card_states_the_card_for_vocal_separation(
         tmp_path, monkeypatch):
     import sys
     import types
@@ -469,7 +349,6 @@ def test_the_agents_approval_card_states_the_card_when_audio_cpp_separates_whate
     agent_root = tmp_path / "agent"
     (agent_root / "logs").mkdir(parents=True, exist_ok=True)
     ctx = ToolContext(agent_root=agent_root, turn_class="owner", message_source="ui", conversation_id="chat-1")
-    engine_word = {"value": "audiocpp"}
 
     def fake_service(c, cmd, **kw):
         if cmd == "list_music_jobs":
@@ -478,11 +357,6 @@ def test_the_agents_approval_card_states_the_card_when_audio_cpp_separates_whate
             return {"status": "ok", "repeat": None, "params": {
                 "source_track_id": "trk_1", "source_kind": "local", "source_title": "track_a",
                 "source_content_hash": "sha256:" + "a" * 64, "source_duration_s": 10.0}}
-        if cmd == "get_music_capabilities":
-            return {"status": "ok", "capabilities": {"job_types": {"separate_vocals": {
-                "status": "supported", "engine": engine_word["value"], "reason": "x"}}}}
-        if cmd == "get_music_settings":
-            return {"status": "ok", "vocal_separator_device": "cpu"}
         if cmd == "propose_music_job":
             return {"status": "ok", "job": {"id": "job_" + "a" * 16, "state": "queued",
                                             "requested_by": {"kind": "agent", "agent_id": "agent-1", "turn_id": "t"}}}
@@ -500,9 +374,5 @@ def test_the_agents_approval_card_states_the_card_when_audio_cpp_separates_whate
     monkeypatch.setitem(sys.modules, "dpc_client_core.dpc_agent.tools.core", core_mod)
 
     agent_music.music_propose_job(ctx, type="separate_vocals", params={"track_id": "trk_1"})
-    engine_word["value"] = "vocal_separator"  # the neighbour: the venv with device cpu keeps no card cost
-    agent_music.music_propose_job(ctx, type="separate_vocals", params={"track_id": "trk_1"})
-    on_audiocpp, on_venv = approvals
+    [on_audiocpp] = approvals
     assert on_audiocpp["card"] and on_audiocpp["music"]["engine"] == "audio.cpp" and on_audiocpp["music"]["uses_gpu"]
-    assert on_venv["card"] == {} and on_venv["music"]["engine"] == "audio-separator"
-    assert on_venv["music"]["uses_gpu"] is False

@@ -3,8 +3,7 @@ Music Model Fetcher: the model files of the music engines, from Hugging Face, pi
 
 Download modules in the sense of `ModelDownloadService` (`_OTHER_DOWNLOADS`): `yue2-models`
 (yue2.cpp's YuE2 3B Q8 backbone and its VAE), `acestep-models` (acestep.cpp's four GGUF files),
-`vocal-separator-models` (the Python separator's checkpoint), and one per audio.cpp package DPC
-runs (ADR-058): `audiocpp-mel-band-roformer-models`, `audiocpp-ace-music-models`, `audiocpp-sheetsage2-models`,
+and one per audio.cpp package DPC runs (ADR-058): `audiocpp-mel-band-roformer-models`, `audiocpp-ace-music-models`, `audiocpp-sheetsage2-models`,
 `audiocpp-qwen3-asr-models`, `audiocpp-gigaam-asr-models`, `audiocpp-gigaam-vad-models`, `audiocpp-rosvot-models`,
 `audiocpp-whisper-large-v3-turbo-models`, `audiocpp-yue2-audio-tokenizer-models` (the tokenizer head and the MERT
 file it reads, `AudioCppPackageSet.COMPANIONS`, for a same-style song on audio.cpp),
@@ -268,8 +267,6 @@ YUE2_REPO = "Serveurperso/YuE2-GGUF"
 YUE2_REVISION = "e630f2b8f6aedf8254c3186438633c1b5eeaf80a"
 ACESTEP_REPO = "Serveurperso/ACE-Step-1.5-GGUF"
 ACESTEP_REVISION = "666ac70204440867d8c01ba4b119cc79c95b370a"
-VOCAL_SEPARATOR_REPO = "KimberleyJSN/melbandroformer"
-VOCAL_SEPARATOR_REVISION = "ac9b0614ab3cd7f77219e18ba494dfd93956c348"
 # audio.cpp's packages, from the repositories its model manager downloads them from
 # (model_specs/mel_band_roformer.json and ace_music.json `package_defaults.download.repo`, which say
 # `main`; DPC pins the commit). Tree listings and commits read 2026-12-17; the F16 Mel-Band RoFormer and
@@ -303,18 +300,6 @@ ACESTEP_FILES: Tuple[PinnedFile, ...] = (
                784144960, "972f23255e46adfe744a0eb9a0039f3c63988f65753b0968d776e8b27168c321", "text_encoder"),
     PinnedFile(ACESTEP_REPO, ACESTEP_REVISION, "vae-BF16.gguf", "vae-BF16.gguf",
                337420928, "0599862ac5d15cd308e1d2e368373aea6c02e25ebd1737ad4a4562a0901b0ef8", "vae"),
-)
-
-VOCAL_SEPARATOR_FILES: Tuple[PinnedFile, ...] = (
-    PinnedFile(
-        VOCAL_SEPARATOR_REPO,
-        VOCAL_SEPARATOR_REVISION,
-        "MelBandRoformer.ckpt",
-        "vocals_mel_band_roformer.ckpt",
-        913106900,
-        "87201f4d31afb5bc79993230fc49446918425574db48c01c405e44f365c7559e",
-        "vocal_separator",
-    ),
 )
 
 
@@ -738,8 +723,6 @@ class MusicModelSet:
         home = Path(settings.dpc_home_dir)
         if self.ENGINE == "yue2":
             from ..music.yue2 import read_config
-        elif self.ENGINE == "vocal_separator":
-            from ..music.vocal_separator import read_config
         else:
             from ..music.acestep import read_config
         return {"models_dir": str(read_config(settings.get, home).models_dir)}
@@ -878,20 +861,6 @@ ACESTEP_MODELS = MusicModelSet(
     files=ACESTEP_FILES,
     models_subdir=("ace-step",),
 )
-
-VOCAL_SEPARATOR_MODELS = MusicModelSet(
-    engine="vocal_separator",
-    download_name="vocal-separator-models",
-    name="Mel-Band RoFormer for audio-separator",
-    purpose="Separating a track into vocal and accompaniment stems with Mel-Band RoFormer",
-    consequence="Separate vocals stays not installed in the Music Player until the Mel-Band RoFormer checkpoint is downloaded.",
-    licence={"key": "mit",
-             "url": f"https://huggingface.co/{VOCAL_SEPARATOR_REPO}/blob/{VOCAL_SEPARATOR_REVISION}/README.md",
-             "note": "MIT: commercial use allowed"},
-    files=VOCAL_SEPARATOR_FILES,
-    models_subdir=("vocal-separator",),
-)
-
 
 
 class AudioCppPackageSet(MusicModelSet):
@@ -1195,7 +1164,6 @@ AUDIOCPP_YUE2_STOCK_MODELS = AudioCppPackageSet(
 SETS: Dict[str, MusicModelSet] = {
     "yue2": YUE2_MODELS,
     "acestep": ACESTEP_MODELS,
-    "vocal_separator": VOCAL_SEPARATOR_MODELS,
     "mel_band_roformer": AUDIOCPP_MEL_BAND_ROFORMER_MODELS,
     "acemusic": AUDIOCPP_ACE_MUSIC_MODELS,
     "ace_step": AUDIOCPP_ACE_STEP_MODELS,
@@ -1232,7 +1200,7 @@ AUDIOCPP_PACKAGE_SETS: Dict[str, AudioCppPackageSet] = {
 
 
 def for_engine(engine: str) -> MusicModelSet:
-    """The model set of `yue2`, `acestep`, `vocal_separator`, or of an audio.cpp package: `mel_band_roformer`,
+    """The model set of `yue2`, `acestep`, or of an audio.cpp package: `mel_band_roformer`,
     `acemusic`, `yue2-rs-ftw-4.6b-v2`, `yue2-rs-ftw-4.6b`, `yue2-stock`; KeyError for anything else."""
     return SETS[engine]
 

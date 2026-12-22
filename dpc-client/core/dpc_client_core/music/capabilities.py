@@ -119,37 +119,14 @@ def ace_step_model_entry(file: Optional[str] = None, precision: Optional[str] = 
             "licence_url": ac.package_licence_url(ac.ACE_STEP_FAMILY), "licence": ac.ACE_STEP_LICENCE}
 
 
-# Vocal separation with `[music] vocal_separator_device = cpu` (Mike's call, 2026-12-17): never on audio.cpp,
-# which runs on the card; on the Python venv when it is installed, else refused with this reason.
-SEPARATION_ON_CPU = "[music] vocal_separator_device is cpu, and audio.cpp runs on the card"
-SEPARATION_ON_CPU_WITHOUT_VENV = (f"{SEPARATION_ON_CPU}; set it to auto, or install the Python vocal separator "
-                                  "(tools/music/install_vocal_separator.py)")
-
-
-def separation_wants_cpu(vocal_separator: Any) -> bool:
-    """Whether `[music] vocal_separator_device` is `cpu` (the venv adapter's `uses_gpu` reads it)."""
-    uses_gpu = getattr(vocal_separator, "uses_gpu", None)
-    if not callable(uses_gpu):
-        return False
-    try:
-        return not uses_gpu()
-    except Exception:
-        logger.warning("music: reading [music] vocal_separator_device failed", exc_info=True)
-        return False
-
-
-def audiocpp_separation_problem(audiocpp: Any, vocal_separator: Any) -> Optional[str]:
+def audiocpp_separation_problem(audiocpp: Any) -> Optional[str]:
     """Why `separate_vocals` does not run on audio.cpp, without paths, or None when it does: the engine's own
-    answer (`AudioCppServer.vocal_separation_problem`), else the device setting (`SEPARATION_ON_CPU`, named
-    only where audio.cpp could run it). The runner and the capability report both ask this, so they name the
-    same engine. Blocking (a few `stat`s)."""
+    answer (`AudioCppServer.vocal_separation_problem`). The runner and the capability report both ask this, so
+    they agree. Blocking (a few `stat`s)."""
     ask = getattr(audiocpp, "vocal_separation_problem", None)
     if audiocpp is None or not callable(ask):
         return "audio.cpp is not set up in this DPC"
-    problem = ask()
-    if problem is None and separation_wants_cpu(vocal_separator):
-        return SEPARATION_ON_CPU
-    return problem
+    return ask()
 
 
 def _engine_licence_info(key: str) -> Dict[str, Any]:
@@ -342,7 +319,6 @@ class MusicCapabilities:
 
     def __init__(self, engine_probe: Optional[EngineProbe] = None, *,
                  engines: Optional[Mapping[str, Any]] = None,
-                 vocal_separator: Optional[Any] = None,
                  default_engine: str = js.DEFAULT_FROM_TEXT_ENGINE,
                  default_engine_source: Optional[Callable[[], str]] = None,
                  ffmpeg_probe: Optional[Callable[[], bool]] = None,
@@ -351,7 +327,6 @@ class MusicCapabilities:
         # The describer of a same-style song (`describe.py`): `{status, alias, reason}`; none without a probe.
         self._describer_probe = describer_probe
         self._engines: Dict[str, Any] = dict(engines or {})
-        self._vocal_separator = vocal_separator
         self._configured_default_engine = (
             default_engine if default_engine in js.DEFAULT_ENGINE_CHOICES else js.DEFAULT_FROM_TEXT_ENGINE
         )
@@ -1074,45 +1049,25 @@ class MusicCapabilities:
             "web_source_audio": web_sources.integration_status(),
         }
 
-    def _vocal_separator_status(self) -> EngineStatus:
-        if self._vocal_separator is None:
-            return EngineStatus(state="not_built", reason="vocal separator adapter not built", key="vocal_separator")
-        probe = self._vocal_separator.status if hasattr(self._vocal_separator, "status") else self._vocal_separator
-        return self._safe(probe, "vocal_separator")
-
     def separation_on_audiocpp_problem(self) -> Optional[str]:
         """Why `separate_vocals` cannot run on audio.cpp (ADR-058), or None when it runs there:
         `audiocpp_separation_problem`, which the runner asks too."""
         try:
-            return audiocpp_separation_problem(self._engines.get(AUDIOCPP_KEY), self._vocal_separator)
+            return audiocpp_separation_problem(self._engines.get(AUDIOCPP_KEY))
         except Exception as exc:
             logger.warning("music: asking audio.cpp whether it can separate vocals failed", exc_info=True)
             return f"audio.cpp could not be asked ({type(exc).__name__})"
 
     def separate_vocals_status(self) -> Dict[str, Any]:
-        """`{status, reason, engine, uses_card}`: audio.cpp runs it when it can and `[music]
-        vocal_separator_device` is not `cpu` (on the card, under its lease `music:audiocpp`); else the Python
-        venv runs it, and the reason says why audio.cpp does not; else it is unsupported, naming both (with
-        `cpu`, only `SEPARATION_ON_CPU_WITHOUT_VENV`)."""
+        """`{status, reason, engine, uses_card}`: `separate_vocals` runs on audio.cpp (Mel-Band RoFormer, on the
+        card under its lease `music:audiocpp`); unsupported with the reason when ffmpeg or audio.cpp is missing."""
         if not self._ffmpeg():
             return {"status": UNSUPPORTED, "reason": "ffmpeg is not installed", "engine": None, "uses_card": False}
         problem = self.separation_on_audiocpp_problem()
         if problem is None:
             return {"status": SUPPORTED, "engine": AUDIOCPP_KEY, "uses_card": True,
-                    "reason": "audio.cpp: Mel-Band RoFormer on the audio.cpp server, on the card "
-                              "([music] vocal_separator_device cpu moves it to the Python venv)"}
-        st = self._vocal_separator_status()
-        if not st.available:
-            return {"status": UNSUPPORTED, "engine": None, "uses_card": False,
-                    "reason": (SEPARATION_ON_CPU_WITHOUT_VENV if problem == SEPARATION_ON_CPU
-                               else f"{st.reason}; and {problem}")}
-        uses_gpu = getattr(self._vocal_separator, "uses_gpu", None)
-        try:
-            on_card = bool(uses_gpu()) if callable(uses_gpu) else True
-        except Exception:
-            on_card = True
-        return {"status": SUPPORTED, "engine": "vocal_separator", "uses_card": on_card,
-                "reason": f"Python venv ({problem}): {st.name}: {st.reason}"}
+                    "reason": "audio.cpp: Mel-Band RoFormer on the audio.cpp server, on the card"}
+        return {"status": UNSUPPORTED, "engine": None, "uses_card": False, "reason": problem}
 
     def job_type_status(self, job_type: str, engine: Optional[EngineStatus] = None,
                         params: Optional[Mapping[str, Any]] = None, action: Optional[str] = None) -> Dict[str, str]:
@@ -1392,26 +1347,8 @@ class MusicCapabilities:
                 **({"runs_on_by_job": self.acestep_runs_on_by_job()} if k == js.ENGINE_ACESTEP and self._engines else {}),
                 **(self.yue2_runs_on() if k == js.ENGINE_YUE2 and self._engines else {}),
             }
-        vocal_separator_entry: Optional[Dict[str, Any]] = None
-        if self._vocal_separator is not None:
-            vs_st = self._vocal_separator_status()
-            vs_info: Dict[str, Any] = {}
-            info_fn = getattr(self._vocal_separator, "install_info", None)
-            if callable(info_fn):
-                try:
-                    vs_info = {"install": dict(info_fn())}
-                except Exception:
-                    logger.warning("music: reading the vocal_separator install info failed", exc_info=True)
-            vocal_separator_entry = {
-                **vs_st.as_dict(),
-                "key": "vocal_separator",
-                "default": False,
-                "configured_default": False,
-                "licence": {"key": "mit", "non_commercial": False},
-                **vs_info,
-            }
         # audio.cpp (ADR-058): its state beside the song engines; `engines` keeps the engines a job can name
-        # (`acemusic` runs on audio.cpp). `separate_vocals` runs on it when it can (`job_types.separate_vocals.engine`).
+        # (`acemusic` runs on audio.cpp). `separate_vocals` runs on it (`job_types.separate_vocals.engine`).
         audiocpp_entry: Optional[Dict[str, Any]] = None
         audiocpp = self._engines.get(AUDIOCPP_KEY)
         if audiocpp is not None:
@@ -1430,7 +1367,6 @@ class MusicCapabilities:
             "backend": {"id": BACKEND_ID, "connected": True, "simulated": False},
             "engine": default.as_dict(),
             "engines": engines,
-            **({"vocal_separator": vocal_separator_entry} if vocal_separator_entry is not None else {}),
             **({AUDIOCPP_KEY: audiocpp_entry} if audiocpp_entry is not None else {}),
             "default_engine": effective_default,
             "configured_default_engine": configured_default,

@@ -206,7 +206,6 @@ from . import similar as song_jobs
 from . import vocal_language
 from . import take_level
 from . import audiocpp as ac
-from . import vocal_separator as vs
 from .acestep import MODEL_FILES
 from .audio_tags import AlreadyTagged, TagError, flac_add_comments, flac_read_comments
 from .engine_base import MusicEngineError
@@ -870,7 +869,6 @@ class MusicJobRunner:
         transcribe_needs_card: Optional[Callable[[], Any]] = None,
         remote_engine: Optional[Callable[[str], Any]] = None,
         remote_busy_pause_s: float = DEFAULT_REMOTE_BUSY_PAUSE_S,
-        vocal_separator: Optional[Any] = None,
     ):
         self.store = store
         self.remote_busy_pause_s = remote_busy_pause_s
@@ -879,7 +877,6 @@ class MusicJobRunner:
         self._remote_engine = remote_engine
         # A `MusicEngines`, a mapping of engine word to supervisor, or one supervisor.
         self.engines = MusicEngines.of(engines)
-        self._vocal_separator = vocal_separator
         self._library = library
         self.generated_root = music_dir_of(dpc_home) / "generated"
         self._convert = converter or ffmpeg_converter()
@@ -1035,13 +1032,7 @@ class MusicJobRunner:
     def has_pending_card_jobs(self) -> bool:
         """True when a job of this node's own GPU engines is queued or running."""
         def local_card(job: Optional[Mapping[str, Any]]) -> bool:
-            if job is None or job.get("compute"):
-                return False
-            if job.get("type") == js.SEPARATE_VOCALS:
-                if self._audiocpp_for_separation()[0] is not None:
-                    return True
-                return self._vocal_separator is not None and bool(self._vocal_separator.uses_gpu())
-            return True
+            return job is not None and not job.get("compute")
         if self.current_job_id is not None:
             try:
                 if local_card(self.store.get_job(self.current_job_id)):
@@ -3031,15 +3022,14 @@ class MusicJobRunner:
             except OSError:
                 logger.warning("music: could not remove %s", spliced, exc_info=True)
 
-    # -- vocal separation (Mel-Band RoFormer: audio.cpp, else the isolated Python worker) ----------
+    # -- vocal separation (Mel-Band RoFormer on audio.cpp) -----------------------------------------
 
     def _audiocpp_for_separation(self) -> Tuple[Optional[Any], str]:
         """`(the audio.cpp engine, "")` when `separate_vocals` runs on it (ADR-058), else `(None, why not)`:
-        `capabilities.audiocpp_separation_problem`, the answer the capability report gives (`[music]
-        vocal_separator_device` cpu keeps it off audio.cpp). Blocking (a few `stat`s)."""
+        `capabilities.audiocpp_separation_problem`, the answer the capability report gives. Blocking (a few `stat`s)."""
         from .capabilities import audiocpp_separation_problem
         engine = self.engines.find(ac.KEY)
-        problem = audiocpp_separation_problem(engine, self._vocal_separator)
+        problem = audiocpp_separation_problem(engine)
         return (engine, "") if problem is None else (None, problem)
 
     def _separation_engine_and_precision(self) -> Tuple[Optional[Any], str, Optional[Any]]:
@@ -3048,26 +3038,14 @@ class MusicJobRunner:
         return engine, why, (engine.mel_band_roformer_precision() if engine is not None else None)
 
     async def _run_separate_vocals(self, job: dict) -> None:
-        """Two takes, the vocal and the accompaniment, from one library track. On audio.cpp when it can
-        run it (the binary and the Mel-Band RoFormer package are here, and `[music] vocal_separator_device`
-        is not cpu), under its lease `music:audiocpp`; else on the Python venv as before (its lease, its
-        `device`), the reason logged. The venv path is removed by
-        THE-OLD-AUDIO-ENGINES-STAY-AFTER-AUDIO-CPP-REPLACES-THEM."""
-        from .capabilities import SEPARATION_ON_CPU, SEPARATION_ON_CPU_WITHOUT_VENV
+        """Two takes, the vocal and the accompaniment, from one library track, on audio.cpp (Mel-Band
+        RoFormer) under its lease `music:audiocpp`."""
         job_id, params = job["id"], job["params"]
-        sep = self._vocal_separator
         # The precision is read once, with the engine: the payload, the card's estimate and the run name it.
         audiocpp, not_on_audiocpp, precision = await asyncio.to_thread(self._separation_engine_and_precision)
         if audiocpp is None:
-            if sep is None:
-                await self._refuse(job_id, f"vocal separator is not set up in this DPC; and {not_on_audiocpp}")
-                return
-            problem = await asyncio.to_thread(sep.installed_problem)
-            if problem:
-                await self._refuse(job_id, SEPARATION_ON_CPU_WITHOUT_VENV if not_on_audiocpp == SEPARATION_ON_CPU
-                                   else f"{problem}; and {not_on_audiocpp}")
-                return
-            logger.info("music: separate_vocals job %s runs on the Python venv: %s", job_id, not_on_audiocpp)
+            await self._refuse(job_id, not_on_audiocpp)
+            return
 
         library = await self._library()
         try:
@@ -3098,21 +3076,14 @@ class MusicJobRunner:
                 return
 
         if not any(p["name"] == SEPARATION_PAYLOAD for p in job.get("payloads") or []):
-            if audiocpp is not None:
-                payload_obj = {
-                    "source_track_id": job["track_id"],
-                    "engine": ac.ENGINE_ID,
-                    "model": precision.package.name,
-                    "family": ac.MEL_BAND_ROFORMER_FAMILY,
-                    "task": ac.MEL_BAND_ROFORMER_TASK,
-                    "input": {"sample_rate": ac.MEL_BAND_ROFORMER_RATE, "channels": ac.MEL_BAND_ROFORMER_CHANNELS},
-                }
-            else:
-                payload_obj = {
-                    "source_track_id": job["track_id"],
-                    "model": vs.MODEL_FILENAME,
-                    "device": sep.config.device,
-                }
+            payload_obj = {
+                "source_track_id": job["track_id"],
+                "engine": ac.ENGINE_ID,
+                "model": precision.package.name,
+                "family": ac.MEL_BAND_ROFORMER_FAMILY,
+                "task": ac.MEL_BAND_ROFORMER_TASK,
+                "input": {"sample_rate": ac.MEL_BAND_ROFORMER_RATE, "channels": ac.MEL_BAND_ROFORMER_CHANNELS},
+            }
             payload_bytes = json.dumps(payload_obj, ensure_ascii=False, sort_keys=True).encode("utf-8")
             await self._call(self.store.write_payload, job_id, SEPARATION_PAYLOAD, payload_bytes, endpoint=None)
             self._emit(await self._get(job_id))
@@ -3130,52 +3101,21 @@ class MusicJobRunner:
 
         out_dir = self.generated_root / job_id
         work_dir = out_dir / "stems.part"
-        if audiocpp is not None:
-            # audio.cpp's lease, not the venv's: the server runs on the card (`vocal_separator_device` cpu keeps
-            # the job off audio.cpp, `_audiocpp_for_separation`).
-            lease, uses_card = audiocpp.card_lease, True
-        else:
-            lease, uses_card = sep.card_lease, sep.uses_gpu()
-        shown = _CardWait(self, job_id, lease) if uses_card else None
-        if audiocpp is not None:
-            use = audiocpp.in_use(f"music job {job_id}", wait_s=None, check=self._card_check(job_id), on_wait=shown,
-                                  expected_s=vs.EXPECTED_DURATION_S,
-                                  vram_mib=precision.vram_mib)
-        else:
-            use = sep.in_use(f"music job {job_id}", wait_s=None, check=self._card_check(job_id), on_wait=shown,
-                             expected_s=vs.EXPECTED_DURATION_S)
+        lease = audiocpp.card_lease
+        shown = _CardWait(self, job_id, lease)
+        use = audiocpp.in_use(f"music job {job_id}", wait_s=None, check=self._card_check(job_id), on_wait=shown,
+                              expected_s=ac.MEL_BAND_ROFORMER_EXPECTED_DURATION_S,
+                              vram_mib=precision.vram_mib)
         try:
             async with use:
-                if shown is not None:
-                    await shown.settled()
+                await shown.settled()
                 if not await self._edit_start(job_id):
                     return
-                self.current_engine = ac.KEY if audiocpp is not None else vs.ENGINE_ID
+                self.current_engine = ac.KEY
                 try:
                     await self._progress(job_id, 0.1)
-                    if audiocpp is not None:
-                        vocal_wav, accompaniment_wav, identity = await self._separate_on_audiocpp(
-                            job_id, audiocpp, Path(path), work_dir, precision)
-                    else:
-                        res = await sep.separate(Path(path), work_dir, check=lambda: self._check(job_id))
-                        vocal_wav, accompaniment_wav = res.vocal_wav, res.accompaniment_wav
-                        identity = {
-                            "engine": vs.ENGINE_ID,
-                            "version": res.engine_version,
-                            "server_args": {"device": res.device_used},
-                            "models": {
-                                "separator": {
-                                    "file": res.model_file,
-                                    "sha256": res.model_sha256,
-                                    "bytes": res.model_bytes,
-                                    "size_bytes": res.model_bytes,
-                                    "source_url": vs.MODEL_SOURCE_URL,
-                                    "licence_url": vs.MODEL_LICENCE_URL,
-                                    "licence": vs.MODEL_LICENCE,
-                                },
-                            },
-                            "build_note": "isolated Python venv (audio-separator + PyTorch), no C++ build.json",
-                        }
+                    vocal_wav, accompaniment_wav, identity = await self._separate_on_audiocpp(
+                        job_id, audiocpp, Path(path), work_dir, precision)
                     await self._progress(job_id, 0.7)
 
                     source_job = await self._get(job_id) or job

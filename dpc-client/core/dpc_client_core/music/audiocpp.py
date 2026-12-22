@@ -307,6 +307,7 @@ MEL_BAND_ROFORMER_INSTRUMENTAL = "instrumental"
 MEL_BAND_ROFORMER_NAME = "Mel-Band RoFormer"
 MEL_BAND_ROFORMER_VRAM_MIB = 1792
 MEL_BAND_ROFORMER_LICENCE = "mit"
+MEL_BAND_ROFORMER_EXPECTED_DURATION_S = 20.0
 
 # ACE Music V1 Flash, the `acemusic` song engine (ADR-058 decision 4; audio.cpp docs/models/ace_music.md): task
 # `gen` (the session refuses any other), a caption and no audio in, 48 kHz stereo out. Request fields: api.md

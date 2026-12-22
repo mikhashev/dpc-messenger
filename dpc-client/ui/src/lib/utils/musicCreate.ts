@@ -369,7 +369,6 @@ export function programMissingText(label: string): string {
 export interface MusicCapabilities {
     engine?: MusicEngine;
     engines?: Record<string, EngineInfo>;
-    vocal_separator?: EngineInfo | null;
     /** audio.cpp's own entry (ADR-058), with the model packages DPC runs on it. */
     audiocpp?: (EngineInfo & { packages?: AudioCppPackage[] }) | null;
     default_engine?: string;
