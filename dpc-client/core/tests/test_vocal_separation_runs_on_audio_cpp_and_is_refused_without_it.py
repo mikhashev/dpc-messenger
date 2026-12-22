@@ -70,7 +70,7 @@ def _package(models_dir: Path, monkeypatch=None) -> Path:
     return path
 
 
-async def _job_and_runner(tmp_path: Path, monkeypatch, engine, **runner_kw):
+async def _job_and_runner(tmp_path: Path, monkeypatch, engine, *, duration_s=0.1, **runner_kw):
     """A library track, a queued `separate_vocals` job on it, and a runner with `engine` as audio.cpp."""
     monkeypatch.setattr(mp_prov, "_DEVICE_CACHE", {"gpu": "Test GPU", "driver": "580.0", "source": "test"})
     without_tools(monkeypatch)
@@ -82,16 +82,16 @@ async def _job_and_runner(tmp_path: Path, monkeypatch, engine, **runner_kw):
     track_path = Path(lib.get_track_path(tid))
     _wav(track_path)
     lib._entries[tid]["content_hash"] = await lib.content_hash_of(track_path)
-    lib._entries[tid]["duration_s"] = 0.1
+    lib._entries[tid]["duration_s"] = duration_s
     entry = lib.get_entry(tid)
     engines = {js.ENGINE_YUE2: SimpleNamespace(alive=lambda: False), ac.KEY: engine}
     caps = MusicCapabilities(lambda: EngineStatus(state="stopped", reason="ok", supervised=True),
                              engines=engines, ffmpeg_probe=lambda: True)
     store = MusicJobStore(home, capabilities=caps)
     store.open()
-    job = store.create_job(js.SEPARATE_VOCALS, {}, track_id=tid, base_version_id="v0",
-                           source={"kind": "local", "title": "track_a", "duration_s": 0.1,
-                                   "content_hash": entry.get("content_hash")})
+    source = {"kind": "local", "title": "track_a", "content_hash": entry.get("content_hash"),
+              **({"duration_s": duration_s} if duration_s is not None else {})}
+    job = store.create_job(js.SEPARATE_VOCALS, {}, track_id=tid, base_version_id="v0", source=source)
 
     def converter(wav: Path, flac: Path, tags: dict):
         flac.parent.mkdir(parents=True, exist_ok=True)
@@ -127,6 +127,8 @@ def _recorded(record: Path, route: str):
 @pytest.mark.parametrize("models_setting", [False, True], ids=["default models folder", "audiocpp_models_dir set"])
 async def test_on_audio_cpp_the_outputs_become_the_two_takes_with_their_stems_and_provenance(
         tmp_path, monkeypatch, models_setting):
+    monkeypatch.setattr(ac.audiocpp_fetcher, "card_seen", lambda: True)
+    monkeypatch.setattr(ac.audiocpp_fetcher, "server_backend", lambda card: None if card else "cpu")
     rec = tmp_path / "rec"
     fake_env(monkeypatch, rec, "separation")
     home = tmp_path / "dpc"
@@ -376,3 +378,88 @@ def test_the_agents_approval_card_states_the_card_for_vocal_separation(
     agent_music.music_propose_job(ctx, type="separate_vocals", params={"track_id": "trk_1"})
     [on_audiocpp] = approvals
     assert on_audiocpp["card"] and on_audiocpp["music"]["engine"] == "audio.cpp" and on_audiocpp["music"]["uses_gpu"]
+
+
+def test_on_cpu_backend_status_reports_cpu_with_slow_warning_and_uses_card_false(tmp_path, monkeypatch):
+    monkeypatch.setattr(ac.audiocpp_fetcher, "card_seen", lambda: False)
+    home = tmp_path / "dpc"
+    install_binary(home)
+    engine = make_engine(home)
+    _package(ac.default_models_dir(home), monkeypatch)
+    caps = MusicCapabilities(
+        lambda: EngineStatus(state="stopped", reason="ok", supervised=True),
+        engines={ac.KEY: engine},
+        ffmpeg_probe=lambda: True,
+    )
+    status = caps.job_type_status(js.SEPARATE_VOCALS)
+    assert status["status"] == "supported"
+    assert status["engine"] == ac.KEY
+    assert status["uses_card"] is False
+    assert "on the CPU" in status["reason"]
+    assert "slow" in status["reason"].lower()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case,duration_s,wav_s",
+    [
+        ("cpu_known_duration", 240.0, 10.0),
+        ("cpu_unknown_duration", None, 10.0),
+        ("gpu_default", 240.0, 10.0),
+    ],
+)
+async def test_on_cpu_backend_separation_uses_duration_based_timeout_and_gpu_keeps_default(
+        tmp_path, monkeypatch, case, duration_s, wav_s):
+    on_cpu = case.startswith("cpu_")
+    monkeypatch.setattr(ac.audiocpp_fetcher, "card_seen", lambda: not on_cpu)
+    monkeypatch.setattr(ac.audiocpp_fetcher, "server_backend", lambda card: None if card else "cpu")
+    rec = tmp_path / "rec"
+    fake_env(monkeypatch, rec, "separation")
+    home = tmp_path / "dpc"
+    install_binary(home)
+    engine = make_engine(home)
+    _package(ac.default_models_dir(home), monkeypatch)
+
+    class _DurationFfmpeg:
+        def __call__(self, cmd, *, timeout):
+            _wav(Path(cmd[-1]), frames=int(44100 * wav_s),
+                 rate=int(cmd[cmd.index("-ar") + 1]), channels=int(cmd[cmd.index("-ac") + 1]))
+            return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+    monkeypatch.setattr(ac.MediaTools, "discover", staticmethod(lambda: MediaTools(ffmpeg="ffmpeg", runner=_DurationFfmpeg())))
+    svc, store, _caps, runner, job = await _job_and_runner(tmp_path, monkeypatch, engine, duration_s=duration_s)
+    try:
+        seen_timeouts = []
+        real_post = engine._post_json
+
+        async def spy_post(path, body, timeout):
+            if path == "/v1/tasks/run":
+                seen_timeouts.append(timeout)
+            return await real_post(path, body, timeout)
+
+        monkeypatch.setattr(engine, "_post_json", spy_post)
+        seen_run_kw = []
+        real_run_task = engine.run_task
+
+        async def spy_run_task(*args, **kwargs):
+            seen_run_kw.append(kwargs.get("timeout_s"))
+            return await real_run_task(*args, **kwargs)
+
+        monkeypatch.setattr(engine, "run_task", spy_run_task)
+        stubs = _flac_stubs()
+        with stubs[0], stubs[1]:
+            await runner.run_job(job["id"])
+        assert store.get_job(job["id"])["state"] == js.REVIEW
+        assert len(seen_timeouts) == 1
+        if case == "cpu_known_duration":
+            assert seen_run_kw == [300.0 + 20.0 * 240.0]
+            assert seen_timeouts[0] >= 300.0 + 20.0 * 240.0
+        elif case == "cpu_unknown_duration":
+            assert seen_run_kw == [None]
+            assert seen_timeouts[0] >= 300.0 + 20.0 * 10.0
+        else:
+            assert seen_run_kw == [None]
+            assert seen_timeouts[0] < 300.0 + 20.0 * 240.0
+    finally:
+        await engine.shutdown()
+        await svc.stop_music_library()

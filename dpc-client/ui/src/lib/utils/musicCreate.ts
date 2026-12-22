@@ -376,7 +376,7 @@ export interface MusicCapabilities {
     default_engine_fallback_reason?: string | null;
     /** What each rule would choose now (core `MusicCapabilities.engine_choice_rules`). */
     engine_choice_rules?: Record<string, Omit<EngineChoice, 'at' | 'fell_back'> | null>;
-    job_types?: Record<string, { status: string; reason: string }>;
+    job_types?: Record<string, { status: string; reason: string; uses_card?: boolean }>;
     /** The cover's status per engine for the stock backbone, and `cover_by_backbone` for each YuE2 backbone (core
      *  `MusicCapabilities._cover_problem`; an older core, a peer, has no `cover_by_backbone`). */
     features?: { cover?: { cover_engines?: Record<string, { status: string; reason?: string }>;

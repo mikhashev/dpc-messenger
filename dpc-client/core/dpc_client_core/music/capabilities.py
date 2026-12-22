@@ -1060,11 +1060,18 @@ class MusicCapabilities:
 
     def separate_vocals_status(self) -> Dict[str, Any]:
         """`{status, reason, engine, uses_card}`: `separate_vocals` runs on audio.cpp (Mel-Band RoFormer, on the
-        card under its lease `music:audiocpp`); unsupported with the reason when ffmpeg or audio.cpp is missing."""
+        card under its lease `music:audiocpp`, or on the CPU when the server runs `--backend cpu`); unsupported with
+        the reason when ffmpeg or audio.cpp is missing."""
         if not self._ffmpeg():
             return {"status": UNSUPPORTED, "reason": "ffmpeg is not installed", "engine": None, "uses_card": False}
         problem = self.separation_on_audiocpp_problem()
         if problem is None:
+            engine = self._engines.get(AUDIOCPP_KEY)
+            on_cpu = bool(callable(getattr(engine, "runs_on_cpu", None)) and engine.runs_on_cpu())
+            if on_cpu:
+                return {"status": SUPPORTED, "engine": AUDIOCPP_KEY, "uses_card": False,
+                        "reason": "audio.cpp: Mel-Band RoFormer on the audio.cpp server, on the CPU "
+                                  "(slow: expect several times the track's length)"}
             return {"status": SUPPORTED, "engine": AUDIOCPP_KEY, "uses_card": True,
                     "reason": "audio.cpp: Mel-Band RoFormer on the audio.cpp server, on the card"}
         return {"status": UNSUPPORTED, "engine": None, "uses_card": False, "reason": problem}

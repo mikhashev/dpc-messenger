@@ -3113,15 +3113,15 @@ class MusicJobRunner:
                     return
                 self.current_engine = ac.KEY
                 try:
+                    src_dur = params.get("source_duration_s") or entry.get("duration_s")
                     await self._progress(job_id, 0.1)
                     vocal_wav, accompaniment_wav, identity = await self._separate_on_audiocpp(
-                        job_id, audiocpp, Path(path), work_dir, precision)
+                        job_id, audiocpp, Path(path), work_dir, precision, duration_s=src_dur)
                     await self._progress(job_id, 0.7)
 
                     source_job = await self._get(job_id) or job
                     payloads = {p["name"]: p["sha256"] for p in source_job.get("payloads") or []}
                     base_title = " ".join(str(entry.get("title") or params.get("source_title") or "track").split())[:60]
-                    src_dur = params.get("source_duration_s") or entry.get("duration_s")
                     slug = slug_of(f"{base_title}-stems")
                     qa_override = (
                         {"requested_s": float(src_dur), "length_mode": LENGTH_SAME}
@@ -3227,7 +3227,8 @@ class MusicJobRunner:
                 await asyncio.to_thread(shutil.rmtree, work_dir, True)
 
     async def _separate_on_audiocpp(self, job_id: str, engine: Any, source: Path, work_dir: Path,
-                                    precision: Optional[Any] = None) -> Tuple[Path, Path, Dict[str, Any]]:
+                                    precision: Optional[Any] = None,
+                                    duration_s: Optional[float] = None) -> Tuple[Path, Path, Dict[str, Any]]:
         """Mel-Band RoFormer on audio.cpp, inside the job's use of its lease: once the package at the precision
         the job captured (`precision`, else read now) matches its pin, start the server with it registered
         (family `mel_band_roformer`, task `sep`; the other music engines let go of the card first,
@@ -3251,9 +3252,15 @@ class MusicJobRunner:
             "licence": ac.MEL_BAND_ROFORMER_LICENCE})
         await self._check(job_id)
         await asyncio.to_thread(work_dir.mkdir, parents=True, exist_ok=True)
+        run_kw: Dict[str, Any] = {}
+        if (isinstance(duration_s, (int, float)) and not isinstance(duration_s, bool) and duration_s > 0
+                and callable(getattr(engine, "separation_timeout_s", None))):
+            sep_timeout = engine.separation_timeout_s(duration_s)
+            if sep_timeout is not None:
+                run_kw["timeout_s"] = sep_timeout
         result = await self._engine_call(job_id, engine, engine.run_task(
             ac.MEL_BAND_ROFORMER_MODEL_ID, {}, source=source, rate=ac.MEL_BAND_ROFORMER_RATE,
-            channels=ac.MEL_BAND_ROFORMER_CHANNELS, named_dir=work_dir))
+            channels=ac.MEL_BAND_ROFORMER_CHANNELS, named_dir=work_dir, **run_kw))
         outputs = {str(item.get("id")): item for item in result.get("named_audio_outputs") or []
                    if isinstance(item, dict)}
         found = []

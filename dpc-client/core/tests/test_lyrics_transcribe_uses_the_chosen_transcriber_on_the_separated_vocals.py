@@ -24,7 +24,7 @@ from tests._music_job_commands_helpers import library_tracks, without_tools
 from tests.test_the_audio_cpp_server_is_started_by_dpc_and_unloads_its_model_when_it_lets_go_of_the_card import (
     a_package, fake_env, install_binary, make_engine, pin_stand_in,
 )
-from tests.test_vocal_separation_runs_on_audio_cpp_and_falls_back_to_the_python_venv_without_it import HeaderFfmpeg
+from tests.test_vocal_separation_runs_on_audio_cpp_and_is_refused_without_it import HeaderFfmpeg
 
 SEP = (ac.MEL_BAND_ROFORMER_PACKAGE, "mel_band_roformer", ac.MEL_BAND_ROFORMER_DEFAULT_PRECISION)
 QWEN = (ac.QWEN3_ASR_PRECISIONS[ac.QWEN3_ASR_DEFAULT_PRECISION].package, "qwen3_asr", ac.QWEN3_ASR_DEFAULT_PRECISION)
@@ -410,5 +410,30 @@ async def test_the_transcribe_lease_names_a_size_only_when_every_model_is_measur
         answer = await svc.transcribe_music_lyrics(track_id=tid)
         assert answer["status"] == "ok"
         assert lease.sizes == [expected]
+    finally:
+        await engine.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_on_cpu_backend_transcribe_separation_uses_duration_based_timeout(tmp_path, monkeypatch):
+    monkeypatch.setattr(ac.audiocpp_fetcher, "card_seen", lambda: False)
+    monkeypatch.setattr(ac.audiocpp_fetcher, "server_backend", lambda card: None if card else "cpu")
+    svc, tid, _record, engine = await _setup(tmp_path, monkeypatch, transcriber="gigaam_asr",
+                                             packages=(SEP, GIGAAM, VAD), modes=PHRASES,
+                                             ffmpeg=StemFfmpeg())
+    sep_timeouts = []
+    real_post = engine._post_json
+
+    async def spy_post(path, body, timeout):
+        if path == "/v1/tasks/run" and (body or {}).get("model") == ac.MEL_BAND_ROFORMER_MODEL_ID:
+            sep_timeouts.append(timeout)
+        return await real_post(path, body, timeout)
+
+    monkeypatch.setattr(engine, "_post_json", spy_post)
+    try:
+        answer = await svc.transcribe_music_lyrics(track_id=tid)
+        assert answer["status"] == "ok"
+        assert len(sep_timeouts) == 1
+        assert sep_timeouts[0] >= 300.0 + 20.0 * 10.0
     finally:
         await engine.shutdown()

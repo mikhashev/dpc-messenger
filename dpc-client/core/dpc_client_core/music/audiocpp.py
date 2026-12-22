@@ -5,7 +5,7 @@ audio.cpp (github.com/0xShug0/audio.cpp) is the one engine DPC's audio models mo
 is its supervisor and its calls: one long-lived `audiocpp_server` child for the music engines, on loopback,
 under the card lease `music:audiocpp` (a voice provider's `AudioCppTranscriber` runs a second, apart, under its own lease), holding at most one model (`max_loaded_models` 1). Vocal
 separation (`separate_vocals`) runs on it when the Mel-Band RoFormer package is in its models folder
-(`vocal_separation_problem`; the runner falls back to the Python venv otherwise), the `acemusic` song
+(`vocal_separation_problem`; `separate_vocals` is refused otherwise), the `acemusic` song
 engine, ACE Music V1 Flash, when its package is (`ace_music_problem`), and YuE2 from text and from lyrics with
 an RS-FTW 4.6B backbone (`yue2_problem`, one package per backbone), and with the 3B backbone (`stock`) when its
 package is here and the job needs nothing yue2.cpp alone has yet (`runner.yue2_on_audiocpp`: from text, from lyrics, a
@@ -89,6 +89,7 @@ import glob
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import secrets
@@ -97,6 +98,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import wave
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
@@ -308,6 +310,35 @@ MEL_BAND_ROFORMER_NAME = "Mel-Band RoFormer"
 MEL_BAND_ROFORMER_VRAM_MIB = 1792
 MEL_BAND_ROFORMER_LICENCE = "mit"
 MEL_BAND_ROFORMER_EXPECTED_DURATION_S = 20.0
+# On the CPU backend, Mel-Band RoFormer took ~90 s for a 10 s clip (team chat 1179); give generous headroom
+# based on the track length instead of the upload-size default (which cuts off a 4-minute song).
+MEL_BAND_ROFORMER_CPU_TIMEOUT_BASE_S = 300.0
+MEL_BAND_ROFORMER_CPU_TIMEOUT_PER_S = 20.0
+MEL_BAND_ROFORMER_CPU_FALLBACK_DURATION_S = 300.0
+
+
+def mel_band_roformer_cpu_timeout_s(duration_s: Optional[float]) -> float:
+    """Timeout in seconds for Mel-Band RoFormer separation on the CPU backend."""
+    valid = (isinstance(duration_s, (int, float)) and not isinstance(duration_s, bool)
+             and math.isfinite(duration_s) and duration_s > 0)
+    dur = float(duration_s) if valid else MEL_BAND_ROFORMER_CPU_FALLBACK_DURATION_S
+    return MEL_BAND_ROFORMER_CPU_TIMEOUT_BASE_S + MEL_BAND_ROFORMER_CPU_TIMEOUT_PER_S * dur
+
+
+def _wav_duration_s(path: Path, *, rate: Optional[int], channels: int) -> Optional[float]:
+    """Best-effort WAV duration in seconds for sizing a CPU separation timeout."""
+    try:
+        with wave.open(str(path), "rb") as wf:
+            framerate = wf.getframerate()
+            return wf.getnframes() / framerate if framerate > 0 else None
+    except (wave.Error, OSError):
+        pass
+    if rate and rate > 0 and channels and channels > 0:
+        try:
+            return max(0, path.stat().st_size - 44) / (rate * channels * 2)
+        except OSError:
+            return None
+    return None
 
 # ACE Music V1 Flash, the `acemusic` song engine (ADR-058 decision 4; audio.cpp docs/models/ace_music.md): task
 # `gen` (the session refuses any other), a caption and no audio in, 48 kHz stereo out. Request fields: api.md
@@ -2214,6 +2245,22 @@ class AudioCppServer(SupervisedEngine):
         server, which has no cancel (the runner's `_engine_call` stops it)."""
         return self._runs_in_flight > 0
 
+    def runs_on_cpu(self) -> bool:
+        """True when the server runs (or is configured to run) on the CPU backend."""
+        cfg = self._settings_now()
+        if isinstance(cfg.backend, str) and cfg.backend.strip():
+            return cfg.backend.strip().lower() == "cpu"
+        if getattr(cfg, "default_binary", None) is not None and self.alive() and isinstance(self._props, dict):
+            reported = self._props.get("backend")
+            return isinstance(reported, str) and reported.strip().lower() == "cpu"
+        return False
+
+    def separation_timeout_s(self, duration_s: Optional[float] = None) -> Optional[float]:
+        """Timeout for Mel-Band RoFormer separation: duration-based on CPU, None (default) otherwise."""
+        if self.runs_on_cpu():
+            return mel_band_roformer_cpu_timeout_s(duration_s)
+        return None
+
     async def run_task(self, model_id: str, request: Mapping[str, Any], *, source: Optional[Path] = None,
                        rate: Optional[int] = None, channels: int = 1, dest: Optional[Path] = None,
                        named_dir: Optional[Path] = None, busy_timeout_ms: Optional[int] = None,
@@ -2251,6 +2298,9 @@ class AudioCppServer(SupervisedEngine):
             if busy_timeout_ms is not None:
                 body["busy_timeout_ms"] = int(busy_timeout_ms)
             size = temp.stat().st_size if temp is not None else len(json.dumps(body))
+            if timeout_s is None and model_id == MEL_BAND_ROFORMER_MODEL_ID and self.runs_on_cpu():
+                dur = _wav_duration_s(temp, rate=rate, channels=channels) if temp is not None else None
+                timeout_s = mel_band_roformer_cpu_timeout_s(dur)
             limit = (timeout_s or upload_timeout_s(size)) + self._load_timeout_s(model_id)
             # The run loads a registered model lazily, and it stays resident even when the run fails
             # (only it, under `max_loaded_models` 1): the status says so before the answer comes.

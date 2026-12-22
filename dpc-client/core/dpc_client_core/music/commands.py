@@ -716,7 +716,8 @@ class MusicCommandsMixin:
                                     "audio.cpp did not stop, so Whisper is not loaded on top of it")
 
     async def _music_transcribe_on_audiocpp(self, which: str, path: Path, *, purpose: str = "music Transcribe",
-                                            wait_s: Optional[float] = None, words: bool = False) -> Dict[str, Any]:
+                                            wait_s: Optional[float] = None, words: bool = False,
+                                            duration_s: Optional[float] = None) -> Dict[str, Any]:
         """The lyrics' Transcribe on audio.cpp (`which`: `qwen3_asr` or `gigaam_asr`): the track is separated by
         Mel-Band RoFormer (a 44.1 kHz stereo WAV in, the named output `vocals` back, as `runner._separate_on_audiocpp`),
         and that vocal stem goes to the speech-recognition model as a 16 kHz mono WAV, all inside one use of the
@@ -813,9 +814,16 @@ class MusicCommandsMixin:
                         async with self._music_engine_set().exclusive(AUDIOCPP_KEY, wait=wait_s != 0):
                             await engine.start(models=models)
                     work_dir = await asyncio.to_thread(engine.work_dir)
+                    # When duration_s is None, AudioCppServer.run_task sizes the CPU timeout from the decoded WAV.
+                    sep_kw: Dict[str, Any] = {}
+                    if (isinstance(duration_s, (int, float)) and not isinstance(duration_s, bool) and duration_s > 0
+                            and callable(getattr(engine, "separation_timeout_s", None))):
+                        sep_timeout = engine.separation_timeout_s(duration_s)
+                        if sep_timeout is not None:
+                            sep_kw["timeout_s"] = sep_timeout
                     separated = await run(
                         ac.MEL_BAND_ROFORMER_MODEL_ID, {}, source=path, rate=ac.MEL_BAND_ROFORMER_RATE,
-                        channels=ac.MEL_BAND_ROFORMER_CHANNELS, named_dir=work_dir)
+                        channels=ac.MEL_BAND_ROFORMER_CHANNELS, named_dir=work_dir, **sep_kw)
                     vocals = next((Path(item["audio_file"]) for item in separated.get("named_audio_outputs") or []
                                    if isinstance(item, dict) and item.get("id") == ac.MEL_BAND_ROFORMER_VOCALS
                                    and isinstance(item.get("audio_file"), str)), None)
