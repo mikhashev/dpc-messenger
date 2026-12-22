@@ -29,7 +29,6 @@
     sendCommand,
     sendFile,
     sendVoiceMessage,
-    acceptFileTransfer,
     cancelFileTransfer,
     sendToTelegram,
     sendGroupMessage,
@@ -51,6 +50,7 @@
   import { estimateConversationUsage } from '$lib/tokenEstimator';
   import { showNotificationIfBackground } from '$lib/notificationService';
   import { offerOpensDialog, offerQuestion } from '$lib/fileTransferPermission';
+  import { offerCardKey } from '$lib/utils/fileOfferCards';
   import { untrack, onDestroy } from 'svelte';
   import { confirmAsync } from '$lib/utils/dialog';
   import {
@@ -245,9 +245,7 @@
   let resizeStartHeight = 0;
 
   // File offer (incoming from peer)
-  let showFileOfferDialog = $state(false);
-  let currentFileOffer = $state<any>(null);
-  let fileOfferRules = $state<any>(null);
+  let lastNotifiedOffer = '';
   let showFileOfferToast = $state(false);
   let fileOfferToastMessage = $state('');
 
@@ -412,34 +410,26 @@
   // File offer received from peer
   $effect(() => {
     if ($fileTransferOffer) {
-      const { node_id, filename, size_bytes, transfer_id, sender_name, group_id } = $fileTransferOffer;
+      const { node_id, filename, size_bytes, sender_name } = $fileTransferOffer;
       if (!offerOpensDialog($fileTransferOffer)) {
         fileOfferToastMessage = `Receiving file: ${filename} from ${sender_name || 'group member'}`;
         showFileOfferToast = true;
         setTimeout(() => (showFileOfferToast = false), 3000);
         return;
       }
-      currentFileOffer = $fileTransferOffer;
-      showFileOfferDialog = true;
-      if ($fileTransferOffer.awaiting_permission) loadFileOfferRules();
+      // The question itself is FileApprovalDialog's. One notification per card, not per file.
+      const cardKey = offerCardKey($fileTransferOffer);
+      if (cardKey === lastNotifiedOffer) return;
+      lastNotifiedOffer = cardKey;
+      const count = $fileTransferOffer.attachment_count ?? 1;
       (async () => {
         await showNotificationIfBackground({
           title: offerQuestion($fileTransferOffer, (id) => peerDisplayNames.get(id))?.title ?? `File from ${sender_name || node_id.slice(0, 16)}`,
-          body: `${filename} (${(size_bytes / 1048576).toFixed(2)} MB)`,
+          body: count > 1 ? `${count} files, ${filename} first` : `${filename} (${(size_bytes / 1048576).toFixed(2)} MB)`,
         });
       })();
     }
   });
-
-  // The rules "Always allow" copies its limits from, read when a question opens; the box falls back to the default
-  async function loadFileOfferRules() {
-    try {
-      const result = await sendCommand('get_firewall_rules', {});
-      fileOfferRules = result?.status === 'success' ? result.rules : null;
-    } catch {
-      fileOfferRules = null;
-    }
-  }
 
   // File transfer complete toast
   $effect(() => {
@@ -476,6 +466,8 @@
   $effect(() => {
     if ($fileTransferCancelled) {
       const cancelled = $fileTransferCancelled;
+      // The person's own Reject on the card needs no telling back
+      if (cancelled.direction === 'download' && cancelled.reason === 'user_rejected') return;
       const nameOf = (id: string) => peerDisplayNames.get(id);
       const notice = cancelNotice(cancelled, nameOf);
       fileOfferToastMessage = notice.toast;
@@ -484,16 +476,10 @@
       (async () => {
         await showNotificationIfBackground({ title: notice.title, body: notice.body });
       })();
-      // An offer that lapsed (or was withdrawn) closes its dialog; untracked, so the toast is not re-raised when a dialog opens
-      untrack(() => {
-        if (currentFileOffer && currentFileOffer.transfer_id === cancelled.transfer_id) {
-          showFileOfferDialog = false;
-          currentFileOffer = null;
-        }
-      });
       // The toast is gone in 5 s; the receiver's sentence stays in the chat. Guarded by
       // transfer id because the effect also re-runs when a prop it reads changes.
-      if (cancelled.transfer_id !== lastRefusalNoticeId) {
+      // A sent message that shows the file's own status needs no second line about it.
+      if (cancelled.transfer_id !== lastRefusalNoticeId && !cancelled.status_noted) {
         const line = refusalNotice(cancelled, nameOf) ?? unansweredNotice(cancelled, nameOf);
         if (line) {
           lastRefusalNoticeId = cancelled.transfer_id;
@@ -1548,36 +1534,6 @@
     describeForAgents = false;
   }
 
-  async function handleAcceptFile(remember: boolean = false) {
-    if (!currentFileOffer) return;
-    try {
-      const filename = currentFileOffer.filename;
-      const result = await acceptFileTransfer(currentFileOffer.transfer_id, remember);
-      showFileOfferDialog = false;
-      currentFileOffer = null;
-      fileOfferToastMessage = remember && result && result.remembered === false
-        ? `Downloading: ${filename} (not remembered: ${result.remember_error ?? 'save failed'})`
-        : `Downloading: ${filename}`;
-      showFileOfferToast = true;
-      setTimeout(() => (showFileOfferToast = false), 3000);
-    } catch (error) {
-      fileOfferToastMessage = `Failed to accept: ${error}`;
-      showFileOfferToast = true;
-      setTimeout(() => (showFileOfferToast = false), 5000);
-    }
-  }
-
-  async function handleRejectFile() {
-    if (!currentFileOffer) return;
-    try {
-      await cancelFileTransfer(currentFileOffer.transfer_id, 'user_rejected');
-      showFileOfferDialog = false;
-      currentFileOffer = null;
-    } catch (error) {
-      console.error('Error rejecting file:', error);
-    }
-  }
-
   async function handleCancelTransfer(transferId: string, filename: string) {
     try {
       await cancelFileTransfer(transferId, 'user_cancelled');
@@ -1983,13 +1939,8 @@
     isAgentChat={agentTakesAttachments}
     {sendsAudioToGroup}
     canSendAudio={agentTakesAttachments || voiceAudioSinkExists(activeChatId)}
-    showFileOfferDialog={showFileOfferDialog}
-    currentFileOffer={currentFileOffer}
-    firewallRules={fileOfferRules}
     nameOf={(id) => peerDisplayNames.get(id)}
     groupNameOf={(id) => $groupChats.get(id)?.name}
-    onAcceptFile={handleAcceptFile}
-    onRejectFile={handleRejectFile}
     isSendingFile={isSendingFile}
     filePreparationProgress={$filePreparationByChat.get(activeChatId)?.progress ?? null}
     filePreparationCompleted={$filePreparationByChat.get(activeChatId)?.completed ?? null}

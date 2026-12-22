@@ -77,22 +77,22 @@ describe('an offer that expired unanswered', () => {
     const upload = { transfer_id: 't1', reason: 'no_answer', filename: 'a.zip', node_id: 'dpc-node-d', direction: 'upload' };
     const download = { ...upload, direction: 'download' };
 
-    it('tells the sender the receiver did not answer, in a neutral tone', () => {
+    it('tells the sender the offer lapsed, blaming nobody', () => {
         const n = cancelNotice(upload, nameOf);
-        expect(n.body).toBe('Dora did not answer: a.zip was not sent');
+        expect(n.body).toBe('a.zip was not sent: the offer to Dora lapsed with no answer');
         expect(n.toast.startsWith('\u2139 ')).toBe(true);
         expect(n.toast).not.toContain('cancelled');
         expect(n.title).toBe('File offer unanswered');
     });
 
     it('tells the receiver its offer lapsed', () => {
-        expect(cancelNotice(download, nameOf).body).toBe('You did not answer in time: the offer of a.zip from Dora lapsed');
+        expect(cancelNotice(download, nameOf).body).toBe('The offer of a.zip from Dora lapsed: it had no answer within 2 minutes');
     });
 
     it('puts one line in the chat of the peer, or of the group', () => {
-        expect(unansweredNotice(upload, nameOf)).toEqual({ chatId: 'dpc-node-d', text: 'Not sent: Dora did not answer for a.zip' });
+        expect(unansweredNotice(upload, nameOf)).toEqual({ chatId: 'dpc-node-d', text: 'Not sent: the offer of a.zip to Dora lapsed with no answer' });
         expect(unansweredNotice({ ...upload, group_id: 'g' }, nameOf)?.chatId).toBe('g');
-        expect(unansweredNotice(download, nameOf)?.text).toBe('Offer lapsed: you did not answer in time for a.zip from Dora');
+        expect(unansweredNotice(download, nameOf)?.text).toBe('Offer lapsed: a.zip from Dora had no answer within 2 minutes. They can send it again.');
     });
 
     it('leaves every other reason as a cancellation with its own word', () => {

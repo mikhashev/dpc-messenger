@@ -4,7 +4,6 @@
 <script lang="ts">
   import Toast from './Toast.svelte';
   import VoicePlayer from './VoicePlayer.svelte';
-  import { alwaysAllowLabel, alwaysAllowLimits, offerQuestion, senderLabel } from '$lib/fileTransferPermission';
   import { speedAndTimeLeft } from '$lib/utils/transferSpeed';
   import { transferRowLabel } from '$lib/utils/transferRowLabel';
   import {
@@ -22,7 +21,6 @@
   import { voiceSendButton } from '$lib/utils/groupRecording';
   import { getVisionConfig, saveVisionConfig } from '$lib/coreService';
   import { imageMbOr } from '$lib/utils/featureKeys';
-  import { logAction } from '$lib/utils/actionLog';
 
   // Props (Svelte 5 runes mode)
   let {
@@ -52,14 +50,9 @@
     sendsAudioToGroup = false,
     canSendAudio = true,
 
-    // File offer dialog state
-    showFileOfferDialog = false,
-    currentFileOffer = null,
-    firewallRules = null,
+    // Names for the Active Transfers rows
     nameOf,
     groupNameOf,
-    onAcceptFile,
-    onRejectFile,
 
     // The file picked with the paperclip, waiting in the composer for Send
     pendingFile = null,
@@ -95,13 +88,8 @@
     isAgentChat?: boolean;
     sendsAudioToGroup?: boolean;
     canSendAudio?: boolean;
-    showFileOfferDialog?: boolean;
-    currentFileOffer?: any;
-    firewallRules?: any;
     nameOf?: (nodeId: string) => string | undefined;
     groupNameOf?: (groupId: string) => string | undefined;
-    onAcceptFile: (remember?: boolean) => void;
-    onRejectFile: () => void;
     pendingFile?: PendingFile | null;
     onClearPendingFile?: () => void;
     isSendingFile?: boolean;
@@ -114,15 +102,6 @@
     fileOfferToastMessage?: string;
     onDismissToast: () => void;
   } = $props();
-
-  // "Always allow files from this peer" on an asked offer; a new offer starts unchecked
-  let rememberSender = $state(false);
-  const question = $derived(currentFileOffer ? offerQuestion(currentFileOffer, nameOf) : null);
-  const rememberText = $derived(currentFileOffer ? alwaysAllowLabel(currentFileOffer, alwaysAllowLimits(firewallRules)) : '');
-  $effect(() => {
-    void currentFileOffer?.transfer_id;
-    rememberSender = false;
-  });
 
   // ── Active-transfers panel: movable and foldable ──────────────────────
   // It is fixed to the bottom-right corner and sits on top of whatever is
@@ -475,34 +454,6 @@
       onclick={onClearVoicePreview}
       aria-label="Remove voice"
     >✕</button>
-  </div>
-{/if}
-
-<!-- File Offer Dialog -->
-{#if showFileOfferDialog && currentFileOffer}
-  <div class="modal-overlay" role="presentation" onkeydown={(e) => e.key === 'Escape' && onRejectFile()}>
-    <div class="modal-dialog" role="dialog" aria-modal="true" tabindex="-1">
-      <h3>{question ? question.title : 'Incoming File'}</h3>
-      {#if question}
-        <p class="offer-question">{question.detail}</p>
-      {/if}
-      <p><strong>File:</strong> {currentFileOffer.filename}</p>
-      <p><strong>Size:</strong> {(currentFileOffer.size_bytes / 1024 / 1024).toFixed(2)} MB</p>
-      <p><strong>From:</strong> {senderLabel(currentFileOffer)}</p>
-      {#if currentFileOffer.text}
-        <p class="offer-text"><strong>Message:</strong> {currentFileOffer.text}</p>
-      {/if}
-      {#if question}
-        <label class="remember-sender">
-          <input type="checkbox" bind:checked={rememberSender} />
-          {rememberText}
-        </label>
-      {/if}
-      <div class="modal-buttons">
-        <button class="accept-button" onclick={(e) => { logAction('approve', currentFileOffer?.transfer_id || 'file_offer', e); onAcceptFile(question ? rememberSender : false); }}>Accept</button>
-        <button class="reject-button" onclick={(e) => { logAction('reject', currentFileOffer?.transfer_id || 'file_offer', e); onRejectFile(); }}>Reject</button>
-      </div>
-    </div>
   </div>
 {/if}
 
@@ -989,21 +940,6 @@
     color: #888;
   }
 
-  .modal-dialog {
-    max-height: calc(100vh - 2rem);
-    overflow-y: auto;
-  }
-
-  .offer-question {
-    font-size: 13px;
-    line-height: 1.4;
-  }
-
-  .offer-text {
-    white-space: pre-wrap;
-    overflow-wrap: anywhere;
-  }
-
   .file-chip-icon {
     width: 40px;
     height: 40px;
@@ -1019,12 +955,4 @@
     cursor: not-allowed;
   }
 
-  .remember-sender {
-    display: flex;
-    gap: 8px;
-    align-items: flex-start;
-    margin: 10px 0;
-    font-size: 13px;
-    cursor: pointer;
-  }
 </style>
