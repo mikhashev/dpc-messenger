@@ -152,10 +152,8 @@ def test_the_download_reads_the_chosen_precision_from_the_settings(tmp_path, mon
     (True, True, None),
     (True, False, "audio.cpp has no ACE-Step 1.5 Turbo package (BF16); download it with its Download button in the "
                   "Music Player's engine settings, beside the audio.cpp fields"),
-    (False, True, "audio.cpp is not installed: DPC does not download the audio.cpp server yet (a later DPC release "
-                  "publishes its own build); set [music] audiocpp_binary to an audiocpp_server"),
-    (False, False, "audio.cpp is not installed: DPC does not download the audio.cpp server yet (a later DPC release "
-                   "publishes its own build); set [music] audiocpp_binary to an audiocpp_server"),
+    (False, True, "no server"),
+    (False, False, "no server"),
 ], ids=["both here", "no package", "no server", "neither"])
 def test_ace_step_runs_on_audio_cpp_only_with_the_server_and_its_package(tmp_path, binary, package, problem):
     home = tmp_path / "dpc"
@@ -164,6 +162,9 @@ def test_ace_step_runs_on_audio_cpp_only_with_the_server_and_its_package(tmp_pat
     if package:
         _package(ac.default_models_dir(home))
     engine = make_engine(home)
+    if problem == "no server":   # the server's own reason, with this platform's size in it
+        problem = engine.installed_problem()
+        assert problem.startswith("audio.cpp is not installed: the person downloads the audio.cpp server")
     assert engine.ace_step_problem() == problem
     assert str(tmp_path) not in (problem or "") and tmp_path.name not in (problem or "")
 

@@ -138,7 +138,7 @@ async def test_the_engine_commands_default_to_yue2_and_switch_engines(tmp_path, 
         assert caps["default_engine"] == "yue2" and set(caps["engines"]) == {"yue2", "acestep", "acemusic"}
         # ACE Music runs on audio.cpp (ADR-058 decision 4), which this DPC has not installed.
         assert caps["engines"]["acemusic"]["state"] == "not_installed"
-        assert caps["engines"]["acemusic"]["reason"].startswith("audio.cpp is not installed: DPC does not download")
+        assert caps["engines"]["acemusic"]["reason"].startswith("audio.cpp is not installed: the person downloads")
         assert caps["engines"]["yue2"]["adapters"]
     finally:
         await service.stop_music_jobs()

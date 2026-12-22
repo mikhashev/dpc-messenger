@@ -24,6 +24,7 @@ from typing import Any, Callable, Dict, Optional
 
 from . import camoufox_binary
 from .managers import (
+    audiocpp_fetcher,
     llama_server_fetcher,
     music_model_fetcher,
     optional_extra_fetcher,
@@ -179,6 +180,12 @@ _KNOWN_CONSENT_MODELS: Dict[str, Dict[str, str]] = {
         "consequence_if_declined": strata_fetcher.CONSEQUENCE_IF_DECLINED,
         "on_decline": "block",
     },
+    # The audio.cpp server: asked for by the engine settings' Download, never by a job or a voice message.
+    audiocpp_fetcher.DOWNLOAD_NAME: {
+        "purpose": audiocpp_fetcher.PURPOSE,
+        "consequence_if_declined": audiocpp_fetcher.CONSEQUENCE_IF_DECLINED,
+        "on_decline": "degrade",
+    },
     # The music engines' model files (music_model_fetcher.py): asked for by the Create panel's
     # "Install model files", never by a job; declining leaves that engine not installed.
     **{
@@ -210,6 +217,7 @@ _OTHER_DOWNLOADS: Dict[str, Any] = {
     camoufox_binary.DOWNLOAD_NAME: camoufox_binary,
     llama_server_fetcher.DOWNLOAD_NAME: llama_server_fetcher,
     strata_fetcher.DOWNLOAD_NAME: strata_fetcher,
+    audiocpp_fetcher.DOWNLOAD_NAME: audiocpp_fetcher,
     strata_model_fetcher.DOWNLOAD_NAME: strata_model_fetcher,
     **{models.DOWNLOAD_NAME: models for models in music_model_fetcher.SETS.values()},
     **{extra.DOWNLOAD_NAME: extra for extra in optional_extra_fetcher.EXTRAS.values()},

@@ -1,0 +1,384 @@
+"""DPC installs its own pinned audio.cpp server after the owner's consent (ADR-058, amendment 2026-12-22).
+
+The pin is a tag and, per platform, archives with their sha256 and size. A download is checked, unpacked
+beside the folder and swapped in whole; only a folder whose marker names this tag and platform counts as the
+pin; `[music] audiocpp_binary` always wins and is never replaced. A start refuses while the server is missing,
+naming the button that downloads it, and the voice transcriber finds the same server. No test reaches the
+network or the real ~/.dpc.
+"""
+
+import asyncio
+import hashlib
+import io
+import json
+import os
+import tarfile
+import zipfile
+from pathlib import Path
+
+import pytest
+
+from dpc_client_core import model_download_service as mds
+from dpc_client_core.managers import audiocpp_fetcher as fetcher
+from dpc_client_core.managers import local_engine_pin_fetcher as pin
+from dpc_client_core.model_download_service import ModelDownloadService
+from dpc_client_core.music import audiocpp
+from dpc_client_core.music.audiocpp import AudioCppServer, AudioCppTranscriber, read_config, server_present
+from dpc_client_core.music.commands import MusicCommandsMixin
+from dpc_client_core.music.engine_base import MusicEngineError
+from dpc_client_core.providers import whisper_provider as wp
+from dpc_client_core.settings import Settings
+
+NAME = "audio.cpp"
+
+
+def on(monkeypatch, system, machine, glibc="glibc 2.39"):
+    monkeypatch.setattr(fetcher.sys, "platform", system)
+    monkeypatch.setattr(fetcher._platform, "machine", lambda: machine)
+    monkeypatch.setattr(fetcher.os, "confstr", lambda name: glibc, raising=False)
+    monkeypatch.setattr(audiocpp, "BINARY_NAME", fetcher.server_binary_name())   # read from the real host at import
+
+
+@pytest.fixture
+def home(tmp_path, monkeypatch):
+    dpc = tmp_path / "dpc-home"
+    dpc.mkdir()
+    monkeypatch.setattr(fetcher, "DPC_HOME", dpc)
+
+    def _no_network(*a, **kw):
+        raise AssertionError("the network was reached inside the test")
+
+    monkeypatch.setattr(pin, "_open", _no_network)
+    return dpc
+
+
+@pytest.fixture
+def windows(monkeypatch):
+    """The machine the archives below are for; every other test names its own."""
+    on(monkeypatch, "win32", "AMD64")
+
+
+def _zip(members):
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        for name, data in members.items():
+            zf.writestr(name, data)
+    return buf.getvalue()
+
+
+def _tar(members, mode):
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        for name, data in members.items():
+            info = tarfile.TarInfo(name)
+            info.size, info.mode = len(data), mode
+            tf.addfile(info, io.BytesIO(data))
+    return buf.getvalue()
+
+
+def serve(monkeypatch, plat, archives, *, sha256=None):
+    """Pin `archives` (name -> bytes) for `plat` and serve them; the URLs asked for are returned."""
+    monkeypatch.setitem(fetcher.PLATFORM_ASSETS, plat, [
+        {"name": n, "sha256": sha256 or hashlib.sha256(b).hexdigest(), "size": len(b)} for n, b in archives.items()])
+    asked = []
+
+    def _open(url, timeout):
+        asked.append(url)
+        return io.BytesIO(archives[url.rsplit("/", 1)[1]])
+
+    monkeypatch.setattr(pin, "_open", _open)
+    return asked
+
+
+def windows_archives():
+    return {"bin.zip": _zip({"audiocpp_server.exe": b"server", "ggml-cuda.dll": b"cuda"}),
+            "cudart.zip": _zip({"cufft64_12.dll": b"fft"})}
+
+
+def install_marker(root: Path, **changes):
+    root.mkdir(parents=True, exist_ok=True)
+    binary = root / fetcher.server_binary_name()
+    binary.write_bytes(b"server")
+    binary.chmod(0o755)
+    pin.marker_path(root).write_text(
+        json.dumps({"tag": root.parent.name, "platform": root.name, **changes}), encoding="utf-8")
+    return binary
+
+
+def config_of(home, **values):
+    return read_config(lambda s, k, f=None: values.get(k, f), home)
+
+
+def engine_of(home, **values):
+    return AudioCppServer(config_of(home, **values), dpc_home=home, config_source=lambda: config_of(home, **values))
+
+
+# -- the platform ------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("system,machine,build,archives", [
+    ("win32", "AMD64", "windows-x64-cuda13.3", ["bin-windows-x64-cuda13.3.zip", "cudart-windows-x64-cuda13.3.zip"]),
+    ("darwin", "arm64", "macos-arm64-metal", ["bin-macos-arm64-metal.tar.gz"]),
+    ("darwin", "x86_64", "macos-x64-cpu", ["bin-macos-x64-cpu.tar.gz"]),
+    ("linux", "x86_64", "ubuntu-x64-vulkan-portable", ["bin-ubuntu-x64-vulkan-portable.tar.gz"]),
+])
+def test_each_platform_has_its_archives_of_the_pinned_tag(monkeypatch, system, machine, build, archives):
+    on(monkeypatch, system, machine)
+    assert fetcher.platform_problem() is None and fetcher.platform_tag() == build
+    rows = fetcher.PLATFORM_ASSETS[build]
+    assert [r["name"] for r in rows] == [f"audio-{fetcher.AUDIOCPP_RELEASE_TAG}-{a}" for a in archives]
+    assert all(len(r["sha256"]) == 64 for r in rows)
+    assert fetcher.size_bytes() == sum(r["size"] for r in rows) < fetcher.installed_bytes()
+
+
+@pytest.mark.parametrize("system,machine,glibc,says", [
+    ("linux", "aarch64", "glibc 2.39", "linux aarch64"),
+    ("win32", "ARM64", None, "win32 ARM64"),
+    ("freebsd14", "amd64", None, "freebsd14"),
+    ("linux", "x86_64", "glibc 2.35", "this system has glibc 2.35"),
+    ("linux", "x86_64", None, "none that DPC can read"),   # musl
+])
+def test_a_machine_with_no_build_gets_a_reason_and_no_offer(monkeypatch, home, system, machine, glibc, says):
+    on(monkeypatch, system, machine, glibc)
+    assert says in fetcher.platform_problem()
+    with pytest.raises(ValueError, match="audio.cpp server"):
+        fetcher.platform_tag()
+    assert fetcher.is_present() is False
+    config = config_of(home)   # reading the settings still works
+    engine = AudioCppServer(config, dpc_home=home)
+    assert says in engine.installed_problem() and "Download button" not in engine.installed_problem()
+    info = engine.install_info()
+    assert info["binary_present"] is False and info["download_name"] is None and info["size_bytes"] is None
+
+
+def test_the_oldest_glibc_that_works_is_accepted(monkeypatch):
+    on(monkeypatch, "linux", "x86_64", "glibc 2.38")
+    assert fetcher.platform_problem() is None
+
+
+@pytest.mark.parametrize("system,machine,card,backend", [
+    ("win32", "AMD64", True, None),        # the server's own default, cuda
+    ("win32", "AMD64", False, "cpu"),
+    ("linux", "x86_64", True, "vulkan"),
+    ("linux", "x86_64", False, "cpu"),
+    ("darwin", "arm64", False, "metal"),
+    ("darwin", "x86_64", False, "cpu"),
+])
+def test_the_pinned_build_is_started_on_the_backend_it_has(monkeypatch, home, system, machine, card, backend):
+    on(monkeypatch, system, machine)
+    monkeypatch.setattr(fetcher, "card_seen", lambda: card)
+    assert fetcher.server_backend(card) == backend
+    assert config_of(home).backend == backend
+    # An override is a build DPC knows nothing of: no backend is passed, as before.
+    assert config_of(home, audiocpp_binary=str(home / "own" / "srv")).backend is None
+
+
+@pytest.mark.parametrize("hidden,which,seen", [
+    (None, "nvidia-smi", True), ("0", "nvidia-smi", True), ("-1", "nvidia-smi", False), ("", "nvidia-smi", False),
+    (None, None, False)])
+def test_a_card_is_seen_as_whispers_auto_device_sees_it(monkeypatch, hidden, which, seen):
+    if hidden is None:
+        monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    else:
+        monkeypatch.setenv("CUDA_VISIBLE_DEVICES", hidden)
+    monkeypatch.setattr(fetcher.shutil, "which", lambda name: which)
+    assert fetcher.card_seen() is seen and wp._card_seen() is seen
+
+
+# -- the install --------------------------------------------------------------------------
+
+
+def test_the_archives_land_together_under_the_tag_and_platform_with_a_marker(monkeypatch, home, windows):
+    archives = windows_archives()
+    asked = serve(monkeypatch, fetcher.WINDOWS_X64, archives)
+    assert not fetcher.is_present()
+    seen = []
+    binary = Path(fetcher.download(lambda done, total: seen.append((done, total))))
+
+    root = home / "bin" / "audio.cpp" / fetcher.AUDIOCPP_RELEASE_TAG / "windows-x64-cuda13.3"
+    assert binary == root / "audiocpp_server.exe" and fetcher.location() == str(root)
+    assert (root / "cufft64_12.dll").is_file() and fetcher.is_present()
+    base = "https://github.com/mikhashev/audio.cpp/releases/download/" + fetcher.AUDIOCPP_RELEASE_TAG
+    assert asked == [f"{base}/bin.zip", f"{base}/cudart.zip"]
+    total = sum(map(len, archives.values()))
+    assert seen[-1] == (total, total)
+    assert [p.name for p in root.parent.iterdir()] == [root.name]   # no staging, no archive left
+    fetcher.download()
+    assert len(asked) == 2   # installed: nothing is fetched again
+
+
+@pytest.mark.parametrize("had_install", [False, True])
+def test_a_wrong_sha256_leaves_no_install_and_keeps_what_was_there(monkeypatch, home, windows, had_install):
+    root = fetcher.install_root()
+    if had_install:   # a folder of this name that is not the pin (another tag in its marker)
+        install_marker(root, tag="v0.0.1")
+    serve(monkeypatch, fetcher.WINDOWS_X64, windows_archives(), sha256="0" * 64)
+    with pytest.raises(ValueError, match="sha256 mismatch"):
+        fetcher.install_pin()
+    assert root.exists() is had_install and not fetcher.is_present()
+    assert not [p for p in home.rglob("*") if p.suffix in (".part", ".zip") or p.name.endswith((".staging", ".download"))]
+
+
+def test_archives_without_the_server_are_refused(monkeypatch, home, windows):
+    serve(monkeypatch, fetcher.WINDOWS_X64, {"bin.zip": _zip({"readme.txt": b"no server"})})
+    with pytest.raises(ValueError, match="contain no audiocpp_server.exe"):
+        fetcher.install_pin()
+    assert not fetcher.install_root().exists()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows has no executable bit")
+@pytest.mark.parametrize("mode", [0o755, 0o644])
+def test_the_server_is_executable_whatever_mode_the_archive_gave_it(monkeypatch, home, mode):
+    on(monkeypatch, "linux", "x86_64")
+    serve(monkeypatch, fetcher.LINUX_X64, {"bin.tar.gz": _tar({"./audiocpp_server": b"#!/bin/sh\n"}, mode)})
+    assert os.access(fetcher.install_pin(), os.X_OK)
+
+
+@pytest.mark.parametrize("changes,counts", [
+    ({}, True), ({"tag": "v0.9.8-mr3-acemusic"}, False), ({"platform": "windows-x64-cuda12.4"}, False)])
+def test_only_a_folder_marked_as_this_tag_and_platform_is_the_pin(home, windows, changes, counts):
+    install_marker(fetcher.install_root(home), **changes)
+    assert fetcher.is_present() is counts and server_present(config_of(home)) is counts
+    assert (engine_of(home).installed_problem() is None) is counts
+
+
+def test_a_server_with_no_marker_is_not_the_pin(home, windows):
+    root = fetcher.install_root(home)
+    install_marker(root)
+    pin.marker_path(root).unlink()
+    assert not fetcher.is_present() and not server_present(config_of(home))
+
+
+# -- the engine and the voice transcriber -------------------------------------------------
+
+
+def test_a_configured_binary_wins_over_an_installed_pin_and_a_missing_one_is_named(home, windows):
+    pinned = install_marker(fetcher.install_root(home))
+    own = home / "own" / "audiocpp_server.exe"
+    own.parent.mkdir()
+    own.write_bytes(b"the person's build")
+    own.chmod(0o755)
+    assert config_of(home).binary == pinned
+    config = config_of(home, audiocpp_binary=str(own))
+    assert config.binary == own and config.default_binary == pinned and server_present(config)
+
+    own.unlink()   # the neighbour: the pin is not run in its place, and is not offered
+    engine = engine_of(home, audiocpp_binary=str(own))
+    assert "audiocpp_binary names a file that is not there" in engine.installed_problem()
+    assert str(home) not in engine.installed_problem()   # the reason reaches peers
+    assert engine.install_info()["download_name"] is None
+
+
+def test_a_start_refuses_with_the_install_hint_and_fetches_nothing(home, windows):
+    engine = engine_of(home)
+    with pytest.raises(MusicEngineError) as info:
+        asyncio.run(engine.start())
+    assert info.value.code == "not_installed"
+    assert "Download button in the Music Player's engine settings" in info.value.message
+    assert "0.86 GB" in info.value.message
+    # Every model that runs on it gives the same reason.
+    assert engine.ace_music_problem() == engine.whisper_problem() == engine.installed_problem() == info.value.message
+    assert engine.install_info() == {"binary_present": False, "model_files_present": True, "download_name": NAME,
+                                     "size_bytes": fetcher.size_bytes()}
+
+
+def test_the_voice_transcriber_finds_the_pin_and_runs_it_on_its_backend(monkeypatch, home):
+    on(monkeypatch, "linux", "x86_64")
+    monkeypatch.setattr("platform.system", lambda: "Linux")
+    monkeypatch.setattr(wp, "_audiocpp_source", lambda: config_of(home))
+    package = audiocpp.WHISPER_PRECISIONS[audiocpp.WHISPER_PRECISION]
+    for name in package.files:
+        path = audiocpp.default_models_dir(home) / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"GGUF")
+    voice = AudioCppTranscriber(config_of(home), alias="turbo", dpc_home=home, config_source=lambda: config_of(home))
+    assert "Download button" in voice.whisper_problem() and not wp._audiocpp_whisper_is_here()
+
+    binary = install_marker(fetcher.install_root(home))   # downloaded while DPC runs
+    assert voice.whisper_problem() is None and voice.config.binary == binary and wp._audiocpp_whisper_is_here()
+
+    for seen, target in ((True, (False, "vulkan")), (False, (True, "cpu"))):
+        monkeypatch.setattr(wp, "_card_seen", lambda seen=seen: seen)
+        assert wp._audiocpp_auto_target() == target
+    # The neighbour: a server of the person's own keeps the rule it had.
+    monkeypatch.setattr(wp, "_audiocpp_source", lambda: config_of(home, audiocpp_binary=str(binary) + "2"))
+    monkeypatch.setattr(wp, "_card_seen", lambda: True)
+    assert wp._audiocpp_auto_target() == (False, None)
+
+
+# -- the consent --------------------------------------------------------------------------
+
+
+class _Api:
+    def __init__(self):
+        self.events = []
+
+    async def broadcast_event(self, name, payload):
+        self.events.append((name, payload))
+
+
+class _Host(MusicCommandsMixin):
+    def __init__(self, home, tmp_path, **values):
+        self.settings = Settings(tmp_path)
+        self.model_download_service = ModelDownloadService(llm_manager=None, settings=self.settings, local_api=_Api())
+        self.engine = engine_of(home, **values)
+
+    def _music_engine(self, engine=None):
+        assert engine == "audiocpp"
+        return self.engine
+
+
+def test_the_press_asks_with_size_and_licence_and_the_confirm_installs(monkeypatch, home, windows, tmp_path):
+    host = _Host(home, tmp_path)
+    monkeypatch.setattr(mds, "_free_bytes", lambda path: 10 ** 13)
+
+    async def run():
+        first = await host.install_music_model_files("audiocpp")
+        host.model_download_service.decline(NAME, remember=True)
+        again = await host.install_music_model_files("audiocpp")   # the owner's own press asks again
+        return first, again
+    first, again = asyncio.run(run())
+    assert first == again == {"status": "ok", "download_name": NAME, "asked": True}
+    events = host.model_download_service.local_api.events
+    assert [n for n, _ in events] == ["model_download_required"] * 2
+    payload = events[0][1]
+    assert payload["model_name"] == NAME and payload["size_bytes"] == 288_587_340 + 575_457_454
+    assert payload["installed_bytes"] == fetcher.installed_bytes()
+    assert payload["licence"]["key"] == "apache-2.0" and "NVIDIA" in payload["licence"]["note"]
+    assert fetcher.AUDIOCPP_RELEASE_TAG in payload["display_name"] and fetcher.AUDIOCPP_RELEASE_TAG in payload["licence"]["url"]
+    assert payload["source"] == "github.com/mikhashev/audio.cpp"
+    assert not fetcher.is_present()   # asked, not fetched
+
+    serve(monkeypatch, fetcher.WINDOWS_X64, windows_archives())
+    result = asyncio.run(host.model_download_service.download_model(NAME))
+    assert result["status"] == "success", result
+    assert fetcher.is_present() and host.engine.installed_problem() is None
+    assert events[-1][0] == "model_download_completed"
+    done = asyncio.run(host.install_music_model_files("audiocpp"))
+    assert done["asked"] is False and "already here" in done["message"]
+
+
+@pytest.mark.parametrize("case", ["no build", "override"])
+def test_the_press_says_why_when_the_pin_would_not_be_the_server(monkeypatch, home, tmp_path, case):
+    on(monkeypatch, "linux", "aarch64" if case == "no build" else "x86_64")
+    host = _Host(home, tmp_path, **({} if case == "no build" else {"audiocpp_binary": str(home / "gone")}))
+    answer = asyncio.run(host.install_music_model_files("audiocpp"))
+    assert answer["status"] == "error" and answer["code"] == "not_offered"
+    assert ("no audio.cpp server for this machine" if case == "no build" else "audiocpp_binary") in answer["message"]
+    assert host.model_download_service.local_api.events == []
+
+
+def test_a_passed_start_is_recorded_in_the_pins_marker_and_not_beside_an_override(monkeypatch, home, windows):
+    root = fetcher.install_root(home)
+    install_marker(root)
+
+    async def nothing(self):
+        return None
+
+    monkeypatch.setattr(AudioCppServer, "_probe_api_key", nothing)
+    monkeypatch.setattr(AudioCppServer, "_probe_read_folders", nothing)
+    own = root.parent / "own" / "audiocpp_server.exe"
+    asyncio.run(engine_of(home, audiocpp_binary=str(own))._after_healthy())
+    assert "start_passed_at" not in pin.read_marker(root)
+    asyncio.run(engine_of(home)._after_healthy())
+    assert "start_passed_at" in pin.read_marker(root) and fetcher.is_present()

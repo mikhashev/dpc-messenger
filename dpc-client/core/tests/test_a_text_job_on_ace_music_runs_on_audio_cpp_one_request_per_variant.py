@@ -207,14 +207,17 @@ async def test_a_run_the_server_refuses_fails_the_job_with_its_message(tmp_path,
 # -- the capability report ---------------------------------------------------------------------
 
 
+# The reason names the size, which differs per platform: the engine's own words, pinned in
+# test_the_audio_cpp_server_is_downloaded_after_consent_from_dpcs_pinned_build.py.
+NO_SERVER = "the server's own reason"
+
+
 @pytest.mark.parametrize("binary,package,state,why", [
     (True, True, "stopped", None),
     (True, False, "not_installed", "audio.cpp has no ACE Music V1 Flash package (Q8_0); download it with its "
                                    "Download button in the Music Player's engine settings, beside the audio.cpp "
                                    "fields"),
-    (False, True, "not_installed", "audio.cpp is not installed: DPC does not download the audio.cpp server yet "
-                                   "(a later DPC release publishes its own build); set [music] audiocpp_binary to "
-                                   "an audiocpp_server"),
+    (False, True, "not_installed", NO_SERVER),
 ], ids=["server and package", "no package", "no server"])
 def test_the_engine_is_offered_only_with_the_server_and_its_package(tmp_path, binary, package, state, why):
     home = tmp_path / "dpc"
@@ -222,7 +225,11 @@ def test_the_engine_is_offered_only_with_the_server_and_its_package(tmp_path, bi
         install_binary(home)
     if package:
         _package(ac.default_models_dir(home))
-    caps = _caps(make_engine(home))
+    engine = make_engine(home)
+    if why == NO_SERVER:
+        why = engine.installed_problem()
+        assert why.startswith("audio.cpp is not installed: the person downloads the audio.cpp server")
+    caps = _caps(engine)
     report = caps.report()
     entry = report["engines"]["acemusic"]
     assert (entry["state"], entry["available"], entry["id"]) == (state, why is None, "audio.cpp")

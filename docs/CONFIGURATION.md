@@ -1007,7 +1007,7 @@ An empty default means the key is written blank and the feature stays off until 
 | `yue2_instrumental_adapter` | *(empty)* | The adapter an Instrumental job on YuE2 runs with (a name in the adapters folder or <yue2_models_dir>/loras, read after it). Empty = YuE2-instrumental-cot-full-loras; none = no adapter. Without it Instrumental jobs go to acestep.cpp |
 | `yue2_device` | *(empty)* | Passed to yue2.cpp as --device (CUDA0, Vulkan0, MTL0, CPU). Empty = the engine picks the best device |
 | `yue2_max_seq` | `0` | Passed as --max-seq when above 0 (KV cache size; less VRAM, shorter songs). 0 = the model context |
-| `audiocpp_binary` | *(empty)* | The audio.cpp server (audiocpp_server) DPC starts (ADR-058), with model management off (its packages are registered at each start). Empty = <DPC home>/engines/audio.cpp/v0.9.8-mr3-acemusic/audiocpp_server(.exe); another path is logged as an override |
+| `audiocpp_binary` | *(empty)* | The audio.cpp server (audiocpp_server) DPC starts (ADR-058), with model management off (its packages are registered at each start). Empty = the build DPC downloads after consent, <DPC home>/bin/audio.cpp/<tag>/<platform>/audiocpp_server(.exe); another path is an override, logged once and never replaced |
 | `audiocpp_port` | `9993` | The loopback port of the audio.cpp server (always 127.0.0.1). 0 = a free port at each start |
 | `audiocpp_idle_stop_s` | `300` | Stop the audio.cpp server after this many idle seconds; letting go of the card unloads its model earlier. 0 = as soon as a job ends |
 | `audiocpp_models_dir` | *(empty)* | The audio.cpp model packages folder, one folder per package (the server's models_root). Empty = <DPC home>/models/audio-cpp. Vocal separation runs on audio.cpp when the chosen Mel-Band RoFormer package is in it and vocal_separator_device is not cpu, else on the Python venv (vocal_separator_*); the song engine acemusic is offered when the chosen ACE Music package is |
@@ -1142,7 +1142,7 @@ is set (`0` or positive seconds), local Whisper checks audio duration (falling b
 **Voice transcription on audio.cpp (`local_whisper`, Mike's call, team chat 936-942, 2026-12-20):**
 the provider type stays `local_whisper`. A call is heard by Whisper large-v3-turbo (Q8_0) on an
 `audiocpp_server` of the alias's own when all of these hold: audio.cpp's binary is here
-(`[music] audiocpp_binary`, or the pinned release folder), its package is here and is the pinned one
+(`[music] audiocpp_binary`, or DPC's own build, below), its package is here and is the pinned one
 (download `audiocpp-whisper-large-v3-turbo-models`, repository
 `amx-community/whisper-large-v3-turbo-GGUF`, MIT, asked through the consent dialog), ffmpeg is on
 `PATH`, the alias's `model` is `openai/whisper-large-v3-turbo`, its device is not `mlx` (nor `auto` on an Apple
@@ -1153,7 +1153,8 @@ server: its own card lease `whisper:<alias>:audio.cpp` (kind `transcription`), i
 stopped, not only unloaded, after `[local_transcription] idle_unload_s` without calls (0 = never),
 when it yields the card, and on cancel. The CPU twin runs the same server with `--backend cpu` and
 holds no lease. The device picks the server's backend: `cpu` is `--backend cpu`, `mps` is Metal, `cuda` the
-server's default, and `auto` is Metal on a Mac, the default where an NVIDIA card is seen, else the CPU. The lease
+server's default, and `auto` is Metal on a Mac, the default where an NVIDIA card is seen, else the CPU; on DPC's own
+build, a card is Vulkan on Linux and an Intel Mac runs `auto` on the CPU. The lease
 declares the package's measured peak (1400 MiB; 1364 MiB measured with the CUDA context), so a voice message is
 heard beside a running song when the card holds both and waits for it when it does not. The file goes whole, with no voice-activity detection (Mike's call, team chat 942).
 The language is the provider's `language`; `auto` (the default) lets the model detect it, which only
@@ -1173,6 +1174,25 @@ refusal of `auto` stay what they are, and a file ffmpeg cannot convert does not 
 the lease may still ask the idle server to yield to the transformers model). The voice
 settings say which alias is on the transformers Whisper and why (`audiocpp_fallbacks`). Mike's call, team
 chat 975.
+
+**DPC's own audio.cpp server (ADR-058):** with `[music] audiocpp_binary` empty, DPC runs the build it
+publishes itself, release `v0.9.8-dpc.1` of [mikhashev/audio.cpp](https://github.com/mikhashev/audio.cpp/releases/tag/v0.9.8-dpc.1).
+The person installs it with "Download audio.cpp server" in the Music Player's engine settings, beside the audio.cpp
+fields: the consent dialog shows the size, the free space and the licence (Apache-2.0), and nothing is fetched before
+the person agrees. The archives are checked against a sha256 held in code and installed into
+`<DPC home>/bin/audio.cpp/<tag>/<platform>/`. The music engines and the voice transcription run the same server. While it
+is missing, a start is refused with that hint, and voice messages stay on the transformers Whisper. A path in
+`audiocpp_binary` always wins and is never replaced: clear the field to use DPC's build.
+
+| This machine | Build | Download / on disk | Runs on |
+|---|---|---|---|
+| Windows x64 | `windows-x64-cuda13.3` and its CUDA runtime | 0.86 / 1.13 GB | CUDA where an NVIDIA card is seen (RTX 20 series and newer), else the CPU |
+| macOS, Apple Silicon | `macos-arm64-metal` | 0.05 / 0.12 GB | Metal. Cross-built, not yet run on a real Mac |
+| macOS, Intel | `macos-x64-cpu` | 0.05 / 0.13 GB | the CPU. Built with the instruction set of the build machine, so an older Mac may not run it |
+| Linux x64 | `ubuntu-x64-vulkan-portable` | 0.09 / 0.25 GB | Vulkan where an NVIDIA card is seen, else the CPU. Needs glibc 2.38 (Ubuntu 24.04, Debian 13, Fedora 39), `libgomp1`, and for a card `libvulkan1` |
+
+The release has no CUDA server for Linux that runs on an ordinary machine; to use CUDA there, build audio.cpp and
+name it in `audiocpp_binary`. Any other machine gets the reason instead of a Download.
 
 **The audio.cpp server's API key (ADR-058):** every `audiocpp_server` DPC starts, the music server and each Whisper server of an alias, runs with a fresh `secrets.token_urlsafe(32)` key made at that start and written as the top-level `api_key` of the JSON config DPC writes for it (never on the command line, which is logged and shown in the process list); every call DPC makes sends `Authorization: Bearer <key>` (`GET /health` needs none). So another local process, or a web page open in a browser (a request with an `Origin` header is refused), cannot use the server. After the start DPC asks `GET /v1/models` with no key once: 401 is the answer of a build that enforces the key (the fork branch `feat/server-api-key`); a 200 is an older build that ignores the field, which gets one WARNING in the log, and the server runs as before. `get_music_engine_status` says which in `server_args.api_key_enforced` (true, false, or null when there is no server up or no answer); the key is in no log, error, record or status.
 

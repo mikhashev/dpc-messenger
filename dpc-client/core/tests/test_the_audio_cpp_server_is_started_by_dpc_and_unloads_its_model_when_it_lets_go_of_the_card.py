@@ -23,6 +23,8 @@ from pathlib import Path
 import pytest
 
 from dpc_client_core import process_registry
+from dpc_client_core.managers import audiocpp_fetcher
+from dpc_client_core.managers.local_engine_pin_fetcher import marker_path
 from dpc_client_core.music import audiocpp
 from dpc_client_core.music.audiocpp import (
     BINARY_NAME, DEFAULT_PORT, LOOPBACK, MAX_LOADED_MODELS, AudioCppServer, ModelRegistration, decode_to_wav,
@@ -46,10 +48,13 @@ class FakeAudioCppServer(AudioCppServer):
 
 
 def install_binary(home: Path) -> Path:
+    """A stand-in for DPC's pinned build, with the marker its download writes."""
     exe = audiocpp.default_binary(home)
     exe.parent.mkdir(parents=True, exist_ok=True)
     exe.write_bytes(b"fake audiocpp_server")
     exe.chmod(exe.stat().st_mode | stat.S_IXUSR)
+    marker_path(exe.parent).write_text(json.dumps({"tag": exe.parent.parent.name, "platform": exe.parent.name}),
+                                       encoding="utf-8")
     return exe
 
 
@@ -113,7 +118,7 @@ def starts(record: Path):
 def test_the_settings_have_defaults_and_a_bad_value_falls_back(tmp_path):
     home = tmp_path / "dpc"
     config = read_config(lambda s, k, f=None: f, home)
-    assert config.binary == home / "engines" / "audio.cpp" / audiocpp.RELEASE_TAG / BINARY_NAME
+    assert config.binary == audiocpp_fetcher.install_root(home) / BINARY_NAME
     assert config.default_binary is None  # the default is no override
     assert config.port == DEFAULT_PORT == 9993 and config.idle_stop_s == 300.0
     assert config.models_dir == home / "models" / "audio-cpp"
@@ -217,8 +222,8 @@ def test_the_config_registers_each_package_present_at_its_chosen_precision(tmp_p
 def test_a_missing_binary_is_not_installed_and_named(tmp_path):
     home = tmp_path / "dpc"
     status = make_engine(home).status()
-    assert status.state == "not_installed" and BINARY_NAME in status.reason
-    assert "default folder" in status.reason and tmp_path.name not in status.reason  # the reason reaches peers
+    assert status.state == "not_installed" and "the person downloads the audio.cpp server" in status.reason
+    assert "Download button in the Music Player's engine settings" in status.reason and tmp_path.name not in status.reason  # the reason reaches peers
     # The neighbour: a binary named by the setting, missing, names the setting and no path either.
     other = make_engine(home, {"audiocpp_binary": str(tmp_path / "builds" / BINARY_NAME)}).status()
     assert other.state == "not_installed" and "[music] audiocpp_binary" in other.reason

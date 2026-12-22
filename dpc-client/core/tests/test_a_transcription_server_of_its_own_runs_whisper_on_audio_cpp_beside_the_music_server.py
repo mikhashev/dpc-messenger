@@ -372,10 +372,15 @@ async def test_a_cancelled_call_stops_the_server_since_audio_cpp_cannot_cancel_a
 # -- the CPU twin ----------------------------------------------------------------------------------------------------
 
 
-def test_the_launcher_passes_backend_only_where_asked_and_the_music_server_passes_none(tmp_path):
+def test_the_launcher_passes_backend_only_where_asked_and_the_music_server_the_one_its_build_needs(tmp_path, monkeypatch):
     home = tmp_path / "dpc"
-    music_cmd = AudioCppServer(ac.read_config(lambda s, k, f=None: f, home), dpc_home=home).build_command(9993)
-    assert "--backend" not in music_cmd
+
+    def music_cmd():
+        return AudioCppServer(ac.read_config(lambda s, k, f=None: f, home), dpc_home=home).build_command(9993)
+    monkeypatch.setattr(ac.audiocpp_fetcher, "server_backend", lambda card: "vulkan")   # DPC's Linux build, a card seen
+    assert music_cmd()[music_cmd().index("--backend") + 1] == "vulkan"
+    monkeypatch.setattr(ac.audiocpp_fetcher, "server_backend", lambda card: None)       # its Windows build, a card seen
+    assert "--backend" not in music_cmd()
     cpu_cmd = make_transcriber(home, "turbo", cpu=True).build_command(0)
     assert cpu_cmd[cpu_cmd.index("--backend") + 1] == "cpu"
     gpu_cmd = make_transcriber(home, "turbo").build_command(0)

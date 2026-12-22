@@ -679,9 +679,9 @@ def _audiocpp_whisper_is_here() -> bool:
     if _audiocpp_source is None:
         return False
     try:
-        from ..music.audiocpp import WHISPER_PRECISION, WHISPER_PRECISIONS
+        from ..music.audiocpp import WHISPER_PRECISION, WHISPER_PRECISIONS, server_present
         config = _audiocpp_source()
-        return config.binary.is_file() and all(
+        return server_present(config) and all(
             (config.models_dir / name).is_file() for name in WHISPER_PRECISIONS[WHISPER_PRECISION].files)
     except Exception:
         return False
@@ -895,13 +895,31 @@ def _apple_silicon_with_mlx() -> bool:
 def _audiocpp_auto_target() -> Tuple[bool, Optional[str]]:
     """`(cpu, backend)` of a `device: auto` alias on audio.cpp: macOS is Metal (an Apple Silicon Mac with mlx is declined
     earlier, `_apple_silicon_with_mlx`); elsewhere the server's own default (cuda) where a card may be, else the CPU,
-    which holds no card. audio.cpp's `--backend` default is cuda, which fails to start on a host that has none."""
+    which holds no card. audio.cpp's `--backend` default is cuda, which fails to start on a host that has none.
+    DPC's own pinned build names its backend itself (`_pinned_backend`): Vulkan on Linux, the CPU on an Intel Mac."""
     import platform
+    pinned, backend = _pinned_backend(_card_seen())
+    if pinned:
+        return backend == "cpu", backend
     if platform.system() == "Darwin":
         return False, "metal"
     if _card_seen():
         return False, None
     return True, "cpu"
+
+
+def _pinned_backend(card: bool) -> Tuple[bool, Optional[str]]:
+    """`(True, backend)` when the server is DPC's pinned build, whose platform decides the backend
+    (`audiocpp_fetcher.server_backend`); `(False, None)` for a `[music] audiocpp_binary` of the person's own, or when
+    the settings cannot be read."""
+    try:
+        config = _audiocpp_source() if _audiocpp_source is not None else None
+    except Exception:
+        config = None
+    if config is None or config.default_binary is not None:
+        return False, None
+    from ..managers.audiocpp_fetcher import server_backend
+    return True, server_backend(card)
 
 
 def audiocpp_unsupported_key(provider: Any, task: Optional[str]) -> Optional[str]:
@@ -1893,7 +1911,9 @@ class LocalWhisperProvider(AIProvider):
             return False, "metal"
         if device == "auto":
             return _audiocpp_auto_target()
-        return False, None
+        # The person's `cuda` is the card: Vulkan on DPC's pinned Linux build, which has no CUDA backend.
+        backend = _pinned_backend(True)[1]
+        return False, backend if backend == "vulkan" else None
 
     def _audiocpp_wants(self) -> Dict[Tuple[str, bool], Tuple[Optional[str], Optional[Callable[[], float]]]]:
         """The slots this provider's calls may use now, `{(alias, cpu): (backend, idle seconds)}`: its own, and a GPU

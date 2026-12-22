@@ -1918,17 +1918,19 @@ class MusicCommandsMixin:
     async def install_music_model_files(self, engine: Any = None) -> Dict[str, Any]:
         """Ask the owner to download an engine's model files (`engine`: yue2, acestep, vocal_separator, or an
         audio.cpp package: `mel_band_roformer`, `acemusic`, `yue2-rs-ftw-4.6b-v2` or `yue2-rs-ftw-4.6b`; the
-        default engine when omitted): the Create
+        default engine when omitted), or the audio.cpp server itself (`audiocpp`, `managers/audiocpp_fetcher.py`): the Create
         panel's "Install model files" and the engine settings' Download buttons. It raises the model download
         consent dialog (`model_download_required` for the set's download name, with the weights' `licence`; an
         audio.cpp package's purpose names the precision `[music] audiocpp_<package>_precision` chooses); the
         confirm (`download_model`) fetches the pinned files with progress, resuming a cut file
         (`managers/music_model_fetcher.py`). The press is the owner's own request, so it is asked again each
         time and clears an earlier "don't remind me" (`reset_decline`). Files already present are answered at
-        once with no dialog; a second press while the download runs gets the "already downloading" answer. The
-        engine program itself (the audio.cpp server included) is not downloaded here."""
+        once with no dialog; a second press while the download runs gets the "already downloading" answer. Of the
+        engine programs only the audio.cpp server is downloaded here; yue2.cpp and acestep.cpp are not."""
         from ..managers import music_model_fetcher
         try:
+            if engine == AUDIOCPP_KEY:
+                return await self._music_install_audiocpp_server()
             if engine == "vocal_separator":
                 chosen = self._music_vocal_separator()
                 models = music_model_fetcher.for_engine(chosen.KEY)
@@ -1946,9 +1948,11 @@ class MusicCommandsMixin:
             service.release(name)
             if not (await asyncio.to_thread(chosen.install_info)).get("binary_present"):
                 # Model files with nothing to run them: the program comes first (Zcode #177, 5).
+                on_audiocpp = chosen.KEY == AUDIOCPP_KEY
                 return {"status": "error", "code": "program_missing", "download_name": name,
-                        "message": f"the {chosen.DISPLAY} program is not installed here, so its model "
-                                   "files are not offered; DPC cannot install the program yet"}
+                        "message": (await asyncio.to_thread(chosen.installed_problem) if on_audiocpp else
+                                    f"the {chosen.DISPLAY} program is not installed here, so its model "
+                                    "files are not offered; DPC cannot install the program yet")}
             config = models.download_config(self.settings)
             if await asyncio.to_thread(models.is_present, config):
                 await asyncio.to_thread(models.drop_parts_of_present, config)   # Zcode #195
@@ -1958,6 +1962,27 @@ class MusicCommandsMixin:
             return {"status": "ok", "download_name": name, "asked": asked}
         except Exception as exc:
             return _error(exc)
+
+    async def _music_install_audiocpp_server(self) -> Dict[str, Any]:
+        """Ask the owner to download DPC's pinned audio.cpp server (`install_music_model_files("audiocpp")`).
+        Refused with the reason when `[music] audiocpp_binary` names another server (the pin would not be the
+        one started) or DPC has no build for this machine."""
+        from ..managers import audiocpp_fetcher
+        chosen = self._music_engine(AUDIOCPP_KEY)
+        name = audiocpp_fetcher.DOWNLOAD_NAME
+        service = self.model_download_service
+        if not service.claim(name):
+            return {"status": "error", "code": "already_downloading",
+                    "message": service.already_downloading(name)["error"], "download_name": name}
+        service.release(name)
+        info = await asyncio.to_thread(chosen.install_info)
+        if info["binary_present"]:
+            return {"status": "ok", "download_name": name, "asked": False,
+                    "message": "the audio.cpp server is already here"}
+        if info["download_name"] is None:
+            return {"status": "error", "code": "not_offered", "download_name": name,
+                    "message": await asyncio.to_thread(chosen.installed_problem)}
+        return {"status": "ok", "download_name": name, "asked": await service.reset_decline(name)}
 
     async def _music_hide_for_discard(self, take: Dict[str, Any]) -> Dict[str, Any]:
         """Decision 35: Discard removes the library entry (hides it); the file stays. A

@@ -49,10 +49,10 @@ Windows, SIGTERM elsewhere, then a kill), the states, the idle stop, `in_use` an
 
 **Settings** (`[music]`, read on every start):
 
-- `audiocpp_binary`: the server binary. Empty means `<DPC home>/engines/audio.cpp/<RELEASE_TAG>/
-  audiocpp_server(.exe)`, the release the trial of 2026-12-17 ran; DPC does not install it yet (a
-  later slice pins DPC's own build, ADR-058 amendment of 2026-12-17). Any other value is logged
-  once as an override.
+- `audiocpp_binary`: the server binary. Empty means DPC's own pinned build, `<DPC home>/bin/audio.cpp/
+  <RELEASE_TAG>/<platform>/audiocpp_server(.exe)`, which the person downloads in the Music Player's engine
+  settings through the consent dialog (`managers/audiocpp_fetcher.py`); it counts only with DPC's marker. Any
+  other value is logged once as an override, always wins and is never replaced.
 - `audiocpp_port`: the loopback port, default 9993. 0 picks a free port at each start.
 - `audiocpp_idle_stop_s`: stop the server after this many idle seconds (default 300).
 - `audiocpp_models_dir`: the folder of audio.cpp's model packages, one folder per package as the
@@ -63,7 +63,7 @@ Windows, SIGTERM elsewhere, then a kill), the states, the idle stop, `in_use` an
   precision of each package DPC loads, in audio.cpp's own words (ADR-051 amendment of 2026-12-17: the person
   chooses; DPC never lowers it). A word audio.cpp does not offer is logged and the default used; a word a YuE2
   backbone lacks refuses that backbone with the reason (`yue2_problem`). The packages are downloaded through the consent dialog (`managers/music_model_fetcher.py`,
-  pinned per precision); the server binary is not downloaded yet.
+  pinned per precision).
 
 **Input audio** (ADR-058 Consequences): the release builds take WAV only, at the model's own rate.
 `decode_to_wav` converts any input with ffmpeg before a call, and `run_task` uses it when it is
@@ -108,6 +108,9 @@ from .engine_base import (
 )
 from .identity import MediaTools, default_runner
 from .store import atomic_write_text, music_dir_of
+from ..managers import audiocpp_fetcher
+from ..managers.audiocpp_fetcher import AUDIOCPP_RELEASE_TAG as RELEASE_TAG   # DPC's own pinned build
+from ..managers.local_engine_pin_fetcher import note_start_passed
 
 logger = logging.getLogger(__name__)
 
@@ -116,9 +119,6 @@ ENGINE_ID = "audio.cpp"
 ENGINE_NAME = "audio.cpp (audiocpp_server, ggml)"
 PROCESS_LAUNCHER = "audiocpp_server"
 BINARY_NAME = exe_name("audiocpp_server")
-# The release the trial of 2026-12-17 ran (ADR-058 Rationale); the default binary's folder until a
-# later slice pins DPC's own build (ADR-058 amendment of 2026-12-17).
-RELEASE_TAG = "v0.9.8-mr3-acemusic"
 DEFAULT_PORT = 9993
 DEFAULT_IDLE_STOP_S = 300.0
 MAX_LOADED_MODELS = 1
@@ -723,7 +723,8 @@ class AudioCppConfig:
     gigaam_asr_precision: str = GIGAAM_ASR_DEFAULT_PRECISION
     yue2_precision: str = YUE2_DEFAULT_PRECISION
     # `--backend` of the server (audio.cpp's own word: `cpu`, `cuda`, `metal`, ...); None passes none, and the server
-    # takes its default (cuda). Only the transcriber's CPU twin sets it (`AudioCppTranscriber`).
+    # takes its default (cuda). DPC's pinned build gets the word its platform and this host need
+    # (`audiocpp_fetcher.server_backend`); an override gets none; a transcriber sets its own (`AudioCppTranscriber`).
     backend: Optional[str] = None
     # yue2.cpp's models folder (`[music] yue2_models_dir`): its copies of the YuE2 audio tokenizer's two files are used in
     # place when audio.cpp's folder has none (`AudioCppServer.package_path`). None looks nowhere.
@@ -735,7 +736,16 @@ class AudioCppConfig:
 
 
 def default_binary(dpc_home: Path) -> Path:
-    return Path(dpc_home) / "engines" / "audio.cpp" / RELEASE_TAG / BINARY_NAME
+    """The server of DPC's pinned build under `dpc_home`, installed or not."""
+    return audiocpp_fetcher.install_root(dpc_home) / BINARY_NAME
+
+
+def server_present(config: "AudioCppConfig") -> bool:
+    """Whether the server `config` names is here: an override is any file; DPC's own build counts only as
+    `audiocpp_fetcher` installed it (its marker names this tag and platform). Blocking: a stat and a small read."""
+    if config.default_binary is not None:
+        return config.binary.is_file()
+    return audiocpp_fetcher.is_installed(config.binary.parent)
 
 
 def default_models_dir(dpc_home: Path) -> Path:
@@ -758,6 +768,8 @@ def read_config(get: Callable[[str, str, str], Any], dpc_home: Path) -> AudioCpp
                           idle_stop_s=s.seconds("audiocpp_idle_stop_s", DEFAULT_IDLE_STOP_S),
                           log_path=home / "logs" / LOG_NAME,
                           default_binary=default if binary != default else None,
+                          backend=(audiocpp_fetcher.server_backend(audiocpp_fetcher.card_seen())
+                                   if binary == default else None),
                           mel_band_roformer_precision=_precision(s, MEL_BAND_ROFORMER_PRECISION_SETTING,
                                                                  MEL_BAND_ROFORMER_PRECISIONS,
                                                                  MEL_BAND_ROFORMER_DEFAULT_PRECISION),
@@ -1161,6 +1173,12 @@ class AudioCppServer(SupervisedEngine):
         `api_key_enforced` and `read_folders_enforced` already answered, never the `None` of a probe not yet made."""
         await self._probe_api_key()
         await self._probe_read_folders()
+        if self.config.default_binary is None:
+            # What makes this pin the retained one when a later build moves the tag (`retained_pin`).
+            try:
+                await asyncio.to_thread(note_start_passed, self.config.binary.parent)
+            except OSError as exc:
+                logger.warning("%s: could not record the passed start (%s)", self.DISPLAY, type(exc).__name__)
 
     def _client(self, timeout: float):
         """The shared HTTP client of every call: the key on each request as `Authorization: Bearer <key>` (`/health` needs
@@ -1255,14 +1273,21 @@ class AudioCppServer(SupervisedEngine):
     def installed_problem(self) -> Optional[str]:
         # No path in the reason: it reaches the capability report peers receive. The log names it for the owner.
         binary = self.config.binary
-        where = ("at [music] audiocpp_binary" if self.config.default_binary is not None
-                 else f"in the default folder engines/audio.cpp/{RELEASE_TAG}")
-        if not binary.is_file():
+        override = self.config.default_binary is not None
+        if not server_present(self.config):
             self._log_binary_problem_once(binary, "is missing")
-            return (f"the audio.cpp server binary is missing (no {binary.name} {where}); DPC does not install "
-                    "audio.cpp yet: set [music] audiocpp_binary to an audiocpp_server")
+            if override:
+                return (f"audio.cpp is not installed: [music] audiocpp_binary names a file that is not there "
+                        f"({binary.name}); correct it, or clear it to use the audio.cpp server DPC downloads")
+            problem = audiocpp_fetcher.platform_problem()
+            if problem:
+                return f"audio.cpp is not installed: {problem}"
+            return ("audio.cpp is not installed: the person downloads the audio.cpp server (about "
+                    f"{audiocpp_fetcher.size_bytes() / 1e9:.2f} GB) with its Download button in the Music Player's "
+                    "engine settings, beside the audio.cpp fields")
         if os.name != "nt" and not os.access(binary, os.X_OK):
             self._log_binary_problem_once(binary, "is not executable")
+            where = "at [music] audiocpp_binary" if override else "that DPC installed"
             return f"the audio.cpp server binary {binary.name} {where} is not executable"
         return None
 
@@ -1280,8 +1305,14 @@ class AudioCppServer(SupervisedEngine):
         if not self.alive():
             self.reload_config()
         binary = self.config.binary
-        return {"binary_present": binary.is_file() and (os.name == "nt" or os.access(binary, os.X_OK)),
-                "model_files_present": True, "download_name": None}
+        present = server_present(self.config) and (os.name == "nt" or os.access(binary, os.X_OK))
+        # The server's own download, while it is what is missing: not for an override that names no file (the pin
+        # would not be the one started), nor on a machine DPC has no build for.
+        offered = (not present and self.config.default_binary is None
+                   and audiocpp_fetcher.platform_problem() is None)
+        return {"binary_present": present, "model_files_present": True,
+                "download_name": audiocpp_fetcher.DOWNLOAD_NAME if offered else None,
+                "size_bytes": audiocpp_fetcher.size_bytes() if offered else None}
 
     def _check_props(self, props: Any) -> None:
         """`/health` (`PROPS_PATH`): `status` ok. The version shown is `version (git)`. DPC writes
@@ -1888,11 +1919,9 @@ class AudioCppServer(SupervisedEngine):
     def _package_problem(self, chosen: Callable[[], PackagePrecision], name: str) -> Optional[str]:
         if not self.alive():
             self.reload_config()
-        if self.installed_problem():
-            # DPC publishes its own build later (DPC-HAS-NO-CI-THAT-BUILDS-AND-PUBLISHES-ITS-OWN-AUDIO-CPP-FOR-
-            # THREE-SYSTEMS); until then no download is offered for the server itself.
-            return ("audio.cpp is not installed: DPC does not download the audio.cpp server yet (a later DPC "
-                    "release publishes its own build); set [music] audiocpp_binary to an audiocpp_server")
+        problem = self.installed_problem()
+        if problem:
+            return problem
         package = chosen()
         if not self.package_present(package):
             return _no_package(name, package)
