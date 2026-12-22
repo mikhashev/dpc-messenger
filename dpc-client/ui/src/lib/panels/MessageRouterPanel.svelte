@@ -20,8 +20,10 @@
     aiResponseWithImage,
     coreMessages,
     fileRequestStatus,
+    attachmentStatus,
   } from '$lib/coreService';
   import { patchAttachmentsById } from '$lib/utils/attachmentRequest';
+  import { applyAttachmentStatus } from '$lib/utils/sentFileStatus';
   import { mergeBundleAttachment, reconcileOwnPendingBubble, tagInitialBundleAttachments } from '$lib/utils/liveBundleMerge';
   import { applyAiQueryResponse, chatForAiQueryResponse, showsAiQueryAnswer } from '$lib/utils/aiQueryResponse';
   import { get } from 'svelte/store';
@@ -140,6 +142,17 @@
       completeBubbleInPlace(evt.conversation_id, evt.message_id, [evt.attachment], evt.attachment_index);
       fileRequestStatus.set(null);
     }
+  });
+
+  // What became of a file of a message this node sent
+  $effect(() => {
+    const evt = $attachmentStatus;
+    if (!evt) return;
+    attachmentStatus.set(null);
+    chatHistories.update(h => {
+      const next = applyAttachmentStatus(h.get(evt.conversation_id) ?? [], evt);
+      return next ? new Map(h).set(evt.conversation_id, next) : h;
+    });
   });
 
   // P2P text/file message routing

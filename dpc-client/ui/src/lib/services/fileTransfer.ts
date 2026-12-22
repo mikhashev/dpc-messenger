@@ -3,6 +3,7 @@
 
 import { writable } from 'svelte/store';
 import type { AttachmentRequest } from '$lib/utils/attachmentRequest';
+import type { AttachmentStatusEvent } from '$lib/utils/sentFileStatus';
 import type {
     FileTransfer,
     FileTransferOfferEvent,
@@ -26,6 +27,8 @@ export const activeFileTransfers = writable<Map<string, FileTransfer>>(new Map()
 // Requests for files this node has a record of and not the bytes ("Request file"):
 // requestKey(conversation, message, filename) -> state, from `file_request_status`.
 export const attachmentRequests = writable<Map<string, AttachmentRequest>>(new Map());
+// The last `attachment_status` event: what became of a file of a message this node sent.
+export const attachmentStatus = writable<AttachmentStatusEvent | null>(null);
 // The last `file_request_status` event, for the panel that completes the bubble.
 export const fileRequestStatus = writable<any | null>(null);
 

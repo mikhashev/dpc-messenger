@@ -8,10 +8,11 @@
   import ThinkingBlock from './ThinkingBlock.svelte';
   import { showsThinkingBlock } from '$lib/utils/thinkingVisibility';
   import AgentProgressCollapsible from './AgentProgressCollapsible.svelte';
-  import { agentLiveTools, agentLiveAgentIds, agentStopNotes, blockedNodeIds, attachmentRequests, activeFileTransfers, sendCommand, rejectedRecords, rejectedRecordsMeta } from '$lib/coreService';
+  import { agentLiveTools, agentLiveAgentIds, agentStopNotes, blockedNodeIds, attachmentRequests, activeFileTransfers, nodeStatus, sendAttachmentsAgain, sendCommand, rejectedRecords, rejectedRecordsMeta } from '$lib/coreService';
   import {
     isMissingHere, showsRequestButton, requestKey, requestStatusText, requestFromAnswer,
   } from '$lib/utils/attachmentRequest';
+  import { sentStatusText, showsSendAgain, undeliveredMembers, undeliveredTo } from '$lib/utils/sentFileStatus';
   import { foldBlockedRuns, isBlockedAuthor, blockedRunLabel } from '$lib/utils/blockedRuns';
   import { dedupeMessagesById, formatDedupeDrop } from '$lib/utils/messageMapper';
   import { verdictNote } from '$lib/utils/messageVerdict';
@@ -75,6 +76,37 @@
     // An event may already have moved the request on (receiving): keep that.
     const now = $attachmentRequests.get(key);
     if (next.state !== 'requesting' || !now || now.state === 'requesting') setState({ ...now, ...next });
+  }
+
+  // Files of a message this node sent: what became of each, and "Send again".
+  let connectedPeers = $derived(new Set($nodeStatus?.p2p_peers ?? []));
+  let sendAgainErrors = $state<Record<string, string>>({});
+
+  function sentPercent(attachment: { transfer_id?: string }): number | undefined {
+    const row = attachment.transfer_id ? $activeFileTransfers.get(attachment.transfer_id) : undefined;
+    return row?.direction === 'upload' ? row.progress : undefined;
+  }
+
+  /** The files of the message "Send again" could offer now. */
+  function againIndexes(msg: Message): number[] {
+    return (msg.attachments ?? []).flatMap((a, i) =>
+      a && showsSendAgain(a, conversationId) && undeliveredTo(a, conversationId).some((id) => connectedPeers.has(id)) ? [i] : []);
+  }
+
+  async function sendAgain(messageId: string, indexes: number[]) {
+    let error = '';
+    try {
+      const answer = await sendAttachmentsAgain(conversationId, messageId, indexes);
+      if (answer?.status !== 'sending') error = answer?.message || 'Could not send again';
+    } catch (e) {
+      error = e instanceof Error ? e.message : String(e);
+    }
+    const next = { ...sendAgainErrors };
+    for (const index of indexes) {
+      if (error) next[`${messageId}:${index}`] = error;
+      else delete next[`${messageId}:${index}`];
+    }
+    sendAgainErrors = next;
   }
 
   // Whose agent ran these calls. A tool call carries its input, its full
@@ -434,6 +466,36 @@
   </div>
 {/snippet}
 
+<!-- Under a file of a message this node sent: the group members who did not get it, and
+     "Send again". An image or a voice message has no line of its own for the status
+     (`withStatus`), so it is said here, while there is something other than delivered. -->
+{#snippet sentFileRow(msg: Message, attachment: any, withStatus = false)}
+  {@const missed = undeliveredTo(attachment, conversationId)}
+  {@const status = withStatus ? sentStatusText(attachment, sentPercent(attachment)) : ''}
+  {@const index = msg.attachments?.indexOf(attachment) ?? -1}
+  {#if missed.length > 0 || (status && !['completed', 'delivered'].includes(attachment.status ?? ''))}
+    <div class="file-missing-row">
+      {#if status}<span class="file-missing-state">{status}</span>{/if}
+      {#each undeliveredMembers(attachment, (id) => peerDisplayNames.get(id)?.split(' | ')[0]) as line}
+        <span class="file-missing-state">{line}</span>
+      {/each}
+      {#if index >= 0 && showsSendAgain(attachment, conversationId)}
+        {@const reachable = missed.some((id) => connectedPeers.has(id))}
+        <button
+          type="button"
+          class="file-reveal-btn"
+          disabled={!reachable}
+          title={reachable ? 'Offer this file again to whoever did not get it' : 'Nobody who did not get it is connected now'}
+          onclick={() => sendAgain(msg.id, [index])}
+        >Send again</button>
+      {/if}
+      {#if sendAgainErrors[`${msg.id}:${index}`]}
+        <span class="file-missing-state file-missing-failed">{sendAgainErrors[`${msg.id}:${index}`]}</span>
+      {/if}
+    </div>
+  {/if}
+{/snippet}
+
 <!-- A record this node refused for a wrong signature (DPC #111), at the record's
      own place in time. The refused text is untrusted — it may carry instructions
      for agents — so it is rendered as text only, never through the markdown
@@ -608,6 +670,7 @@
               {:else if attachment.type === 'image'}
                 <!-- Image attachment (Phase 2.5: Screenshot + Vision) -->
                 <ImageMessage {attachment} {conversationId} messageText={msg.text} describing={!!msg.describing} isForeign={isForeignMsg} />
+                {@render sentFileRow(msg, attachment, true)}
               {:else if attachment.type === 'voice' && attachment.voice_metadata}
                 <!-- Voice attachment (v0.13.0: Voice Messages) -->
                 <div class="voice-attachment">
@@ -635,6 +698,7 @@
                       {/if}
                     </div>
                   {/if}
+                  {@render sentFileRow(msg, attachment, true)}
                 </div>
               {:else}
                 <!-- Regular file attachment; audio/* plays inline (ADR-051 D19) and image/* previews inline -->
@@ -655,8 +719,8 @@
                       {#each audioMetaParts(attachment) as part}
                         • {part}
                       {/each}
-                      {#if attachment.status && !missingHere}
-                        • {attachment.status}
+                      {#if !missingHere && sentStatusText(attachment, sentPercent(attachment))}
+                        • {sentStatusText(attachment, sentPercent(attachment))}
                       {/if}
                     </div>
                     {#if attachmentCaption(attachment)}
@@ -701,6 +765,7 @@
                         <div class="file-vision-text">{attachment.vision_result}</div>
                       </div>
                     {/if}
+                    {@render sentFileRow(msg, attachment)}
                     {#if attachment.file_path && revealErrors[attachment.file_path]}
                       <div class="file-reveal-error">{revealErrors[attachment.file_path]}</div>
                     {/if}
@@ -730,6 +795,11 @@
                 </div>
               {/if}
             {/each}
+            {#if againIndexes(msg).length > 1}
+              <button type="button" class="file-reveal-btn send-all-again" onclick={() => sendAgain(msg.id, againIndexes(msg))}>
+                Send all {againIndexes(msg).length} again
+              </button>
+            {/if}
           </div>
         {/if}
 
@@ -1189,6 +1259,16 @@
     gap: 8px;
     margin-top: 4px;
     font-size: 12px;
+  }
+
+  .file-reveal-btn:disabled {
+    opacity: 0.5;
+    cursor: default;
+  }
+
+  .send-all-again {
+    align-self: flex-start;
+    margin-top: 6px;
   }
 
   .file-missing-state {

@@ -288,8 +288,8 @@ async def test_a_one_to_one_file_is_signed_for_its_recipient_and_both_records_ke
         identities.signing_as = None
     await net.settle()
     (shown,) = peer.api.named("file_transfer_offered")
-    await P2PCoordinator.accept_file_transfer(
-        SimpleNamespace(service=peer.service, p2p_manager=peer.service.p2p_manager), shown["transfer_id"])
+    peer.service.hub_client = None
+    await P2PCoordinator(peer.service).accept_file_transfer(shown["transfer_id"])
     await net.settle()
 
     assert not net.errors, net.errors

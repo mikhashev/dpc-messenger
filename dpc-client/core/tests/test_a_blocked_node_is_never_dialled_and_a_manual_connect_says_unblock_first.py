@@ -18,6 +18,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from dpc_client_core.managers.offer_answers import OfferAnswers
 from dpc_client_core.firewall import ContextFirewall
 from dpc_client_core.service import CoreService
 
@@ -45,7 +46,7 @@ def service(tmp_path):
     s._background_tasks = set()
     s._history_requested_peers = set()
     s.history_requests = SimpleNamespace(forget_peer=lambda peer: None)
-    s.file_transfer_manager = SimpleNamespace(active_transfers={})
+    s.file_transfer_manager = SimpleNamespace(active_transfers={}, offer_answers=OfferAnswers())
     s.local_api = SimpleNamespace(broadcast_event=AsyncMock())
     s.connection_orchestrator = SimpleNamespace(connect=AsyncMock())
     s.p2p_coordinator = SimpleNamespace(connect_via_uri=AsyncMock(), connect_via_hub=AsyncMock())

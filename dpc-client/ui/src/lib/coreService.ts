@@ -150,8 +150,11 @@ import {
     fileTransferOffer, fileTransferProgress, fileTransferComplete, fileTransferCancelled,
     activeFileTransfers, filePreparationStarted, filePreparationProgress, filePreparationCompleted,
     filePreparationByChat, recordFilePreparationEvent, clearFilePreparationForChat,
-    attachmentRequests, fileRequestStatus,
+    attachmentRequests, fileRequestStatus, attachmentStatus,
 } from './services/fileTransfer';
+import { closeFileOffer, noteFileOffer, setFileOffers } from './services/fileOffers';
+import { offerOpensDialog } from './fileTransferPermission';
+import type { FileOfferAnswer } from './utils/fileOfferCards';
 import { applyRequestStatus } from './utils/attachmentRequest';
 import { voiceOfferReceived, voiceTranscriptionReceived, voiceTranscriptionComplete, voiceTranscriptionConfig, whisperModelLoadingStarted, whisperModelLoaded, whisperModelLoadingFailed, whisperModelUnloaded } from './services/voice';
 import { modelDownloadRequired, modelDownloadStarted, modelDownloadCompleted, modelDownloadFailed, modelDownloadProgress } from './services/modelDownload';
@@ -190,7 +193,7 @@ export { p2pMessages, unreadMessageCounts };
 export { blockedNodeIds };
 export { availableProviders, defaultProviders, providersList, peerProviders, aiResponseWithImage, firewallRulesUpdated, providerBalance, providerBalances, providerAccounts, providerRetries, noticeToast, comfyuiJobFailedQueue, enqueueComfyUIJobFailed, dismissComfyUIJobFailed };
 export type { ComfyUIJobFailedEvent, ComfyUIJobFailedToastItem };
-export { fileTransferOffer, fileTransferProgress, fileTransferComplete, fileTransferCancelled, activeFileTransfers, filePreparationStarted, filePreparationProgress, filePreparationCompleted, filePreparationByChat, clearFilePreparationForChat, attachmentRequests, fileRequestStatus };
+export { fileTransferOffer, fileTransferProgress, fileTransferComplete, fileTransferCancelled, activeFileTransfers, filePreparationStarted, filePreparationProgress, filePreparationCompleted, filePreparationByChat, clearFilePreparationForChat, attachmentRequests, fileRequestStatus, attachmentStatus };
 export { voiceOfferReceived, voiceTranscriptionReceived, voiceTranscriptionComplete, voiceTranscriptionConfig, whisperModelLoadingStarted, whisperModelLoaded, whisperModelLoadingFailed, whisperModelUnloaded };
 export { modelDownloadRequired, modelDownloadStarted, modelDownloadCompleted, modelDownloadFailed, modelDownloadProgress };
 export { groupChats, groupTextReceived, groupFileReceived, groupInviteReceived, groupUpdated, groupMemberLeft, groupDeleted, groupHistorySynced, groupAccessDenied, groupMessageDeleted, tokenUsageUpdated };
@@ -391,6 +394,7 @@ export async function connectToCoreService() {
                         sendCommand("get_providers_list");     // Fetch full provider list with vision flags
                         sendCommand("get_telegram_status");    // Fetch Telegram status including conversation links
                         loadGroups();                             // Fetch group chats (v0.19.0)
+                        loadFileOffers();                         // Questions still open from before this window
                         startBalancePolling();                    // DeepSeek balance poll + low-balance alerts (Phase 2b)
 
                         // The turns were forgotten when the socket opened and nothing else
@@ -684,20 +688,28 @@ export async function connectToCoreService() {
                 else if (message.event === "file_transfer_offered") {
                     console.log("File transfer offer received:", message.payload);
                     fileTransferOffer.set(message.payload);
-                    // Add to active transfers (receiver side)
-                    activeFileTransfers.update(map => {
-                        const newMap = new Map(map);
-                        newMap.set(message.payload.transfer_id, {
-                            ...message.payload,
-                            status: "pending",
-                            progress: 0
+                    if (offerOpensDialog(message.payload)) {
+                        // Waits for the person: a question, not a transfer. Its row
+                        // comes with file_transfer_started, once it is accepted.
+                        noteFileOffer(message.payload);
+                    } else {
+                        // Accepted by core on arrival (a group file, a requested one)
+                        activeFileTransfers.update(map => {
+                            const newMap = new Map(map);
+                            newMap.set(message.payload.transfer_id, {
+                                ...message.payload,
+                                status: "transferring",
+                                progress: 0
+                            });
+                            return newMap;
                         });
-                        return newMap;
-                    });
+                    }
                 }
                 else if (message.event === "file_transfer_started") {
                     console.log("File transfer started:", message.payload);
-                    // Add to active transfers (sender side - v0.11.1)
+                    // Taken without its own card's answer ("Always allow" on another one)
+                    closeFileOffer(message.payload.transfer_id, 'accepted');
+                    // A file the peer accepted from us, or one accepted here
                     activeFileTransfers.update(map => {
                         const newMap = new Map(map);
                         newMap.set(message.payload.transfer_id, {
@@ -741,8 +753,12 @@ export async function connectToCoreService() {
                     attachmentRequests.update(map => applyRequestStatus(map, message.payload));
                     fileRequestStatus.set(message.payload);
                 }
+                else if (message.event === "attachment_status") {
+                    attachmentStatus.set(message.payload);
+                }
                 else if (message.event === "file_transfer_cancelled") {
                     console.log("File transfer cancelled:", message.payload);
+                    closeFileOffer(message.payload.transfer_id, message.payload.reason);
                     fileTransferCancelled.set(message.payload);
                     // Remove from active transfers
                     activeFileTransfers.update(map => {
@@ -1865,6 +1881,27 @@ export async function acceptFileTransfer(transferId: string, remember: boolean =
     return sendCommand('accept_file_transfer', {
         transfer_id: transferId,
         ...(remember ? { remember: true } : {})
+    });
+}
+
+async function loadFileOffers(): Promise<void> {
+    try {
+        const answer = await sendCommand('get_file_offers', {});
+        if (answer?.status === 'success' && Array.isArray(answer.offers)) setFileOffers(answer.offers);
+    } catch (error) {
+        console.warn('Could not load the open file offers:', error);
+    }
+}
+
+/** One answer to the files of a message; `remember` also allows this sender's files from now on. */
+export async function answerFileOffers(answer: FileOfferAnswer, remember: boolean = false): Promise<any> {
+    return sendCommand('answer_file_offers', { ...answer, ...(remember ? { remember: true } : {}) });
+}
+
+/** Offer again the files of a sent message that were not delivered. */
+export async function sendAttachmentsAgain(conversationId: string, messageId: string, attachmentIndexes: number[]): Promise<any> {
+    return sendCommand('send_attachments_again', {
+        conversation_id: conversationId, message_id: messageId, attachment_indexes: attachmentIndexes,
     });
 }
 

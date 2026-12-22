@@ -37,6 +37,7 @@
   import VideoPlayer from "$lib/components/video/VideoPlayer.svelte";
   import { musicWindowRequests } from "$lib/services/music";
   import ScheduleApprovalDialog from "$lib/components/ScheduleApprovalDialog.svelte";
+  import FileApprovalDialog from "$lib/components/FileApprovalDialog.svelte";
   import ProviderSelector from "$lib/components/ProviderSelector.svelte";
   import { aiChatWindow, chatEffortOptions, selectedModelRow } from "$lib/utils/chatEffort";
   import Toast from "$lib/components/Toast.svelte";
@@ -1606,6 +1607,14 @@
 
 <!-- Knowledge Architecture UI Components -->
 <ScheduleApprovalDialog />
+
+<!-- FileApprovalDialog: incoming files waiting for an answer, one card per message.
+     Subscribes to openFileOffers, fed by coreService.ts. -->
+<FileApprovalDialog
+  nameOf={(id) => peerDisplayNames.get(id)}
+  groupNameOf={(id) => $groupChats.get(id)?.name}
+  onNotice={showBlockToast}
+/>
 
 <KnowledgeCommitDialog
   bind:open={showCommitDialog}

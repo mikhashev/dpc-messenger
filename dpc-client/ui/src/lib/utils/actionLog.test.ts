@@ -14,7 +14,7 @@ import newSessionDialog from '../components/NewSessionDialog.svelte?raw';
 import shellDialog from '../components/ShellApprovalDialog.svelte?raw';
 import scheduleDialog from '../components/ScheduleApprovalDialog.svelte?raw';
 import extractionDialog from '../components/ExtractionConsentDialog.svelte?raw';
-import fileTransferUI from '../components/FileTransferUI.svelte?raw';
+import fileDialog from '../components/FileApprovalDialog.svelte?raw';
 import modelDownloadDialog from '../components/ModelDownloadDialog.svelte?raw';
 
 describe('actionLog classification and ui.log formatting', () => {
@@ -98,8 +98,7 @@ describe('UI controls wire logAction and separate Kill from Stop', () => {
         expect(scheduleDialog).toContain("logAction('reject', request.request_id");
         expect(extractionDialog).toContain("logAction('approve', 'extraction_consent'");
         expect(extractionDialog).toContain("logAction('reject', 'extraction_consent'");
-        expect(fileTransferUI).toContain("logAction('approve'");
-        expect(fileTransferUI).toContain("logAction('reject'");
+        expect(fileDialog).toContain("logAction(taken ? 'approve' : 'reject', shown.offer.transfer_id");
         expect(modelDownloadDialog).toContain("logAction('approve'");
         expect(modelDownloadDialog).toContain("logAction('reject'");
     });

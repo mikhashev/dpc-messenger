@@ -22,6 +22,8 @@ from dpc_protocol.protocol import (
     PeerRefused,
 )
 
+from .managers.file_transfer_manager import USER_REJECTED_REASON
+from .managers.offer_answers import ACCEPTED, REJECTED
 from .firewall import (
     FILE_TRANSFER_PROVED_CONNECTION_DEFAULT,
     FILE_TRANSFER_PROVED_CONNECTION_KEY,
@@ -2664,7 +2666,10 @@ class P2PCoordinator:
 
         `remember` is the dialog's "always allow files from this peer" on an
         offer that was put to the user: it writes the sender's node entry and
-        accepts the sender's other offers still waiting on the same question.
+        accepts the sender's other waiting offers that an allowed sender's are
+        taken without a question (`taken_when_allowed`). An ordinary one-to-one
+        file of another message keeps its own question: the person may not have
+        seen it yet, the card shows one message at a time.
         """
         manager = self.service.file_transfer_manager
         transfer = manager.active_transfers.get(transfer_id)
@@ -2686,6 +2691,7 @@ class P2PCoordinator:
                     t for t in manager.active_transfers.values()
                     if t is not transfer and t.direction == "download"
                     and t.node_id == transfer.node_id and t.awaiting_permission
+                    and t.taken_when_allowed
                 ]
             else:
                 result["remember_error"] = message
@@ -2693,15 +2699,102 @@ class P2PCoordinator:
         for accepted in [transfer, *waiting]:
             manager.mark_answered(accepted)  # all of them, before the first send yields
         for accepted in [transfer, *waiting]:
-            accepted.awaiting_permission = False
-            await self.p2p_manager.send_message_to_peer(accepted.node_id, {
-                "command": "FILE_ACCEPT",
-                "payload": {"transfer_id": accepted.transfer_id}
-            })
-            # From here a silence with chunks missing is noticed and re-asked
-            manager.begin_receiving(accepted.transfer_id)
+            await self.start_accepted_download(accepted)
         if waiting:
             result["also_accepted"] = [t.transfer_id for t in waiting]
+        return result
+
+    async def start_accepted_download(self, transfer: Any) -> None:
+        """Send FILE_ACCEPT for an offer the person has taken, and show it as a transfer."""
+        manager = self.service.file_transfer_manager
+        transfer.awaiting_permission = False
+        await self.p2p_manager.send_message_to_peer(transfer.node_id, {
+            "command": "FILE_ACCEPT",
+            "payload": {"transfer_id": transfer.transfer_id}
+        })
+        # From here a silence with chunks missing is noticed and re-asked
+        manager.begin_receiving(transfer.transfer_id)
+        started = {
+            "transfer_id": transfer.transfer_id,
+            "node_id": transfer.node_id,
+            "sender_name": (self.service.peer_metadata.get(transfer.node_id) or {}).get("name") or transfer.node_id,
+            "filename": transfer.filename,
+            "size_bytes": transfer.size_bytes,
+            "direction": "download",
+            "total_chunks": transfer.total_chunks,
+        }
+        if transfer.group_id:
+            started["group_id"] = transfer.group_id
+            if transfer.sender_node_id:
+                started["sender_node_id"] = transfer.sender_node_id
+        await self.service.local_api.broadcast_event("file_transfer_started", started)
+
+    async def answer_file_offers(
+        self, accept: Optional[List[str]] = None, reject: Optional[List[str]] = None,
+        accept_listed: Optional[List[int]] = None, reject_listed: Optional[List[int]] = None,
+        remember: bool = False,
+    ) -> Dict[str, Any]:
+        """The person's one answer to the files of a message.
+
+        `accept` and `reject` are transfer ids of open offers; the `_listed` pair are
+        `attachment_index`es of files the question showed that the sender has not
+        offered yet, answered when their offer comes (managers/offer_answers.py).
+        `remember` is "always allow files from this peer" (`accept_file_transfer`).
+        An offer that lapsed under the click is named in `gone`.
+        """
+        manager = self.service.file_transfer_manager
+
+        def open_offer(transfer_id: str) -> Any:
+            transfer = manager.active_transfers.get(transfer_id)
+            return transfer if transfer is not None and transfer.direction == "download" else None
+
+        accept, reject = list(dict.fromkeys(accept or [])), list(dict.fromkeys(reject or []))
+        gone = [tid for tid in [*accept, *reject] if open_offer(tid) is None]
+        accept = [tid for tid in accept if tid not in gone]
+        reject = [tid for tid in reject if tid not in gone and tid not in accept]
+
+        anchor = next((open_offer(tid) for tid in [*accept, *reject]), None)
+        if anchor is not None:
+            for indexes, answer, open_ids in ((accept_listed, ACCEPTED, accept), (reject_listed, REJECTED, reject)):
+                kept = manager.offer_answers.answer_listed(anchor, list(indexes or []), answer)
+                # Offered between the question's last redraw and the click: the same
+                # file of the same list, so the answer is about this offer.
+                open_ids += [
+                    t.transfer_id for t in manager.active_transfers.values()
+                    if anchor.attachment_list and t.direction == "download"
+                    and t.attachment_index in (indexes or [])
+                    and t.attachment_index not in kept
+                    and (t.node_id, t.group_id, t.bundle_message_id, t.attachment_list)
+                    == (anchor.node_id, anchor.group_id, anchor.bundle_message_id, anchor.attachment_list)
+                    and t.answer_timer is not None and t.transfer_id not in accept + reject]
+        for tid in [*accept, *reject]:
+            manager.mark_answered(open_offer(tid))  # every clock, before the first send yields
+
+        result: Dict[str, Any] = {"status": "success", "accepted": [], "rejected": [], "gone": gone}
+        failed: Dict[str, str] = {}
+        # Refused first: "always allow" also takes this sender's other waiting offers.
+        for tid in reject:
+            try:
+                await self.cancel_file_transfer(tid, USER_REJECTED_REASON)
+                result["rejected"].append(tid)
+            except Exception as e:  # noqa: BLE001 - one file's failure ends only its own answer
+                failed[tid] = str(e)
+        for tid in accept:
+            if tid in result["accepted"]:
+                continue
+            try:
+                answer = await self.accept_file_transfer(tid, remember=remember)
+            except Exception as e:  # noqa: BLE001 - as above
+                failed[tid] = str(e)
+                continue
+            result["accepted"] += [tid, *answer.get("also_accepted", [])]
+            if remember:
+                result["remembered"] = answer["remembered"]
+                if "remember_error" in answer:
+                    result["remember_error"] = answer["remember_error"]
+                remember = False  # written once; the rest are plain accepts
+        if failed:
+            result["failed"] = failed
         return result
 
     async def _allow_files_from(self, node_id: str) -> tuple:
@@ -2741,7 +2834,8 @@ class P2PCoordinator:
                 "filename": transfer.filename,
                 "direction": transfer.direction,
                 "reason": reason,
-                "status": "cancelled"
+                "status": "cancelled",
+                **({"status_noted": True} if transfer.status_noted else {}),
             })
         return {"transfer_id": transfer_id, "status": "cancelled", "reason": reason}
 

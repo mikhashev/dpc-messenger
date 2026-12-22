@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from dpc_client_core.managers.offer_answers import OfferAnswers
 from dpc_client_core.managers.relay_manager import RelayManager
 from dpc_client_core.message_handlers.relay_register_handler import RelayRegisterHandler
 
@@ -147,7 +148,7 @@ async def test_a_lost_peer_is_forgotten_by_the_service_disconnect_callback():
     service.relay_manager = relay
     service._history_requested_peers = set()
     service.history_requests = SimpleNamespace(forget_peer=lambda peer: None)
-    service.file_transfer_manager = SimpleNamespace(active_transfers={})
+    service.file_transfer_manager = SimpleNamespace(active_transfers={}, offer_answers=OfferAnswers())
     service.local_api = SimpleNamespace(broadcast_event=AsyncMock())
     service.connection_orchestrator = None  # no redial: the relay step is what is under test
 

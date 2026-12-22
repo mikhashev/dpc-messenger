@@ -16,6 +16,14 @@ export type Mention = {
   end: number;
 };
 
+/** What became of a file this node sent (core: sent_file_status.py). */
+export type SentFileStatus = {
+  status?: string;             // waiting | sending | delivered | not_delivered; 'completed' on an older record
+  reason?: string;             // not_delivered: the FILE_CANCEL word, or a local one
+  denial_reason?: string;      // The receiver's own sentence, when it sent one
+  transfer_id?: string;
+};
+
 export type MessageAttachment = {
   type: 'file' | 'image' | 'voice';
   filename: string;
@@ -26,6 +34,9 @@ export type MessageAttachment = {
   mime_type?: string;
   transfer_id?: string;
   status?: string;
+  reason?: string;             // Why a sent file was not delivered (SentFileStatus)
+  denial_reason?: string;
+  member_status?: Record<string, SentFileStatus>;  // A sent group file, per member node id
   available?: boolean;         // false: the record names a file that is not on this node (synced from another)
   data_url?: string;           // Base64 data URL (used in ChatPanel image preview)
   duration_seconds?: number;   // An audio file's length when the record knows it; else the player measures it
@@ -482,6 +493,14 @@ export interface FileTransferOfferEvent {
     awaiting_permission?: boolean; // No rule names the sender: the dialog asks "allow files from X?"
     sender_node_id?: string;       // A group file's author as the offer claims it (unsigned); node_id is the hop
     kind?: 'file' | 'image' | 'voice';  // Sent with awaiting_permission
+    text?: string;                 // What the sender wrote with the file
+    // An offer that waits for the person:
+    answer_seconds_left?: number;
+    bundle_message_id?: string;    // The message the file belongs to
+    attachment_index?: number;
+    attachment_count?: number;
+    /** Every file its message is about to offer; absent from a sender before DPTP 1.23. */
+    attachment_list?: { attachment_index: number; filename: string; size_bytes: number; mime_type: string }[];
 }
 
 export interface FileTransferProgressEvent {
@@ -511,6 +530,8 @@ export interface FileTransferCancelledEvent {
     group_id?: string;
     /** The receiver's own sentence behind `firewall_denied`; absent from an older peer. */
     denial_reason?: string;
+    /** The sent message already shows what became of the file. */
+    status_noted?: boolean;
 }
 
 export interface FilePreparationStartedEvent {

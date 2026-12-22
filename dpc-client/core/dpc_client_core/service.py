@@ -1,7 +1,7 @@
 # dpc-client/core/dpc_client_core/service.py
 
 import asyncio
-import collections
+import contextlib
 import contextvars
 from dataclasses import asdict
 import hashlib
@@ -57,6 +57,8 @@ from .author_kind import arrival_author_kind
 from .hub_client import HubClient
 from .p2p_manager import P2PManager, peer_proof
 from .processed_message_ids import ProcessedMessageIds
+from . import attachment_offers
+from .sent_file_status import WAITING, group_member_status, note_recorded, own_record, settled_attachment
 from .own_addresses import lan_addresses
 from .llm_manager import LLMManager, PROVIDER_MAP, entry_point_for
 from . import provider_alias_refs
@@ -3184,12 +3186,16 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             if transfer.node_id == peer_id
         ]
 
+        # An answer given for files still to come was given on this connection.
+        self.file_transfer_manager.offer_answers.forget_peer(peer_id)
+
         # Cancel each transfer and notify UI
         for transfer_id, transfer in transfers_to_cancel:
             logger.info(f"Cancelling transfer {transfer_id} due to peer disconnection")
 
-            # Delete transfer locally (don't send FILE_CANCEL since peer is already disconnected)
-            del self.file_transfer_manager.active_transfers[transfer_id]
+            # Delete transfer locally (don't send FILE_CANCEL since peer is already disconnected).
+            # Another path may have ended it while an event below was being sent.
+            self.file_transfer_manager.active_transfers.pop(transfer_id, None)
 
             # Broadcast cancellation event to UI
             await self.local_api.broadcast_event("file_transfer_cancelled", {
@@ -3198,7 +3204,8 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                 "filename": transfer.filename,
                 "direction": transfer.direction,
                 "reason": "peer_disconnected",
-                "status": "cancelled"
+                "status": "cancelled",
+                **({"status_noted": True} if transfer.status_noted else {}),
             })
 
         if transfers_to_cancel:
@@ -7001,6 +7008,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                 "direction": transfer.direction,
                 "reason": "user_cancelled",
                 "status": "cancelled",
+                **({"status_noted": True} if transfer.status_noted else {}),
             })
 
         await self.disconnect_from_peer(node_id)
@@ -8327,10 +8335,12 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                             # the UI then offers to request it instead of a player.
                             if out.get("attachments"):
                                 out["attachments"] = [
-                                    served_voice_attachment(
-                                        self, conversation_id, msg, mark_availability(dict(a)))
+                                    settled_attachment(
+                                        getattr(self, "file_transfer_manager", None), conversation_id, msg, i,
+                                        served_voice_attachment(
+                                            self, conversation_id, msg, mark_availability(dict(a))))
                                     if isinstance(a, dict) else a
-                                    for a in out["attachments"]
+                                    for i, a in enumerate(out["attachments"])
                                 ]
                             return out
 
@@ -8398,9 +8408,10 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                 if "attachments" in msg:
                     # Deep copy attachments to avoid mutating original
                     attachments = []
-                    for attachment in msg["attachments"]:
-                        attachment_copy = served_voice_attachment(
-                            self, conversation_id, msg, attachment.copy())
+                    for index, attachment in enumerate(msg["attachments"]):
+                        attachment_copy = settled_attachment(
+                            getattr(self, "file_transfer_manager", None), conversation_id, msg, index,
+                            served_voice_attachment(self, conversation_id, msg, attachment.copy()))
 
                         # A one-to-one record whose file is not here can be requested
                         # from the peer; an AI chat has nobody to ask, so it is left as is.
@@ -10429,8 +10440,11 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                     "size_bytes": size_bytes,
                     "size_mb": size_mb,
                     "mime_type": mime_type,
-                    "status": "completed",
                     "file_path": str(local_path),
+                    # Per member, from each member's own answer (sent_file_status.py)
+                    "member_status": group_member_status(
+                        group.members, self.p2p_manager.node_id,
+                        self.p2p_coordinator.get_connected_peers()),
                 }
                 if music:
                     attachment["music"] = dict(music)
@@ -10467,6 +10481,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                 # No record names the copy yet: it would be a file nothing points at.
                 local_path.unlink(missing_ok=True)
                 raise
+            note_recorded(self.file_transfer_manager, group_id, message_id, [attachment])
             # save_history does not raise: on a write error it logs and answers
             # False, and the record stays in memory, unsaved, naming the copy, so
             # the next save writes it. Removing the copy here would leave that
@@ -10538,6 +10553,9 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                     transfer_ids.append(tid)
                 except Exception as e:
                     logger.warning("Failed to send file to %s: %s", node_id[:20], e)
+                    attachment_offers.note_not_offered(self, {
+                        "node_id": node_id, "group_id": group_id, "message_id": message_id,
+                        "file_path": local_path}, e)
                     not_offered.record(node_id, e)
 
             # The record names the file's content hash once it is known, so a
@@ -10740,6 +10758,9 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                 {"width": width, "height": height},
                 file_path if keeps_file else None,
             )
+            attachment.pop("status", None)
+            attachment["member_status"] = group_member_status(
+                group.members, self.p2p_manager.node_id, self.p2p_coordinator.get_connected_peers())
             _apply_vl_outcome(attachment, vl_description or None, vl_error or None, vl_error_code or None)
             # The bytes are in memory and capped by image_transfer.max_size_mb, so
             # the record carries their content hash from the start: a node that
@@ -10773,6 +10794,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                         message_id=image_msg_id,
                         sender_type="human",
                     )
+                    note_recorded(self.file_transfer_manager, group_id, image_msg_id, [attachment])
                     _group_monitor.save_history()
                     msg_index = _group_monitor.get_last_msg_index()
                 await self.local_api.broadcast_event("group_file_received", {
@@ -10842,6 +10864,9 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                         transfer_ids.append(tid)
                     except Exception as e:
                         logger.warning("Failed to send group image to %s: %s", node_id[:20], e)
+                        attachment_offers.note_not_offered(self, {
+                            "node_id": node_id, "group_id": group_id, "message_id": image_msg_id,
+                            "file_path": file_path}, e)
                         not_offered.record(node_id, e)
             if not keeps_file:
                 # No member was online, or every upload already finished
@@ -10896,19 +10921,6 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         except Exception as e:
             logger.error("Error sending group image: %s", e, exc_info=True)
             return {"status": "error", "message": str(e)}
-
-    async def _send_file_paced(self, *, timeout_s: float = 60.0, **kwargs) -> str:
-        """Initiate `file_transfer_manager.send_file`, waiting briefly for an upload slot when
-        a multi-attachment send hits `max_concurrent_transfers`."""
-        from .managers.file_transfer_manager import MaxConcurrentTransfersExceeded
-        deadline = time.monotonic() + timeout_s
-        while True:
-            try:
-                return await self.file_transfer_manager.send_file(**kwargs)
-            except MaxConcurrentTransfersExceeded:
-                if time.monotonic() >= deadline:
-                    raise
-                await asyncio.sleep(0.2)
 
     async def _prepare_composer_image_item(
         self,
@@ -11081,7 +11093,6 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                         "size_bytes": size_bytes,
                         "size_mb": size_mb,
                         "mime_type": mime_type,
-                        "status": "completed",
                         "file_path": str(local_path),
                     }
                     prepared.append({
@@ -11140,18 +11151,17 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                 f"{self.p2p_manager.node_id}:group-bundle-send:{group_id}:{len(prepared)}:{now_ms}".encode()
             ).hexdigest()[:16]
             built_attachments = [p["attachment"] for p in prepared]
+            connected_peers = self.p2p_coordinator.get_connected_peers()
+            for attachment in built_attachments:
+                # Per member, from each member's own answer (sent_file_status.py)
+                attachment.pop("status", None)
+                attachment["member_status"] = group_member_status(
+                    group.members, self.p2p_manager.node_id, connected_peers)
 
             for prep in prepared:
                 self._processed_message_ids.add(group_file_ui_key(group_id, prep["file_path"].name))
 
-            if caption:
-                base_content = caption
-            elif len(built_attachments) == 1:
-                a0 = built_attachments[0]
-                noun = "screenshot" if a0.get("type") == "image" else "file"
-                base_content = f"Sent {noun}: {a0['filename']} ({a0['size_mb']} MB)"
-            else:
-                base_content = f"Sent {len(built_attachments)} attachments"
+            base_content = attachment_offers.record_text(built_attachments, caption)
             vl_joined = "\n\n".join(vl_blocks)
             record_content = f"{base_content}\n\n{vl_joined}" if vl_joined else base_content
 
@@ -11165,6 +11175,11 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                 message_id=bundle_msg_id,
             )
             created_paths.clear()  # recorded in history now
+            note_recorded(self.file_transfer_manager, group_id, bundle_msg_id, built_attachments)
+            record = own_record(self.file_transfer_manager, _group_monitor, bundle_msg_id)
+            if record is not None:
+                # `Send again` offers the file as what it was, one of a bundle.
+                record["bundle_attachment_count"] = len(prepared)
             if _group_monitor.save_history() is False:
                 logger.warning("Group bundle %s recorded in %s but history save returned False", bundle_msg_id, group_id)
             msg_index = _group_monitor.get_last_msg_index()
@@ -11179,34 +11194,39 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                 "group_id": group_id,
             })
 
-            connected_peers = self.p2p_coordinator.get_connected_peers()
             online_members = [m for m in group.members if m != self.p2p_manager.node_id and m in connected_peers]
             offline_members = [m for m in group.members if m != self.p2p_manager.node_id and m not in connected_peers]
             transfer_ids: List[str] = []
             not_offered = NotOfferedReport(self.file_transfer_manager.peer_label)
             count = len(prepared)
+            listed = attachment_offers.attachment_list_of(built_attachments)
+            held_back: List[Dict[str, Any]] = []  # offered as upload slots free, in a task
 
-            for idx, prep in enumerate(prepared):
-                fp = prep["file_path"]
-                is_img = prep["kind"] == "image"
-                image_metadata = None
-                if is_img or prep.get("vision_result") or prep.get("vision_error_code"):
-                    image_metadata = {
-                        "dimensions": prep.get("dimensions", {}),
-                        "thumbnail_base64": prep.get("thumbnail_base64", ""),
-                        "source": "clipboard" if is_img else "file",
-                        "captured_at": datetime.now(timezone.utc).isoformat(),
-                        "text": caption,
-                        **({"vision_analyzed": True, "vision_result": prep["vision_result"]} if prep.get("vision_result") else {}),
-                        **({"vision_analyzed": False, "vision_error": prep["vision_error_code"]} if prep.get("vision_error_code") and not prep.get("vision_result") else {}),
-                    }
-                size_bytes = prep["size_bytes"]
-                fan_out_chunk = self.file_transfer_manager.chunk_size_for(size_bytes, online_members)
-                slice_size = description_chunk_size(size_bytes)
-                fingerprint = None
-                description = None
+            with contextlib.ExitStack() as held:
+                # Until the held-back offers hold their files themselves: an unsaved screenshot must
+                # outlive a member's answer that comes while the next file is being hashed.
+                for prep in prepared:
+                    held.enter_context(self.file_transfer_manager.using_file(prep["file_path"]))
+                for idx, prep in enumerate(prepared):
+                    fp = prep["file_path"]
+                    is_img = prep["kind"] == "image"
+                    image_metadata = None
+                    if is_img or prep.get("vision_result") or prep.get("vision_error_code"):
+                        image_metadata = {
+                            "dimensions": prep.get("dimensions", {}),
+                            "thumbnail_base64": prep.get("thumbnail_base64", ""),
+                            "source": "clipboard" if is_img else "file",
+                            "captured_at": datetime.now(timezone.utc).isoformat(),
+                            "text": caption,
+                            **({"vision_analyzed": True, "vision_result": prep["vision_result"]} if prep.get("vision_result") else {}),
+                            **({"vision_analyzed": False, "vision_error": prep["vision_error_code"]} if prep.get("vision_error_code") and not prep.get("vision_result") else {}),
+                        }
+                    size_bytes = prep["size_bytes"]
+                    fan_out_chunk = self.file_transfer_manager.chunk_size_for(size_bytes, online_members)
+                    slice_size = description_chunk_size(size_bytes)
+                    fingerprint = None
+                    description = None
 
-                with self.file_transfer_manager.using_file(fp):
                     for node_id in online_members:
                         try:
                             if fingerprint is None:
@@ -11231,37 +11251,49 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                                         filename=fp.name, vision_result=prep["vision_result"])
                                     if signed_vl:
                                         image_metadata["vision_signed"] = signed_vl
-                            tid = await self._send_file_paced(
-                                node_id=node_id,
-                                file_path=fp,
-                                image_metadata=image_metadata,
-                                group_id=group_id,
-                                file_hash=fingerprint[0],
-                                chunk_hashes=fingerprint[1],
-                                chunk_size=fan_out_chunk,
-                                message_id=bundle_msg_id,
-                                text=None if is_img else caption,
-                                file_description=description,
-                                bundle_message_id=bundle_msg_id,
-                                attachment_index=idx,
-                                attachment_count=count,
-                            )
-                            transfer_ids.append(tid)
+                            offer = {
+                                "node_id": node_id,
+                                "file_path": fp,
+                                "image_metadata": image_metadata,
+                                "group_id": group_id,
+                                "file_hash": fingerprint[0],
+                                "chunk_hashes": fingerprint[1],
+                                "chunk_size": fan_out_chunk,
+                                "message_id": bundle_msg_id,
+                                "text": None if is_img else caption,
+                                "file_description": description,
+                                "bundle_message_id": bundle_msg_id,
+                                "attachment_index": idx,
+                                "attachment_count": count,
+                                "attachment_list": listed,
+                            }
+                            if held_back:
+                                held_back.append(offer)  # in order: the first ones wait too
+                                continue
+                            try:
+                                transfer_ids.append(await self.file_transfer_manager.send_file(**offer))
+                            except MaxConcurrentTransfersExceeded:
+                                held_back.append(offer)
                         except Exception as e:
+                            attachment_offers.note_not_offered(self, {
+                                "node_id": node_id, "group_id": group_id, "file_path": fp,
+                                "bundle_message_id": bundle_msg_id, "attachment_index": idx}, e)
                             logger.warning("Failed to send bundle attachment %s to %s: %s",
                                            fp.name, node_id[:20], e)
                             not_offered.record(node_id, e)
 
-                if fingerprint is not None and fingerprint[0] not in (None, "", "none"):
-                    note_record_hash(_group_monitor, bundle_msg_id, fp.name, size_bytes, fingerprint[0], description)
-                elif prep["keeps_file"]:
-                    task = asyncio.get_running_loop().create_task(hash_and_note_group_file(
-                        self, group_id, bundle_msg_id, fp, size_bytes, prep["mime_type"]))
-                    PENDING_RECORD_HASHES.add(task)
-                    task.add_done_callback(PENDING_RECORD_HASHES.discard)
+                    if fingerprint is not None and fingerprint[0] not in (None, "", "none"):
+                        note_record_hash(_group_monitor, bundle_msg_id, fp.name, size_bytes, fingerprint[0], description)
+                    elif prep["keeps_file"]:
+                        task = asyncio.get_running_loop().create_task(hash_and_note_group_file(
+                            self, group_id, bundle_msg_id, fp, size_bytes, prep["mime_type"]))
+                        PENDING_RECORD_HASHES.add(task)
+                        task.add_done_callback(PENDING_RECORD_HASHES.discard)
 
+                attachment_offers.start_held_back(self, held_back)
+            for prep in prepared:
                 if not prep["keeps_file"]:
-                    self.file_transfer_manager.delete_unsaved_screenshot(fp)
+                    self.file_transfer_manager.delete_unsaved_screenshot(prep["file_path"])
 
             mention_text = caption
             if vl_blocks:
@@ -11364,7 +11396,6 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                             "size_bytes": size_bytes,
                             "size_mb": round(size_bytes / (1024 * 1024), 2),
                             "mime_type": mime_type,
-                            "status": "completed",
                             "file_path": str(local_path),
                         },
                         "file_path": local_path,
@@ -11381,145 +11412,81 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                 f"{self.p2p_manager.node_id}:p2p-bundle-send:{node_id}:{len(prepared)}:{now_ms}".encode()
             ).hexdigest()[:16]
 
-            in_flight = getattr(self, "_in_flight_p2p_bundles", None)
-            if in_flight is None:
-                in_flight = set()
-                self._in_flight_p2p_bundles = in_flight
-            deferred_map = getattr(self, "_deferred_p2p_bundle_completions", None)
-            if deferred_map is None:
-                deferred_map = {}
-                self._deferred_p2p_bundle_completions = deferred_map
-            in_flight.add(bundle_msg_id)
-            bundle_recorded = False
-            try:
-                transfer_ids: List[str] = []
-                sent_preps: List[Dict[str, Any]] = []
-                failed_errors: List[str] = []
-                count = len(prepared)
-                for idx, prep in enumerate(prepared):
-                    fp = prep["file_path"]
-                    is_img = prep["kind"] == "image"
-                    image_metadata = None
-                    if is_img:
-                        image_metadata = {
-                            "dimensions": prep.get("dimensions", {}),
-                            "thumbnail_base64": prep.get("thumbnail_base64", ""),
-                            "source": "clipboard",
-                            "captured_at": datetime.now(timezone.utc).isoformat(),
-                            "text": caption,
-                        }
-                    try:
-                        with self.file_transfer_manager.using_file(fp):
-                            tid = await self._send_file_paced(
-                                node_id=node_id,
-                                file_path=fp,
-                                image_metadata=image_metadata,
-                                text=None if is_img else caption,
-                                sign_description=True,
-                                bundle_message_id=bundle_msg_id,
-                                attachment_index=idx,
-                                attachment_count=count,
-                            )
-                            transfer_ids.append(tid)
-                            prep["attachment"]["transfer_id"] = tid
-                            sent_preps.append(prep)
-                        if not prep["keeps_file"]:
-                            self.file_transfer_manager.delete_unsaved_screenshot(fp)
-                    except Exception as item_err:
-                        fp.unlink(missing_ok=True)
-                        failed_errors.append(f"{prep['attachment']['filename']}: {item_err}")
-                        logger.warning(
-                            "Failed to send P2P bundle attachment %s to %s: %s",
-                            prep["attachment"]["filename"], node_id[:20], item_err,
-                        )
+            built_attachments = [p["attachment"] for p in prepared]
+            for attachment in built_attachments:
+                # Not accepted yet; each file's own answer changes it (sent_file_status.py)
+                attachment["status"] = WAITING
 
-                if not sent_preps:
-                    for p in created_paths:
-                        p.unlink(missing_ok=True)
-                    created_paths.clear()
-                    return {
-                        "status": "error",
-                        "message": "; ".join(failed_errors) or "Failed to send attachments",
+            # Recorded before the first offer, so that whatever becomes of a file,
+            # even while the next one is being hashed, has a record to land on.
+            monitor.add_message(
+                "user",
+                attachment_offers.record_text(built_attachments, caption),
+                built_attachments,
+                sender_node_id=self.p2p_manager.node_id,
+                sender_name=self.p2p_manager.get_display_name() or "You",
+                message_id=bundle_msg_id,
+            )
+            created_paths.clear()
+            note_recorded(self.file_transfer_manager, node_id, bundle_msg_id, built_attachments)
+            if monitor.save_history() is False:
+                logger.warning("P2P bundle %s recorded for %s but history save returned False", bundle_msg_id, node_id)
+            msg_index = monitor.get_last_msg_index()
+            await self.local_api.broadcast_event("new_p2p_message", {
+                "conversation_id": node_id,
+                "sender_node_id": "user",
+                "sender_name": "You",
+                "text": caption,
+                "message_id": bundle_msg_id,
+                "msg_index": msg_index,
+                "attachments": built_attachments,
+            })
+
+            listed = attachment_offers.attachment_list_of(built_attachments)
+            offers = []
+            for idx, prep in enumerate(prepared):
+                is_img = prep["kind"] == "image"
+                image_metadata = None
+                if is_img:
+                    image_metadata = {
+                        "dimensions": prep.get("dimensions", {}),
+                        "thumbnail_base64": prep.get("thumbnail_base64", ""),
+                        "source": "clipboard",
+                        "captured_at": datetime.now(timezone.utc).isoformat(),
+                        "text": caption,
                     }
-
-                # Never unlink already-sent files in outer except if recording fails below.
-                sent_path_set = {p["file_path"] for p in sent_preps}
-                created_paths[:] = [p for p in created_paths if p not in sent_path_set]
-
-                built_attachments = [p["attachment"] for p in sent_preps]
-                if caption:
-                    record_content = caption
-                elif len(built_attachments) == 1:
-                    a0 = built_attachments[0]
-                    noun = "screenshot" if a0.get("type") == "image" else "file"
-                    record_content = f"Sent {noun}: {a0['filename']} ({a0['size_mb']} MB)"
-                else:
-                    record_content = f"Sent {len(built_attachments)} attachments"
-
-                monitor.add_message(
-                    "user",
-                    record_content,
-                    built_attachments,
-                    sender_node_id=self.p2p_manager.node_id,
-                    sender_name=self.p2p_manager.get_display_name() or "You",
-                    message_id=bundle_msg_id,
-                )
-                bundle_recorded = True
-                created_paths.clear()
-                if monitor.save_history() is False:
-                    logger.warning("P2P bundle %s recorded for %s but history save returned False", bundle_msg_id, node_id)
-                msg_index = monitor.get_last_msg_index()
-
-                await self.local_api.broadcast_event("new_p2p_message", {
-                    "conversation_id": node_id,
-                    "sender_node_id": "user",
-                    "sender_name": "You",
-                    "text": caption,
-                    "message_id": bundle_msg_id,
-                    "msg_index": msg_index,
-                    "attachments": built_attachments,
+                offers.append({
+                    "node_id": node_id,
+                    "file_path": prep["file_path"],
+                    "image_metadata": image_metadata,
+                    "text": None if is_img else caption,
+                    "sign_description": True,
+                    "bundle_message_id": bundle_msg_id,
+                    "attachment_index": idx,
+                    "attachment_count": len(prepared),
+                    "attachment_list": listed,
                 })
-            finally:
-                in_flight.discard(bundle_msg_id)
-                if not bundle_recorded:
-                    # Items still uploading complete later; FileCompleteHandler gives
-                    # each an id of its own instead of this unrecorded bundle id.
-                    failed_bundles = getattr(self, "_failed_p2p_bundles", None)
-                    if failed_bundles is None:
-                        failed_bundles = collections.OrderedDict()
-                        self._failed_p2p_bundles = failed_bundles
-                    failed_bundles[bundle_msg_id] = True
-                    while len(failed_bundles) > 256:
-                        failed_bundles.popitem(last=False)
-                deferred_items = deferred_map.pop(bundle_msg_id, [])
-                if not bundle_recorded and deferred_items:
-                    # Replay deferred in-flight completions under distinct ids so delivered files do not collide.
-                    for d_idx, item in enumerate(deferred_items):
-                        att_tag = item["attachment"].get("transfer_id") or item["attachment"].get("filename") or d_idx
-                        fallback_id = hashlib.sha256(
-                            f"{self.p2p_manager.node_id}:p2p-fallback:{bundle_msg_id}:{d_idx}:{att_tag}".encode()
-                        ).hexdigest()[:16]
-                        evt = dict(item["message_event"])
-                        evt["message_id"] = fallback_id
-                        try:
-                            await self.local_api.broadcast_event("new_p2p_message", evt)
-                        except Exception as b_err:  # noqa: BLE001
-                            logger.warning("Deferred P2P echo broadcast failed: %s", b_err)
-                        try:
-                            monitor.add_message(
-                                "user",
-                                item["content"],
-                                [item["attachment"]],
-                                timestamp=datetime.now(timezone.utc).isoformat(),
-                                sender_node_id=self.p2p_manager.node_id,
-                                message_id=fallback_id,
-                            )
-                        except Exception as rec_err:  # noqa: BLE001
-                            logger.warning("Deferred P2P completion fallback record failed: %s", rec_err)
+            transfer_ids: List[str] = []
+            warnings: List[str] = []
+            with contextlib.ExitStack() as held:
+                # An unsaved screenshot must outlive the offers of the files before it.
+                for prep in prepared:
+                    held.enter_context(self.file_transfer_manager.using_file(prep["file_path"]))
+                for at, offer in enumerate(offers):
                     try:
-                        monitor.save_history()
-                    except Exception:  # noqa: BLE001
-                        pass
+                        transfer_ids.append(await self.file_transfer_manager.send_file(**offer))
+                    except MaxConcurrentTransfersExceeded:
+                        # This one and those after it are offered as upload slots free, in a task
+                        attachment_offers.start_held_back(self, offers[at:])
+                        break
+                    except Exception as e:  # noqa: BLE001 - one file's failure ends only its own offer
+                        logger.warning("Failed to offer attachment %s to %s: %s",
+                                       offer["file_path"].name, node_id[:20], e)
+                        attachment_offers.note_not_offered(self, offer, e)
+                        warnings.append(f"{offer['file_path'].name}: {e}")
+            for prep in prepared:
+                if not prep["keeps_file"]:
+                    self.file_transfer_manager.delete_unsaved_screenshot(prep["file_path"])
 
             result: Dict[str, Any] = {
                 "status": "sending",
@@ -11529,8 +11496,8 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                 "attachments": built_attachments,
                 "transfer_ids": transfer_ids,
             }
-            if failed_errors:
-                result["warnings"] = failed_errors
+            if warnings:
+                result["warnings"] = warnings
             return result
         except Exception as e:
             for p in created_paths:
@@ -11650,7 +11617,8 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                 # carries the content hash a later FILE_REQUEST is checked against.
                 "hash": await asyncio.to_thread(lambda: hashlib.sha256(audio_data).hexdigest()),
                 "mime_type": mime_type,
-                "status": "completed",
+                "member_status": group_member_status(
+                    group.members, self.p2p_manager.node_id, self.p2p_coordinator.get_connected_peers()),
                 "file_path": str(file_path),
                 "voice_metadata": voice_metadata,
             }
@@ -11677,6 +11645,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                         message_id=message_id,
                         sender_type="human",
                     )
+                    note_recorded(self.file_transfer_manager, group_id, message_id, [attachment])
                     msg_index = _group_monitor.get_last_msg_index()
                 await self.local_api.broadcast_event("group_file_received", {
                     "sender_node_id": "user",
@@ -11710,6 +11679,9 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                     transfer_ids.append(tid)
                 except Exception as e:
                     logger.warning("Failed to send group voice to %s: %s", node_id[:20], e)
+                    attachment_offers.note_not_offered(self, {
+                        "node_id": node_id, "group_id": group_id, "message_id": message_id,
+                        "file_path": file_path}, e)
                     not_offered.record(node_id, e)
 
             return {
@@ -12635,6 +12607,28 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
     async def accept_file_transfer(self, transfer_id: str, remember: bool = False):
         """Delegated to P2PCoordinator."""
         return await self.p2p_coordinator.accept_file_transfer(transfer_id, remember=remember)
+
+    async def answer_file_offers(self, accept: List[str] = None, reject: List[str] = None,
+                                 accept_listed: List[int] = None, reject_listed: List[int] = None,
+                                 remember: bool = False) -> Dict[str, Any]:
+        """Delegated to P2PCoordinator."""
+        return await self.p2p_coordinator.answer_file_offers(
+            accept, reject, accept_listed, reject_listed, remember=remember)
+
+    async def get_file_offers(self) -> Dict[str, Any]:
+        """The incoming file offers still waiting for the person: a UI that reloads
+        asks for them, since each was announced once."""
+        return {"status": "success", "offers": self.file_transfer_manager.open_file_offers()}
+
+    async def send_attachments_again(self, conversation_id: str, message_id: str,
+                                     attachment_indexes: List[int] = None) -> Dict[str, Any]:
+        """Offer again the files of this node's message that were not delivered."""
+        if conversation_id.startswith("group-"):
+            group = self.group_manager.get_group(conversation_id)
+            refusal = group_post_refusal(self, group, "send_attachments_again") if group else None
+            if refusal:
+                return refusal
+        return attachment_offers.send_again(self, conversation_id, message_id, attachment_indexes)
 
     async def cancel_file_transfer(self, transfer_id: str, reason: str = "user_cancelled"):
         """Delegated to P2PCoordinator."""

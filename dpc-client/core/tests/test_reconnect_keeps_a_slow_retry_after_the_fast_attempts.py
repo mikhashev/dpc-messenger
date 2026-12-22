@@ -15,6 +15,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from dpc_client_core.managers.offer_answers import OfferAnswers
 from dpc_client_core.service import CoreService
 
 US = "dpc-node-" + "a" * 32
@@ -51,7 +52,7 @@ def _service(fail_first=10**6, auto_connect=True, ceiling=900.0):
         get_reconnect_slow_interval_max_seconds=lambda: ceiling,
     )
     s.local_api = SimpleNamespace(broadcast_event=AsyncMock())
-    s.file_transfer_manager = SimpleNamespace(active_transfers={})
+    s.file_transfer_manager = SimpleNamespace(active_transfers={}, offer_answers=OfferAnswers())
     s._history_requested_peers = set()
     s.history_requests = SimpleNamespace(forget_peer=lambda peer_id: None)
     s.connection_orchestrator = FakeOrchestrator(s, fail_first)

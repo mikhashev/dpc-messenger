@@ -1,6 +1,6 @@
-# DPTP Specification: D-PC Transfer Protocol v1.22
+# DPTP Specification: D-PC Transfer Protocol v1.23
 
-**Version:** 1.22
+**Version:** 1.23
 **Status:** Draft / PoC
 **Date:** December 2026
 **License:** CC0 1.0 Universal (Public Domain)
@@ -1653,6 +1653,15 @@ Offers a file to the peer for transfer.
 - `attachment_count` (integer, optional, v1.22): total attachments in the bundle
   (`1 <= attachment_count <= 10`, non-bool integer; out-of-range values are rejected with
   FILE_CANCEL reason `invalid_bundle`); copied unchanged by relays.
+- `attachment_list` (array, optional, v1.23, with `bundle_message_id`): the files of this
+  message the sender is about to offer, the same list on each of their offers, so that a
+  receiver can ask its user once. Each item is `attachment_index` (integer, unique in the
+  list, below `attachment_count`), `filename` (1 to 255 characters), `size_bytes`
+  (non-negative integer) and `mime_type` (at most 128 characters). One of them is the file
+  of this very offer, with the offer's own `filename`, `size_bytes` and `mime_type`. A list
+  that breaks any of this is read as absent and the offer stands. A sender that offers some
+  files of the message again lists only those. Relays copy it unchanged. What an answer
+  covers is under **One question per message** below.
 - **Bundle integrity and VL descriptions (v1.22):** Bundle appends bind to a verified
   author (`FILE_VERIFIED` `file_description.sender_node_id`, or verified direct TLS hop
   `node_id` when unsigned) and never mutate another author's or local user's record.
@@ -1755,7 +1764,23 @@ when it arrives. A relaying member adds no record of its own when its relay comp
 
 **Security:** Peer may reject based on firewall rules (`privacy_rules.json` → `file_transfer.allow_nodes/allow_groups`)
 
-**UI Behavior:** Opens accept/reject dialog showing filename, size, sender, and hash for user approval
+**UI Behavior:** One question per message, showing the sender, the group when there is one,
+and every file with its size; the user takes all the files, some of them or none
+
+**One question per message (v1.23).** A sender keeps a few uploads open at a time
+(`max_concurrent_transfers`), so the offers of one message may arrive minutes apart. With
+`attachment_list` the receiver shows every file at the first offer, and the user's answer
+covers the offers still to come. It covers an offer only when all of this holds: the same
+direct peer, the same `group_id` or none, the same `bundle_message_id`, the same
+`attachment_list`, an index that was not offered since the question was put, and the
+connection the answer was given on. Anything else, a larger or renamed file included, is a
+new question. A new list under the same `bundle_message_id` (the sender's `Send again` of
+some of the files) is a question of its own and leaves the answers to the earlier list
+standing. The question binds a file's name, size and type, not its contents: the list
+carries no hash, so the bytes are checked against the offer's own `hash` only. The firewall rules are checked on every offer before any earlier answer. A
+listed file the user refused is answered FILE_CANCEL `user_rejected`. An offer without the
+list is asked about by itself. A sender whose offer lapsed with `no_answer`, with no file
+of that list taken, does not offer the rest of the list.
 
 **Deadline.** An offer that waits for a person — the question "allow files from X?" put
 for a sender no rule decides for, and the accept button of an ordinary file alike —
@@ -1915,10 +1940,10 @@ Cancels an in-progress or pending file transfer.
     including an offer from a peer no rule names that was put to them
     (`ChatPanel.svelte`; see `awaiting_permission` in the glossary)
   - `no_answer` - The offer expired unanswered; see *Deadline* under FILE_OFFER. The
-    receiver sends it when its user did not answer within 120 s; the sender sends it
+    receiver sends it when no answer came within 120 s; the sender sends it
     when it releases an upload that got neither FILE_ACCEPT nor FILE_CANCEL within
     180 s. Not a refusal and not a failure: the sender frees the upload and tells its
-    user the receiver did not answer, without an error tone. An older peer takes it as
+    user the offer lapsed with no answer, without an error tone. An older peer takes it as
     any other cancel
   - `already_received` - The receiver already has this group file under the same
     identity (see *Group file relay and its identity* under FILE_OFFER): received,
@@ -4612,6 +4637,15 @@ DPTP is designed to be extensible. New commands can be added by:
 - **Privacy Rules Format**: Firewall configuration - See `~/.dpc/privacy_rules.json`
 
 ## 9. Changelog
+
+### v1.23 (December 2026)
+- **§3.11 FILE_OFFER `attachment_list`** — the files of a multi-attachment message, on each of
+  its offers, so the receiver asks its user one question and the answer covers the offers the
+  sender has yet to make. **Additive:** an older receiver ignores the field and asks about
+  each offer; an offer from an older sender has no list, and is asked about by itself.
+- **History sync:** an exported attachment's `file_path` is the file's name alone, no longer
+  the path on the exporting node's disk. An older receiver reads it as before: a file it may
+  request.
 
 ### v1.22 (December 2026)
 - **§3.1 / §3.2 `file_bundles: 1` capability, §3.11 FILE_OFFER `bundle_message_id`,

@@ -77,6 +77,9 @@ from .chunk_window import (
     MAX_CHUNKS_PER_OFFER, SMALL_FILE_CHUNK_BYTES, description_chunk_size,
 )
 from .transfer_speed import TransferSpeed
+from ..sent_file_status import (
+    DELIVERED, NOT_DELIVERED, PEER_DISCONNECTED_REASON, SENDING, WAITING, note_transfer,
+)
 
 if TYPE_CHECKING:
     from ..p2p_manager import P2PManager
@@ -234,6 +237,8 @@ FIREWALL_DENIED_TEXT = "File transfer not permitted by firewall rules"
 # `denial_reason` of the FILE_CANCEL the sender gets when the user declines an
 # offer that was put to them; the `reason` word stays the one the UI sends.
 ASKED_OFFER_DECLINED_TEXT = "The receiver declined this file"
+# FILE_CANCEL reason when the receiving user declines an offer (DPTP §3.11).
+USER_REJECTED_REASON = "user_rejected"
 
 
 class FileTransferDecision(NamedTuple):
@@ -539,6 +544,9 @@ class FileTransfer:
     bundle_message_id: Optional[str] = None
     attachment_index: Optional[int] = None
     attachment_count: Optional[int] = None
+    # The files of the message this offer belongs to, as the sender listed them
+    # (`attachment_list`, DPTP 1.23): what the receiver's one question shows.
+    attachment_list: Optional[List[Dict[str, Any]]] = None
     # An upload that passes on a group file this node received, never on the wire:
     # its completion is nobody's message here.
     group_relay: bool = False
@@ -554,6 +562,9 @@ class FileTransfer:
     # A download whose sender no rule names (FILE_TRANSFER_ASK), until the user
     # answers "allow files from X?"; a decline meanwhile tells the sender why.
     awaiting_permission: bool = False
+    # A download that is taken without a question once its sender is allowed: a voice
+    # message, a screenshot, a group file, a requested file. Not an ordinary one-to-one file.
+    taken_when_allowed: bool = False
     # ADR-047 phase 1: the author's signed description of the file
     # (`wire_file_description`). On an upload the one the offer carries, which a
     # relay or holder re-serves unchanged; on a download the offer's, with this
@@ -580,6 +591,17 @@ class FileTransfer:
     # deadline (OFFER_ANSWER_DEADLINE_S), on an upload the sender's release
     # (UNANSWERED_UPLOAD_RELEASE_S). Stopped by the answer or by leaving the table.
     answer_timer: Any = field(default=None, repr=False, compare=False)  # asyncio.Task
+    answer_by: float = 0.0  # `_monotonic` time that clock runs out
+    # The event that put a waiting offer to the person, kept so a reloaded UI can
+    # be given its open questions again (`open_file_offers`).
+    offer_event: Optional[Dict[str, Any]] = field(default=None, repr=False, compare=False)
+    # Why the transfer ended: the FILE_CANCEL word and the receiver's sentence.
+    # Set by whoever ends it, read when it leaves the table (`_note_upload_ended`).
+    end_reason: Optional[str] = None
+    end_denial_reason: Optional[str] = None
+    # Whether this node's own message shows this upload's status, so that the UI
+    # needs no line of its own about how it ended.
+    status_noted: bool = False
     # Bytes moved, speed and progress-event cadence; from the first chunk, either direction.
     speed: Optional[TransferSpeed] = field(default=None, repr=False, compare=False)
     # Upload side only: the chunks in flight per window (chunk_window.py), and
@@ -802,6 +824,13 @@ class FileTransferManager:
         self._certificates_asked: Dict[tuple, float] = {}
         self._certificate_arrivals: Dict[str, Tuple[asyncio.Event, float]] = {}
         self._stray_chunk_ids: Dict[str, float] = {}  # transfer_id -> when first met
+        # What this run still owes a word on: (conversation, message, attachment
+        # index, node). See sent_file_status.py.
+        self.open_sent_files: set = set()
+        self.background_tasks: set = set()  # held so a task is not collected while it runs
+        # The person's answers to the files of a message, for the offers still to come.
+        from .offer_answers import OfferAnswers
+        self.offer_answers = OfferAnswers()
         self._bundle_locks: Dict[Tuple[str, str], asyncio.Lock] = {}
         # FILE_REQUEST, both sides: files this node asked its peers for, and the
         # answers it gives when asked.
@@ -1099,6 +1128,7 @@ class FileTransferManager:
         bundle_message_id: Optional[str] = None,
         attachment_index: Optional[int] = None,
         attachment_count: Optional[int] = None,
+        attachment_list: Optional[List[Dict[str, Any]]] = None,
     ) -> str:
         """
         Initiate file transfer to peer.
@@ -1151,6 +1181,9 @@ class FileTransferManager:
                 that makes the fingerprint, under the id the sender's record of the file
                 will carry (`FileCompleteHandler`). Nothing is signed without a key, for
                 a group, a relay or an answer to FILE_REQUEST, or when a description is given.
+            attachment_list: The files of the message being offered (DPTP 1.23), the same
+                list on each of their offers, so the receiver asks its user once. Sent
+                only with `bundle_message_id`.
 
         Returns:
             transfer_id: Unique transfer identifier
@@ -1276,6 +1309,7 @@ class FileTransferManager:
             bundle_message_id=bundle_message_id,
             attachment_index=attachment_index,
             attachment_count=attachment_count,
+            attachment_list=attachment_list if bundle_message_id else None,
         )
         if group_id and (message_id or bundle_message_id):
             transfer.message_id = message_id or bundle_message_id
@@ -1284,6 +1318,7 @@ class FileTransferManager:
             transfer.message_id = bundle_message_id
         transfer.save_to_disk = self._saves_to_disk(transfer)
         self.active_transfers[transfer_id] = transfer
+        note_transfer(self, transfer, WAITING)
         if group_id:
             # Before the offer leaves: a copy relayed back here is then refused.
             self._remember_group_file(
@@ -1342,16 +1377,25 @@ class FileTransferManager:
                 payload["attachment_index"] = attachment_index
             if attachment_count is not None:
                 payload["attachment_count"] = attachment_count
+            if transfer.attachment_list:
+                payload["attachment_list"] = transfer.attachment_list
 
         # The author's signed description, as signed (ADR-047 phase 1); a
         # receiver that predates it ignores it
         if description is not None and not omit_legacy_id:
             payload["file_description"] = description
 
-        await self.p2p_manager.send_message_to_peer(node_id, {
-            "command": "FILE_OFFER",
-            "payload": payload
-        })
+        try:
+            await self.p2p_manager.send_message_to_peer(node_id, {
+                "command": "FILE_OFFER",
+                "payload": payload
+            })
+        except Exception:
+            # The offer never left, so nobody will answer it: the slot is free again.
+            transfer.status = TransferStatus.FAILED
+            transfer.end_reason = NOT_OFFERED_SEND_ERROR
+            self.active_transfers.pop(transfer_id, None)
+            raise
 
         logger.info(f"File transfer initiated: {file_path.name} ({file_size} bytes) to {node_id}")
         self._start_answer_timer(transfer, UNANSWERED_UPLOAD_RELEASE_S, self._release_unanswered_upload)
@@ -1415,6 +1459,14 @@ class FileTransferManager:
             }
             for t in self.active_transfers.values() if t.direction == "upload"
         ]
+
+    def upload_activity(self) -> frozenset:
+        """What the open uploads are at and how far each has got. Two equal answers
+        mean nothing moved between them: no slot was freed and no byte was sent."""
+        return frozenset(
+            (tid, t.status.value, t.speed.done if t.speed is not None else 0)
+            for tid, t in self.active_transfers.items() if t.direction == "upload"
+        )
 
     _MAX_GROUP_FILES_HELD = 10000
 
@@ -1640,6 +1692,7 @@ class FileTransferManager:
 
         transfer.status = TransferStatus.TRANSFERRING
         self._stop_answer_timer(transfer)
+        note_transfer(self, transfer, SENDING)
         logger.info(f"FILE_ACCEPT received, starting chunk transfer: {transfer.filename}")
 
         # Broadcast file transfer started event to UI
@@ -1648,7 +1701,7 @@ class FileTransferManager:
                 "transfer_id": transfer_id,
                 "node_id": node_id,
                 "filename": transfer.filename,
-                "size_bytes": transfer.file_path.stat().st_size,
+                "size_bytes": transfer.size_bytes,
                 "direction": "upload",
                 "total_chunks": transfer.total_chunks
             }
@@ -1790,6 +1843,12 @@ class FileTransferManager:
             except asyncio.TimeoutError:
                 logger.info(f"FILE_CANCEL for {transfer.filename} could not be sent within "
                             f"{SEND_CANCEL_TIMEOUT_S:.0f}s; the connection is not taking data")
+            if self.active_transfers.get(transfer_id) is transfer:
+                # Nothing more will be sent: it leaves the table, or it would hold
+                # its slot until a restart.
+                transfer.end_reason = "send_error"
+                del self.active_transfers[transfer_id]
+                await self._tell_ui_upload_ended(transfer, "send_error")
         finally:
             if prefetch is not None:
                 # A worker still reading the next window: let it finish its
@@ -1920,6 +1979,11 @@ class FileTransferManager:
         """Hold `path` so an unsaved screenshot is not deleted under a reader."""
         return self._FileHold(self, path)
 
+    def is_unsaved_screenshot(self, image_metadata: Optional[Dict[str, Any]]) -> bool:
+        """An offered image the owner does not keep on disk (`save_screenshots_to_disk`)."""
+        return bool(image_metadata and image_metadata.get("source") != "file" and self.firewall
+                    and not saves_screenshots_to_disk(self.firewall))
+
     def delete_unsaved_screenshot(self, path: Optional[Path]) -> bool:
         """Delete a screenshot that is not kept, once no upload of it needs it.
 
@@ -1952,6 +2016,7 @@ class FileTransferManager:
         """Whatever a transfer leaving `active_transfers` held, by direction."""
         self._stop_answer_timer(transfer)
         self._release_receive(transfer)
+        self._note_upload_ended(transfer)
         self._release_upload(transfer)
         if (transfer is not None and getattr(transfer, "request_id", None)
                 and transfer.direction == "download"
@@ -1959,6 +2024,40 @@ class FileTransferManager:
                 and getattr(self, "file_requests", None) is not None):
             self.file_requests.transfer_ended(transfer.request_id, transfer.transfer_id,
                                               transfer.status.value)
+
+    def _note_upload_ended(self, transfer: Optional[FileTransfer]) -> None:
+        """Write on this node's message what became of the file, by whatever path it ended."""
+        if transfer is None or getattr(transfer, "direction", None) != "upload":
+            return
+        try:
+            if transfer.status == TransferStatus.COMPLETED or transfer.end_reason == ALREADY_RECEIVED_REASON:
+                transfer.status_noted = note_transfer(self, transfer, DELIVERED)
+                return
+            # The one path that gives no reason is the peer-disconnect cleanup, which
+            # drops the entries of a connection that is gone.
+            transfer.status_noted = note_transfer(
+                self, transfer, NOT_DELIVERED, transfer.end_reason or PEER_DISCONNECTED_REASON,
+                transfer.end_denial_reason)
+        except Exception as e:  # noqa: BLE001 - a record that cannot be written must not keep the slot
+            logger.error("Could not note how %s ended: %s", transfer.filename, e, exc_info=True)
+
+    async def _tell_ui_upload_ended(self, transfer: FileTransfer, reason: str) -> None:
+        """`file_transfer_cancelled` for an upload already out of the table."""
+        if not self.local_api:
+            return
+        event = {
+            "transfer_id": transfer.transfer_id,
+            "node_id": transfer.node_id,
+            "filename": transfer.filename,
+            "direction": transfer.direction,
+            "reason": reason,
+            "status": "cancelled",
+        }
+        if transfer.group_id:
+            event["group_id"] = transfer.group_id
+        if transfer.status_noted:
+            event["status_noted"] = True
+        await self.local_api.broadcast_event("file_transfer_cancelled", event)
 
     # --- offers nobody has answered ------------------------------------------
 
@@ -1979,6 +2078,7 @@ class FileTransferManager:
     def _start_answer_timer(self, transfer: FileTransfer, seconds: float, on_silence) -> None:
         """Run `on_silence(transfer)` if `transfer` is still unanswered after `seconds`."""
         self._stop_answer_timer(transfer)
+        transfer.answer_by = _monotonic() + seconds
         try:
             transfer.answer_timer = asyncio.get_running_loop().create_task(
                 self._answer_clock(transfer, seconds, on_silence)
@@ -2021,6 +2121,16 @@ class FileTransferManager:
             return
         self._start_answer_timer(transfer, OFFER_ANSWER_DEADLINE_S, self._expire_unanswered_offer)
 
+    def open_file_offers(self) -> List[Dict[str, Any]]:
+        """The offers waiting for this node's person, each with the seconds it has left."""
+        now = _monotonic()
+        return [
+            dict(t.offer_event, answer_seconds_left=max(0, round(t.answer_by - now)))
+            for t in self.active_transfers.values()
+            if t.direction == "download" and t.offer_event
+            and t.answer_timer is not None and not t.answer_timer.done()
+        ]
+
     def mark_answered(self, transfer: Optional[FileTransfer]) -> None:
         """The person has answered: stop the deadline before the answer is acted on."""
         self._stop_answer_timer(transfer)
@@ -2046,21 +2156,11 @@ class FileTransferManager:
             UNANSWERED_UPLOAD_RELEASE_S,
         )
         transfer.status = TransferStatus.CANCELLED
+        transfer.end_reason = NO_ANSWER_REASON
         await self._send_file_cancel(transfer.node_id, transfer.transfer_id, NO_ANSWER_REASON)
-        if self.local_api:
-            event = {
-                "transfer_id": transfer.transfer_id,
-                "node_id": transfer.node_id,
-                "filename": transfer.filename,
-                "direction": transfer.direction,
-                "reason": NO_ANSWER_REASON,
-                "status": "cancelled",
-            }
-            if transfer.group_id:
-                event["group_id"] = transfer.group_id
-            await self.local_api.broadcast_event("file_transfer_cancelled", event)
         if self.active_transfers.get(transfer.transfer_id) is transfer:
             del self.active_transfers[transfer.transfer_id]  # frees the slot
+        await self._tell_ui_upload_ended(transfer, NO_ANSWER_REASON)
 
     # --- receiving ---------------------------------------------------------
 
@@ -2986,6 +3086,7 @@ class FileTransferManager:
                 bundle_message_id=received.bundle_message_id,
                 attachment_index=received.attachment_index,
                 attachment_count=received.attachment_count,
+                attachment_list=received.attachment_list,
             )
             logger.info("Relayed group %s %s to %s", kind, received.filename, member_id[:20])
         except Exception as e:  # noqa: BLE001 - one member's failure ends only its relay
@@ -3039,6 +3140,7 @@ class FileTransferManager:
             denial_reason = ASKED_OFFER_DECLINED_TEXT
 
         transfer.status = TransferStatus.CANCELLED
+        transfer.end_reason = reason
         await self._send_file_cancel(transfer.node_id, transfer_id, reason, denial_reason)
 
         # Cleanup
@@ -3138,14 +3240,16 @@ class FileTransferManager:
         finally:
             self._release_upload(transfer)
 
-    async def handle_file_cancel(self, node_id: str, payload: dict):
-        """Handle FILE_CANCEL from peer."""
+    async def handle_file_cancel(self, node_id: str, payload: dict, denial_reason: Optional[str] = None):
+        """Handle FILE_CANCEL from peer. `denial_reason`: its sentence, bounded by the handler."""
         transfer_id = payload["transfer_id"]
         reason = payload.get("reason", "unknown")
 
         transfer = self.active_transfers.get(transfer_id)
         if transfer:
             transfer.status = TransferStatus.CANCELLED
+            transfer.end_reason = str(reason)[:_MAX_IDENTITY_CHARS]
+            transfer.end_denial_reason = denial_reason
             if reason == ALREADY_RECEIVED_REASON:
                 # Not a failure: the peer has this file already.
                 logger.info(f"Peer already has {transfer.filename}, offer withdrawn: {transfer_id}")

@@ -26,6 +26,7 @@ from .managers import kv_snapshots
 from .managers.llama_server_supervisor import BackgroundCallSkipped, a_background_call, card_queue_refusal_in
 from .p2p_manager import peer_proof
 from .resource_snapshot import async_log_operation_resources
+from .sent_file_status import without_local_path, without_sent_status
 
 
 def atomic_write_text(path: Path, text: str) -> None:
@@ -3520,7 +3521,8 @@ PARTICIPANTS' CULTURAL CONTEXTS:
             if not isinstance(attachment, dict):
                 remapped.append(attachment)
                 continue
-            att = dict(attachment)
+            # What became of a sent file is the word of the node that sent it.
+            att = dict(without_sent_status(attachment))
             if isinstance(record, dict):
                 from .managers.file_transfer_manager import sanitize_peer_vl_error
 
@@ -3770,7 +3772,8 @@ PARTICIPANTS' CULTURAL CONTEXTS:
 
     def _exported_attachments(self, attachments: Any) -> Any:
         """The attachments as they travel: a `file_description` only when it verifies here,
-        and never a take's `music` block.
+        never a take's `music` block, and nothing local to this node: what became of
+        a file it sent (`sent_file_status`) and where the file lies on its disk.
 
         One kept `unverified` (it came before its author's certificate, or with
         a synced record) may be junk under the author's name; exported, it
@@ -3787,10 +3790,13 @@ PARTICIPANTS' CULTURAL CONTEXTS:
             return attachments
         out = []
         for att in attachments:
+            verdict_target = att  # the record's own attachment: a verdict found below is kept on it
+            att = without_local_path(without_sent_status(att))
             if (isinstance(att, dict) and "file_description" in att
                     and att.get("file_verdict") != FILE_VERIFIED):
                 if self._file_description_verdict(att["file_description"]) == FILE_VERIFIED:
-                    att["file_verdict"] = FILE_VERIFIED
+                    verdict_target["file_verdict"] = FILE_VERIFIED
+                    att = dict(att, file_verdict=FILE_VERIFIED)
                 else:
                     att = {k: v for k, v in att.items() if k != "file_description"}
             if isinstance(att, dict) and "music" in att:

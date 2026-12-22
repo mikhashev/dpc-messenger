@@ -1107,7 +1107,7 @@ def test_drop_local_file_note_preserves_other_message_note_with_same_filename(tm
 
 
 @pytest.mark.asyncio
-async def test_send_p2p_attachments_offline_records_nothing_and_cleans_up(tmp_path, monkeypatch):
+async def test_send_p2p_attachments_offline_records_nothing_and_a_failed_offer_is_said_on_the_message(tmp_path, monkeypatch):
     from dpc_client_core import service as service_mod
 
     monkeypatch.setenv("DPC_HOME", str(tmp_path))
@@ -1128,7 +1128,8 @@ async def test_send_p2p_attachments_offline_records_nothing_and_cleans_up(tmp_pa
     assert "dpc-node-peer" not in monitors or len(monitors["dpc-node-peer"].message_history) == 0
     s.local_api.broadcast_event.assert_not_called()
 
-    # Connected peer where _send_file_paced fails for every item: nothing recorded & staged copies removed
+    # A connected peer whose every offer fails: the message stays, says so, and keeps the copy
+    # `Send again` offers.
     s.p2p_coordinator.get_connected_peers = MagicMock(return_value=["dpc-node-peer"])
     s.file_transfer_manager.send_file = AsyncMock(side_effect=RuntimeError("link closed"))
     res2 = await s.send_p2p_attachments(
@@ -1136,10 +1137,11 @@ async def test_send_p2p_attachments_offline_records_nothing_and_cleans_up(tmp_pa
         [{"kind": "file", "file_path": str(doc)}],
         text="fail during offer",
     )
-    assert res2["status"] == "error"
-    assert len(monitors["dpc-node-peer"].message_history) == 0
-    peer_files_dir = monitors["dpc-node-peer"]._get_conversation_dir() / "files"
-    assert list(peer_files_dir.glob("*")) == []
+    assert res2["warnings"] == ["offline.txt: link closed"]
+    [record] = monitors["dpc-node-peer"].message_history
+    [attachment] = record["attachments"]
+    assert (attachment["status"], attachment["reason"]) == ("not_delivered", "send_error")
+    assert Path(attachment["file_path"]).read_text(encoding="utf-8") == "offline data"
 
 
 def test_p2p_manager_advertises_file_bundles_capability():
@@ -1809,83 +1811,26 @@ def test_nb_drop_local_file_note_preserves_unmatched_hop_attachment(tmp_path, mo
 
 
 @pytest.mark.asyncio
-async def test_n1_residual_p2p_add_message_failure_flushes_deferred_completion(tmp_path, monkeypatch):
+async def test_a_p2p_message_that_cannot_be_recorded_offers_nothing(tmp_path, monkeypatch):
+    """The record comes first, so no file can arrive at the peer without one here."""
     from dpc_client_core import service as service_mod
 
     monkeypatch.setenv("DPC_HOME", str(tmp_path))
     monkeypatch.setattr(service_mod, "DPC_HOME_DIR", tmp_path)
-    monitors = {}
+    monitors = {"dpc-node-peer": _make_monitor("dpc-node-peer")}
     s = _make_service_stub(tmp_path, monitors)
+    mon = monitors["dpc-node-peer"]
+    mon.add_message = MagicMock(side_effect=RuntimeError("the record cannot be written"))
+    paths = [tmp_path / f"unrecorded_{n}.txt" for n in range(2)]
+    for path in paths:
+        path.write_text("bytes", encoding="utf-8")
 
-    f0 = tmp_path / "delivered_0.txt"
-    f1 = tmp_path / "delivered_1.txt"
-    f0.write_text("delivered bytes 0", encoding="utf-8")
-    f1.write_text("delivered bytes 1", encoding="utf-8")
-
-    # Monitor raises ONLY on the bundle record write (call 1), then accepts replay fallbacks.
-    mon = _make_monitor("dpc-node-peer")
-    orig_add = mon.add_message
-    call_idx = 0
-
-    def _fail_bundle_then_allow(*args, **kwargs):
-        nonlocal call_idx
-        call_idx += 1
-        if call_idx == 1:
-            raise RuntimeError("transient bundle write failure")
-        return orig_add(*args, **kwargs)
-
-    mon.add_message = _fail_bundle_then_allow
-    monitors["dpc-node-peer"] = mon
-
-    complete_handler = FileCompleteHandler(s)
-    item_num = 0
-
-    async def _send_and_complete_early(node_id, file_path, **kwargs):
-        nonlocal item_num
-        item_num += 1
-        tid = f"tid-n1-res-{item_num}"
-        t_obj = FileTransfer(
-            transfer_id=tid,
-            node_id=node_id,
-            filename=Path(file_path).name,
-            size_bytes=Path(file_path).stat().st_size,
-            file_path=Path(file_path),
-            hash=hashlib.sha256(Path(file_path).read_bytes()).hexdigest(),
-            chunk_hashes=[],
-            mime_type="text/plain",
-            chunk_size=1024,
-            chunks_received=1,
-            total_chunks=1,
-            direction="upload",
-            status=TransferStatus.COMPLETED,
-            message_id=kwargs.get("bundle_message_id"),
-            bundle_message_id=kwargs.get("bundle_message_id"),
-            attachment_index=kwargs.get("attachment_index"),
-            attachment_count=kwargs.get("attachment_count"),
-        )
-        s.file_transfer_manager.active_transfers[tid] = t_obj
-        await complete_handler.handle(node_id, {"transfer_id": tid, "hash": t_obj.hash})
-        return tid
-
-    s.file_transfer_manager.send_file = AsyncMock(side_effect=_send_and_complete_early)
     res = await s.send_p2p_attachments(
-        "dpc-node-peer",
-        [{"kind": "file", "file_path": str(f0)}, {"kind": "file", "file_path": str(f1)}],
-        text="should replay deferred with distinct ids",
-    )
+        "dpc-node-peer", [{"kind": "file", "file_path": str(p)} for p in paths], text="words")
+
     assert res["status"] == "error"
-    # N-3: two deferred completions produce TWO records with DISTINCT ids and intact files.
-    assert len(mon.message_history) == 2
-    rec_ids = [r["id"] for r in mon.message_history]
-    assert len(set(rec_ids)) == 2
-    for rec in mon.message_history:
-        assert Path(rec["attachments"][0]["file_path"]).exists()
-    broadcasted_ids = [
-        call.args[1]["message_id"]
-        for call in s.local_api.broadcast_event.call_args_list
-        if call.args[0] == "new_p2p_message"
-    ]
-    assert len(set(broadcasted_ids)) == 2
+    s.file_transfer_manager.send_file.assert_not_called()
+    assert list((mon._get_conversation_dir() / "files").glob("*")) == [], "no copy is left behind"
 
 
 @pytest.mark.asyncio

@@ -272,9 +272,8 @@ async def test_a_one_to_one_senders_record_carries_the_transfers_hash(root):
                                    str(_picked(root)))
     await net.settle()
     (offer,) = peer.api.named("file_transfer_offered")  # the person on the peer accepts
-    await P2PCoordinator.accept_file_transfer(
-        SimpleNamespace(service=peer.service, p2p_manager=peer.service.p2p_manager),
-        offer["transfer_id"])
+    peer.service.hub_client = None
+    await P2PCoordinator(peer.service).accept_file_transfer(offer["transfer_id"])
     await net.settle()
 
     assert not net.errors, net.errors

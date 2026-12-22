@@ -40,8 +40,9 @@ function whoOf(event: TransferCancelledEvent, nameOf: (nodeId: string) => string
 
 /**
  * The toast and the desktop notification for a cancelled transfer. An offer that
- * expired unanswered is worded as information (the sender is told the receiver
- * did not answer, the receiver that the offer lapsed), anything else as before.
+ * expired unanswered is worded as information, and says only what is known: no
+ * answer came in time. Whether a person saw the question is not known here, so
+ * nobody is told that they, or the other side, did not answer. Anything else as before.
  */
 export function cancelNotice(
     event: TransferCancelledEvent,
@@ -51,8 +52,8 @@ export function cancelNotice(
     if (event.reason === NO_ANSWER_REASON) {
         const who = whoOf(event, nameOf);
         const body = event.direction === 'upload'
-            ? `${who} did not answer: ${file} was not sent`
-            : `You did not answer in time: the offer of ${file} from ${who} lapsed`;
+            ? `${file} was not sent: the offer to ${who} lapsed with no answer`
+            : `The offer of ${file} from ${who} lapsed: it had no answer within 2 minutes`;
         return { title: 'File offer unanswered', body, toast: `ℹ ${body}` };
     }
     const body = `${event.filename} (${cancelReasonText(event)})`;
@@ -72,8 +73,8 @@ export function unansweredNotice(
     return {
         chatId,
         text: event.direction === 'upload'
-            ? `Not sent: ${who} did not answer for ${file}`
-            : `Offer lapsed: you did not answer in time for ${file} from ${who}`,
+            ? `Not sent: the offer of ${file} to ${who} lapsed with no answer`
+            : `Offer lapsed: ${file} from ${who} had no answer within 2 minutes. They can send it again.`,
     };
 }
 
