@@ -45,18 +45,11 @@ def cards(monkeypatch, *answer):
     fetcher.cuda_problem.cache_clear()
 
 
-@pytest.fixture(autouse=True)
-def _forget_the_card():
-    yield
-    fetcher.cuda_problem.cache_clear()
-
-
 @pytest.fixture
 def home(tmp_path, monkeypatch):
     dpc = tmp_path / "dpc-home"
     dpc.mkdir()
     monkeypatch.setattr(fetcher, "DPC_HOME", dpc)
-    cards(monkeypatch, ("596.86", "12.0"))   # never the host's own nvidia-smi
 
     def _no_network(*a, **kw):
         raise AssertionError("the network was reached inside the test")
@@ -192,6 +185,8 @@ OLD_GTX, OLD_DRIVER, GOOD = ("596.86", "6.1"), ("579.99", "8.9"), ("580.65.06", 
 @pytest.mark.parametrize("answer,backend", [
     ([OLD_GTX], "cpu"), ([OLD_DRIVER], "cpu"),
     ([GOOD], None),                           # the oldest card and driver that work
+    ([("391.35", "")], "cpu"),                # a driver too old to know the compute_cap field
+    ([("596.86", "")], None),                 # a new one that did not say the capability
     ([OLD_GTX, GOOD], None),                  # one good card is enough
     ([], None), ([("[N/A]", "7.5")], None),   # no answer, or one that cannot be read: tried on the card, as before
 ])
@@ -217,11 +212,23 @@ def test_an_old_card_does_not_move_the_vulkan_build_off_it(monkeypatch, home):
 @pytest.mark.parametrize("code,out,answer", [
     (0, b"596.86, 12.0\r\n580.65.06, 7.5\r\n", [("596.86", "12.0"), GOOD]),
     (6, b"No devices were found", []), (0, b"", [])])
-def test_nvidia_smi_is_read_card_by_card(monkeypatch, code, out, answer):
+def test_nvidia_smi_is_read_card_by_card(monkeypatch, read_nvidia_smi, code, out, answer):
     from dpc_client_core.music import identity
     done = type("Done", (), {"returncode": code, "stdout": out})()
     monkeypatch.setattr(identity, "default_runner", lambda cmd, timeout: done)
-    assert fetcher._nvidia_cards() == answer
+    assert read_nvidia_smi() == answer
+
+
+def test_a_driver_that_refuses_the_capability_field_is_asked_for_its_version_alone(monkeypatch, read_nvidia_smi):
+    from dpc_client_core.music import identity
+
+    def run(cmd, timeout):
+        refused = "compute_cap" in cmd[1]
+        return type("Done", (), {"returncode": 2 if refused else 0,
+                                 "stdout": b"not a valid field to query." if refused else b"391.35\r\n"})()
+
+    monkeypatch.setattr(identity, "default_runner", run)
+    assert read_nvidia_smi() == [("391.35", "")]
 
 
 @pytest.mark.parametrize("hidden,which,seen", [

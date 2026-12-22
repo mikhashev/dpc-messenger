@@ -166,14 +166,19 @@ def card_seen() -> bool:
 
 
 def _nvidia_cards() -> List[tuple]:
-    """`(driver, compute capability)` of each NVIDIA card as `nvidia-smi` prints them; [] when it does not say."""
+    """`(driver, compute capability)` of each NVIDIA card as `nvidia-smi` prints them; [] when it does not say.
+    The oldest drivers do not know `compute_cap` and refuse the whole query: they are asked for the driver
+    alone, and the capability is empty."""
     try:
         from ..music.identity import default_runner   # imported at the call: music imports this module
-        done = default_runner(["nvidia-smi", "--query-gpu=driver_version,compute_cap", "--format=csv,noheader"],
-                              timeout=5.0)
-        text = done.stdout.decode("utf-8", "replace") if isinstance(done.stdout, bytes) else (done.stdout or "")
-        rows = [[part.strip() for part in line.split(",")] for line in text.splitlines()]
-        return [(row[0], row[1]) for row in rows if len(row) == 2] if done.returncode == 0 else []
+        for fields in ("driver_version,compute_cap", "driver_version"):
+            done = default_runner(["nvidia-smi", f"--query-gpu={fields}", "--format=csv,noheader"], timeout=5.0)
+            if done.returncode != 0:
+                continue
+            text = done.stdout.decode("utf-8", "replace") if isinstance(done.stdout, bytes) else (done.stdout or "")
+            rows = [[part.strip() for part in line.split(",")] for line in text.splitlines() if line.strip()]
+            return [(row[0], row[1] if len(row) > 1 else "") for row in rows]
+        return []
     except Exception as exc:
         logger.info("audio.cpp: nvidia-smi did not say which card is here: %s", type(exc).__name__)
         return []
@@ -185,11 +190,13 @@ def _too_old_for_cuda(cards: List[tuple]) -> Optional[str]:
     seen = []
     for driver, capability in cards:
         try:
-            branch = int(driver.split(".")[0])
+            if int(driver.split(".")[0]) < CUDA_DRIVER:
+                seen.append(f"driver {driver}")
+                continue
             major, minor = (int(part) for part in capability.split("."))
         except ValueError:
             return None
-        if branch >= CUDA_DRIVER and (major, minor) >= CUDA_COMPUTE_CAPABILITY:
+        if (major, minor) >= CUDA_COMPUTE_CAPABILITY:
             return None
         seen.append(f"driver {driver}, compute capability {capability}")
     if not seen:

@@ -390,3 +390,22 @@ def _camoufox_binary_counts_as_present(monkeypatch):
     from dpc_client_core import camoufox_binary
 
     monkeypatch.setattr(camoufox_binary, "missing_reason", lambda: None)
+
+
+@pytest.fixture(autouse=True)
+def _a_card_new_enough_for_audio_cpp(monkeypatch):
+    """audio.cpp's pinned build asks `nvidia-smi` whether the card can run it: a test never sees the host's
+    card, whose age would decide the `--backend` it checks. A test of an old card replaces this answer."""
+    from dpc_client_core.managers import audiocpp_fetcher
+
+    real = audiocpp_fetcher._nvidia_cards
+    monkeypatch.setattr(audiocpp_fetcher, "_nvidia_cards", lambda: [("596.86", "12.0")])
+    audiocpp_fetcher.cuda_problem.cache_clear()
+    yield real
+    audiocpp_fetcher.cuda_problem.cache_clear()
+
+
+@pytest.fixture
+def read_nvidia_smi(_a_card_new_enough_for_audio_cpp):
+    """audio.cpp's real reader of `nvidia-smi`, for the tests of the reader itself."""
+    return _a_card_new_enough_for_audio_cpp
