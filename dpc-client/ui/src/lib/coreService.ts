@@ -707,6 +707,8 @@ export async function connectToCoreService() {
                 }
                 else if (message.event === "file_transfer_started") {
                     console.log("File transfer started:", message.payload);
+                    // Taken without its own card's answer ("Always allow" on another one)
+                    closeFileOffer(message.payload.transfer_id, 'accepted');
                     // A file the peer accepted from us, or one accepted here
                     activeFileTransfers.update(map => {
                         const newMap = new Map(map);

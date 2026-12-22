@@ -14,7 +14,7 @@ import type { FileTransferOfferEvent } from '$lib/types';
 /** An offer waiting for the person, with the moment it lapses (ms, this window's clock). */
 export type OpenFileOffer = FileTransferOfferEvent & {
     expires_at?: number;
-    /** Lapsed or withdrawn while other files of its message are still open. */
+    /** Lapsed, withdrawn or accepted elsewhere while other files of its message are still open. */
     closed?: string;
 };
 

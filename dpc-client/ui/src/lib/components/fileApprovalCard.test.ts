@@ -36,6 +36,11 @@ describe('the file approval card', () => {
         }
     });
 
+    it('closes an offer that starts without its own answer', () => {
+        const started = core.split('"file_transfer_started"')[1].split('else if (message.event')[0];
+        expect(started).toContain("closeFileOffer(message.payload.transfer_id, 'accepted')");
+    });
+
     it('asks core for the open questions when the window connects', () => {
         expect(core).toContain("'get_file_offers'");
         expect(core).not.toContain('currentFileOffer');

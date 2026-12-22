@@ -119,6 +119,12 @@ describe('an offer that ends without an answer', () => {
         expect(cardsNow().map((c) => c.offer.transfer_id)).toEqual(['x']);
     });
 
+    it('leaves no stale card when the offer was accepted without its own answer', () => {
+        noteFileOffer(offer(0, { bundle_message_id: 'm2', attachment_count: 1, attachment_list: list(1) }));
+        closeFileOffer('t0', 'accepted');
+        expect(cardsNow()).toEqual([]);
+    });
+
     it('changes nothing for a transfer that is no open offer', () => {
         const offers = [offer(0)] as OpenFileOffer[];
         expect(withOfferClosed(offers, 'unknown', 'no_answer')).toBe(offers);

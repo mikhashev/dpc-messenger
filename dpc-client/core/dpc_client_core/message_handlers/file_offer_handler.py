@@ -420,8 +420,8 @@ class FileOfferHandler(MessageHandler):
         # Voice messages: Typically small (< 10MB), personal communication
         # Images (screenshots): Pasted from clipboard, shared in conversation context
         # Group files: Shared in group chat context, should flow like messages
-        waits_for_person = awaiting_permission or not (
-            is_voice or is_image or group_id or open_request is not None)
+        taken_when_allowed = bool(is_voice or is_image or group_id or open_request is not None)
+        waits_for_person = awaiting_permission or not taken_when_allowed
 
         from ..managers.file_transfer_manager import FileTransfer, OFFER_ANSWER_DEADLINE_S, TransferStatus
         from ..managers.offer_answers import ACCEPTED, REJECTED, read_attachment_list
@@ -455,6 +455,7 @@ class FileOfferHandler(MessageHandler):
                 payload.get("attachment_list"), count=attachment_count, index=attachment_index,
                 filename=filename, size_bytes=size_bytes, mime_type=mime_type),
             awaiting_permission=awaiting_permission,
+            taken_when_allowed=taken_when_allowed,
             file_description=description,
             file_verdict=file_verdict if description else None,
         )

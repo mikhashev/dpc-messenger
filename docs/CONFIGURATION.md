@@ -2389,6 +2389,10 @@ a sender that has had neither FILE_ACCEPT nor FILE_CANCEL for 180 s frees the up
 itself (`OFFER_ANSWER_DEADLINE_S`, `UNANSWERED_UPLOAD_RELEASE_S` in
 `file_transfer_manager.py`, constants and not settings). Mike's call, 2026-10-25.
 
+"Always allow" also takes the sender's other waiting offers of the kinds an allowed sender
+sends without a question (a voice message, a screenshot, a group file, a requested file); an
+ordinary one-to-one file of another message keeps its own question.
+
 The files of one message are one question, a floating card over any chat: the user takes all
 of them, some or none, and the answer covers the files the sender has not offered yet, each
 exactly as listed (FILE_OFFER `attachment_list`,

@@ -562,6 +562,9 @@ class FileTransfer:
     # A download whose sender no rule names (FILE_TRANSFER_ASK), until the user
     # answers "allow files from X?"; a decline meanwhile tells the sender why.
     awaiting_permission: bool = False
+    # A download that is taken without a question once its sender is allowed: a voice
+    # message, a screenshot, a group file, a requested file. Not an ordinary one-to-one file.
+    taken_when_allowed: bool = False
     # ADR-047 phase 1: the author's signed description of the file
     # (`wire_file_description`). On an upload the one the offer carries, which a
     # relay or holder re-serves unchanged; on a download the offer's, with this

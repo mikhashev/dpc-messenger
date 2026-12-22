@@ -1774,7 +1774,10 @@ covers the offers still to come. It covers an offer only when all of this holds:
 direct peer, the same `group_id` or none, the same `bundle_message_id`, the same
 `attachment_list`, an index that was not offered since the question was put, and the
 connection the answer was given on. Anything else, a larger or renamed file included, is a
-new question. The firewall rules are checked on every offer before any earlier answer. A
+new question. A new list under the same `bundle_message_id` (the sender's `Send again` of
+some of the files) is a question of its own and leaves the answers to the earlier list
+standing. The question binds a file's name, size and type, not its contents: the list
+carries no hash, so the bytes are checked against the offer's own `hash` only. The firewall rules are checked on every offer before any earlier answer. A
 listed file the user refused is answered FILE_CANCEL `user_rejected`. An offer without the
 list is asked about by itself. A sender whose offer lapsed with `no_answer`, with no file
 of that list taken, does not offer the rest of the list.

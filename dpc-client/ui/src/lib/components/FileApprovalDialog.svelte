@@ -20,6 +20,7 @@
 
   // Core closes a lapsed offer itself; this only clears one whose event never came.
   const LAPSED_GRACE_MS = 5000;
+  const CLOSED_WORDS: Record<string, string> = { no_answer: 'lapsed', accepted: 'accepted' };
 
   let cards = $derived(fileOfferCards($openFileOffers));
   // Only the oldest is shown: two of these stacked is a decision no one reads.
@@ -121,7 +122,7 @@
               <input type="checkbox" checked={!row.closed && !unticked.has(row.key)} disabled={!!row.closed} onchange={() => toggle(row.key)} />
             {/if}
             <span class="name">{row.filename}</span>
-            <span class="size">{row.closed ? (row.closed === 'no_answer' ? 'lapsed' : 'withdrawn') : formatMegabytes(row.sizeBytes)}</span>
+            <span class="size">{row.closed ? (CLOSED_WORDS[row.closed] ?? 'withdrawn') : formatMegabytes(row.sizeBytes)}</span>
           </label>
         </li>
       {/each}

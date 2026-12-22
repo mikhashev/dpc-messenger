@@ -2666,7 +2666,10 @@ class P2PCoordinator:
 
         `remember` is the dialog's "always allow files from this peer" on an
         offer that was put to the user: it writes the sender's node entry and
-        accepts the sender's other offers still waiting on the same question.
+        accepts the sender's other waiting offers that an allowed sender's are
+        taken without a question (`taken_when_allowed`). An ordinary one-to-one
+        file of another message keeps its own question: the person may not have
+        seen it yet, the card shows one message at a time.
         """
         manager = self.service.file_transfer_manager
         transfer = manager.active_transfers.get(transfer_id)
@@ -2688,6 +2691,7 @@ class P2PCoordinator:
                     t for t in manager.active_transfers.values()
                     if t is not transfer and t.direction == "download"
                     and t.node_id == transfer.node_id and t.awaiting_permission
+                    and t.taken_when_allowed
                 ]
             else:
                 result["remember_error"] = message
@@ -2768,7 +2772,7 @@ class P2PCoordinator:
 
         result: Dict[str, Any] = {"status": "success", "accepted": [], "rejected": [], "gone": gone}
         failed: Dict[str, str] = {}
-        # Refused first: "always allow" takes every offer of this sender still waiting.
+        # Refused first: "always allow" also takes this sender's other waiting offers.
         for tid in reject:
             try:
                 await self.cancel_file_transfer(tid, USER_REJECTED_REASON)

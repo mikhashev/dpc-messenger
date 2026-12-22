@@ -12,6 +12,7 @@ Two whole nodes over an in-process network (`_file_message_helpers.py`).
 """
 
 import asyncio
+from types import SimpleNamespace
 
 import pytest
 import pytest_asyncio
@@ -297,8 +298,28 @@ def test_a_malformed_list_is_read_as_no_list(value):
     assert read_attachment_list(value, count=2, index=0, filename="a", size_bytes=1, mime_type="t") is None
 
 
+def _offered(index, listed, message="m1", group=None):
+    files = [{"attachment_index": i, "filename": f"clip{i}.mp4", "size_bytes": 1, "mime_type": "t"} for i in listed]
+    return SimpleNamespace(node_id=A, group_id=group, bundle_message_id=message, attachment_index=index,
+                           attachment_list=files)
+
+
+@pytest.mark.parametrize("again", [[0], [0, 1], [4]], ids=["the refused one", "two of them", "one still to come"])
+def test_send_again_of_some_files_leaves_the_first_rounds_answers_standing(again):
+    answers, first = OfferAnswers(), range(5)
+    for index in (0, 1, 2):
+        assert answers.answer_for(_offered(index, first)) is None
+    answers.answer_listed(_offered(0, first), [3], "accepted")
+    answers.answer_listed(_offered(0, first), [4], "rejected")
+    assert answers.answer_for(_offered(again[0], again)) is None, "a new question"
+    assert answers.answer_for(_offered(3, first)) == "accepted"
+    assert answers.answer_for(_offered(4, first)) == "rejected"
+    # The same list offered again from its start is a new round: nothing is answered for it.
+    answers.answer_listed(_offered(again[0], again), [], "accepted")
+    assert answers.answer_for(_offered(0, first)) is None and answers.answer_for(_offered(4, first)) is None
+
+
 def test_the_answers_kept_at_once_are_bounded():
-    from types import SimpleNamespace
     from dpc_client_core.managers import offer_answers
     answers = OfferAnswers()
     listed = [{"attachment_index": 0, "filename": "a", "size_bytes": 1, "mime_type": "t"}]
@@ -404,3 +425,111 @@ async def test_a_listed_file_refused_with_always_allow_is_refused_in_a_group_too
     # ...but the one just refused stays refused.
     assert [f["member_status"][B]["status"] for f in a.attachments(GROUP)] == ["delivered"] * 4 + ["not_delivered"]
     assert b.received(GROUP) == [f"clip{i}.mp4" for i in range(4)]
+
+
+def _hold_transfers(node):
+    """Keep `node`'s accepted uploads open, so its slots stay taken until `go` is called."""
+    held, handle = [], node.manager.handle_file_accept
+
+    async def later(peer, transfer_id):
+        held.append((peer, transfer_id))
+
+    node.manager.handle_file_accept = later
+
+    async def go():
+        node.manager.handle_file_accept = handle
+        for peer, transfer_id in held:
+            await handle(peer, transfer_id)
+
+    return go
+
+
+@pytest.mark.parametrize("chat", ["group", "one-to-one"])
+@pytest.mark.asyncio
+async def test_send_again_while_files_wait_for_a_slot_does_not_undo_a_refusal(net, tmp_path, chat):
+    a, b = pair(net, tmp_path)
+    go = _hold_transfers(a)
+    if chat == "group":
+        room = GROUP
+        await a.service.send_group_attachments(GROUP, a.outbox(5), text="")
+    else:
+        room = B
+        await send(a, B, 5)
+    await net.settle()
+    offered, to_come = open_rows(b.questions())
+    assert to_come == [3, 4]
+    a.manager.max_concurrent_transfers = 2  # the slot the refusal frees is not used: 3 and 4 stay held back
+    kept = b.manager.active_transfers[offered[0]]
+    await answer(b, accept=[offered[1], offered[2]], reject=[offered[0]], accept_listed=[3], reject_listed=[4],
+                 remember=chat == "group")
+    await net.settle()
+    # The sender presses Send again for the refused file: a list of one, the same message.
+    b.manager.offer_answers.answer_for(SimpleNamespace(
+        node_id=A, group_id=kept.group_id, bundle_message_id=kept.bundle_message_id, attachment_index=0,
+        attachment_list=[f for f in kept.attachment_list if f["attachment_index"] == 0]))
+    def asked():
+        return [q["transfer_id"] for q in b.questions() if "answer_seconds_left" in q]
+
+    before = asked()
+    await go()
+
+    def words():
+        return [(f["member_status"][B] if chat == "group" else f)["status"] for f in a.attachments(room)]
+
+    want = ["not_delivered", "delivered", "delivered", "delivered", "not_delivered"]
+    await net.until(lambda: words() == want, "the first round's answers hold")
+    await net.settle()
+    assert "clip4.mp4" not in b.received(room if chat == "group" else A)
+    assert asked() == before, "nothing is asked a second time"
+
+
+@pytest.mark.asyncio
+async def test_always_allow_on_one_message_leaves_the_files_of_another_to_their_own_question(net, tmp_path):
+    a, b = pair(net, tmp_path, max_uploads=4)
+    await send(a, B, 2)
+    await send(a, B, 2)
+    await net.settle()
+    first, second = b.questions()[:2], b.questions()[2:]
+    assert first[0]["bundle_message_id"] != second[0]["bundle_message_id"]
+
+    result = await answer(b, accept=[q["transfer_id"] for q in first], remember=True)
+
+    assert result["remembered"] is True
+    assert sorted(result["accepted"]) == sorted(q["transfer_id"] for q in first)
+    await net.settle()
+    still = {o["transfer_id"] for o in b.manager.open_file_offers()}
+    assert still == {q["transfer_id"] for q in second}, "the card not seen yet still asks"
+
+
+@pytest.mark.asyncio
+async def test_always_allow_takes_the_waiting_group_files_an_allowed_sender_needs_no_question_for(net, tmp_path):
+    a, b = pair(net, tmp_path, max_uploads=4)
+    await a.service.send_group_attachments(GROUP, a.outbox(2), text="")
+    await send(a, B, 1)
+    await net.settle()
+    group_ids = [q["transfer_id"] for q in b.questions() if q.get("group_id")]
+    [own] = [q["transfer_id"] for q in b.questions() if not q.get("group_id")]
+
+    result = await answer(b, accept=[own], remember=True)
+
+    assert sorted(result["accepted"]) == sorted([own, *group_ids])
+
+
+@pytest.mark.asyncio
+async def test_every_file_of_a_group_message_is_held_until_the_last_one_is_offered(net, tmp_path):
+    """An unsaved screenshot is deleted once nobody uses it: a member's answer may come while the next
+    file is being hashed, and the offers to the other members still wait for a slot."""
+    a = Node(net, tmp_path, "a", "bc")
+    held, seen = a.manager.compute_file_fingerprint, []
+
+    async def hashed(path, **kw):
+        seen.append(dict(a.manager._files_in_use))
+        return await held(path, **kw)
+
+    a.manager.compute_file_fingerprint = hashed
+    Node(net, tmp_path, "b", "ac"), Node(net, tmp_path, "c", "ab")
+    await a.service.send_group_attachments(GROUP, a.outbox(3), text="")
+    await net.settle()
+    assert len(seen) == 3
+    for uses in seen:
+        assert len(uses) == 3 and all(uses.values()), "every file of the message is held while any is hashed"

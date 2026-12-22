@@ -9,7 +9,8 @@ asking again.
 What an answer covers, and nothing beyond it:
 
 - this sender (the node the offer came over), this group or one-to-one chat, this
-  `bundle_message_id`;
+  `bundle_message_id` and this list: a `Send again` of some of the files is a list and
+  a question of its own, and the answers given to the first one stand beside it;
 - the files on the list that was shown, each once: the same index, name, size and
   MIME type. Anything else, a larger file under a listed name included, is asked
   about by itself;
@@ -22,6 +23,7 @@ A sender that sends no list has no files to answer for in advance: each of its
 offers is asked about, and the UI says how many more were announced.
 """
 
+import json
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -33,7 +35,8 @@ MAX_MIME_CHARS = 128
 # Messages kept at once, the oldest dropped: the id is the sender's to choose.
 MAX_MESSAGES = 256
 
-MessageKey = Tuple[str, Optional[str], str]
+# Sender, group or None, `bundle_message_id`, the list as text.
+MessageKey = Tuple[str, Optional[str], str, str]
 
 
 def read_attachment_list(value: Any, *, count: Optional[int], index: Optional[int],
@@ -76,10 +79,10 @@ class OfferAnswers:
         Called once per arriving offer that would wait for a person.
         """
         key, index = self._key(transfer), transfer.attachment_index
-        if key is None or index is None or not transfer.attachment_list:
+        if key is None or index is None:
             return None
         message = self._messages.get(key)
-        if message is None or message.shown != transfer.attachment_list or index in message.offered:
+        if message is None or index in message.offered:
             # The first offer of the message, or a new round of offers: a new question.
             self._messages.pop(key, None)
             message = self._messages[key] = _Message(shown=transfer.attachment_list)
@@ -94,8 +97,8 @@ class OfferAnswers:
         Returns the indexes it was kept for: only files that were on the list shown.
         """
         message = self._messages.get(self._key(transfer))
-        if message is None or message.shown != transfer.attachment_list:
-            return []  # the list this answer was given to is not the current one
+        if message is None:
+            return []  # the connection it was offered on is gone, or it carries no list
         listed = {f["attachment_index"] for f in message.shown}
         kept = [i for i in indexes if i in listed and i not in message.offered]
         for index in kept:
@@ -108,6 +111,7 @@ class OfferAnswers:
 
     @staticmethod
     def _key(transfer: Any) -> Optional[MessageKey]:
-        if not transfer.bundle_message_id:
+        if not transfer.bundle_message_id or not transfer.attachment_list:
             return None
-        return (transfer.node_id, transfer.group_id, transfer.bundle_message_id)
+        return (transfer.node_id, transfer.group_id, transfer.bundle_message_id,
+                json.dumps(transfer.attachment_list, sort_keys=True))

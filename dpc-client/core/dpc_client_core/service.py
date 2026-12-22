@@ -11202,27 +11202,31 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             listed = attachment_offers.attachment_list_of(built_attachments)
             held_back: List[Dict[str, Any]] = []  # offered as upload slots free, in a task
 
-            for idx, prep in enumerate(prepared):
-                fp = prep["file_path"]
-                is_img = prep["kind"] == "image"
-                image_metadata = None
-                if is_img or prep.get("vision_result") or prep.get("vision_error_code"):
-                    image_metadata = {
-                        "dimensions": prep.get("dimensions", {}),
-                        "thumbnail_base64": prep.get("thumbnail_base64", ""),
-                        "source": "clipboard" if is_img else "file",
-                        "captured_at": datetime.now(timezone.utc).isoformat(),
-                        "text": caption,
-                        **({"vision_analyzed": True, "vision_result": prep["vision_result"]} if prep.get("vision_result") else {}),
-                        **({"vision_analyzed": False, "vision_error": prep["vision_error_code"]} if prep.get("vision_error_code") and not prep.get("vision_result") else {}),
-                    }
-                size_bytes = prep["size_bytes"]
-                fan_out_chunk = self.file_transfer_manager.chunk_size_for(size_bytes, online_members)
-                slice_size = description_chunk_size(size_bytes)
-                fingerprint = None
-                description = None
+            with contextlib.ExitStack() as held:
+                # Until the held-back offers hold their files themselves: an unsaved screenshot must
+                # outlive a member's answer that comes while the next file is being hashed.
+                for prep in prepared:
+                    held.enter_context(self.file_transfer_manager.using_file(prep["file_path"]))
+                for idx, prep in enumerate(prepared):
+                    fp = prep["file_path"]
+                    is_img = prep["kind"] == "image"
+                    image_metadata = None
+                    if is_img or prep.get("vision_result") or prep.get("vision_error_code"):
+                        image_metadata = {
+                            "dimensions": prep.get("dimensions", {}),
+                            "thumbnail_base64": prep.get("thumbnail_base64", ""),
+                            "source": "clipboard" if is_img else "file",
+                            "captured_at": datetime.now(timezone.utc).isoformat(),
+                            "text": caption,
+                            **({"vision_analyzed": True, "vision_result": prep["vision_result"]} if prep.get("vision_result") else {}),
+                            **({"vision_analyzed": False, "vision_error": prep["vision_error_code"]} if prep.get("vision_error_code") and not prep.get("vision_result") else {}),
+                        }
+                    size_bytes = prep["size_bytes"]
+                    fan_out_chunk = self.file_transfer_manager.chunk_size_for(size_bytes, online_members)
+                    slice_size = description_chunk_size(size_bytes)
+                    fingerprint = None
+                    description = None
 
-                with self.file_transfer_manager.using_file(fp):
                     for node_id in online_members:
                         try:
                             if fingerprint is None:
@@ -11278,15 +11282,15 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                                            fp.name, node_id[:20], e)
                             not_offered.record(node_id, e)
 
-                if fingerprint is not None and fingerprint[0] not in (None, "", "none"):
-                    note_record_hash(_group_monitor, bundle_msg_id, fp.name, size_bytes, fingerprint[0], description)
-                elif prep["keeps_file"]:
-                    task = asyncio.get_running_loop().create_task(hash_and_note_group_file(
-                        self, group_id, bundle_msg_id, fp, size_bytes, prep["mime_type"]))
-                    PENDING_RECORD_HASHES.add(task)
-                    task.add_done_callback(PENDING_RECORD_HASHES.discard)
+                    if fingerprint is not None and fingerprint[0] not in (None, "", "none"):
+                        note_record_hash(_group_monitor, bundle_msg_id, fp.name, size_bytes, fingerprint[0], description)
+                    elif prep["keeps_file"]:
+                        task = asyncio.get_running_loop().create_task(hash_and_note_group_file(
+                            self, group_id, bundle_msg_id, fp, size_bytes, prep["mime_type"]))
+                        PENDING_RECORD_HASHES.add(task)
+                        task.add_done_callback(PENDING_RECORD_HASHES.discard)
 
-            attachment_offers.start_held_back(self, held_back)
+                attachment_offers.start_held_back(self, held_back)
             for prep in prepared:
                 if not prep["keeps_file"]:
                     self.file_transfer_manager.delete_unsaved_screenshot(prep["file_path"])
