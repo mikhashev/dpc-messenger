@@ -111,6 +111,8 @@ describe('an audio.cpp package in the engine settings', () => {
         expect(audioCppPackageOffer(aceMusic('q8_0'), false)).toEqual({ kind: 'server_missing' });
         expect(audioCppPackageOffer(aceMusic('q8_0'), undefined)).toEqual({ kind: 'server_missing' });
         expect(AUDIOCPP_SERVER_MISSING_TEXT).toContain('Download it first');
+        // what it is and what it is for, before the button (Mike, team chat 1165)
+        expect(AUDIOCPP_SERVER_MISSING_TEXT).toMatch(/is the program that runs .*making songs.*voice messages into text/);
         expect(AUDIOCPP_SERVER_MISSING_TEXT).not.toMatch(/[A-Z]:[\\/]|~\//);
     });
 

@@ -140,6 +140,7 @@
       </div>
 
       <div class="modal-body">
+        {#if purpose}<p class="purpose">Needed for: {purpose}.</p>{/if}
         {#if downloading}
           <div class="progress-section" data-download-progress>
             {#if heading}<div class="progress-line"><span>{heading}</span></div>{/if}
@@ -150,7 +151,6 @@
             <p class="caption">It keeps going when this window is hidden; a notice at the bottom left shows it.</p>
           </div>
         {:else}
-          {#if purpose}<p class="purpose">Needed for: {purpose}.</p>{/if}
           {#if consequenceIfDeclined}<p class="consequence">{consequenceIfDeclined}</p>{/if}
         {/if}
 

@@ -48,5 +48,7 @@ export function completedToastText(
         return `✅ ${family} ${model} installed${done.run_config ? ` (${done.run_config})` : ''}.`;
     }
     if (isOptionalExtraDownload(done.model_name)) return `✅ ${restartText(done.model_name)}`;
-    return `✅ ${info?.display_name || done.model_name} downloaded. ${info?.purpose || 'It'} is now available.`;
+    // A purpose of several sentences (the audio.cpp server's) is no subject for this one.
+    const what = info?.purpose && !info.purpose.includes('. ') ? info.purpose : 'It';
+    return `✅ ${info?.display_name || done.model_name} downloaded. ${what} is now available.`;
 }

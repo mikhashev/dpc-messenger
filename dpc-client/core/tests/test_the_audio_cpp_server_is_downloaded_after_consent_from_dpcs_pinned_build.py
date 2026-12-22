@@ -13,6 +13,7 @@ import io
 import json
 import os
 import tarfile
+import threading
 import zipfile
 from pathlib import Path
 
@@ -21,6 +22,7 @@ import pytest
 from dpc_client_core import model_download_service as mds
 from dpc_client_core.managers import audiocpp_fetcher as fetcher
 from dpc_client_core.managers import local_engine_pin_fetcher as pin
+from dpc_client_core.managers import music_model_fetcher as mmf
 from dpc_client_core.model_download_service import ModelDownloadService
 from dpc_client_core.music import audiocpp
 from dpc_client_core.music.audiocpp import AudioCppServer, AudioCppTranscriber, read_config, server_present
@@ -54,7 +56,8 @@ def home(tmp_path, monkeypatch):
     def _no_network(*a, **kw):
         raise AssertionError("the network was reached inside the test")
 
-    monkeypatch.setattr(pin, "_open", _no_network)
+    monkeypatch.setattr(mmf, "urlopen", _no_network)
+    monkeypatch.setattr(mmf, "_RETRY_PAUSE_S", 0)
     return dpc
 
 
@@ -82,17 +85,30 @@ def _tar(members, mode):
     return buf.getvalue()
 
 
-def serve(monkeypatch, plat, archives, *, sha256=None):
-    """Pin `archives` (name -> bytes) for `plat` and serve them; the URLs asked for are returned."""
+class _Answer(io.BytesIO):
+    """One HTTP answer: the whole file, or the rest of it for a Range request; `drop_at` ends it early."""
+
+    def __init__(self, data, start, drop_at=None):
+        super().__init__(data[start:drop_at])
+        self.status = 206 if start else 200
+        self.headers = ({"Content-Range": f"bytes {start}-{len(data) - 1}/{len(data)}"} if start
+                        else {"Content-Length": str(len(data))})
+
+
+def serve(monkeypatch, plat, archives, *, sha256=None, drop_at=None):
+    """Pin `archives` (name -> bytes) for `plat` and serve them; the URLs asked for are returned, with the
+    first byte asked for after a `#` when it is not 0. `drop_at` (name -> byte) ends each answer there."""
     monkeypatch.setitem(fetcher.PLATFORM_ASSETS, plat, [
         {"name": n, "sha256": sha256 or hashlib.sha256(b).hexdigest(), "size": len(b)} for n, b in archives.items()])
     asked = []
 
-    def _open(url, timeout):
-        asked.append(url)
-        return io.BytesIO(archives[url.rsplit("/", 1)[1]])
+    def _urlopen(request, timeout):
+        url, name = request.full_url, request.full_url.rsplit("/", 1)[1]
+        start = int((request.get_header("Range") or "bytes=0-")[6:-1])
+        asked.append(f"{url}#{start}" if start else url)
+        return _Answer(archives[name], start, (drop_at or {}).get(name))
 
-    monkeypatch.setattr(pin, "_open", _open)
+    monkeypatch.setattr(mmf, "urlopen", _urlopen)
     return asked
 
 
@@ -277,6 +293,80 @@ def test_a_wrong_sha256_leaves_no_install_and_keeps_what_was_there(monkeypatch, 
     assert not [p for p in home.rglob("*") if p.suffix in (".part", ".zip") or p.name.endswith((".staging", ".download"))]
 
 
+class _Reporter:
+    """The download service's reporter, cancelling once `stop_at` bytes are here."""
+
+    def __init__(self, stop_at=None):
+        self.stop_at, self.seen, self.stages = stop_at, [], []
+
+    def __call__(self, done, total):
+        self.seen.append((done, total))
+
+    def detail(self, done, total, **what):
+        self.stages.append((what["stage"], what.get("file")))
+
+    def cancelled(self):
+        return self.stop_at is not None and bool(self.seen) and self.seen[-1][0] >= self.stop_at
+
+
+@pytest.mark.parametrize("where", ["first archive", "second archive"])
+def test_a_cancel_keeps_what_arrived_and_the_next_download_continues_there(monkeypatch, home, windows, where):
+    archives = windows_archives()
+    sizes = {n: len(b) for n, b in archives.items()}
+    total = sum(sizes.values())
+    asked = serve(monkeypatch, fetcher.WINDOWS_X64, archives)
+    monkeypatch.setattr(mmf, "_CHUNK", 16)
+    stop = 32 if where == "first archive" else sizes["bin.zip"] + 32
+    with pytest.raises(mmf.DownloadCancelled):
+        fetcher.download(_Reporter(stop))
+    assert not fetcher.is_present() and not fetcher.install_root().exists()
+    assert fetcher.size_bytes() == total - stop   # what the button and the free-space check say now
+
+    asked.clear()
+    again = _Reporter()
+    fetcher.download(again)
+    name = "bin.zip" if where == "first archive" else "cudart.zip"
+    assert asked[0].endswith(f"/{name}#32") and len(asked) == (2 if where == "first archive" else 1)
+    assert again.seen[0][0] <= stop + 16 and again.seen[-1] == (total, total)
+    assert again.stages[-1] == ("unpacking", None)
+    assert fetcher.is_present()
+    assert [p.name for p in fetcher.install_root().parent.iterdir()] == ["windows-x64-cuda13.3"]
+
+
+def test_a_connection_that_drops_for_good_keeps_what_arrived(monkeypatch, home, windows):
+    archives = windows_archives()
+    asked = serve(monkeypatch, fetcher.WINDOWS_X64, archives, drop_at={"bin.zip": 20})
+    with pytest.raises(mmf.DownloadError, match="stopped at 20 of"):
+        fetcher.download()
+    assert len(asked) > 1   # tried again by itself first
+    serve(monkeypatch, fetcher.WINDOWS_X64, archives)
+    assert fetcher.size_bytes() == sum(map(len, archives.values())) - 20
+    fetcher.download()
+    assert fetcher.is_present()
+
+
+def test_a_whole_archive_damaged_since_the_cancel_is_fetched_again(monkeypatch, home, windows):
+    archives = windows_archives()
+    asked = serve(monkeypatch, fetcher.WINDOWS_X64, archives)
+    with pytest.raises(mmf.DownloadCancelled):
+        fetcher.download(_Reporter(len(archives["bin.zip"]) + 1))
+    kept = next(home.rglob("bin.zip"))
+    kept.write_bytes(b"x" * len(archives["bin.zip"]))
+    asked.clear()
+    fetcher.download()
+    assert [u.rsplit("/", 1)[1] for u in asked][0] == "bin.zip" and fetcher.is_present()
+
+
+def test_what_a_cancelled_download_of_another_pin_kept_goes_with_the_next_install(monkeypatch, home, windows):
+    left = fetcher.pins_dir() / "v0.0.1" / "windows-x64-cuda13.3.download"
+    left.mkdir(parents=True)
+    pinned = fetcher.pins_dir() / "v0.0.1" / "windows-x64-cuda13.3"
+    install_marker(pinned)
+    serve(monkeypatch, fetcher.WINDOWS_X64, windows_archives())
+    fetcher.download()
+    assert not left.exists() and (pinned / "audiocpp_server.exe").is_file()
+
+
 def test_archives_without_the_server_are_refused(monkeypatch, home, windows):
     serve(monkeypatch, fetcher.WINDOWS_X64, {"bin.zip": _zip({"readme.txt": b"no server"})})
     with pytest.raises(ValueError, match="contain no audiocpp_server.exe"):
@@ -406,6 +496,7 @@ def test_the_press_asks_with_size_and_licence_and_the_confirm_installs(monkeypat
     assert fetcher.AUDIOCPP_RELEASE_TAG in payload["display_name"] and fetcher.AUDIOCPP_RELEASE_TAG in payload["licence"]["url"]
     assert payload["source"] == "github.com/mikhashev/audio.cpp"
     assert not fetcher.is_present()   # asked, not fetched
+    assert payload["purpose"].startswith("making songs") and "downloaded once" in payload["purpose"]
 
     serve(monkeypatch, fetcher.WINDOWS_X64, windows_archives())
     result = asyncio.run(host.model_download_service.download_model(NAME))
@@ -414,6 +505,41 @@ def test_the_press_asks_with_size_and_licence_and_the_confirm_installs(monkeypat
     assert events[-1][0] == "model_download_completed"
     done = asyncio.run(host.install_music_model_files("audiocpp"))
     assert done["asked"] is False and "already here" in done["message"]
+
+
+def test_the_running_download_can_be_cancelled_through_the_service(monkeypatch, home, windows, tmp_path):
+    host = _Host(home, tmp_path)
+    service, api = host.model_download_service, host.model_download_service.local_api
+    monkeypatch.setattr(mds, "_free_bytes", lambda path: 10 ** 13)
+    archives = windows_archives()
+    asked = serve(monkeypatch, fetcher.WINDOWS_X64, archives)
+    monkeypatch.setattr(mmf, "_CHUNK", 16)
+    arrived, go = threading.Event(), threading.Event()
+    read = _Answer.read
+
+    def held(self, *a):
+        arrived.set()
+        assert go.wait(10)
+        return read(self, *a)
+
+    monkeypatch.setattr(_Answer, "read", held)
+
+    async def run():
+        task = asyncio.create_task(service.download_model(NAME))
+        assert await asyncio.to_thread(arrived.wait, 10)
+        assert service.get_status(NAME)["cancellable"] is True
+        assert await service.cancel_download(NAME) == {"status": "success", "cancelled": True}
+        go.set()
+        return await task
+
+    assert asyncio.run(run())["cancelled"] is True
+    assert ("model_download_started", {"model_name": NAME, "cancellable": True}) in api.events
+    failed = [p for n, p in api.events if n == "model_download_failed"]
+    assert failed == [{"model_name": NAME, "error": mds.CANCELLED_TEXT, "cancelled": True}]
+    assert service.get_status(NAME)["state"] == "missing"
+    asked.clear()
+    assert asyncio.run(service.download_model(NAME))["status"] == "success"
+    assert asked[0].endswith("/bin.zip#16") and fetcher.is_present()
 
 
 @pytest.mark.parametrize("case", ["no build", "override"])

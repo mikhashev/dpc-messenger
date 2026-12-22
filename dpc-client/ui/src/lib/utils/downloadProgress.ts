@@ -86,6 +86,8 @@ export function stateLine(p: ModelDownloadProgressEvent | null | undefined, rate
         case 'verifying':
             return { text: join([pct, fileText(p), 'checking what arrived before']), tone: 'info',
                      indeterminate: !started };
+        case 'unpacking':
+            return { text: 'Downloaded · unpacking and installing…', tone: 'info', indeterminate: true };
         default: {
             const left = rate && p.total_bytes ? (p.total_bytes - p.bytes_done) / rate : null;
             return { text: join([pct ?? `${formatSize(p.bytes_done)} so far`, fileText(p),

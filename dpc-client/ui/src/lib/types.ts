@@ -630,7 +630,7 @@ export interface ModelDownloadProgressEvent {
     progress_percent: number | null;
     // What it is doing, when the download says (model_download_service.PROGRESS_DETAIL_KEYS; a music
     // engine's model files, team chat 751); absent otherwise.
-    stage?: 'connecting' | 'receiving' | 'retrying' | 'verifying';
+    stage?: 'connecting' | 'receiving' | 'retrying' | 'verifying' | 'unpacking';
     host?: string;
     attempt?: number;
     max_attempts?: number;

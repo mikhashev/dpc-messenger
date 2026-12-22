@@ -324,10 +324,12 @@ export function audioCppPackageOffer(pkg: AudioCppPackage | null | undefined,
              sizeBytes: missing ?? chosen?.size_bytes ?? null };
 }
 
-/** The line beside the audio.cpp server's Download button. */
+/** The line above the audio.cpp server's Download button. */
 export const AUDIOCPP_SERVER_MISSING_TEXT =
-    'The audio.cpp server is not installed, so its packages are not offered for download. Download it first: ' +
-    'the size, free space and licence are shown before anything is fetched.';
+    'audio.cpp is the program that runs DPC\'s sound models on this computer: making songs, separating vocals, ' +
+    'writing down lyrics and turning voice messages into text. It is not installed yet, so the models below cannot be ' +
+    'downloaded or used. Download it first, once for all of them. You confirm the size and the folder before ' +
+    'anything is fetched, and can cancel and continue later.';
 
 /** What the engine settings show for the audio.cpp server: its Download while it is missing and DPC has a build
  *  for this machine, else the core's reason (no build here, or the server field names a file that is not there);

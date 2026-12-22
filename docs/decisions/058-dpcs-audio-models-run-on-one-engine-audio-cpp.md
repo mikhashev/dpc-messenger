@@ -346,9 +346,11 @@ The build of the amendment of 2026-12-17 exists: release `v0.9.8-dpc.1` of `mikh
 `managers/audiocpp_fetcher.py` pins it by tag, archive name, sha256 and size, beside the llama.cpp and Strata pins and
 through the same steps, into `<DPC home>/bin/audio.cpp/<tag>/<platform>/`. The choices below are the implementer's (CC).
 
-1. **Consent.** The download `audio.cpp` is offered by "Download audio.cpp server" in the engine settings
+1. **Consent.** The download `audio.cpp` is offered by "Download audio.cpp" in the engine settings
    (`install_music_model_files` with `audiocpp`), never by a job or a voice message. A start refuses while the server is
    missing and names the button. `[music] audiocpp_binary` wins over the pin and is never replaced.
+   The running download can be cancelled; a cancel, a lost connection or a restart of DPC keeps what arrived, and the
+   next Download continues from it (team chat 1166).
 2. **One build per platform, whether or not a card is seen**, so a card added or hidden never makes an installed pin
    missing; the card decides `--backend` at each start.
    - Windows x64: CUDA 13.3 with its runtime. The server imports `cufft64_12.dll` from the runtime archive, so both

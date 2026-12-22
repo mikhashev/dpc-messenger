@@ -449,6 +449,7 @@
     </div>
     {#if acServer?.kind === 'download'}
       {@const dl = downloadOf(AUDIOCPP_SERVER_DOWNLOAD_KEYS)}
+      <p class="muted tiny">{AUDIOCPP_SERVER_MISSING_TEXT}</p>
       <div class="form-row" data-audiocpp-server-missing>
         {#if dl === 'busy'}
           <span class="muted tiny">Saving…</span>
@@ -457,9 +458,8 @@
         {:else}
           <button type="button" class="small-btn" data-audiocpp-server-download
             onclick={() => downloadAudioCppPackage('audiocpp', AUDIOCPP_SERVER_DOWNLOAD_KEYS)} disabled={acDownloadBusy !== null}
-            aria-label="Download the audio.cpp server">{acDownloadBusy === 'audiocpp' ? 'Asking…' : `Download audio.cpp server${acServer.sizeBytes != null ? ` ${formatSize(acServer.sizeBytes)}` : ''}`}</button>
+            aria-label="Download the audio.cpp server">{acDownloadBusy === 'audiocpp' ? 'Asking…' : `Download audio.cpp${acServer.sizeBytes != null ? ` ${formatSize(acServer.sizeBytes)}` : ''}`}</button>
         {/if}
-        <span class="muted tiny">{AUDIOCPP_SERVER_MISSING_TEXT}</span>
       </div>
     {:else if acServer}
       <p class="warn-text" role="status" data-audiocpp-server-not-offered>{acServer.reason}</p>

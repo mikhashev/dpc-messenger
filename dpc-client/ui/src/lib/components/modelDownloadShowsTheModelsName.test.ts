@@ -51,6 +51,8 @@ describe('the toasts', () => {
             .toBe(`✅ ${NAME} downloaded. Making songs is now available.`);
         expect(completedToastText({ purpose: '', display_name: null }, { model_name: KEY }))
             .toBe(`✅ ${KEY} downloaded. It is now available.`);
+        expect(completedToastText({ purpose: 'making songs. It is downloaded once', display_name: NAME }, { model_name: KEY }))
+            .toBe(`✅ ${NAME} downloaded. It is now available.`);
         expect(completedToastText(undefined, { model_name: KEY })).toBe(`✅ ${KEY} downloaded. It is now available.`);
     });
 

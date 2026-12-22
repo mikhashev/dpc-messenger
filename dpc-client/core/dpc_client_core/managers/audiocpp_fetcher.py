@@ -7,7 +7,7 @@ per platform, the archives with their sha256 and size, both taken from the GitHu
 (the sha256 is the `SHA256SUMS` line too). It installs into
 `<DPC home>/bin/audio.cpp/<tag>/<platform>/`, beside the llama.cpp and Strata pins, through the
 steps they share (`local_engine_pin_fetcher`): hashed as it lands, unpacked in a staging folder,
-swapped in whole, marked by `.dpc-pin.json`.
+swapped in whole, marked by `.dpc-pin.json`. The download can be cancelled, and the next one continues.
 
 Nothing here runs by itself: the owner presses Download in the Music Player's engine settings and
 confirms (`model_download_service.py`); a start only refuses while the pin is missing.
@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 from . import local_engine_pin_fetcher as _base
-from .local_engine_pin_fetcher import DPC_HOME, _is_pin, install_with_staging_swap
+from .local_engine_pin_fetcher import DPC_HOME, _is_pin, bytes_left, install_resumable
 
 logger = logging.getLogger(__name__)
 
@@ -255,8 +255,13 @@ def is_installed(root: Path) -> bool:
             and (root / server_binary_name()).is_file())
 
 
+def _release_url() -> str:
+    return f"{AUDIOCPP_RELEASE_BASE}/{AUDIOCPP_RELEASE_TAG}"
+
+
 def install_pin(progress: Optional[Callable[[int, int], None]] = None) -> Path:
-    """Fetch and install the pinned release; no half state is left behind, one install at a time."""
+    """Fetch and install the pinned release, one install at a time. A cancelled or dropped download keeps
+    what arrived for the next one; no other half state is left behind."""
     with _INSTALL_LOCK:
         plat = platform_tag()
         root = install_root()
@@ -273,10 +278,10 @@ def install_pin(progress: Optional[Callable[[int, int], None]] = None) -> Path:
             if os.name != "nt":
                 server.chmod(server.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
-        install_with_staging_swap(
+        install_resumable(
             root,
             assets,
-            f"{AUDIOCPP_RELEASE_BASE}/{AUDIOCPP_RELEASE_TAG}",
+            _release_url(),
             {
                 "tag": AUDIOCPP_RELEASE_TAG,
                 "platform": plat,
@@ -285,6 +290,9 @@ def install_pin(progress: Optional[Callable[[int, int], None]] = None) -> Path:
             check=_check,
             progress=progress,
         )
+        # What a cancelled download of an earlier pin kept: no download continues it.
+        for left in pins_dir().glob("*/*.download"):
+            shutil.rmtree(left, ignore_errors=True)
         return binary
 
 
@@ -293,12 +301,16 @@ def install_pin(progress: Optional[Callable[[int, int], None]] = None) -> Path:
 # `model_download_*` flow.
 
 DOWNLOAD_NAME = "audio.cpp"
-PURPOSE = ("Running DPC's audio models on this machine: songs, vocal separation, lyrics transcription, "
-           "descriptions of music, and Whisper for voice messages. Each model is a download of its own."
-           + (f" On an NVIDIA card it needs an RTX 20 series card or newer and driver {CUDA_DRIVER} or newer; "
-              "without them it runs on the CPU, which is much slower." if sys.platform == "win32" else ""))
+# Its `download` reads the reporter's `cancelled()` and raises `DownloadCancelled`, keeping what arrived.
+CANCELLABLE = True
+# Read by the dialog as "Needed for: ….".
+PURPOSE = ("making songs, separating vocals from music, writing down lyrics, describing music, and turning voice "
+           "messages into text. audio.cpp is the program that runs the models for all of these on this computer. "
+           "It is downloaded once; each model is a separate download"
+           + (f". It is fast on an NVIDIA RTX 20 series card or newer with driver {CUDA_DRIVER} or newer; "
+              "without one it runs on the processor, which is much slower" if sys.platform == "win32" else ""))
 CONSEQUENCE_IF_DECLINED = (
-    "The music models that run on audio.cpp stay unavailable; voice messages are transcribed by the "
+    "Without it the music models that run on audio.cpp stay unavailable; voice messages are transcribed by the "
     "transformers Whisper, if it is installed."
 )
 LICENCE = {
@@ -325,8 +337,8 @@ def is_present() -> bool:
 
 
 def size_bytes() -> int:
-    """Exact: the sum of this platform's archives."""
-    return sum(int(a["size"]) for a in PLATFORM_ASSETS[platform_tag()])
+    """What is still to fetch: this platform's archives, less what a cancelled or dropped download kept."""
+    return bytes_left(install_root(), PLATFORM_ASSETS[platform_tag()], _release_url())
 
 
 def installed_bytes() -> Optional[int]:

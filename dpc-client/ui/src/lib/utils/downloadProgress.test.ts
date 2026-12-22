@@ -135,6 +135,7 @@ describe('the state line', () => {
 
     it('a part from before is checked first', () => {
         expect(stateLine(ev({ stage: 'verifying' })).text).toBe('0% · checking what arrived before');
+        expect(stateLine(ev({ stage: 'unpacking', progress_percent: 100 })).text).toBe('Downloaded · unpacking and installing…');
     });
 
     it('the dialog heading names the file and its place', () => {
