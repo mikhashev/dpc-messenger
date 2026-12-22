@@ -453,14 +453,13 @@ Every term, alphabetically; a leading underscore or backtick is ignored for the 
 ### `separate_vocals`
 
 - **Met in:** code, screen, wire
-- **Meaning:** The Music Player job type that separates a local library track into two lossless FLAC takes (`stem` `"vocal"` and `"accompaniment"`) using Mel-Band RoFormer (MIT weights). It runs on **audio.cpp** when its server binary and the Mel-Band RoFormer package at the chosen precision (`[music] audiocpp_mel_band_roformer_precision`, default `Mel-Band-RoFormer-GGUF/mel-band-roformer-f16.gguf` in `audiocpp_models_dir`) are both there: family `mel_band_roformer`, task `sep`, the track converted to 44.1 kHz stereo WAV, the outputs `vocals` and `instrumental` becoming the two takes, under audio.cpp's lease `music:audiocpp` (always on the card; `vocal_separator_device = cpu` keeps it off audio.cpp, and with no venv the job is refused). Otherwise it runs as before in an isolated one-shot Python subprocess (`KimberleyJSN/melbandroformer`, `audio-separator` code) under `CardLease` (`music:vocal_separator`) on GPU or without a lease when `vocal_separator_device = cpu`; the capability report's `engine` and reason say which and why. Accepts no `variants` parameter; both stems carry `mp.provenance/1` with `edge_kind: "derive"`, naming the engine that ran, and can be kept independently in review.
-- **Defined in:** [music/runner.py — `_run_separate_vocals`](../dpc-client/core/dpc_client_core/music/runner.py), [music/audiocpp.py — `vocal_separation_problem`](../dpc-client/core/dpc_client_core/music/audiocpp.py), [music/vocal_separator.py](../dpc-client/core/dpc_client_core/music/vocal_separator.py), [music/job_schemas.py — `normalize_params_separate_vocals`](../dpc-client/core/dpc_client_core/music/job_schemas.py)
+- **Meaning:** The Music Player job type that separates a local library track into two lossless FLAC takes (`stem` `"vocal"` and `"accompaniment"`) using Mel-Band RoFormer (MIT weights) on **audio.cpp** (family `mel_band_roformer`, task `sep`, at the precision chosen by `[music] audiocpp_mel_band_roformer_precision`, default `Mel-Band-RoFormer-GGUF/mel-band-roformer-f16.gguf` in `audiocpp_models_dir`). The track is converted to 44.1 kHz stereo WAV and the outputs `vocals` and `instrumental` become the two takes, under audio.cpp's lease `music:audiocpp` (always on the card). The legacy isolated Python venv (`audio-separator`) was retired in favour of audio.cpp; historical takes keep their `audio-separator` provenance record. Accepts no `variants` parameter; both stems carry `mp.provenance/1` with `edge_kind: "derive"`, naming the engine that ran, and can be kept independently in review.
+- **Defined in:** [music/runner.py — `_run_separate_vocals`](../dpc-client/core/dpc_client_core/music/runner.py), [music/audiocpp.py — `vocal_separation_problem`](../dpc-client/core/dpc_client_core/music/audiocpp.py), [music/job_schemas.py — `normalize_params_separate_vocals`](../dpc-client/core/dpc_client_core/music/job_schemas.py)
 
-### `vocal-separator-models`
+### `vocal-separator-models` *(retired)*
 
-- **Met in:** code, screen, wire
-- **Meaning:** The `music_model_fetcher.py` download name (`SETS["vocal_separator"]`) for the pinned Mel-Band RoFormer vocal separation checkpoint (`vocals_mel_band_roformer.ckpt`, `KimberleyJSN/melbandroformer`, MIT licence), fetched under **model download consent** into `<DPC home>/models/music/vocal-separator` once the isolated vocal-separator venv is installed.
-- **Defined in:** [music_model_fetcher.py — `VOCAL_SEPARATOR_MODELS`](../dpc-client/core/dpc_client_core/managers/music_model_fetcher.py)
+- **Met in:** historical records, older docs
+- **Meaning:** Retired download name for the former isolated Python vocal-separator venv's Mel-Band RoFormer checkpoint (`KimberleyJSN/melbandroformer`, MIT). Vocal separation now runs solely on audio.cpp (`audiocpp-mel-band-roformer-models`).
 
 ### song job
 

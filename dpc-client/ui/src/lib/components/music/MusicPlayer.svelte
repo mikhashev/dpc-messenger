@@ -838,7 +838,9 @@
         ? 'Vocal separation needs a local audio file (not a web stream)'
         : sepCap && sepCap.status !== 'supported'
           ? sepCap.reason
-          : 'Separate vocals and accompaniment into 2 FLAC stems (Mel-Band RoFormer)'
+          : sepCap && sepCap.status === 'supported' && sepCap.uses_card === false
+            ? "Separate vocals and accompaniment into 2 FLAC stems (Mel-Band RoFormer on the CPU — slow, several times the track's length)"
+            : 'Separate vocals and accompaniment into 2 FLAC stems (Mel-Band RoFormer)'
   );
 
   async function separateVocals() {

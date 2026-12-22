@@ -178,7 +178,6 @@ from .spectrogram import check_window, get_spectrogram, grid_report, load_grid
 from .runner import MusicJobRunner
 from . import describe as mp_describe
 from .stream import DEFAULT_STREAM_PORT, MusicStreamServer
-from .vocal_separator import VocalSeparator, read_config as read_vocal_separator_config
 from .yue2 import Yue2Server, read_config as read_yue2_config, scan_adapters
 
 LOCAL_WHISPER_TYPE = "local_whisper"
@@ -496,7 +495,6 @@ class MusicCommandsMixin:
     _music_jobs_instance: Optional[MusicJobStore] = None
     _music_jobs_lock: Optional[asyncio.Lock] = None
     _music_engines_instance: Optional[MusicEngines] = None
-    _vocal_separator_instance: Optional[VocalSeparator] = None
     _music_runner_instance: Optional[MusicJobRunner] = None
 
     def _music_positive_int(self, key: str, default: int) -> int:
@@ -718,7 +716,8 @@ class MusicCommandsMixin:
                                     "audio.cpp did not stop, so Whisper is not loaded on top of it")
 
     async def _music_transcribe_on_audiocpp(self, which: str, path: Path, *, purpose: str = "music Transcribe",
-                                            wait_s: Optional[float] = None, words: bool = False) -> Dict[str, Any]:
+                                            wait_s: Optional[float] = None, words: bool = False,
+                                            duration_s: Optional[float] = None) -> Dict[str, Any]:
         """The lyrics' Transcribe on audio.cpp (`which`: `qwen3_asr` or `gigaam_asr`): the track is separated by
         Mel-Band RoFormer (a 44.1 kHz stereo WAV in, the named output `vocals` back, as `runner._separate_on_audiocpp`),
         and that vocal stem goes to the speech-recognition model as a 16 kHz mono WAV, all inside one use of the
@@ -815,9 +814,16 @@ class MusicCommandsMixin:
                         async with self._music_engine_set().exclusive(AUDIOCPP_KEY, wait=wait_s != 0):
                             await engine.start(models=models)
                     work_dir = await asyncio.to_thread(engine.work_dir)
+                    # When duration_s is None, AudioCppServer.run_task sizes the CPU timeout from the decoded WAV.
+                    sep_kw: Dict[str, Any] = {}
+                    if (isinstance(duration_s, (int, float)) and not isinstance(duration_s, bool) and duration_s > 0
+                            and callable(getattr(engine, "separation_timeout_s", None))):
+                        sep_timeout = engine.separation_timeout_s(duration_s)
+                        if sep_timeout is not None:
+                            sep_kw["timeout_s"] = sep_timeout
                     separated = await run(
                         ac.MEL_BAND_ROFORMER_MODEL_ID, {}, source=path, rate=ac.MEL_BAND_ROFORMER_RATE,
-                        channels=ac.MEL_BAND_ROFORMER_CHANNELS, named_dir=work_dir)
+                        channels=ac.MEL_BAND_ROFORMER_CHANNELS, named_dir=work_dir, **sep_kw)
                     vocals = next((Path(item["audio_file"]) for item in separated.get("named_audio_outputs") or []
                                    if isinstance(item, dict) and item.get("id") == ac.MEL_BAND_ROFORMER_VOCALS
                                    and isinstance(item.get("audio_file"), str)), None)
@@ -1468,10 +1474,8 @@ class MusicCommandsMixin:
         async with self._music_jobs_lock:
             if self._music_jobs_instance is None:
                 engines = self._music_engine_set()
-                vs = self._music_vocal_separator()
                 store = MusicJobStore(self.settings.dpc_home_dir,
                                       capabilities=MusicCapabilities(engines=dict(engines.items()),
-                                                                     vocal_separator=vs,
                                                                      default_engine=engines.default,
                                                                      default_engine_source=self._music_default_engine,
                                                                      describer_probe=self._music_describer_status))
@@ -1505,20 +1509,6 @@ class MusicCommandsMixin:
                                              on_change=self._music_engine_changed),
             }, default=self._music_default_engine())
         return self._music_engines_instance
-
-    def _music_vocal_separator(self) -> VocalSeparator:
-        if self._vocal_separator_instance is None:
-            home = self.settings.dpc_home_dir
-
-            def vs_config():
-                return read_vocal_separator_config(self.settings.get, home)
-
-            self._vocal_separator_instance = VocalSeparator(
-                vs_config(),
-                dpc_home=home,
-                config_source=vs_config,
-            )
-        return self._vocal_separator_instance
 
     def _music_engine(self, engine: Any = None) -> Any:
         """One engine's supervisor: `engine` is `yue2`, `acestep` or `audiocpp`, None the default
@@ -1577,8 +1567,7 @@ class MusicCommandsMixin:
                     auto_align_needs_card=self._music_auto_align_needs_card,
                     transcribe=self._music_transcribe_for_same_style,
                     transcribe_needs_card=self._music_transcribe_needs_card,
-                    remote_engine=self._music_remote_engine,
-                    vocal_separator=self._music_vocal_separator())
+                    remote_engine=self._music_remote_engine)
             self._music_runner_instance.start()
         except Exception:
             logger.exception("music: the job runner did not start")
@@ -1619,8 +1608,6 @@ class MusicCommandsMixin:
             await runner.stop()
         if self._music_engines_instance is not None:
             await self._music_engines_instance.shutdown()
-        if self._vocal_separator_instance is not None:
-            await self._vocal_separator_instance.shutdown()
 
     def _music_engine_job(self, key: str) -> Optional[str]:
         """The job the runner is running on engine `key`, or None."""
@@ -1833,8 +1820,6 @@ class MusicCommandsMixin:
                     **{k: v for k, v in config.items() if k != "status"})
             except (ValueError, TypeError) as exc:
                 raise MusicJobError("invalid_params", str(exc), field="config") from exc
-            if self._vocal_separator_instance is not None and not self._vocal_separator_instance.alive():
-                self._vocal_separator_instance.reload_config()
             warnings = [self._music_describe_shadow_note(shadowed)] if shadowed else []
             for warning in warnings:
                 logger.warning("music: describe_alias %s saved, but %s", str(word).strip() or "auto", warning)
@@ -1916,7 +1901,7 @@ class MusicCommandsMixin:
 
     @slow_command
     async def install_music_model_files(self, engine: Any = None) -> Dict[str, Any]:
-        """Ask the owner to download an engine's model files (`engine`: yue2, acestep, vocal_separator, or an
+        """Ask the owner to download an engine's model files (`engine`: yue2, acestep, or an
         audio.cpp package: `mel_band_roformer`, `acemusic`, `yue2-rs-ftw-4.6b-v2` or `yue2-rs-ftw-4.6b`; the
         default engine when omitted), or the audio.cpp server itself (`audiocpp`, `managers/audiocpp_fetcher.py`): the Create
         panel's "Install model files" and the engine settings' Download buttons. It raises the model download
@@ -1931,10 +1916,7 @@ class MusicCommandsMixin:
         try:
             if engine == AUDIOCPP_KEY:
                 return await self._music_install_audiocpp_server()
-            if engine == "vocal_separator":
-                chosen = self._music_vocal_separator()
-                models = music_model_fetcher.for_engine(chosen.KEY)
-            elif isinstance(engine, str) and engine in music_model_fetcher.AUDIOCPP_PACKAGE_SETS:
+            if isinstance(engine, str) and engine in music_model_fetcher.AUDIOCPP_PACKAGE_SETS:
                 chosen = self._music_engine("audiocpp")
                 models = music_model_fetcher.AUDIOCPP_PACKAGE_SETS[engine]
             else:

@@ -21,7 +21,6 @@
   import {
     audioCppPackageOffer,
     audioCppServerOffer,
-    engineInstallOffer,
     packageStatusText,
     precisionChoiceText,
     precisionShown,
@@ -38,14 +37,12 @@
   } from '$lib/services/musicJobs';
   import {
     ENGINE_DEVICES,
-    VOCAL_SEPARATOR_DEVICES,
     LYRICS_TRANSCRIBERS,
     YUE2_BACKBONES,
     emptyMusicSettings,
     type MusicSettings,
   } from '$lib/utils/musicSettings';
   import {
-    SEPARATOR_DOWNLOAD_KEYS,
     audioCppDownloadKeys,
     AUDIOCPP_SERVER_DOWNLOAD_KEYS,
     commitsOnEnter,
@@ -260,24 +257,6 @@
     if (pkg.family === 'ace_step') return settingsDraft.audiocpp_ace_step_precision ?? '';
     if (pkg.family === 'ace_music') return settingsDraft.audiocpp_ace_music_precision ?? '';
     return '';   // a family this form does not know has no draft value to read
-  }
-
-  // The vocal separator's model files (its own install line, beside its fields).
-  let sepInstallBusy = $state(false);
-  let sepInstallError = $state('');
-  let vsEngine = $derived(caps?.vocal_separator ?? null);
-  let vsInstallOffer = $derived(engineInstallOffer(vsEngine, vsEngine));
-
-  async function installSeparatorModelFiles() {
-    if (downloadOf(SEPARATOR_DOWNLOAD_KEYS) !== 'ready') return;
-    sepInstallBusy = true;
-    sepInstallError = '';
-    try {
-      const a = await installEngineModelFiles('vocal_separator');
-      if (!a.ok) sepInstallError = a.message;
-    } finally {
-      sepInstallBusy = false;
-    }
   }
 </script>
 
@@ -546,47 +525,6 @@
       <p class="muted tiny">DPC never picks a lower precision for you: choose one, then Download. Download shows the size, free space and licence before anything is fetched.</p>
     {/if}
     {#if acDownloadError}<p class="field-error" role="alert">{acDownloadError}</p>{/if}
-    <div class="form-row">
-      <div class="field">
-        <label class="field-label" for="ms-vs-python">Vocal separator Python</label>
-        <input id="ms-vs-python" class="text-input" type="text" placeholder="(~/.dpc/engines/vocal-separator/.venv/...)" bind:value={settingsDraft.vocal_separator_python} onchange={() => commit('vocal_separator_python')} />
-        {@render note('vocal_separator_python')}
-      </div>
-      <div class="field">
-        <label class="field-label" for="ms-vs-models">Vocal separator checkpoint folder</label>
-        <input id="ms-vs-models" class="text-input" type="text" placeholder="(~/.dpc/models/music/vocal-separator)" bind:value={settingsDraft.vocal_separator_models_dir} onchange={() => commit('vocal_separator_models_dir')} />
-        {@render note('vocal_separator_models_dir')}
-      </div>
-      <div class="field">
-        <label class="field-label" for="ms-vs-device">Vocal separator device</label>
-        <select id="ms-vs-device" class="list-select" bind:value={settingsDraft.vocal_separator_device} onchange={() => commit('vocal_separator_device')}>
-          {#each VOCAL_SEPARATOR_DEVICES as d (d)}
-            <option value={d}>{d}</option>
-          {/each}
-        </select>
-        <span class="muted tiny">cpu runs it on the Python venv, never on audio.cpp (no GPU card lease); the others use audio.cpp when its package is here</span>
-        {@render note('vocal_separator_device')}
-      </div>
-    </div>
-    {#if vsInstallOffer?.kind === 'model_files'}
-      <div class="form-row" data-install-vocal-separator-files>
-        {#if downloadOf(SEPARATOR_DOWNLOAD_KEYS) === 'busy'}
-          <span class="muted tiny">Saving…</span>
-        {:else}
-          <button type="button" class="small-btn" onclick={installSeparatorModelFiles}
-            disabled={sepInstallBusy || downloadOf(SEPARATOR_DOWNLOAD_KEYS) !== 'ready'}>
-            {sepInstallBusy ? 'Asking…' : 'Install model files (Vocal separator)'}
-          </button>
-          {#if downloadOf(SEPARATOR_DOWNLOAD_KEYS) === 'unsaved'}
-            <span class="muted tiny" data-separator-fix-first>{fixFirstText(SEPARATOR_DOWNLOAD_KEYS, settingsDraft, $musicSettings, 'Install model files', Object.keys(errors))}</span>
-          {/if}
-        {/if}
-        <span class="muted tiny">downloads Mel-Band RoFormer weights (~871 MB, MIT) after you agree</span>
-      </div>
-    {:else if vsInstallOffer?.kind === 'program_missing'}
-      <p class="muted tiny">Vocal separator venv missing — run <code>tools/music/install_vocal_separator.py</code> first, then download model files.</p>
-    {/if}
-    {#if sepInstallError}<p class="field-error" role="alert">{sepInstallError}</p>{/if}
     <div class="form-row">
       <div class="field">
         <label class="field-label" for="ms-agent-queue">Agent queue max</label>

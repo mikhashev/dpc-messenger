@@ -633,10 +633,10 @@ describe('review #954: fixFirstText wording and when it speaks', () => {
         expect(fixFirstText(keys, form, stored))
             .toBe('Fix the precision in this row, "audio.cpp model packages folder" above and "audio.cpp server" above, then Download.');
     });
-    it('P2-2: the separator names its own button', () => {
-        const form = { ...stored, vocal_separator_python: 'py' };
-        expect(fixFirstText(['vocal_separator_python', 'vocal_separator_models_dir'], form, stored, 'Install model files'))
-            .toBe('Fix "Vocal separator Python" above, then Install model files.');
+    it('P2-2: the action label can be customised', () => {
+        const form = { ...stored, audiocpp_binary: 'x.exe' };
+        expect(fixFirstText(['audiocpp_binary'], form, stored, 'Install server'))
+            .toBe('Fix "audio.cpp server" above, then Install server.');
     });
     it('P2-2: with the refused keys given, a value still being typed is not told to be fixed', () => {
         const form = { ...stored, audiocpp_models_dir: 'D:/x', audiocpp_binary: 'x.exe' };
@@ -651,7 +651,7 @@ describe('review #954: the card and the player are wired to those rules (source 
     });
     it('P2-2: both fix-first cells pass their button word and the refused keys', () => {
         expect(settingsCard).toMatch(/settingsDraft, \$musicSettings, 'Download', Object\.keys\(errors\)/);
-        expect(settingsCard).toMatch(/SEPARATOR_DOWNLOAD_KEYS, settingsDraft, \$musicSettings, 'Install model files', Object\.keys\(errors\)/);
+        expect(settingsCard).toMatch(/AUDIOCPP_SERVER_DOWNLOAD_KEYS, settingsDraft, \$musicSettings, 'Download', Object\.keys\(errors\)/);
     });
     it('P3: Close stays open when the gear was pressed again while it saved', () => {
         expect(settingsCard).toMatch(/const asked = jump;[\s\S]*jump !== asked\) return;/);

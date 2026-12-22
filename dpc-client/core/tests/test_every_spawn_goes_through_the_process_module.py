@@ -73,12 +73,6 @@ ALLOWED: Dict[Tuple[str, str], Dict[str, Optional[str]]] = {
                   "and main.py under [comfyui] install_dir, registers the child as the subsystem "
                   "comfyui_server and reports its end (ADR-046 point 5, ADR-057 D1)",
     },
-    ("dpc_client_core/music/vocal_separator.py", "VocalSeparator.separate"): {
-        "reason": "as the music engines: the one-shot vocal separator runs for minutes, streams its "
-                  "output to a log file line by line and is killed as a tree when its job is cancelled, "
-                  "which run_supervised does not do; it registers the child as model_child / "
-                  "vocal_separator at once and reports its end on every path (ADR-046 point 5, ADR-051)",
-    },
     ("dpc_client_core/job_object.py", "_launch_explorer"): {
         "reason": "a hand-off whose purpose is to leave the backend's kill-on-close job: "
                   "explorer.exe passes the URL to the running shell and exits at once, and "
