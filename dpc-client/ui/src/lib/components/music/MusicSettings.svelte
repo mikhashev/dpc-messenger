@@ -20,6 +20,7 @@
   import { formatSize } from '$lib/utils/downloadProgress';
   import {
     audioCppPackageOffer,
+    audioCppServerOffer,
     engineInstallOffer,
     packageStatusText,
     precisionChoiceText,
@@ -46,6 +47,7 @@
   import {
     SEPARATOR_DOWNLOAD_KEYS,
     audioCppDownloadKeys,
+    AUDIOCPP_SERVER_DOWNLOAD_KEYS,
     commitsOnEnter,
     createAutosave,
     downloadState,
@@ -228,6 +230,8 @@
   // missing, its Download through the same consent dialog (size, free space, licence first).
   let acPackages = $derived<AudioCppPackage[]>(caps?.audiocpp?.packages ?? []);
   let acBinaryPresent = $derived(!!caps?.audiocpp?.install?.binary_present);
+  // The server itself: its own Download, first, while it is missing (its packages wait for it).
+  let acServer = $derived(audioCppServerOffer(caps));
   let acDownloadBusy = $state<string | null>(null);
   let acDownloadError = $state('');
   // The YuE2 rows share one precision setting: one choice cell spans them.
@@ -423,7 +427,7 @@
     <div class="form-row">
       <div class="field">
         <label class="field-label" for="ms-ac-binary">audio.cpp server</label>
-        <input id="ms-ac-binary" class="text-input" type="text" placeholder="(~/.dpc/engines/audio.cpp/v0.9.8-mr3-acemusic/audiocpp_server)" bind:value={settingsDraft.audiocpp_binary} onchange={() => commit('audiocpp_binary')} />
+        <input id="ms-ac-binary" class="text-input" type="text" placeholder="(the build DPC downloads)" bind:value={settingsDraft.audiocpp_binary} onchange={() => commit('audiocpp_binary')} />
         {@render note('audiocpp_binary')}
       </div>
       <div class="field">
@@ -443,6 +447,23 @@
         {@render note('audiocpp_models_dir')}
       </div>
     </div>
+    {#if acServer?.kind === 'download'}
+      {@const dl = downloadOf(AUDIOCPP_SERVER_DOWNLOAD_KEYS)}
+      <div class="form-row" data-audiocpp-server-missing>
+        {#if dl === 'busy'}
+          <span class="muted tiny">Saving…</span>
+        {:else if dl === 'unsaved'}
+          <span class="muted tiny">{fixFirstText(AUDIOCPP_SERVER_DOWNLOAD_KEYS, settingsDraft, $musicSettings, 'Download', Object.keys(errors))}</span>
+        {:else}
+          <button type="button" class="small-btn" data-audiocpp-server-download
+            onclick={() => downloadAudioCppPackage('audiocpp', AUDIOCPP_SERVER_DOWNLOAD_KEYS)} disabled={acDownloadBusy !== null}
+            aria-label="Download the audio.cpp server">{acDownloadBusy === 'audiocpp' ? 'Asking…' : `Download audio.cpp server${acServer.sizeBytes != null ? ` ${formatSize(acServer.sizeBytes)}` : ''}`}</button>
+        {/if}
+        <span class="muted tiny">{AUDIOCPP_SERVER_MISSING_TEXT}</span>
+      </div>
+    {:else if acServer}
+      <p class="warn-text" role="status" data-audiocpp-server-not-offered>{acServer.reason}</p>
+    {/if}
     {#if acPackages.length}
       <div class="ac-wrap">
       <table class="ac-packages" data-audiocpp-packages>
@@ -523,9 +544,6 @@
       </table>
       </div>
       <p class="muted tiny">DPC never picks a lower precision for you: choose one, then Download. Download shows the size, free space and licence before anything is fetched.</p>
-    {/if}
-    {#if acPackages.some(pkg => audioCppPackageOffer(pkg, acBinaryPresent)?.kind === 'server_missing')}
-      <p class="muted tiny" data-audiocpp-server-missing>{AUDIOCPP_SERVER_MISSING_TEXT}</p>
     {/if}
     {#if acDownloadError}<p class="field-error" role="alert">{acDownloadError}</p>{/if}
     <div class="form-row">

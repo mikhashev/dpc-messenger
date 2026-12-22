@@ -138,6 +138,9 @@ export function audioCppDownloadKeys(family: string, hasSetting: boolean): strin
     return [...own, 'audiocpp_models_dir', 'audiocpp_binary'];
 }
 
+/** The key the audio.cpp server's own Download depends on: a path of the person's own is run instead of it. */
+export const AUDIOCPP_SERVER_DOWNLOAD_KEYS: readonly string[] = ['audiocpp_binary'];
+
 /** The keys the vocal separator's "Install model files" depends on. */
 export const SEPARATOR_DOWNLOAD_KEYS: readonly string[] = [
     'vocal_separator_python', 'vocal_separator_models_dir', 'vocal_separator_device',

@@ -224,14 +224,17 @@ export interface EngineAttribution {
 export interface EngineInstall {
     binary_present: boolean;
     model_files_present: boolean;
-    download_name: string;
+    /** null: nothing to download (audio.cpp's own entry when its server is here or cannot be offered). */
+    download_name: string | null;
+    /** What the audio.cpp server's download fetches (audio.cpp's own entry only). */
+    size_bytes?: number | null;
     /** The word `install_music_model_files` takes when it is not the engine's own key: ACE-Step's audio.cpp package
      *  (`ace_step`) while acestep.cpp is not here and audio.cpp is. */
     install_key?: string;
 }
 
 /** What the engine card offers for a not-installed engine: the model files' download when only
- *  they are missing, a plain line when the program itself is missing (DPC does not fetch it yet),
+ *  they are missing, a plain line when the program itself is missing (`engineProgramMissingText`),
  *  else nothing. Read from the live state and the report's `install`. */
 export type EngineInstallOffer =
     | { kind: 'model_files'; downloadName: string; installKey?: string }
@@ -243,7 +246,7 @@ export function engineInstallOffer(engine: MusicEngine | null | undefined,
     const install = info?.install;
     if (!engine || engine.state !== 'not_installed' || !install) return null;
     if (!install.binary_present) return { kind: 'program_missing' };
-    if (!install.model_files_present) return { kind: 'model_files', downloadName: install.download_name, installKey: install.install_key };
+    if (!install.model_files_present) return { kind: 'model_files', downloadName: install.download_name ?? '', installKey: install.install_key };
     return null;
 }
 
@@ -301,8 +304,8 @@ export function precisionShown(pkg: AudioCppPackage, draft?: string | null): Aud
 }
 
 /** What the engine settings show beside a package: its Download button when the chosen precision is
- *  missing and the audio.cpp server is here; a plain line when the server itself is missing (DPC does
- *  not download it yet); nothing when the package is here. */
+ *  missing and the audio.cpp server is here; nothing to press when the server itself is missing (it has a
+ *  Download of its own, `audioCppServerOffer`); nothing when the package is here. */
 export type AudioCppPackageOffer =
     | { kind: 'download'; installKey: string; label: string; sizeBytes: number | null }
     | { kind: 'server_missing' }
@@ -321,16 +324,45 @@ export function audioCppPackageOffer(pkg: AudioCppPackage | null | undefined,
              sizeBytes: missing ?? chosen?.size_bytes ?? null };
 }
 
-/** The line where the audio.cpp server is missing: its packages are not offered, and why. */
+/** The line beside the audio.cpp server's Download button. */
 export const AUDIOCPP_SERVER_MISSING_TEXT =
-    'The audio.cpp server is not installed, so its packages are not offered for download. DPC does not ' +
-    'download the server yet (a later DPC release publishes its own build); set the audio.cpp server field ' +
-    'to an audiocpp_server you have.';
+    'The audio.cpp server is not installed, so its packages are not offered for download. Download it first: ' +
+    'the size, free space and licence are shown before anything is fetched.';
 
-/** The plain line when the engine program is missing: no download is offered for it. `program` names
- *  the program when it is not the engine's own (ACE Music runs on the audio.cpp server). */
-export function programMissingText(label: string, program?: string): string {
-    return `The ${program ?? `${label} program`} itself is not installed yet. DPC cannot download it for you yet; ` +
+/** What the engine settings show for the audio.cpp server: its Download while it is missing and DPC has a build
+ *  for this machine, else the core's reason (no build here, or the server field names a file that is not there);
+ *  nothing when the server is here or the core says nothing of it. */
+export type AudioCppServerOffer =
+    | { kind: 'download'; sizeBytes: number | null }
+    | { kind: 'not_offered'; reason: string }
+    | null;
+
+export function audioCppServerOffer(caps: MusicCapabilities | null | undefined): AudioCppServerOffer {
+    const install = caps?.audiocpp?.install;
+    if (!install || install.binary_present) return null;
+    if (install.download_name) return { kind: 'download', sizeBytes: install.size_bytes ?? null };
+    return { kind: 'not_offered', reason: caps?.audiocpp?.reason || 'audio.cpp is not installed.' };
+}
+
+/** What Create says when nothing here can run `label`: what is missing and where its Download is. A core
+ *  without an audio.cpp entry gets the plain line about the engine's own program. */
+export function engineProgramMissingText(label: string, caps: MusicCapabilities | null | undefined): string {
+    const server = audioCppServerOffer(caps);
+    if (server?.kind === 'download') {
+        return `Nothing here can run ${label} yet: the audio.cpp server is not installed. Download it in ` +
+            "Engine settings… below (beside the audio.cpp fields), then the engine's model package there.";
+    }
+    if (server?.kind === 'not_offered') return `Nothing here can run ${label} yet: ${server.reason}`;
+    if (caps?.audiocpp?.install?.binary_present) {
+        return `Nothing here can run ${label} yet: the audio.cpp server is installed, its model package for this ` +
+            'engine is not. Download it in Engine settings… below, in the audio.cpp table.';
+    }
+    return programMissingText(label);
+}
+
+/** The plain line when the engine's own program is missing: no download is offered for it. */
+export function programMissingText(label: string): string {
+    return `The ${label} program itself is not installed yet. DPC cannot download it for you yet; ` +
         'it has to be built by hand (the engine line above says what is missing).';
 }
 

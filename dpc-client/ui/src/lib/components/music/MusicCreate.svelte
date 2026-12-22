@@ -81,7 +81,7 @@
     remoteSupport,
     jobNodeText,
     remoteInstrumentalText,
-    programMissingText,
+    engineProgramMissingText,
     engineAttribution,
     showsAceMusicCredit,
     takesVocalLanguage,
@@ -397,7 +397,7 @@
         <span class="muted tiny">downloads the {installName} after you agree; the size, free space and licence are shown first{#if installOffer.installKey === 'ace_step'}. acestep.cpp is not installed, so ACE-Step's songs from text, covers and region edits run on audio.cpp once this package is here; same style and a song from a track's lyrics still need acestep.cpp{/if}{#if selectedEngine === 'yue2'}. This is enough for songs from text; an instrumental also needs the instrumental adapter, and a cover or same style needs more parts, which this download does not bring yet{/if}</span>
       </div>
     {:else if installOffer?.kind === 'program_missing'}
-      <p class="warn-text" role="status" data-engine-program-missing>{programMissingText(engineLabel, selectedEngine === 'acemusic' ? 'audio.cpp server' : undefined)}</p>
+      <p class="warn-text" role="status" data-engine-program-missing>{engineProgramMissingText(engineLabel, caps)}</p>
     {/if}
     <div class="form-row default-engine-row">
       <label class="field-label" for="mc-default-engine">Default engine</label>

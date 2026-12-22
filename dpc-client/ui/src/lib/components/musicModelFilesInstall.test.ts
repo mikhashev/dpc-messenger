@@ -34,7 +34,7 @@ describe('the Create panel\'s install line', () => {
         const [files, program] = block.split("{:else if installOffer?.kind === 'program_missing'}");
         expect(files).toContain('onclick={installModelFiles}');
         expect(files).toContain('Install model files');
-        expect(program).toContain("{programMissingText(engineLabel, selectedEngine === 'acemusic' ? 'audio.cpp server' : undefined)}");
+        expect(program).toContain("{engineProgramMissingText(engineLabel, caps)}");
         expect(program).not.toContain('<button');
         expect(create).toContain('let installOffer = $derived(engineInstallOffer(engine, caps?.engines?.[selectedEngine]));');
     });
@@ -65,10 +65,17 @@ describe('the music settings\' audio.cpp packages', () => {
         expect(block).toMatch(/\{:else if dl === 'ready' && offer\?\.kind === 'download'\}[\s\S]*onclick=\{\(\) => downloadAudioCppPackage\(offer\.installKey, audioCppDownloadKeys\(pkg\.family, !!pkg\.setting\)\)\}/);
         // The button says what it fetches: the missing files' size, not the package's (team chat 751).
         expect(block).toContain("`Download ${offer.sizeBytes != null ? formatSize(offer.sizeBytes) : ''}`");
-        expect(block).toContain('{AUDIOCPP_SERVER_MISSING_TEXT}');
         // the press is the same command as Install model files: the core raises the consent dialog
         expect(settings).toMatch(/async function downloadAudioCppPackage\(installKey: string, keys: readonly string\[\]\) \{[\s\S]{0,300}await installEngineModelFiles\(installKey\)/);
         expect(block).not.toContain('ModelDownloadDialog');
+    });
+
+    it('the server has its own Download before the packages, through the same command, and a reason when it has none', () => {
+        const block = settings.slice(settings.indexOf("{#if acServer?.kind === 'download'}"), settings.indexOf('{#if acPackages.length}'));
+        expect(settings.indexOf("{#if acServer?.kind === 'download'}")).toBeGreaterThan(settings.indexOf('id="ms-ac-models"'));
+        expect(block).toContain("onclick={() => downloadAudioCppPackage('audiocpp', AUDIOCPP_SERVER_DOWNLOAD_KEYS)}");
+        expect(block).toContain('{AUDIOCPP_SERVER_MISSING_TEXT}');
+        expect(block).toMatch(/\{:else if acServer\}[\s\S]*\{acServer\.reason\}/);
     });
 
     it('a save reads the engines again, so the package line follows a precision chosen anew', () => {
