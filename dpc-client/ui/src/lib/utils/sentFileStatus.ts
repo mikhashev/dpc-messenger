@@ -15,7 +15,7 @@ function reasonText(row: SentFileStatus): string {
     switch (reason) {
         case 'user_rejected': return 'refused';
         case 'firewall_denied': return row.denial_reason ? `refused: ${row.denial_reason}` : 'refused by their rules';
-        case 'no_answer': return 'the offer lapsed with no answer';
+        case 'no_answer': return 'no answer in 2 minutes';
         case 'user_cancelled': return 'cancelled';
         case 'peer_disconnected': return 'the connection was lost';
         case 'offline': return 'was not connected';

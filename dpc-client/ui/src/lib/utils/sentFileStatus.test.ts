@@ -17,7 +17,7 @@ describe('the words after a sent file', () => {
         [{ status: 'waiting' }, 'waiting'],
         [{ status: 'delivered' }, 'delivered'],
         [{ status: 'not_delivered', reason: 'user_rejected' }, 'not delivered: refused'],
-        [{ status: 'not_delivered', reason: 'no_answer' }, 'not delivered: the offer lapsed with no answer'],
+        [{ status: 'not_delivered', reason: 'no_answer' }, 'not delivered: no answer in 2 minutes'],
         [{ status: 'not_delivered', reason: 'node_stopped' }, 'not delivered: this app stopped before it was delivered'],
         [{ status: 'not_delivered', reason: 'firewall_denied', denial_reason: 'too large' }, 'not delivered: refused: too large'],
         [{ status: 'not_delivered', reason: 'a_later_word' }, 'not delivered: the transfer failed (a_later_word)'],
