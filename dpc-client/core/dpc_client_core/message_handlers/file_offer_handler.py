@@ -460,9 +460,13 @@ class FileOfferHandler(MessageHandler):
         )
 
         # A file of a message the person has answered already: the sender holds back
-        # what its upload slots have no room for, and the question listed it.
+        # what its upload slots have no room for, and the question listed it. A refusal
+        # holds also for an offer that would be taken unasked: "always allow" may have
+        # been ticked with that very refusal.
         earlier_answer = (file_transfer_manager.offer_answers.answer_for(transfer)
-                          if waits_for_person and open_request is None else None)
+                          if open_request is None else None)
+        if earlier_answer == ACCEPTED and not waits_for_person:
+            earlier_answer = None  # taken unasked anyway, the way such a file always is
 
         self._audit_file_offer(
             collapsed=False,

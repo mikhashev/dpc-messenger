@@ -53,6 +53,16 @@ def group_member_status(members: List[str], me: str, connected) -> Dict[str, Dic
             for m in members if m != me}
 
 
+def note_recorded(manager: Any, conversation_id: str, message_id: str, attachments: List[Dict[str, Any]]) -> None:
+    """The message was just recorded: its `waiting` files are this run's to finish from now on, the ones
+    still being hashed or held back for an upload slot included (`settled_attachment` reads this)."""
+    for index, attachment in enumerate(attachments):
+        rows = attachment.get("member_status") or {conversation_id: attachment}
+        manager.open_sent_files.update(
+            (conversation_id, message_id, index, node) for node, row in rows.items()
+            if row.get("status") in OPEN_STATUSES)
+
+
 def _monitor(manager: Any, conversation_id: Optional[str]) -> Any:
     get = getattr(getattr(manager, "service", None), "_get_or_create_conversation_monitor", None)
     return get(conversation_id) if conversation_id and callable(get) else None

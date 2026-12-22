@@ -476,6 +476,7 @@ async def test_file_offer_already_received_and_rejected_description():
 
     ftm = SimpleNamespace(
         file_requests=None,
+        offer_answers=OfferAnswers(),
         active_transfers={},
         _file_transfer_decision=AsyncMock(return_value=FileTransferDecision(FILE_TRANSFER_ALLOW, "", "group")),
         _send_file_cancel=AsyncMock(),

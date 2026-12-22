@@ -167,6 +167,25 @@ async def test_a_sender_that_restarts_shows_its_open_offers_as_not_delivered(net
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("chat", ["one-to-one", "group"])
+async def test_a_file_held_back_for_a_slot_reads_as_waiting_when_the_chat_is_opened_again(net, tmp_path, chat):
+    a, _b = pair(net, tmp_path)
+    if chat == "group":
+        result = await a.service.send_group_attachments(GROUP, a.outbox(5), text="")
+        conversation = GROUP
+    else:
+        result = await a.service.send_p2p_attachments(B, a.outbox(5))
+        conversation = B
+    await net.settle()
+    assert len(net.sent(A, "FILE_OFFER")) == 3   # two wait for a slot
+    files = await shown(a, conversation)
+    rows = [f["member_status"][B] if chat == "group" else f for f in files]
+    assert words(rows) == [("waiting", None)] * 5
+    again = await a.service.send_attachments_again(conversation, result["message_id"])
+    assert again["status"] == "error", "a file still waiting is not offered twice"
+
+
+@pytest.mark.asyncio
 async def test_a_record_from_before_the_words_is_shown_as_it_was(net, tmp_path):
     a, _b = pair(net, tmp_path)
     a.monitor(B).add_message("user", "old", [{"type": "file", "filename": "x.txt", "status": "completed"}],

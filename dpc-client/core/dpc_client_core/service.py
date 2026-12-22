@@ -58,7 +58,7 @@ from .hub_client import HubClient
 from .p2p_manager import P2PManager, peer_proof
 from .processed_message_ids import ProcessedMessageIds
 from . import attachment_offers
-from .sent_file_status import WAITING, group_member_status, own_record, settled_attachment
+from .sent_file_status import WAITING, group_member_status, note_recorded, own_record, settled_attachment
 from .own_addresses import lan_addresses
 from .llm_manager import LLMManager, PROVIDER_MAP, entry_point_for
 from . import provider_alias_refs
@@ -10481,6 +10481,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                 # No record names the copy yet: it would be a file nothing points at.
                 local_path.unlink(missing_ok=True)
                 raise
+            note_recorded(self.file_transfer_manager, group_id, message_id, [attachment])
             # save_history does not raise: on a write error it logs and answers
             # False, and the record stays in memory, unsaved, naming the copy, so
             # the next save writes it. Removing the copy here would leave that
@@ -10793,6 +10794,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                         message_id=image_msg_id,
                         sender_type="human",
                     )
+                    note_recorded(self.file_transfer_manager, group_id, image_msg_id, [attachment])
                     _group_monitor.save_history()
                     msg_index = _group_monitor.get_last_msg_index()
                 await self.local_api.broadcast_event("group_file_received", {
@@ -11173,6 +11175,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                 message_id=bundle_msg_id,
             )
             created_paths.clear()  # recorded in history now
+            note_recorded(self.file_transfer_manager, group_id, bundle_msg_id, built_attachments)
             record = own_record(self.file_transfer_manager, _group_monitor, bundle_msg_id)
             if record is not None:
                 # `Send again` offers the file as what it was, one of a bundle.
@@ -11421,6 +11424,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                 message_id=bundle_msg_id,
             )
             created_paths.clear()
+            note_recorded(self.file_transfer_manager, node_id, bundle_msg_id, built_attachments)
             if monitor.save_history() is False:
                 logger.warning("P2P bundle %s recorded for %s but history save returned False", bundle_msg_id, node_id)
             msg_index = monitor.get_last_msg_index()
@@ -11637,6 +11641,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                         message_id=message_id,
                         sender_type="human",
                     )
+                    note_recorded(self.file_transfer_manager, group_id, message_id, [attachment])
                     msg_index = _group_monitor.get_last_msg_index()
                 await self.local_api.broadcast_event("group_file_received", {
                     "sender_node_id": "user",

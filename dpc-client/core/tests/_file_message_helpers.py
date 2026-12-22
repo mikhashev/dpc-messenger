@@ -159,6 +159,7 @@ class Node:
         s.hub_client = None
         s.llm_manager = MagicMock(providers={})
         s.group_manager = SimpleNamespace(
+            _get_conversation_dir=self.conversation_dir,
             get_group=lambda g: SimpleNamespace(group_id=g, members=[self.me, *self.peers], name="team"))
         s._processed_message_ids, s._max_processed_ids = set(), 10000
         s._upload_semaphore = asyncio.Semaphore(3)

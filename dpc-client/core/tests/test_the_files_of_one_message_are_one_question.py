@@ -387,3 +387,20 @@ async def test_a_group_message_is_one_question_too_and_its_sender_sees_each_memb
     assert {f["member_status"][C]["reason"] for f in a.attachments(GROUP)} == {"user_rejected"}
 
 
+
+
+@pytest.mark.asyncio
+async def test_a_listed_file_refused_with_always_allow_is_refused_in_a_group_too(net, tmp_path):
+    a = Node(net, tmp_path, "a", "b")
+    b = Node(net, tmp_path, "b", "a")
+    await a.service.send_group_attachments(GROUP, a.outbox(5), text="")
+    await net.settle()
+    offered, to_come = open_rows(b.questions())
+    assert to_come == [3, 4]
+    # From now on the sender is allowed: its group files are taken without a question...
+    await answer(b, accept=offered.values(), accept_listed=[3], reject_listed=[4], remember=True)
+    await net.until(lambda: all(f["member_status"][B]["status"] in ("delivered", "not_delivered")
+                                for f in a.attachments(GROUP)), "every file ends")
+    # ...but the one just refused stays refused.
+    assert [f["member_status"][B]["status"] for f in a.attachments(GROUP)] == ["delivered"] * 4 + ["not_delivered"]
+    assert b.received(GROUP) == [f"clip{i}.mp4" for i in range(4)]
