@@ -225,10 +225,11 @@ def install_resumable(
 ) -> None:
     """`install_with_staging_swap` whose download can be cancelled and continued.
 
-    A cancel (`music_model_fetcher.DownloadCancelled`) and a failed connection or write
-    (`DownloadError`, OSError) keep what arrived in `<root>.download`, as does a restart of DPC; the next install
-    continues from it with a Range request. Any other failure leaves nothing behind. The archives are
-    unpacked only when all are here, so a cancel never throws away one that arrived.
+    A cancel (`music_model_fetcher.DownloadCancelled`), a failed connection and a failed write
+    (`DownloadError`, OSError: a disk that fills up while unpacking included) keep what arrived in
+    `<root>.download`, as does a restart of DPC; the next install continues from it with a Range
+    request. Any other failure leaves nothing behind. The archives are unpacked only when all are
+    here and deleted only when the install is in place, so none that arrived is fetched twice.
     """
     from .music_model_fetcher import DownloadCancelled, DownloadError
 
@@ -239,16 +240,14 @@ def install_resumable(
     archives = _pinned_archives(assets, url_base)
     keep = False
     try:
-        try:
-            _fetch_archives(downloads, archives, progress)
-        except (DownloadCancelled, DownloadError, OSError):
-            keep = True
-            raise
+        _fetch_archives(downloads, archives, progress)
         staging.mkdir(parents=True)
         for pinned in archives:
             extract_archive(downloads / pinned.name, staging)
-            (downloads / pinned.name).unlink()
         _swap_in(root, staging, marker, check)
+    except (DownloadCancelled, DownloadError, OSError):
+        keep = True
+        raise
     finally:
         shutil.rmtree(staging, ignore_errors=True)
         if not keep:

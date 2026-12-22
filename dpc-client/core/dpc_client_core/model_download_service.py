@@ -107,8 +107,9 @@ def _stated_size_source(other: Any, config: Optional[Dict[str, Any]] = None) -> 
 
 def _needed_bytes(size_bytes: Optional[int], installed_bytes: Optional[int]) -> Optional[float]:
     """Free space a download needs; None when its size is unknown. An unstated
-    installed size adds nothing, it is not read as a known 0."""
-    if not size_bytes:
+    installed size adds nothing, it is not read as a known 0. A size of 0 is known:
+    everything has arrived, and unpacking it still needs its room."""
+    if size_bytes is None:
         return None
     return (size_bytes + (installed_bytes or 0)) * _FREE_SPACE_MARGIN
 
@@ -797,8 +798,8 @@ class ModelDownloadService:
             size, installed = asked.get("size_bytes"), asked.get("installed_bytes")
             size_min, installed_min = asked.get("size_bytes_min"), asked.get("installed_bytes_min")
             free = await asyncio.to_thread(_free_bytes, _for_alias(other.location, config))
-            if getattr(other, "missing_files", None) is not None:
-                # A module that lists its files reads its size from the folder (no network), and a .part has
+            if getattr(other, "missing_files", None) is not None or getattr(other, "CANCELLABLE", False):
+                # A module that keeps a .part reads its size from the folder (no network), and the .part has
                 # grown, or been left, since the ask: the free space is read now, so is what is still to fetch.
                 size = await asyncio.to_thread(_for_alias, other.size_bytes, config)
         else:

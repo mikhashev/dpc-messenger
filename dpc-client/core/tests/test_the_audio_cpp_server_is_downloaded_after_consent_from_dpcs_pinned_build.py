@@ -345,6 +345,29 @@ def test_a_connection_that_drops_for_good_keeps_what_arrived(monkeypatch, home, 
     assert fetcher.is_present()
 
 
+@pytest.mark.parametrize("fails_at", ["bin.zip", "cudart.zip", "swap"])
+def test_a_disk_that_fills_up_after_the_fetch_keeps_the_archives(monkeypatch, home, windows, fails_at):
+    asked = serve(monkeypatch, fetcher.WINDOWS_X64, windows_archives())
+    extract = pin.extract_archive
+
+    def full(*a, **kw):
+        raise OSError(28, "No space left on device")
+
+    with monkeypatch.context() as m:
+        if fails_at == "swap":
+            m.setattr(pin, "_swap_in", full)
+        else:
+            m.setattr(pin, "extract_archive", lambda a, d: full() if a.name == fails_at else extract(a, d))
+        with pytest.raises(OSError, match="No space left"):
+            fetcher.download()
+    assert not fetcher.is_present() and fetcher.size_bytes() == 0
+    assert not list(home.rglob("*.staging"))
+    asked.clear()
+    fetcher.download()
+    assert asked == [] and fetcher.is_present()
+    assert [p.name for p in fetcher.install_root().parent.iterdir()] == ["windows-x64-cuda13.3"]
+
+
 def test_a_whole_archive_damaged_since_the_cancel_is_fetched_again(monkeypatch, home, windows):
     archives = windows_archives()
     asked = serve(monkeypatch, fetcher.WINDOWS_X64, archives)
@@ -540,6 +563,27 @@ def test_the_running_download_can_be_cancelled_through_the_service(monkeypatch, 
     asked.clear()
     assert asyncio.run(service.download_model(NAME))["status"] == "success"
     assert asked[0].endswith("/bin.zip#16") and fetcher.is_present()
+
+
+@pytest.mark.parametrize("free,refused", [("little", True), ("enough for the rest", False)])
+def test_a_resumed_download_is_measured_by_what_is_left_not_by_what_was_asked(
+        monkeypatch, home, windows, tmp_path, free, refused):
+    host = _Host(home, tmp_path)
+    service = host.model_download_service
+    archives = windows_archives()
+    whole = sum(map(len, archives.values()))
+    serve(monkeypatch, fetcher.WINDOWS_X64, archives)
+    monkeypatch.setattr(fetcher, "installed_bytes", lambda: 100)
+    monkeypatch.setattr(mds, "_free_bytes", lambda path: 10 ** 13)
+    asyncio.run(host.install_music_model_files("audiocpp"))   # the ask states the whole size
+    with pytest.raises(mmf.DownloadCancelled):
+        fetcher.download(_Reporter(len(archives["bin.zip"]) + 1))
+    left = fetcher.size_bytes()
+    assert left < whole
+    room = int((left + 100) * 1.1)
+    monkeypatch.setattr(mds, "_free_bytes", lambda path: room - 5 if free == "little" else room + 5)
+    result = asyncio.run(service.download_model(NAME))
+    assert (result["status"] == "error") is refused and fetcher.is_present() is not refused
 
 
 @pytest.mark.parametrize("case", ["no build", "override"])

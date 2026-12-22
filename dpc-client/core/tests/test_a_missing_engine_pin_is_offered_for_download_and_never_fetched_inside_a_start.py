@@ -304,6 +304,8 @@ def test_enough_free_space_is_size_plus_installed_times_one_point_one():
     assert mds._short_of_space(1000, None, 1099)
     assert not mds._short_of_space(1000, None, 1100)
     assert not mds._short_of_space(None, 500, 1)
+    assert mds._short_of_space(0, 500, 549) and not mds._short_of_space(0, 500, 551)   # all here, not unpacked
+    assert not mds._short_of_space(0, None, 0)
     assert not mds._short_of_space(1000, 500, None)
     assert mds._stated_installed_bytes(mds.camoufox_binary) is None
 
