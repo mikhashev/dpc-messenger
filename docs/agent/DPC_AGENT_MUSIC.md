@@ -443,7 +443,7 @@ Failures read `⚠️ <doing> failed: <code>: <message>`.
   like the other music engines: it shows in the engine status as `audiocpp`, holds the card as
   `music:audiocpp`, keeps one model loaded, and unloads it when it lets go of the card. A
   `separate_vocals` job runs on it when the server binary and the Mel-Band RoFormer package are both
-  there, always on the card; without either, it is unsupported and the capability's reason says why. A `generate_from_text` job on `acemusic` runs on
+  there (on the card when a usable GPU is present, or slowly on the CPU without one); without either, it is unsupported and the capability's reason says why. A `generate_from_text` job on `acemusic` runs on
   it with the ACE Music V1 Flash package, one request per variant; without the server or the package
   `acemusic` is `not_installed` and says which. Each package is loaded at the precision the person chose
   (`audiocpp_mel_band_roformer_precision`: `f16` default or `q8_0`; `audiocpp_ace_music_precision`:
