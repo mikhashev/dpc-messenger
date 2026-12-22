@@ -404,6 +404,8 @@ class FileOfferHandler(MessageHandler):
                 existing_transfer.filename == filename and
                 existing_transfer.size_bytes == size_bytes and
                 existing_transfer.direction == "download" and
+                existing_transfer.bundle_message_id == bundle_message_id and
+                existing_transfer.attachment_index == attachment_index and
                 existing_transfer.status.value == "pending"):
                 transfer_type = 'IMAGE' if is_image else 'VOICE' if is_voice else 'FILE'
                 self.logger.warning(
@@ -413,6 +415,55 @@ class FileOfferHandler(MessageHandler):
                 )
                 return None
 
+        # Auto-accept voice messages, images, and group files (v0.19.1+) - these are
+        # automatically accepted without showing a dialog, similar to how text messages work.
+        # Voice messages: Typically small (< 10MB), personal communication
+        # Images (screenshots): Pasted from clipboard, shared in conversation context
+        # Group files: Shared in group chat context, should flow like messages
+        waits_for_person = awaiting_permission or not (
+            is_voice or is_image or group_id or open_request is not None)
+
+        from ..managers.file_transfer_manager import FileTransfer, OFFER_ANSWER_DEADLINE_S, TransferStatus
+        from ..managers.offer_answers import ACCEPTED, REJECTED, read_attachment_list
+        total_chunks = (size_bytes + chunk_size - 1) // chunk_size
+
+        transfer = FileTransfer(
+            transfer_id=transfer_id,
+            filename=filename,
+            size_bytes=size_bytes,
+            hash=hash_value,
+            mime_type=mime_type,
+            chunk_size=chunk_size,
+            node_id=sender_node_id,
+            direction="download",
+            status=TransferStatus.PENDING,
+            chunks_received=set(),
+            total_chunks=total_chunks,
+            chunk_hashes=chunk_hashes,  # v0.11.1: Store for per-chunk verification
+            chunks_failed=set(),  # v0.11.1: Track failed chunks for retry
+            retry_count={},  # v0.11.1: Track retry attempts per chunk
+            image_metadata=image_metadata,  # Store image metadata for chat display (v0.12.0+)
+            voice_metadata=voice_metadata,  # Store voice metadata for chat display (v0.13.0+)
+            text=text,
+            group_id=group_id,            # Group ID for group file transfers (v0.19.0+)
+            sender_node_id=author_node_id,
+            message_id=message_id,
+            bundle_message_id=bundle_message_id,
+            attachment_index=attachment_index,
+            attachment_count=attachment_count,
+            attachment_list=read_attachment_list(
+                payload.get("attachment_list"), count=attachment_count, index=attachment_index,
+                filename=filename, size_bytes=size_bytes, mime_type=mime_type),
+            awaiting_permission=awaiting_permission,
+            file_description=description,
+            file_verdict=file_verdict if description else None,
+        )
+
+        # A file of a message the person has answered already: the sender holds back
+        # what its upload slots have no room for, and the question listed it.
+        earlier_answer = (file_transfer_manager.offer_answers.answer_for(transfer)
+                          if waits_for_person and open_request is None else None)
+
         self._audit_file_offer(
             collapsed=False,
             who=sender_node_id,
@@ -420,15 +471,24 @@ class FileOfferHandler(MessageHandler):
             action="file_offer",
             target=filename or str(transfer_id),
             correlation_id=transfer_id,
-            outcome="ok" if not awaiting_permission else "attempt",
+            outcome="ok" if not awaiting_permission or earlier_answer else "attempt",
             meta={
                 "rule": firewall_rule,
                 "decision": decision.outcome,
+                **({"answered_with_its_message": earlier_answer} if earlier_answer else {}),
                 "size_bytes": size_bytes,
                 "mime_type": mime_type,
                 "group_id": group_id,
             },
         )
+
+        if earlier_answer == REJECTED:
+            from ..managers.file_transfer_manager import ASKED_OFFER_DECLINED_TEXT, USER_REJECTED_REASON
+            self.logger.info(f"Offer {transfer_id} of {filename} refused: its message was answered with Reject")
+            await file_transfer_manager._send_file_cancel(
+                sender_node_id, transfer_id, USER_REJECTED_REASON,
+                ASKED_OFFER_DECLINED_TEXT if awaiting_permission else None)
+            return None
 
         # Get sender name for UI display
         sender_name = self.service.peer_metadata.get(sender_node_id, {}).get("name") or sender_node_id
@@ -445,6 +505,39 @@ class FileOfferHandler(MessageHandler):
                     # Active Transfers row's "via".
                     event_data["sender_node_id"] = author_node_id
 
+        if open_request is not None:
+            # The record the file completes is the requested one, by its id.
+            transfer.request_id = open_request.request_id
+            transfer.message_id = open_request.message_id
+            # What the bytes must hash to once here: the record's hash, not the
+            # one the offer declares (None when the record has none).
+            transfer.requested_hash = open_request.file_hash
+        # In the table before the UI hears of it: the answer may come at once.
+        file_transfer_manager.active_transfers[transfer_id] = transfer
+
+        if earlier_answer == ACCEPTED:
+            if file_verdict == FILE_UNVERIFIED:
+                await file_transfer_manager.ask_for_certificate(
+                    description["sender_node_id"], sender_node_id)
+            self.logger.info(f"Offer {transfer_id} of {filename} accepted: its message was answered with Accept")
+            await self.service.p2p_coordinator.start_accepted_download(transfer)
+            return None
+
+        if waits_for_person:
+            # The question, or the accept button of an ordinary file: it has a deadline.
+            file_transfer_manager.begin_waiting_for_answer(transfer_id)
+
+        def add_question_fields(event_data):
+            """What the question shows beside the file: its message's other files, and the time left."""
+            if bundle_message_id:
+                event_data["bundle_message_id"] = bundle_message_id
+                event_data["attachment_index"] = attachment_index
+                event_data["attachment_count"] = attachment_count
+                if transfer.attachment_list:
+                    event_data["attachment_list"] = transfer.attachment_list
+            event_data["answer_seconds_left"] = OFFER_ANSWER_DEADLINE_S
+            transfer.offer_event = event_data
+
         # Broadcast appropriate event based on type. An asked offer goes out as
         # the dialog's event whatever it carries, naming its kind.
         if awaiting_permission:
@@ -460,7 +553,11 @@ class FileOfferHandler(MessageHandler):
                 "awaiting_permission": True,
                 "kind": "image" if is_image else "voice" if is_voice else "file",
             }
+            if text:
+                event_data["text"] = text
             add_group_fields(event_data)
+            if waits_for_person:
+                add_question_fields(event_data)
             await self.service.local_api.broadcast_event("file_transfer_offered", event_data)
         elif is_image:
             # Image offer: include thumbnail and dimensions
@@ -514,48 +611,10 @@ class FileOfferHandler(MessageHandler):
             if text:
                 event_data["text"] = text  # shown in the accept dialog
             add_group_fields(event_data)
+            if waits_for_person:
+                add_question_fields(event_data)
             await self.service.local_api.broadcast_event("file_transfer_offered", event_data)
 
-        # Create pending download transfer
-        from ..managers.file_transfer_manager import FileTransfer, TransferStatus
-        total_chunks = (size_bytes + chunk_size - 1) // chunk_size
-
-        transfer = FileTransfer(
-            transfer_id=transfer_id,
-            filename=filename,
-            size_bytes=size_bytes,
-            hash=hash_value,
-            mime_type=mime_type,
-            chunk_size=chunk_size,
-            node_id=sender_node_id,
-            direction="download",
-            status=TransferStatus.PENDING,
-            chunks_received=set(),
-            total_chunks=total_chunks,
-            chunk_hashes=chunk_hashes,  # v0.11.1: Store for per-chunk verification
-            chunks_failed=set(),  # v0.11.1: Track failed chunks for retry
-            retry_count={},  # v0.11.1: Track retry attempts per chunk
-            image_metadata=image_metadata,  # Store image metadata for chat display (v0.12.0+)
-            voice_metadata=voice_metadata,  # Store voice metadata for chat display (v0.13.0+)
-            text=text,
-            group_id=group_id,            # Group ID for group file transfers (v0.19.0+)
-            sender_node_id=author_node_id,
-            message_id=message_id,
-            bundle_message_id=bundle_message_id,
-            attachment_index=attachment_index,
-            attachment_count=attachment_count,
-            awaiting_permission=awaiting_permission,
-            file_description=description,
-            file_verdict=file_verdict if description else None,
-        )
-        if open_request is not None:
-            # The record the file completes is the requested one, by its id.
-            transfer.request_id = open_request.request_id
-            transfer.message_id = open_request.message_id
-            # What the bytes must hash to once here: the record's hash, not the
-            # one the offer declares (None when the record has none).
-            transfer.requested_hash = open_request.file_hash
-        file_transfer_manager.active_transfers[transfer_id] = transfer
         if open_request is not None:
             await file_requests.offer_taken(open_request, sender_node_id, transfer_id)
 
@@ -573,14 +632,7 @@ class FileOfferHandler(MessageHandler):
                                  f"certificate before it is accepted")
                 return None
 
-        # Every offer that is left waiting for a person below (the question, or the
-        # accept button of an ordinary file) has a deadline: see begin_waiting_for_answer.
-        # Auto-accept voice messages, images, and group files (v0.19.1+) - these are
-        # automatically accepted without showing a dialog, similar to how text messages work.
-        # Voice messages: Typically small (< 10MB), personal communication
-        # Images (screenshots): Pasted from clipboard, shared in conversation context
-        # Group files: Shared in group chat context, should flow like messages
-        if (is_voice or is_image or group_id or open_request is not None) and not awaiting_permission:
+        if not waits_for_person:
             # Send FILE_ACCEPT to peer immediately to start the download
             await self.service.p2p_manager.send_message_to_peer(sender_node_id, {
                 "command": "FILE_ACCEPT",
@@ -601,10 +653,8 @@ class FileOfferHandler(MessageHandler):
             self.logger.info(f"{transfer_type} transfer auto-accepted: {transfer_id}")
         elif awaiting_permission:
             self.logger.info(f"Transfer from {sender_node_id} waits for the user's permission: {transfer_id}")
-            file_transfer_manager.begin_waiting_for_answer(transfer_id)
         else:
             transfer_type = 'File'
             self.logger.info(f"{transfer_type} transfer pending user acceptance: {transfer_id}")
-            file_transfer_manager.begin_waiting_for_answer(transfer_id)
 
         return None

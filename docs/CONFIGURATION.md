@@ -2389,6 +2389,12 @@ a sender that has had neither FILE_ACCEPT nor FILE_CANCEL for 180 s frees the up
 itself (`OFFER_ANSWER_DEADLINE_S`, `UNANSWERED_UPLOAD_RELEASE_S` in
 `file_transfer_manager.py`, constants and not settings). Mike's call, 2026-10-25.
 
+The files of one message are one question, a floating card over any chat: the user takes all
+of them, some or none, and the answer covers the files the sender has not offered yet, each
+exactly as listed (FILE_OFFER `attachment_list`,
+[specs/dptp_v1.md §3.11](../specs/dptp_v1.md#file_offer)). These rules are checked on every
+offer first, so a file they refuse is refused whatever was answered.
+
 ### Agent tools: `default_enabled` is required (S148)
 
 The canonical default for whether an agent tool is enabled in `privacy_rules.json` lives on `ToolEntry.default_enabled` (single source of truth). When you register a new `ToolEntry` in any `dpc_agent/tools/*.py` module, you **must** pass `default_enabled=True|False` explicitly — there is no derived fallback. `True` = safe-by-default (read-only introspection, sandbox-confined reads, etc.); `False` = opt-in (anything destructive, network-egress, restricted, or that touches user-visible state outside the sandbox). The field defaults to `False` (fail-closed) if omitted, so a forgotten tool will be invisible to agents until the user toggles it on in the UI.

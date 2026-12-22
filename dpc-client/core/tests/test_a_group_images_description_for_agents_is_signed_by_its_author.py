@@ -199,52 +199,17 @@ def test_agents_read_a_peers_description_only_when_this_node_verified_it():
         dict(peer_record, attachments=[unverified]), owner_node_id=AUTHOR))
 
 
-# --- late items of a one-to-one bundle whose record could not be written ---------------
-
-
-@pytest.mark.asyncio
-async def test_late_items_of_an_unrecorded_bundle_get_ids_of_their_own(tmp_path, monkeypatch):
-    from dpc_client_core import service as service_mod
-
-    monkeypatch.setenv("DPC_HOME", str(tmp_path))
-    monkeypatch.setattr(service_mod, "DPC_HOME_DIR", tmp_path)
-    monitors = {}
-    s = _make_service_stub(tmp_path, monitors)
-    mon = _make_monitor("dpc-node-peer")
-    monitors["dpc-node-peer"] = mon
-    s._failed_p2p_bundles = {MSG: True}
-    handler = FileCompleteHandler(s)
-
-    for n in range(2):
-        f = tmp_path / f"late_{n}.txt"
-        f.write_text(f"late bytes {n}", encoding="utf-8")
-        tid = f"tid-late-{n}"
-        s.file_transfer_manager.active_transfers[tid] = FileTransfer(
-            transfer_id=tid, node_id="dpc-node-peer", filename=f.name, size_bytes=f.stat().st_size,
-            file_path=f, hash=hashlib.sha256(f.read_bytes()).hexdigest(), chunk_hashes=[],
-            mime_type="text/plain", chunk_size=1024, chunks_received=1, total_chunks=1,
-            direction="upload", status=TransferStatus.COMPLETED, message_id=MSG,
-            bundle_message_id=MSG, attachment_index=n, attachment_count=3,
-            # Signed under the bundle id, as send_p2p_attachments signs: the
-            # record would take that id.
-            file_description={"sender_node_id": s.p2p_manager.node_id, "message_id": MSG},
-        )
-        await handler.handle("dpc-node-peer", {"transfer_id": tid, "hash": "x"})
-
-    ids = [r["id"] for r in mon.message_history]
-    assert len(ids) == 2 and len(set(ids)) == 2 and MSG not in ids
+# --- the id of a one-to-one bundle item -------------------------------------------------
 
 
 @pytest.mark.asyncio
 async def test_an_item_of_a_recorded_bundle_keeps_the_bundle_id(tmp_path, monkeypatch):
-    """The neighbour: without a failed record the id rule is unchanged."""
     from dpc_client_core import service as service_mod
 
     monkeypatch.setenv("DPC_HOME", str(tmp_path))
     monkeypatch.setattr(service_mod, "DPC_HOME_DIR", tmp_path)
     monitors = {}
     s = _make_service_stub(tmp_path, monitors)
-    s._failed_p2p_bundles = {"someotherbundle0": True}
     handler = FileCompleteHandler(s)
     f = tmp_path / "item.txt"
     f.write_text("bytes", encoding="utf-8")

@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from dpc_client_core.managers.offer_answers import OfferAnswers
 from dpc_client_core import firewall as firewall_mod
 from dpc_client_core.action_ledger import FORBIDDEN_CONTENT_KEYS, ActionLedger
 from dpc_client_core.consensus_manager import ConsensusManager
@@ -189,6 +190,7 @@ async def test_file_offer_and_file_request_disclosures_keep_full_node_id(
 
     ftm = SimpleNamespace(
         file_requests=None,
+        offer_answers=OfferAnswers(),
         active_transfers={},
         _file_transfer_decision=AsyncMock(side_effect=lambda *a, **k: next(decisions)),
         holds_group_file=lambda *a, **k: False,
