@@ -1516,7 +1516,7 @@ def _borrow_for(waiter: _LeaseWaiter, holder: Any, blockers: List[Tuple[str, Any
     """The card-borrow of a lease (ADR-044, amendment 2026-11-02, the card queue, rule 9, second
     sentence; `llama_server_supervisor.why_a_lease_may_not_borrow`): a request inside
     `a_card_borrow()` that stands on `holder` through its own alias may give it up for this lease's
-    description, as a describer's alias may, when the lease swaps engines out (`waits_for_engines`).
+    description, as a vision alias may, when the lease swaps engines out (`waits_for_engines`).
     The bound is the request's one deadline, fixed here once; `holder` is stopped as soon as nobody
     but this request keeps it busy (`lease_borrows_the_card`), and the turn's next round gets its
     alias back from its way back. None when the borrow stands, begun now or waiting for the holder;

@@ -277,8 +277,9 @@ class TestTheAliasChecks:
     @pytest.mark.parametrize("ini_body, form_want, alias_want, reason_part", [
         ("[music]\n", "auto", "audiocpp", "describe_alias auto"),
         ("[music]\ndescribe_alias =\n", "none", None, "turned off"),
+        ("[system]\nlog_level = INFO\n", "auto", "audiocpp", "describe_alias auto"),
         ("", "auto", "audiocpp", "describe_alias auto"),
-    ], ids=["missing_key", "empty_key", "missing_music_section"])
+    ], ids=["missing_key", "empty_key", "missing_music_section", "empty_file"])
     async def test_missing_and_empty_describe_alias_match_music_describe_alias(
             self, monkeypatch, tmp_path, ini_body, form_want, alias_want, reason_part):
         home_dir = tmp_path / "case"
