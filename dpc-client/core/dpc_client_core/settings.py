@@ -777,7 +777,7 @@ class Settings:
             'audiocpp_yue2_precision': 'q8_0',  # The precision of the YuE2 packages audio.cpp makes songs with (backbones rs-ftw-4.6b-v2 and rs-ftw-4.6b): q8_0 (5.60 GB, peak VRAM 6.3 GiB for 60 s with v2) or bf16 (9.54 GB, VRAM unmeasured). Read at every job; downloaded with its Download button in the Music Player's engine settings
             'agent_queue_max': '2',  # An agent's music jobs queued or running at once, read at every propose
             'turn_jobs_max': '1',  # An agent's music jobs per turn, read at every propose
-            'describe_alias': 'auto',  # Whether to describe a same-style song\'s source with Music Flamingo 2601 on audio.cpp: auto (on; audiocpp is accepted as an alias for auto) or none (off; "", off, false, 0 also turn it off). The llama-server describer has been retired; any legacy provider alias leaves Describe disabled until set to auto
+            'describe_alias': 'auto',  # Whether to describe a same-style song's source with Music Flamingo 2601 on audio.cpp: auto (on; audiocpp is accepted as an alias for auto) or none (off; "", off, false, 0 also turn it off). The llama-server describer has been retired; any legacy provider alias leaves Describe disabled until set to auto
             'export_dir': ''  # The MP3/Opus export root. Empty = <DPC home>/exports/music; an absolute path, never a filesystem root
         }
 
@@ -2065,18 +2065,15 @@ class Settings:
         from .music.lyrics import DEFAULT_LYRICS_TRANSCRIBER, LYRICS_TRANSCRIBERS
         from .music.job_schemas import YUE2_BACKBONE_DEFAULT, YUE2_CPP_BACKBONES as YUE2_BACKBONES
         backbone = self._music_form_text('yue2_backbone') or YUE2_BACKBONE_DEFAULT
-        raw_describe = self.get('music', 'describe_alias', None)
-        if raw_describe is None:
+        raw_describe = self.get('music', 'describe_alias', 'auto')
+        trimmed_describe = str(raw_describe).strip()
+        low_describe = trimmed_describe.lower()
+        if low_describe in DESCRIBE_AUTO_WORDS:
             describe_alias = 'auto'
+        elif low_describe in DESCRIBE_OFF_WORDS:
+            describe_alias = 'none'
         else:
-            trimmed_describe = str(raw_describe).strip()
-            low_describe = trimmed_describe.lower()
-            if low_describe in DESCRIBE_AUTO_WORDS:
-                describe_alias = 'auto'
-            elif low_describe in DESCRIBE_OFF_WORDS:
-                describe_alias = 'none'
-            else:
-                describe_alias = trimmed_describe
+            describe_alias = trimmed_describe
         return {
             # acestep.cpp (read at each start of that engine)
             "acestep_binary": self._music_form_text('acestep_binary'),

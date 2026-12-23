@@ -83,7 +83,6 @@ logger = logging.getLogger(__name__)
 DESCRIBE_SCHEMA = "dpc.music-describe/2"
 DESCRIBE_PAYLOAD = "describe.result.json"
 DESCRIBE_DIR_NAME = "describe"
-DESCRIBE_MODES = ("auto", "none")
 DESCRIBE_OFF_WORDS = ("", "none", "off", "false", "0")
 DESCRIBE_SCHEMA_NAME = "music_source_description"
 DONE, FAILED, SKIPPED = "done", "failed", "skipped"

@@ -274,6 +274,29 @@ class TestTheAliasChecks:
         assert out["describe_alias"] == "music_flamingo"
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("ini_body, form_want, alias_want, reason_part", [
+        ("[music]\n", "auto", "audiocpp", "describe_alias auto"),
+        ("[music]\ndescribe_alias =\n", "none", None, "turned off"),
+        ("", "auto", "audiocpp", "describe_alias auto"),
+    ], ids=["missing_key", "empty_key", "missing_music_section"])
+    async def test_missing_and_empty_describe_alias_match_music_describe_alias(
+            self, monkeypatch, tmp_path, ini_body, form_want, alias_want, reason_part):
+        home_dir = tmp_path / "case"
+        home_dir.mkdir()
+        (home_dir / "config.ini").write_text(ini_body, encoding="utf-8")
+        monkeypatch.setenv("DPC_HOME", str(home_dir))
+        monkeypatch.delenv("DPC_MUSIC_DESCRIBE_ALIAS", raising=False)
+        case_host = _Host(home_dir)
+        monkeypatch.setattr(case_host, "_music_describe_audiocpp_problem", lambda: None)
+
+        got = await MusicCommandsMixin.get_music_settings(case_host)
+        alias, reason = case_host._music_describe_alias()
+
+        assert got["describe_alias"] == form_want
+        assert alias == alias_want
+        assert reason_part in reason
+
+    @pytest.mark.asyncio
     async def test_an_instrumental_adapter_the_folders_do_not_hold_is_refused(self, home, host):
         Settings(home)
         before = (home / "config.ini").read_bytes()

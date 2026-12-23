@@ -99,35 +99,6 @@ ANSWER = {
 }
 
 
-class _FakeDescriber:
-    """Fake Music Flamingo provider with optional real supervisor gate."""
-
-    def __init__(self, answer=None, *, supervisor=None):
-        self.answer = dict(answer or ANSWER)
-        self.supervisor = supervisor
-        self.calls = []
-        self.model = "music-flamingo-hf"
-        self.config = {"type": "llamacpp_server"}
-        self._usage = {"prompt_tokens": 1200, "completion_tokens": 90, "finish_reason": "stop"}
-
-    def supports_audio(self):
-        return True
-
-    def server_window(self):
-        return 16384
-
-    def get_last_usage(self):
-        return dict(self._usage)
-
-    async def generate_with_audio(self, prompt, audio, **kwargs):
-        self.calls.append((prompt, Path(audio).name, kwargs))
-        if self.supervisor is not None:
-            await self.supervisor.ensure_running()
-        if "response_format" in kwargs:
-            return json.dumps(self.answer)
-        return "A driving retro synthwave track with clear female vocals over analog bass."
-
-
 def _copy_decoder():
     def decode(src, dest, start, length):
         Path(dest).write_bytes(Path(src).read_bytes())

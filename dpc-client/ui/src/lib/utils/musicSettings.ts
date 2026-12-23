@@ -84,7 +84,7 @@ export const LYRICS_TRANSCRIBERS: readonly { value: string; label: string }[] = 
     { value: 'gigaam_asr', label: 'GigaAM v4 (audio.cpp, Russian and English)' },
 ];
 
-/** The Describe modes offered by the settings select (core `music/describe.py` DESCRIBE_MODES). */
+/** The Describe modes offered by the settings select (`auto` / `none`, core `music/describe.py`). */
 export const DESCRIBE_MODES: readonly { value: string; label: string }[] = [
     { value: 'auto', label: 'Auto (Music Flamingo 2601 on audio.cpp)' },
     { value: 'none', label: 'Off' },

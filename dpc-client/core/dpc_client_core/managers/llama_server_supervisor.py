@@ -1945,7 +1945,7 @@ async def _stop_for_a_lease(holder: "LlamaServerSupervisor", lease: Any, stop_bo
 
 
 def _why_no_card_borrow_of(holder: Any, others: Callable[[], List[str]]) -> Optional[str]:
-    """`_why_no_card_borrow` for whoever would take the card from `holder`, a describer's alias or
+    """`_why_no_card_borrow` for whoever would take the card from `holder`, a vision alias or
     a card lease: None when the request in `_CARD_HOLD` may give `holder`, its own alias, up for a
     description; else the end of the refusal's "why", empty for a call that was never a candidate.
     `others` names who else is on the card, asked only when it comes to that."""
@@ -1973,8 +1973,8 @@ def _why_no_card_borrow_of(holder: Any, others: Callable[[], List[str]]) -> Opti
 
 def why_a_lease_may_not_borrow(holder: Any, others: List[str], waiter_ahead: bool) -> Optional[str]:
     """Rule 9's second sentence for a card lease (ADR-052) asked inside `a_card_borrow()`: Music
-    Flamingo's description on audio.cpp takes the card from the request's own alias as a describer's
-    alias does, under the same per-turn limit and deadline (`_why_no_card_borrow_of`). `others`: who
+    Flamingo's description on audio.cpp takes the card from the request's own alias under the same
+    per-turn limit and deadline (`_why_no_card_borrow_of`). `others`: who
     else holds the card; `waiter_ahead`: an earlier waiter in the lease line, which waits for this
     very hold as a place in the card queue does. With the swap off no engine is stopped for a lease
     (section 2.2 item 12), and the refusal says so."""

@@ -497,11 +497,13 @@ def test_the_settings_form_accepts_auto_audiocpp_and_off_words_and_refuses_alias
             host._music_settings_check_describe_alias({"describe_alias": bad_word})
 
 
-def test_a_report_without_a_where_it_runs_says_none_and_a_llama_alias_says_llama_server():
+def test_a_report_without_a_where_it_runs_or_with_a_retired_engine_says_none():
     from dpc_client_core.music.capabilities import MusicCapabilities
     caps = MusicCapabilities.__new__(MusicCapabilities)
     caps._describer_probe = lambda: {"status": "supported", "alias": "music_flamingo", "reason": "x"}
     assert caps.describer_status() == {"status": "supported", "alias": "music_flamingo", "runs_on": None, "reason": "x"}
+    caps._describer_probe = lambda: {"status": "supported", "alias": "music_flamingo", "runs_on": "llama-server", "reason": "x"}
+    assert caps.describer_status()["runs_on"] is None                       # retired
     caps._describer_probe = lambda: {"status": "supported", "alias": None, "runs_on": "audio.cpp", "reason": "y"}
     assert caps.describer_status()["runs_on"] == "audio.cpp"
     caps._describer_probe = lambda: {"status": "supported", "alias": "a", "runs_on": 7, "reason": "z"}

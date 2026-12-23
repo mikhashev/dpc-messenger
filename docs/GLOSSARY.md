@@ -1928,7 +1928,7 @@ line under each agent in the sidebar; the open chat shows no line of its own (Mi
 ### `runs_on_by_job`
 
 - **Met in:** code, wire
-- **Meaning:** A field of the music capability report's `engines.acestep`: for each ACE-Step job type, `{engine, reason}`, the program that runs it now (`audio.cpp` when its server and the chosen ACE-Step package are here, else `acestep.cpp`) and why. It is the map; `runs_on` is a plain string (`features.describe.runs_on`) naming the one program that does a thing. Every `runs_on*` value is one of the same words: `audio.cpp`, `llama-server`, `acestep.cpp`, `yue2.cpp` (`job_schemas.RUNS_ON_ENGINES`). Anti and Zcode, team chat 1013-1015, 2026-12-20.
+- **Meaning:** A field of the music capability report's `engines.acestep`: for each ACE-Step job type, `{engine, reason}`, the program that runs it now (`audio.cpp` when its server and the chosen ACE-Step package are here, else `acestep.cpp`) and why. It is the map; `runs_on` is a plain string (`features.describe.runs_on`) naming the one program that does a thing. Every `runs_on*` value is one of the same words: `audio.cpp`, `acestep.cpp`, `yue2.cpp` (`job_schemas.RUNS_ON_ENGINES`). Anti and Zcode, team chat 1013-1015, 2026-12-20.
 - **Defined in:** [music/capabilities.py — `acestep_runs_on_by_job`](../dpc-client/core/dpc_client_core/music/capabilities.py), [music/job_schemas.py — `RUNS_ON_ENGINES`](../dpc-client/core/dpc_client_core/music/job_schemas.py)
 
 ### `describe_alias`
