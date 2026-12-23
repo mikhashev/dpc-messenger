@@ -466,7 +466,7 @@ async def test_yue2_job_carries_requested_by_request_and_request_title(tmp_path,
         flac = home / "music" / "generated" / job["id"] / "silver-echoes_v1.flac"
         assert flac.is_file()
         rec = json.loads(at.flac_read_comments(flac, max_block_bytes=1 << 20)[pv.TAG])
-        assert rec["engine"] == "yue2.cpp"
+        assert rec["engine"] == "audio.cpp"
         assert rec["requested_by"] == who and rec["request"] == req
 
 

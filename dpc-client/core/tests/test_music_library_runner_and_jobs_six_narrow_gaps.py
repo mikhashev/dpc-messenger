@@ -125,13 +125,24 @@ def _install_single_file_instrumental_safetensors(home: Path, filename: str) -> 
 @pytest.mark.asyncio
 async def test_2_safetensors_yue2_instrumental_adapter_falls_back_cleanly_to_acestep(tmp_path, monkeypatch):
     adapter_name = "my-instrumental.safetensors"
-    yue2_env(monkeypatch, "skip_instrumental")
+    yue2_env(monkeypatch)
     home = tmp_path / "dpc"
     install_both(home)
     _install_single_file_instrumental_safetensors(home, adapter_name)
 
     async with DualRig(home, yue2_settings={"yue2_instrumental_adapter": adapter_name}) as rig:
-        info = rig.yue2.form_info()
+        real_run_task = rig.yue2.run_task
+        failed_once = False
+
+        async def fail_yue2_lora(model, request, *a, **kw):
+            nonlocal failed_once
+            if not failed_once and model.startswith("yue2"):
+                failed_once = True
+                raise MusicEngineError("invalid_adapter", f"{adapter_name} did not load")
+            return await real_run_task(model, request, *a, **kw)
+
+        monkeypatch.setattr(rig.yue2, "run_task", fail_yue2_lora)
+        info = rig.yue2.yue2_form_info()
         purpose = info["purpose_adapters"]["instrumental"]
         assert purpose["offered"] is True and purpose["adapter"] == adapter_name
 

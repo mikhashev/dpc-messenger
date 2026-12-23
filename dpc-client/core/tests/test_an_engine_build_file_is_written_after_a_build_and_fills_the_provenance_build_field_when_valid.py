@@ -11,9 +11,9 @@ from pathlib import Path
 
 import pytest
 
+from dpc_client_core.music import audiocpp as ac
 from dpc_client_core.music import engine_build as eb
 from dpc_client_core.music import provenance as pv
-from dpc_client_core.music.yue2 import Yue2Server, read_config as yue2_read_config
 from tests.test_the_provenance_record_is_built_per_engine_and_refuses_private_or_oversized_content import (
     ACE_IDENTITY, acestep, yue2)
 
@@ -226,31 +226,31 @@ def test_null_cuda_fields_are_valid_for_a_cpu_build():
 
 def make_engine(tmp_path):
     home = tmp_path / "home"
-    binary = home / "engines" / "yue2.cpp" / "build" / ("yue-server.exe" if sys.platform == "win32" else "yue-server")
+    binary = ac.default_binary(home)
     binary.parent.mkdir(parents=True)
     binary.write_bytes(b"x")
-    cfg = yue2_read_config(lambda s, k, f=None: f, home)
-    return Yue2Server(cfg, dpc_home=home), binary
+    cfg = ac.read_config(lambda s, k, f=None: f, home)
+    return ac.AudioCppServer(cfg, dpc_home=home), binary
 
 
 def test_the_engine_reads_the_file_once_until_its_next_start(tmp_path):
     engine, binary = make_engine(tmp_path)
-    good_yue2 = {**GOOD, "engine": "yue2.cpp"}
+    good_ac = {**GOOD, "engine": "audio.cpp"}
     assert "build" not in engine.build_identity() and "build.json" in engine.build_identity()["build_note"]
-    put(binary.parent, good_yue2)                              # written after the first read: not seen yet
+    put(binary.parent, good_ac)
     assert "build" not in engine.build_identity()
-    engine._build = None                                       # what the next start does
-    assert engine.build_identity()["build"]["source_commit"] == good_yue2["source_commit"]
-    (binary.parent / "build.json").unlink()                    # removed while the engine runs: the cached one stands
+    engine._build = None
+    assert engine.build_identity()["build"]["source_commit"] == good_ac["source_commit"]
+    (binary.parent / "build.json").unlink()
     assert engine.build_identity()["build"]["compiler"] == "MSVC 19.44.35228.0"
 
 
 def test_the_identity_of_an_engine_carries_the_build_or_the_note(tmp_path):
     engine, binary = make_engine(tmp_path)
-    good_yue2 = {**GOOD, "engine": "yue2.cpp"}
+    good_ac = {**GOOD, "engine": "audio.cpp"}
     assert "build_note" in engine.identity(model_sha256=False)
     engine._build = None
-    put(binary.parent, good_yue2)
+    put(binary.parent, good_ac)
     assert engine.identity(model_sha256=False)["build"]["cuda_architectures"] == "120a-real"
 
 

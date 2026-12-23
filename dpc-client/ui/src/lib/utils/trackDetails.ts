@@ -12,7 +12,7 @@ const RELATIONS: Record<string, string> = {
 };
 
 type Lineage = NonNullable<NonNullable<LibraryEntry['source']>['lineage']> & {
-    source_name?: string | null; caption?: string | null; stem?: string | null };
+    source_name?: string | null; caption?: string | null; stem?: string | null; engine?: string | null };
 
 // A relation that names a source ("cover of", "same style as") says which, else it ends at the word; a vocal
 // separation says which stem (Anti's review, team chat 810: "Cover of · job_…" hung on its preposition).
@@ -85,7 +85,7 @@ export function trackDetailsText(entry: LibraryEntry, job: MusicJob | null | und
     const prov = entry.provenance;
     if (prov || job) {
         const engine = [job?.params?.engine === 'yue2' ? 'YuE2' : job?.params?.engine,
-                        job?.params?.backbone, prov?.engine,
+                        job?.params?.backbone, prov?.engine ?? (lineage as Lineage | undefined)?.engine,
                         prov?.seed != null ? `seed ${prov.seed}` : ''].filter(Boolean);
         if (engine.length) lines.push(engine.join(' · '));
     }

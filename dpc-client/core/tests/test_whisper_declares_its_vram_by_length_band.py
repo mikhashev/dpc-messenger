@@ -16,12 +16,11 @@ import asyncio
 import pytest
 
 from dpc_client_core.managers import card_lease
-from dpc_client_core.music.yue2 import Yue2Server
 from dpc_client_core.providers.whisper_provider import (
     _WHISPER_OVERHEAD_BY_BAND_MIB, _WHISPER_OVERHEAD_MIB, transcribe_with_route, whisper_vram_mib,
 )
 
-from tests._card_lease_helpers import BOUND, fast, hold_open, music, nothing_left, until, waiting  # noqa: F401
+from tests._card_lease_helpers import BOUND, _YUE2_VRAM_ESTIMATE_MIB, fast, hold_open, music, nothing_left, until, waiting  # noqa: F401
 from tests._whisper_lease_helpers import cpu_twin, gpu_whisper, host_ram, lease_of
 
 pytestmark = pytest.mark.usefixtures("fast")
@@ -85,7 +84,7 @@ async def test_the_band_decides_the_fit_beside_a_busy_music_job(monkeypatch):
                                                      expected_s=p.expected_seconds(90.0)))
     await until(lambda: waiting() == ["whisper:turbo"])
     assert p.last_route["route"] == "line" and p.last_route["l11"] == "does_not_fit"
-    assert f"9000 MiB free, {4447 + Yue2Server.VRAM_ESTIMATE_MIB} MiB needed now" in p.last_route["why"]
+    assert f"9000 MiB free, {4447 + _YUE2_VRAM_ESTIMATE_MIB} MiB needed now" in p.last_route["why"]
     over.set()
     await asyncio.wait_for(task, BOUND)
     m.lease.release("test")

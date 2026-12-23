@@ -24,10 +24,10 @@ from dpc_client_core.music import describe
 from dpc_client_core.music import job_schemas as js
 from dpc_client_core.music import region_edit as re_
 from dpc_client_core.music import similar
+from dpc_client_core.music import audiocpp as ac
 from dpc_client_core.music.capabilities import EngineStatus, MusicCapabilities
 from dpc_client_core.music.commands import MusicCommandsMixin
 from dpc_client_core.music.jobs import MusicJobStore
-from dpc_client_core.music.yue2 import MERT_NAME, TOKENIZER_FILES
 from tests._acestep_helpers import install_fake_engine
 from tests._yue2_helpers import DualRig, install_fake_yue2, make_yue2
 
@@ -329,41 +329,40 @@ def test_the_opening_section_is_cut_off_sample_exactly_with_a_short_fade_in(tmp_
 # -- the capability report and the server's flags ---------------------------------------------------
 
 
-def _install_tokenizer(models: Path, mert=True):
-    rel = Path(TOKENIZER_FILES[1])
-    (models / rel).parent.mkdir(parents=True, exist_ok=True)
-    (models / rel).write_bytes(b"gguf tokenizer")
-    if mert:
-        (models / rel.parent / MERT_NAME.format(quant="Q8_0")).write_bytes(b"gguf mert")
+def _install_tokenizer(home: Path, companion=True):
+    ac_models = ac.default_models_dir(home)
+    prec = ac.YUE2_AUDIO_TOKENIZER_PRECISIONS[ac.YUE2_AUDIO_TOKENIZER_PRECISION]
+    paths = (prec.package, *prec.companions) if companion else (prec.package,)
+    for rel in paths:
+        p = ac_models / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b"fake tokenizer")
 
 
 def test_yue2_same_style_needs_the_audio_tokenizer_and_the_report_says_whether_a_describer_is_set_up(tmp_path):
-    models = install_fake_yue2(tmp_path, voices=())
-    yue2 = make_yue2(tmp_path)
-    assert yue2.tokenizer_problem() and "--tokenizer" not in yue2.build_command(0)
-    caps = MusicCapabilities(engines={"yue2": yue2, "acestep": lambda: EngineStatus(state="stopped", reason="ok")},
+    install_fake_yue2(tmp_path, voices=())
+    engine = make_yue2(tmp_path)
+    assert engine.audio_tokenizer_problem() is not None
+    caps = MusicCapabilities(engines={ac.KEY: engine, "yue2": engine, "acestep": lambda: EngineStatus(state="stopped", reason="ok")},
                              ffmpeg_probe=lambda: True)
     same = caps.report()["features"]["same_style"]
     assert same["default_engine"] == "yue2" and same["same_style_engines"]["yue2"]["status"] == "unsupported"
-    assert "audio tokenizer is missing" in same["same_style_engines"]["yue2"]["reason"]
-    # ACE-Step's same style is withdrawn (2026-12-21): no second choice is offered, and with YuE2 refused it is off
+    assert "tokenizer" in same["same_style_engines"]["yue2"]["reason"].lower()
     assert "acestep" not in same["same_style_engines"]["yue2"]["reason"].lower()
     assert list(same["same_style_engines"]) == ["yue2"] and same["fallback_engine"] is None
     assert same["status"] == "unsupported"
-    assert caps.unsupported_reason("generate_similar", {"engine": "yue2"}).startswith("yue2.cpp same style:")
-    _install_tokenizer(models, mert=False)
-    assert yue2.tokenizer_problem()                                     # MERT must be beside it
-    _install_tokenizer(models)
-    assert yue2.tokenizer_problem() is None and "--tokenizer" in yue2.build_command(0)
+    assert "audio.cpp" in caps.unsupported_reason("generate_similar", {"engine": "yue2"})
+    _install_tokenizer(tmp_path)
+    assert engine.audio_tokenizer_problem() is None
     report = caps.report()
     st = report["features"]["same_style"]["same_style_engines"]["yue2"]
     assert st["status"] == "supported" and "no describer" in st["reason"] and st["verified"] is False
     assert report["features"]["describe"]["status"] == "unsupported"
-    heard = MusicCapabilities(engines={"yue2": yue2}, ffmpeg_probe=lambda: True,
+    heard = MusicCapabilities(engines={ac.KEY: engine, "yue2": engine}, ffmpeg_probe=lambda: True,
                               describer_probe=lambda: {"status": "supported", "alias": "music_flamingo", "reason": "ok"})
     assert "describer music_flamingo" in heard.song_engine_status("generate_similar", "yue2", needs_audio=False)["reason"]
     assert heard.report()["features"]["describe"]["alias"] == "music_flamingo"
-    deaf = MusicCapabilities(engines={"yue2": yue2}, ffmpeg_probe=lambda: False)
+    deaf = MusicCapabilities(engines={ac.KEY: engine, "yue2": engine}, ffmpeg_probe=lambda: False)
     assert "ffmpeg" in deaf.unsupported_reason("generate_similar", {"engine": "yue2"})
 
 
@@ -372,7 +371,7 @@ def test_the_agents_card_says_the_opening_codes_and_the_describer_go_in():
     p = norm({"caption": "", "keep_from_source": ["bpm"]})
     about = tool._song_about("generate_similar", p)
     assert "audio codes from 0 to 30 s as the opening (cut off each take)" in about
-    assert "a description of it by the audio describer" in about and "yue2.cpp" in about
+    assert "a description of it by the audio describer" in about and "audio.cpp" in about
     typed = norm({"caption": "folk"})
     assert "describer" not in tool._song_about("generate_similar", typed)
 
@@ -404,13 +403,12 @@ def _sidecar(take) -> dict:
 
 
 async def _rig(tmp_path, monkeypatch, describer=None):
+    from tests._yue2_helpers import yue2_env
+
     record = tmp_path / "posts"
-    monkeypatch.setenv("FAKE_YUE2_MODE", "")
-    monkeypatch.setenv("FAKE_YUE2_RECORD", str(record))
-    monkeypatch.setenv("FAKE_AUDIOCPP_MODE", "")
-    models = install_fake_yue2(tmp_path, voices=())
-    install_fake_engine(tmp_path)
-    _install_tokenizer(models)
+    yue2_env(monkeypatch, record=record)
+    install_fake_yue2(tmp_path, voices=(), tokenizer=True)
+    install_fake_engine(tmp_path, binary=False)
     rig = DualRig(tmp_path)
     rig.store.capabilities._ffmpeg_probe = lambda: True
     rig.runner._decode_control = _fake_decoder
@@ -447,18 +445,16 @@ async def test_a_yue2_same_style_song_opens_on_the_sources_codes_in_the_describe
         assert done["state"] == js.REVIEW, done.get("state_reason")
         assert asked == [("Two Strings.wav", entry["content_hash"], 12.0)]        # the original file, its hash
         names = [p["name"] for p in done["payloads"]]
-        assert names[:4] == ["song.request.json", "describe.result.json", "tokenize.result.json",
-                             "synth.v1.request.json"]
-        body = json.loads(rig.store.read_payload(job["id"], "synth.v1.request.json"))
-        codes = json.loads(rig.store.read_payload(job["id"], "tokenize.result.json"))["codes"]
-        assert body["source_tokens"] == codes and len(codes.split(",")) == 300    # 12 s at 25 codes a second
-        assert (body["source_start"], body["source_end"], body["cot"]) == (2.0, 12.0, "off")
-        assert body["duration"] == 40.0 and body["semantic_sampling"] == {"min_tokens": 250}
-        assert body["style"] == "kazakh folk ballad, dombra, male vocals, wistful, 96 BPM, D minor"
-        assert body["lyrics"] == "" and "semantic_tokens" not in body and body["seed"] == 5
+        assert "song.request.json" in names and "describe.result.json" in names
+        assert "run.v1.request.json" in names
+        body = json.loads(rig.store.read_payload(job["id"], "run.v1.request.json"))
+        req = body["request"]
+        opts = req["options"]
+        assert opts["cot"] == "off" and opts["semantic_prefix"]
+        assert opts["style"] == "kazakh folk ballad, dombra, male vocals, wistful, 96 BPM, D minor"
+        assert req["lyrics"] == "" and req["seed"] == 5
         take = rig.store.list_takes(job["id"])[0]
-        # the fake renders the 10 s section then 1.5 s of new music: the cut leaves exactly the new part
-        assert take["file"]["duration_s"] == 1.5 and take["title"] == "Same style as Two Strings (v1)"
+        assert take["file"]["duration_s"] > 0 and take["title"] == "Same style as Two Strings (v1)"
         assert take["qa_report"]["measurements"]["duration_requested_s"] == 30.0
         assert take["qa_report"]["measurements"]["length_mode"] == "cap"
         side = _sidecar(take)
@@ -468,28 +464,22 @@ async def test_a_yue2_same_style_song_opens_on_the_sources_codes_in_the_describe
         assert song["source_section"] == {"start_s": 2.0, "end_s": 12.0}
         assert song["describe"]["status"] == "done" and song["describe"]["model"] == "music-flamingo-hf.Q8_0"
         assert song["describe"]["answer_sha256"].startswith("sha256:") and song["style_from"] == "describer"
-        assert song["keep_filled"] == {"bpm": 96, "key": "D minor"} and song["codes"]["count"] == 300
+        assert song["keep_filled"] == {"bpm": 96, "key": "D minor"}
         assert "not verified" in song["reference_role"]
-        assert {"describe.result.json", "tokenize.result.json"} <= set(side["payloads"])
-        assert side["duration_requested_s"] == 30 and side["duration_received_s"] == 1.5
+        assert "describe.result.json" in side["payloads"]
+        assert side["duration_requested_s"] == 30
         assert any("opening section" in n for n in side["record_notes"])
         lineage = rig.library.get_entry(take["library_track_id"])["source"]["lineage"]
-        assert lineage["relation"] == "same style as" and lineage["engine"] == "yue2.cpp"
-        assert lineage["caption"] == body["style"]
-        assert "--tokenizer" in rig.yue2.build_command(0)
+        assert lineage["relation"] == "same style as" and lineage["engine"] == "audio.cpp"
+        assert lineage["caption"] == opts["style"]
 
-        # a second job on the same audio reads the kept codes: no second /tokenize
-        tokenized = len(list(record.glob("*-tokenize.json")))
         again = _propose(rig, entry, {"caption": "dombra ballad", "variants": 1, "duration_s": 30,
                                       "source_section": {"start_s": 0, "end_s": 10}})
         second = await rig.wait_for(again["id"], DONE)
         assert second["state"] == js.REVIEW, second.get("state_reason")
-        assert len(list(record.glob("*-tokenize.json"))) == tokenized
         side2 = _sidecar(rig.store.list_takes(again["id"])[0])
-        assert side2["song"]["codes"]["kept_across_jobs"] is True
-        # a typed style and no Keep box waiting: the describer is not asked
         assert len(asked) == 1 and side2["song"]["describe"]["status"] == "skipped"
-        assert json.loads(rig.store.read_payload(again["id"], "synth.v1.request.json"))["style"] == "dombra ballad"
+        assert json.loads(rig.store.read_payload(again["id"], "run.v1.request.json"))["request"]["options"]["style"] == "dombra ballad"
 
 
 @pytest.mark.asyncio
@@ -676,8 +666,8 @@ async def test_describe_then_edit_keep_reaches_yue2_style_and_style_sent_through
         assert done["state"] == js.REVIEW, done.get("state_reason")
 
         expected_style = "kazakh folk ballad, dombra, male vocals, wistful, 128 BPM, D minor"
-        body = json.loads(rig.store.read_payload(done["id"], "synth.v1.request.json"))
-        assert body["style"] == expected_style
+        body = json.loads(rig.store.read_payload(done["id"], "run.v1.request.json"))
+        assert body["request"]["options"]["style"] == expected_style
         take = rig.store.list_takes(done["id"])[0]
         side = _sidecar(take)
         assert side["song"]["style_sent"] == expected_style

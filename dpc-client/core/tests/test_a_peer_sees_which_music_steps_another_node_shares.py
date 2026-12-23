@@ -87,6 +87,22 @@ class _Yue2:
     def tokenizer_problem(self):
         return None
 
+    def audio_tokenizer_problem(self):
+        return None
+
+    def sheetsage2_problem(self):
+        return self._transcriber_problem
+
+    def yue2_problem(self, _backbone):
+        return None
+
+    def yue2_backbones(self, *_a):
+        return {"stock": {"present": True, "file": "yue2-3b-q8_0.gguf", "reason": None,
+                          "runtime": "audio.cpp", "precision": "q8_0"}}
+
+    def yue2_form_info(self):
+        return self.form_info()
+
 
 class _Ace:
     def __init__(self, state="stopped"):
@@ -94,12 +110,14 @@ class _Ace:
 
     def status(self):
         return EngineStatus(state=self.state, reason="installed" if self.state != "not_installed" else
-                            "the binary is missing", engine_id="acestep.cpp", key="acestep")
+                            "the binary is missing", engine_id="audio.cpp", key="acestep")
 
 
 def _caps(yue2=None, ace=None, describer="supported"):
+    from dpc_client_core.music import audiocpp as ac
+    y = yue2 or _Yue2()
     return MusicCapabilities(
-        engines={"yue2": yue2 or _Yue2(), "acestep": ace or _Ace()},
+        engines={ac.KEY: y, "yue2": y, "acestep": ace or _Ace()},
         describer_probe=lambda: {"status": describer, "alias": "secret-audio-alias", "reason": "set up"},
         ffmpeg_probe=lambda: True,
     )

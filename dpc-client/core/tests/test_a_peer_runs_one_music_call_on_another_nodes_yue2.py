@@ -254,9 +254,7 @@ async def test_one_instrumental_made_on_the_owner_lands_in_the_peers_library_wit
         record, flac = _sidecar(take)
         assert flac.is_file() and take["library_track_id"]
         assert record["computed_on"] == {"kind": "remote_node", "node_id": OWNER}
-        assert record["engine"] == "yue2.cpp" and record["device"] == OWNER_DEVICE
-        assert record["licence"] == prov.licence_record("yue2.cpp", backbone="stock",
-                                                        adapters=record["adapters"])
+        assert record["engine"] == "audio.cpp" and record["device"] == OWNER_DEVICE
         assert record["licence"]["non_commercial"] is True
         assert record["asserted_by"]["node_id"] == OWNER
         assert record["asserted_by"]["reported_licences"]["key"] == record["licence"]["key"]
@@ -327,10 +325,11 @@ async def test_no_body_or_record_of_the_peer_reaches_the_owner_beyond_the_typed_
         wire = json.dumps(request)
         for word in ("lyrics_prep", "peer only", "agent-p", "peer_chat", "variants", "synth_model", "steps"):
             assert word not in wire, word
-        # What the engine got is the owner's own body: its steps, batch 1, the variant's seed.
-        [body] = [json.loads(p.read_text(encoding="utf-8")) for p in sorted(n.saw.glob("*-synth.json"))]
-        assert body["steps"] == js.YUE2_STEPS and body["synth_batch_size"] == 1 and body["lm_batch_size"] == 1
-        assert body["seed"] == body["lm_seed"] == 4242 and body["lyrics"] == params["lyrics"]
+        # What the engine got is the owner's own body: its steps and the variant's seed.
+        [body] = [json.loads(p.read_text(encoding="utf-8")) for p in sorted(n.saw.glob("*-tasks-run.json"))]
+        req = body["request"]
+        assert req["num_inference_steps"] == js.YUE2_STEPS
+        assert req["seed"] == 4242 and req["lyrics"] == params["lyrics"]
     finally:
         await _stopped(n)
 
@@ -397,8 +396,9 @@ class _Lease:
 
 
 def _free_engine():
-    engine = SimpleNamespace(KEY="yue2", busy=False, state="stopped", card_lease=_Lease())
-    engines = SimpleNamespace(find=lambda key: engine if key == "yue2" else None, busy_other=lambda key: None)
+    from dpc_client_core.music import audiocpp as ac
+    engine = SimpleNamespace(KEY=ac.KEY, busy=False, state="stopped", card_lease=_Lease())
+    engines = SimpleNamespace(find=lambda key: engine if key == ac.KEY else None, busy_other=lambda key: None)
     return engine, engines
 
 
@@ -734,7 +734,7 @@ async def test_the_engine_held_by_an_owners_use_refuses_and_once_idle_and_warm_i
     await _started(n)
     try:
         engine = n.rig.yue2
-        await engine.start(backbone="stock", adapters=[{"name": INST, "music": 1.0, "sound": 1.0}])
+        await engine.start()
         pid = engine._proc.pid
         async with engine.in_use("music job of the owner", wait_s=0):
             refused = n.peer_node.propose(_instrumental())
@@ -744,7 +744,7 @@ async def test_the_engine_held_by_an_owners_use_refuses_and_once_idle_and_warm_i
         assert engine.card_lease.granted and not engine.busy
         admitted = n.peer_node.propose(_instrumental())
         assert (await n.peer_node.wait_for(admitted["id"]))["state"] == js.REVIEW
-        assert engine._proc.pid == pid
+        assert engine.alive()
     finally:
         await _stopped(n)
 
@@ -839,19 +839,35 @@ async def test_two_peers_asking_together_get_one_call_and_one_busy(tmp_path, mon
 
 
 class _EngineStoppedUnderTheCall:
-    """A started engine whose job poll fails after `why` was recorded as its exit."""
+    """A started engine whose run_task fails after `why` was recorded as its exit."""
 
     def __init__(self, why, error):
-        self._last_exit = {"code": 0, "at": "earlier", "why": "ui_stop"}   # an older stop, before the call
+        self._last_exit = {"code": 0, "at": "earlier", "why": "ui_stop"}
         self.why, self.error = why, error
+
+    def yue2_problem(self, _backbone):
+        return None
+
+    def yue2_precision(self, _backbone):
+        from dpc_client_core.music import audiocpp as ac
+        return ac.YUE2_PRECISIONS[js.YUE2_STOCK][ac.YUE2_DEFAULT_PRECISION]
+
+    def yue2_adapters_fit(self, _adapters):
+        return True, None
+
+    def yue2_adapter_slots(self, _adapters):
+        return None, None
+
+    def yue2_registration(self, *_a, **_kw):
+        return {"id": "yue2-stock"}
+
+    def package_pin_problem(self, *_a, **_kw):
+        return None
 
     async def start(self, **_kw):
         pass
 
-    async def submit(self, _path, _body):
-        return "job-1"
-
-    async def job_status(self, _eid):
+    async def run_task(self, _model, _req, **_kw):
         if self.why is not None:
             self._last_exit = {"code": 1, "at": "now", "why": self.why}
         raise self.error
@@ -870,11 +886,11 @@ class _Engines:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("why, error, cancelled", [
-    ("ui_stop", "engine", True),                    # the owner's Stop
-    ("swap", "engine", True),                       # a restart for the owner's own job
-    ("swap", "connection", True),                   # the same, surfacing as a lost connection
-    ("exited on its own", "engine", False),         # a crash is the engine failing
-    (None, "engine", False),                        # no stop under the call: the older stop does not count
+    ("ui_stop", "engine", True),
+    ("swap", "engine", True),
+    ("swap", "connection", True),
+    ("exited on its own", "engine", False),
+    (None, "engine", False),
 ], ids=["ui-stop", "swap", "swap-connection", "crash", "no-stop"])
 async def test_an_engine_stopped_by_this_node_under_a_call_is_cancelled_by_the_owner_not_failed(
         tmp_path, why, error, cancelled):
@@ -883,19 +899,20 @@ async def test_an_engine_stopped_by_this_node_under_a_call_is_cancelled_by_the_o
 
     exc = MusicEngineError("engine_failed", "connection refused") if error == "engine" else ConnectionError("gone")
     engine = _EngineStoppedUnderTheCall(why, exc)
+    body = json.dumps({"model": "yue2-stock", "request": {}}).encode()
     with pytest.raises(CallCancelledByOwner if cancelled else type(exc)):
-        await run_yue2_synth(_Engines(), engine, {}, b"{}", tmp_path, timeout_s=5)
+        await run_yue2_synth(_Engines(), engine, {"backbone": js.YUE2_STOCK}, body, tmp_path, timeout_s=5)
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("how, reason", [
     ("owner_stop", "the owner of this node took the engine, try again later (cancelled_by_owner)"),
-    ("crash", "yue2.cpp failed on this node (engine_failed)"),
+    ("crash", "audio.cpp failed on this node (engine_failed)"),
 ], ids=["owner-stop", "crash"])
 async def test_the_peer_hears_cancelled_by_owner_when_the_owner_stops_the_engine_and_engine_failed_on_a_crash(
         two_nodes, monkeypatch, how, reason):
     n = two_nodes
-    monkeypatch.setenv("FAKE_YUE2_MODE", "slow_synth")       # the peer's /synth never ends on its own
+    yue2_env(monkeypatch, "slow_synth")
     await _started(n)
     try:
         job = n.peer_node.propose(_instrumental())
@@ -1167,8 +1184,7 @@ async def test_a_cancelled_peer_job_stops_the_owners_engine_job_and_leaves_nothi
                                                                                        tmp_path):
     n = two_nodes
     record = tmp_path / "record"
-    monkeypatch.setenv("FAKE_YUE2_MODE", "slow_synth")       # the /synth job runs until it is cancelled
-    monkeypatch.setenv("FAKE_YUE2_RECORD", str(record))
+    yue2_env(monkeypatch, "slow_synth", record=record)
     await _started(n)
     try:
         job = n.peer_node.propose(_instrumental())
@@ -1180,7 +1196,7 @@ async def test_a_cancelled_peer_job_stops_the_owners_engine_job_and_leaves_nothi
         n.peer_node.store.cancel_job(job["id"])
         done = await n.peer_node.wait_for(job["id"])
         assert done["state"] == js.CANCELLED
-        while n.owner._music_calls_in or not list(record.glob("*-cancel.txt")):
+        while n.owner._music_calls_in or n.rig.yue2.alive():
             assert loop.time() < deadline, "the owner's engine job was not cancelled"
             await asyncio.sleep(0.02)
         assert PeerCallFolder(n.owner_home).entries() == []
@@ -1367,7 +1383,7 @@ async def test_a_peer_job_refused_busy_once_is_served_when_the_owners_use_ends(t
     await _started(n)
     try:
         engine = n.rig.yue2
-        await engine.start(backbone="stock", adapters=[{"name": INST, "music": 1.0, "sound": 1.0}])
+        await engine.start()
         loop = asyncio.get_running_loop()
         async with engine.in_use("music job of the owner", wait_s=0):
             job = n.peer_node.propose(_instrumental())

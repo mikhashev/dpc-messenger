@@ -109,7 +109,7 @@ describe('the form picks the engine, YuE2 by default, and Start / Stop act on it
         // buttons act on audio.cpp's engine (ADR-058; `liveEngineKeyOf` is tested in musicCreateRsFtw.test.ts and
         // musicCreateStockOnAudioCpp.test.ts).
         expect(create).toContain('liveEngineKeyOf(selectedEngine, $musicCreateDraft.backbone, caps, $musicCreateDraft.voice, $musicCreateDraft.instrumental)');
-        expect(create).toContain("startEngine(liveEngineKey, liveEngineKey === 'yue2' ? $musicCreateDraft.backbone : undefined)");
+        expect(create).toContain('startEngine(liveEngineKey)');
         expect(create).toContain('stopEngine(liveEngineKey)');
         expect(create).toContain('fromTextSupport(caps, selectedEngine)');
         expect(core).toContain("callMusic(sendCommand, 'start_music_engine', payload)");

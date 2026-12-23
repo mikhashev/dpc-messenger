@@ -28,7 +28,7 @@ import pytest
 from dpc_client_core.music import audiocpp as ac
 from dpc_client_core.music import job_schemas as js
 from dpc_client_core.music import provenance as mp_prov
-from dpc_client_core.music import yue2 as y2
+from dpc_client_core.music import yue2_adapters as y2
 from dpc_client_core.music.capabilities import EngineStatus, MusicCapabilities
 from dpc_client_core.music.engine_base import MusicEngineError
 from dpc_client_core.music.engines import MusicEngines
@@ -503,3 +503,88 @@ def test_capabilities_form_info_check_params_and_runs_on(tmp_path, monkeypatch):
     rep = caps.report()["engines"]["yue2"]
     assert rep["runs_on_with_adapter"]["engine"] == js.RUNS_ON_AUDIOCPP
     assert "1 AR + 1 NAR" in rep["runs_on_with_adapter"]["reason"]
+
+
+def test_a_two_half_adapter_is_split_with_its_tensor_bytes_unchanged_and_cached_by_source_hash(tmp_path, monkeypatch):
+    import hashlib
+    import os
+    import shutil
+    home = tmp_path / "dpc"
+    install_binary(home)
+    _stock_package(ac.default_models_dir(home), monkeypatch)
+    models = home / "models" / "music" / "yue2"
+    name = "voice-ru-m-bass-82"
+    source = _write_adapter(
+        models / "loras" / "ruach-voices" / "voices",
+        f"{name}-e029.safetensors",
+        [f"text_encoders.layers.{i}.lora_A.weight" for i in range(2)]
+        + [f"diffusion_model.layers.{i}.lora_A.weight" for i in range(3)],
+        metadata={"rank": "16", "who": name},
+        name=name,
+    )
+    entries = make_engine(home).prepare_yue2_adapters()
+    split = models / "loras" / ".split-audiocpp"
+    src_header, src_start = y2.read_safetensors_header(source)
+    src_bytes = source.read_bytes()
+    for half in ("music", "sound"):
+        path = split / entries[name]["halves"][half]["file"]
+        header, start = y2.read_safetensors_header(path)
+        keys = [k for k in header if k != "__metadata__"]
+        assert keys
+        assert header["__metadata__"]["part"] == half and header["__metadata__"]["who"] == name
+        data = path.read_bytes()
+        for k in keys:
+            src_key = k
+            if half == "sound" and k not in src_header:
+                # Remapped NAR key matches its original tensor bytes verbatim.
+                src_key = next(
+                    sk for sk in src_header
+                    if sk != "__metadata__" and y2.remap_audiocpp_nar_key(sk) == k
+                )
+            a, b = header[k]["data_offsets"]
+            sa, sb = src_header[src_key]["data_offsets"]
+            assert data[start + a:start + b] == src_bytes[src_start + sa:src_start + sb]
+        assert entries[name]["halves"][half]["sha256"] == "sha256:" + hashlib.sha256(data).hexdigest()
+    assert entries[name]["source_sha256"] == "sha256:" + hashlib.sha256(src_bytes).hexdigest()
+    manifest = json.loads((split / y2.SPLIT_MANIFEST).read_text(encoding="utf-8"))
+    assert manifest["adapters"][name]["source_sha256"] == entries[name]["source_sha256"]
+
+    music_file = split / entries[name]["halves"]["music"]["file"]
+    before = music_file.stat().st_mtime_ns
+    assert make_engine(home).prepare_yue2_adapters() == entries
+    assert music_file.stat().st_mtime_ns == before
+
+    keys = ["text_encoders.x.lora_A.weight", "diffusion_model.y.lora_A.weight", "diffusion_model.z.lora_B.weight"]
+    source.write_bytes(safetensors_bytes(keys))
+    os.utime(source, ns=(before + 10 ** 9, before + 10 ** 9))
+    again = make_engine(home).prepare_yue2_adapters()
+    assert again[name]["source_sha256"] != entries[name]["source_sha256"]
+    assert again[name]["halves"]["sound"]["tensors"] == 2
+
+    shutil.rmtree(source.parent)
+    left = make_engine(home).prepare_yue2_adapters()
+    assert name not in left and not music_file.exists()
+
+
+def test_a_corrupt_adapter_is_skipped_with_its_reason_and_the_others_still_split(tmp_path, monkeypatch):
+    home = tmp_path / "dpc"
+    install_binary(home)
+    _stock_package(ac.default_models_dir(home), monkeypatch)
+    models = home / "models" / "music" / "yue2"
+    voices = models / "loras" / "ruach-voices" / "voices"
+    good_name, bad_name = "voice-good", "voice-bad"
+    _write_adapter(voices, f"{good_name}-e029.safetensors", [
+        "text_encoders.layers.0.lora_A.weight",
+        "diffusion_model.layers.0.lora_A.weight",
+    ], name=good_name)
+    bad_dir = voices / bad_name
+    bad_dir.mkdir(parents=True, exist_ok=True)
+    hb = json.dumps({"text_encoders.x.lora_A.weight": 5, "diffusion_model.y.lora_A.weight": 7}).encode()
+    hb += b" " * ((8 - len(hb) % 8) % 8)
+    (bad_dir / f"{bad_name}-e029.safetensors").write_bytes(struct.pack("<Q", len(hb)) + hb + bytes(16))
+
+    engine = make_engine(home)
+    entries = engine.prepare_yue2_adapters()
+    assert bad_name not in entries and good_name in entries
+    assert bad_name in engine.skipped_yue2_adapters and engine.skipped_yue2_adapters[bad_name]
+    assert not list((models / "loras" / ".split-audiocpp").glob(f"{bad_name}-*"))

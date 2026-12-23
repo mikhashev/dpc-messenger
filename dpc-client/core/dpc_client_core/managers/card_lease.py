@@ -266,14 +266,16 @@ class _Use:
     """One open use of a granted lease: what it is for, since when (wall clock), its arrival on the
     card's one clock, and the `_CARD_HOLD` it was opened under (None outside a request)."""
 
-    __slots__ = ("what", "since", "arrival", "hold", "peer_id")
+    __slots__ = ("what", "since", "arrival", "hold", "peer_id", "vram_mib")
 
-    def __init__(self, what: str, arrival: int, hold: Any, peer_id: Optional[str] = None):
+    def __init__(self, what: str, arrival: int, hold: Any, peer_id: Optional[str] = None,
+                 vram_mib: Optional[int] = None):
         self.what = what
         self.since = time.time()
         self.arrival = arrival
         self.hold = hold
         self.peer_id = peer_id
+        self.vram_mib = vram_mib
 
 
 class _Ticket:
@@ -590,7 +592,8 @@ class CardLease:
         )
         _note_changed()
 
-    def _open(self, what: str, arrival: int, hold: Any, peer_id: Optional[str] = None) -> _Use:
+    def _open(self, what: str, arrival: int, hold: Any, peer_id: Optional[str] = None,
+              vram_mib: Optional[int] = None) -> _Use:
         active_peer = peer_id or _sup.peer_being_served()
         agent_id, conversation_id = _hold_ids(hold)
         if self._grant_agent_id is None and agent_id:
@@ -599,10 +602,20 @@ class CardLease:
             self._grant_conversation_id = conversation_id
         if self._grant_peer_id is None and active_peer:
             self._grant_peer_id = active_peer
-        use = _Use(what, arrival, hold, peer_id=active_peer)
+        use = _Use(what, arrival, hold, peer_id=active_peer, vram_mib=vram_mib)
         self._uses.append(use)
         _note_changed()
         return use
+
+    def declared_vram_mib(self) -> Optional[int]:
+        """Effective declared VRAM peak: max of open uses' peaks (None if any open use is unmeasured),
+        else the lease's static `vram_mib`."""
+        if self._uses:
+            peaks = [u.vram_mib for u in self._uses]
+            if any(p is None for p in peaks):
+                return None
+            return max(p for p in peaks if p is not None)
+        return self.vram_mib
 
     def _close_now(self, use: Optional[_Use]) -> None:
         if use is not None and use in self._uses:
@@ -823,7 +836,7 @@ class CardLease:
             "alias": self.alias, "engine": self.ENGINE, "state": state, "port": None,
             "kind": self.kind, "display": self.display, "busy": self._busy_for_the_card(state),
             "uses": [{"what": use.what, "since": use.since} for use in self._uses],
-            "vram_mib": self.vram_mib, "since": self._since, "yield_cost": self.yield_cost,
+            "vram_mib": self.declared_vram_mib(), "since": self._since, "yield_cost": self.yield_cost,
             "eta_s": self._eta(), "beside": self.beside,
         }
 
@@ -1079,7 +1092,8 @@ def _proceed(waiter: _LeaseWaiter) -> None:
         lease._beside_peak = max(lease._beside_peak or 0, waiter.vram_mib or 0) or None
     waiter.grant_no = lease._grant_no
     if waiter.opens_a_use:
-        waiter.use = lease._open(waiter.what, waiter.arrival, waiter.hold, peer_id=waiter.peer_id)
+        waiter.use = lease._open(waiter.what, waiter.arrival, waiter.hold, peer_id=waiter.peer_id,
+                                 vram_mib=waiter.vram_mib)
         if waiter.ticket is not None:
             waiter.ticket.use = waiter.use
     waiter.granted = True
@@ -1334,7 +1348,7 @@ def _declared_peak(holder: Any) -> Optional[int]:
     `predicted_vram_mib`. llama-server records its predicted peak; a Strata child declares the card's total
     less its `--vram-reserve-mib` (`strata_supervisor.declared_peak_of`), and still has none (None) when
     the total could not be read or its start config carries no reserve."""
-    figure = holder.vram_mib if _a_lease(holder) else getattr(holder, "predicted_vram_mib", None)
+    figure = holder.declared_vram_mib() if _a_lease(holder) else getattr(holder, "predicted_vram_mib", None)
     return figure if isinstance(figure, int) and not isinstance(figure, bool) and figure > 0 else None
 
 
@@ -2105,7 +2119,7 @@ def _holder_row(holder: Any, state: str) -> Dict[str, Any]:
             "purpose": ", ".join(uses) or holder._grant_what or None, "uses": uses,
             "agent_id": agent_id, "conversation_id": conversation_id, "peer_id": peer_id,
             "since": holder._since, "eta_s": holder._eta(), "beside": holder.beside,
-            "vram_mib": holder.vram_mib,
+            "vram_mib": holder.declared_vram_mib(),
         }
     purpose, agent_id, conversation_id, peer_id = _supervisor_purpose(holder, state)
     return {

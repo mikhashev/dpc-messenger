@@ -30,7 +30,7 @@ from tests.test_the_audio_cpp_server_is_started_by_dpc_and_unloads_its_model_whe
     install_binary, make_engine,
 )
 
-AUDIO, CPP = js.RUNS_ON_AUDIOCPP, js.RUNS_ON_YUE2_CPP
+AUDIO = js.RUNS_ON_AUDIOCPP
 
 
 def _engine_at(tmp_path, monkeypatch, *, stock, sheetsage2, tokenizer, binary=True):
@@ -64,50 +64,42 @@ TABLE = list(itertools.product((True, False), repeat=3))
 
 @pytest.mark.parametrize("stock,sheetsage2,tokenizer", TABLE,
                          ids=[f"3b {int(a)}, sheetsage2 {int(b)}, tokenizer {int(c)}" for a, b, c in TABLE])
-def test_each_job_type_names_audio_cpp_exactly_when_its_packages_are_here(tmp_path, monkeypatch, stock, sheetsage2,
-                                                                          tokenizer):
+def test_each_job_type_names_audio_cpp_always(tmp_path, monkeypatch, stock, sheetsage2, tokenizer):
     engine = _engine_at(tmp_path, monkeypatch, stock=stock, sheetsage2=sheetsage2, tokenizer=tokenizer)
     entry = _caps(engine).report()["engines"]["yue2"]
     by_job = entry["runs_on_by_job"]
     assert list(by_job) == [js.GENERATE_FROM_TEXT, js.GENERATE_FROM_LYRICS, js.COVER, js.GENERATE_SIMILAR]
-    expected = {js.GENERATE_FROM_TEXT: stock, js.GENERATE_FROM_LYRICS: stock, js.COVER: stock and sheetsage2,
-                js.GENERATE_SIMILAR: stock and tokenizer}
-    for job_type, on_audiocpp in expected.items():
+    for job_type in by_job:
         answer = by_job[job_type]
-        assert answer["engine"] == (AUDIO if on_audiocpp else CPP), (job_type, answer)
+        assert answer["engine"] == AUDIO, (job_type, answer)
         assert answer["engine"] in js.RUNS_ON_ENGINES and answer["reason"].strip()
-        # the runner's own answer for the same case, asked directly
-        assert yue2_on_audiocpp(job_type, {"engine": "yue2", "backbone": "stock"}, engine) is on_audiocpp
+        assert yue2_on_audiocpp(job_type, {"engine": "yue2", "backbone": "stock"}, engine) is True
         assert "C:\\" not in answer["reason"] and tmp_path.name not in answer["reason"] and "<user>" not in answer["reason"]
 
 
 @pytest.mark.parametrize("stock", [True, False])
-def test_the_answer_depends_on_the_backbone_and_an_adapter_and_the_report_gives_each(tmp_path, monkeypatch, stock):
+def test_the_answer_is_always_audio_cpp_across_backbones_and_adapters(tmp_path, monkeypatch, stock):
     engine = _engine_at(tmp_path, monkeypatch, stock=stock, sheetsage2=False, tokenizer=False)
     entry = _caps(engine).report()["engines"]["yue2"]
     by_backbone = entry["runs_on_by_backbone"]
     assert list(by_backbone) == list(js.YUE2_BACKBONES)
-    assert {b: v["engine"] for b, v in by_backbone.items()} == {
-        "stock": AUDIO if stock else CPP, "rs-ftw-4.6b-v2": AUDIO, "rs-ftw-4.6b": AUDIO}
-    # one adapter runs on audio.cpp when the 3B package is here; two conflicting adapters stay on yue2.cpp
-    assert entry["runs_on_with_adapter"]["engine"] == (AUDIO if stock else CPP)
+    assert {b: v["engine"] for b, v in by_backbone.items()} == {b: AUDIO for b in js.YUE2_BACKBONES}
+    assert entry["runs_on_with_adapter"]["engine"] == AUDIO
     assert ("adapter" if stock else "YuE2 3B") in entry["runs_on_with_adapter"]["reason"]
     assert yue2_on_audiocpp(js.GENERATE_FROM_TEXT, {"engine": "yue2", "backbone": "stock", "adapters": [{"name": "a"}]},
-                            engine) is stock
+                            engine) is True
     assert yue2_on_audiocpp(js.GENERATE_FROM_TEXT, {"engine": "yue2", "backbone": "stock",
-                                                    "adapters": [{"name": "a"}, {"name": "b"}]}, engine) is False
+                                                    "adapters": [{"name": "a"}, {"name": "b"}]}, engine) is True
 
 
-def test_without_the_audio_cpp_server_every_case_is_yue2_cpp_and_the_reason_says_why(tmp_path, monkeypatch):
+def test_without_the_audio_cpp_server_every_case_is_still_audio_cpp_with_reason(tmp_path, monkeypatch):
     engine = _engine_at(tmp_path, monkeypatch, stock=True, sheetsage2=True, tokenizer=True, binary=False)
     entry = _caps(engine).report()["engines"]["yue2"]
-    assert {v["engine"] for k, v in entry["runs_on_by_job"].items()} == {CPP}
+    assert {v["engine"] for v in entry["runs_on_by_job"].values()} == {AUDIO}
     assert "audio.cpp is not installed" in entry["runs_on_by_job"][js.GENERATE_FROM_TEXT]["reason"]
-    # the report may still name an RS-FTW backbone's engine: the rule sends it to audio.cpp, the only engine that sings it
     assert entry["runs_on_by_backbone"]["rs-ftw-4.6b-v2"]["engine"] == AUDIO
-    # audio.cpp not among the engines at all
     bare = _caps().report()["engines"]["yue2"]
-    assert {v["engine"] for v in bare["runs_on_by_job"].values()} == {CPP}
+    assert {v["engine"] for v in bare["runs_on_by_job"].values()} == {AUDIO}
     assert "audio.cpp is not set up" in bare["runs_on_by_job"][js.COVER]["reason"]
 
 
@@ -127,5 +119,5 @@ def test_a_probe_that_raises_does_not_break_the_report(tmp_path, monkeypatch):
 
     engine.yue2_problem = broken
     entry = _caps(engine).report()["engines"]["yue2"]
-    assert entry["runs_on_by_job"][js.GENERATE_FROM_TEXT]["engine"] == CPP
-    assert entry["runs_on_by_backbone"][V2]["engine"] == AUDIO      # an RS-FTW backbone has no other engine
+    assert entry["runs_on_by_job"][js.GENERATE_FROM_TEXT]["engine"] == AUDIO
+    assert entry["runs_on_by_backbone"][V2]["engine"] == AUDIO

@@ -205,7 +205,7 @@
     engineError = '';
     try {
       const a = start
-        ? await startEngine(liveEngineKey, liveEngineKey === 'yue2' ? $musicCreateDraft.backbone : undefined)
+        ? await startEngine(liveEngineKey)
         : await stopEngine(liveEngineKey);
       // A start can outlast the call's wait; the status event says how it ends.
       if (!a.ok && !/timed out/i.test(a.message)) engineError = a.message;
@@ -394,7 +394,7 @@
       <div class="form-row" data-install-model-files>
         <button type="button" class="small-btn" onclick={installModelFiles} disabled={installBusy}
           aria-label="Install the {installName}">{installBusy ? 'Asking…' : 'Install model files'}</button>
-        <span class="muted tiny">downloads the {installName} after you agree; the size, free space and licence are shown first{#if installOffer.installKey === 'ace_step'}. ACE-Step 1.5 Turbo runs on audio.cpp for songs from text, covers and region edits{/if}{#if selectedEngine === 'yue2'}. This is enough for songs from text; an instrumental also needs the instrumental adapter, and a cover or same style needs more parts, which this download does not bring yet{/if}</span>
+        <span class="muted tiny">downloads the {installName} after you agree; the size, free space and licence are shown first{#if installOffer.installKey === 'ace_step'}. ACE-Step 1.5 Turbo runs on audio.cpp for songs from text, covers and region edits{/if}{#if installOffer.installKey === 'yue2-stock' || selectedEngine === 'yue2'}. YuE2 runs on audio.cpp for songs from text; an instrumental also needs the instrumental adapter, and a cover or same style needs more parts, which this download does not bring yet{/if}</span>
       </div>
     {:else if installOffer?.kind === 'program_missing'}
       <p class="warn-text" role="status" data-engine-program-missing>{engineProgramMissingText(engineLabel, caps)}</p>

@@ -1910,17 +1910,9 @@ class P2PCoordinator:
             return
         try:
             from .music import audiocpp as ac
-            from .music import job_schemas as js
-            from .music.runner import yue2_on_audiocpp
             store = await self.service._music_jobs()
             engines = self.service._music_engine_set()
-            ac_engine = engines.find(ac.KEY)
-            if ac_engine is not None and isinstance(raw, dict) and await asyncio.to_thread(
-                yue2_on_audiocpp, js.GENERATE_FROM_TEXT, raw, ac_engine
-            ):
-                engine = ac_engine
-            else:
-                engine = engines.find("yue2")
+            engine = engines.find(ac.KEY)
         except Exception:
             logger.error("The music service did not open for a peer's call", exc_info=True)
             engines = engine = store = None

@@ -23,25 +23,24 @@ describe('a same-style song on audio.cpp', () => {
         expect(liveEngineKeyOf('yue2', 'stock', caps(true, true), null, false, 'same_style')).toBe('audiocpp');
     });
 
-    it('says yue2.cpp and why when the audio tokenizer is not downloaded, or its package is not listed', () => {
+    it('says audio.cpp YuE2 audio tokenizer is not downloaded when missing', () => {
         for (const tokenizer of [false, undefined]) {
-            expect(same(caps(true, tokenizer))).toBe("Runs on yue2.cpp: audio.cpp's YuE2 audio tokenizer package is not downloaded.");
+            expect(same(caps(true, tokenizer))).toBe("audio.cpp's YuE2 audio tokenizer package is not downloaded.");
             expect(stockOnAudioCpp(caps(true, tokenizer), 'stock', null, false, 'same_style')).toBe(false);
-            expect(liveEngineKeyOf('yue2', 'stock', caps(true, tokenizer), null, false, 'same_style')).toBe('yue2');
+            expect(liveEngineKeyOf('yue2', 'stock', caps(true, tokenizer), null, false, 'same_style')).toBe('audiocpp');
         }
     });
 
     it('names the 3B package, not the tokenizer, when the YuE2 package is the one missing', () => {
-        expect(same(caps(false, true))).toBe("Runs on yue2.cpp: audio.cpp's YuE2 3B package is not downloaded.");
-        expect(same(caps(false, false))).toBe("Runs on yue2.cpp: audio.cpp's YuE2 3B package is not downloaded.");
+        expect(same(caps(false, true))).toBe("audio.cpp's YuE2 3B package is not downloaded.");
+        expect(same(caps(false, false))).toBe("audio.cpp's YuE2 3B package is not downloaded.");
     });
 
-    it('follows the door: no "Runs on yue2.cpp" while the report says the song cannot run', () => {
-        const refused = { status: 'unsupported', reason: 'yue2.cpp same style: the audio tokenizer is missing' };
+    it('follows the door reason when the report says the song cannot run', () => {
+        const refused = { status: 'unsupported', reason: 'YuE2 (audio.cpp) same style: the audio tokenizer is missing' };
         expect(same(caps(true, false, refused))).toBe(refused.reason);
-        // Supported by yue2.cpp alone: the line stays, with its reason.
         expect(same(caps(true, false, { status: 'supported' })))
-            .toBe("Runs on yue2.cpp: audio.cpp's YuE2 audio tokenizer package is not downloaded.");
+            .toBe("audio.cpp's YuE2 audio tokenizer package is not downloaded.");
         // Both packages here: audio.cpp, whatever the door says of yue2.cpp.
         expect(same(caps(true, true, { status: 'supported' }))).toBe('Runs on audio.cpp.');
     });

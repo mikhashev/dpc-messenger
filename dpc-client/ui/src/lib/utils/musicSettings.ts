@@ -7,23 +7,15 @@
  *
  * The defaults and kinds mirror the backend readers, not guesses: the ports are
  * whole numbers 0..65535 (0 = a free port at each start, as the writer accepts), the idle figures numbers of at least 0,
- * `yue2_max_seq` a whole number of at least 0 (0 = the model context), the queue
- * limits at least 1, `yue2_backbone` stock, the devices CUDA0, Vulkan0,
- * MTL0, CPU or empty (the engine picks), and every path empty = its default folder.
+ * the queue limits at least 1, and every path empty = its default folder.
  */
 
 /** The `[music]` keys the two music forms cover, as the command answers them. */
 export interface MusicSettings {
-    // yue2.cpp — read at every start of that engine
-    yue2_binary: string;
+    // YuE2 folders/adapters reused by audio.cpp
     yue2_models_dir: string;
-    yue2_backbone: string;
-    yue2_port: number;
-    yue2_idle_stop_s: number;
     yue2_adapters_dir: string;
     yue2_instrumental_adapter: string;
-    yue2_device: string;
-    yue2_max_seq: number;
     // audio.cpp (ADR-058) — read at every start of that engine
     audiocpp_binary: string;
     audiocpp_port: number;
@@ -54,13 +46,6 @@ export interface MusicSettings {
     stream_port: number;
     poll_interval_s: number;
 }
-
-/** The backbones yue2.cpp loads, which a start by hand may name (`music/job_schemas.py` YUE2_CPP_BACKBONES); the
- *  RS-FTW backbones run on audio.cpp and are picked per job in the Create form. */
-export const YUE2_BACKBONES: readonly string[] = ['stock'];
-
-/** The `--device` spellings the engines document; '' = the engine picks the best device. */
-export const ENGINE_DEVICES: readonly string[] = ['', 'CUDA0', 'Vulkan0', 'MTL0', 'CPU'];
 
 /** The precisions audio.cpp offers for each package DPC runs (core `music/audiocpp.py` *_PRECISIONS). */
 export const MEL_BAND_ROFORMER_PRECISIONS: readonly string[] = ['q8_0', 'f16'];
@@ -114,9 +99,7 @@ export function describeLegacyWarning(alias: string, capsReason?: string | null)
 /** The reader's own defaults, shown while the form waits for the command's answer. */
 export function emptyMusicSettings(): MusicSettings {
     return {
-        yue2_binary: '', yue2_models_dir: '', yue2_backbone: 'stock', yue2_port: 9994,
-        yue2_idle_stop_s: 300, yue2_adapters_dir: '', yue2_instrumental_adapter: '',
-        yue2_device: '', yue2_max_seq: 0,
+        yue2_models_dir: '', yue2_adapters_dir: '', yue2_instrumental_adapter: '',
         audiocpp_binary: '', audiocpp_port: 9993, audiocpp_idle_stop_s: 300, audiocpp_models_dir: '',
         audiocpp_mel_band_roformer_precision: 'f16', audiocpp_ace_music_precision: 'q8_0',
         audiocpp_ace_step_precision: 'bf16',
@@ -150,17 +133,10 @@ export function normaliseMusicSettings(data: any): MusicSettings {
         const value = text(key, fallback).toLowerCase();
         return offered.includes(value) ? value : fallback;
     };
-    const backbone = text('yue2_backbone', base.yue2_backbone);
     return {
-        yue2_binary: text('yue2_binary', base.yue2_binary),
         yue2_models_dir: text('yue2_models_dir', base.yue2_models_dir),
-        yue2_backbone: YUE2_BACKBONES.includes(backbone) ? backbone : base.yue2_backbone,
-        yue2_port: figure('yue2_port', base.yue2_port, 0),
-        yue2_idle_stop_s: figure('yue2_idle_stop_s', base.yue2_idle_stop_s, 0),
         yue2_adapters_dir: text('yue2_adapters_dir', base.yue2_adapters_dir),
         yue2_instrumental_adapter: text('yue2_instrumental_adapter', base.yue2_instrumental_adapter),
-        yue2_device: ENGINE_DEVICES.includes(text('yue2_device', '')) ? text('yue2_device', '') : '',
-        yue2_max_seq: figure('yue2_max_seq', base.yue2_max_seq, 0),
         audiocpp_binary: text('audiocpp_binary', base.audiocpp_binary),
         audiocpp_port: figure('audiocpp_port', base.audiocpp_port, 0),
         audiocpp_idle_stop_s: figure('audiocpp_idle_stop_s', base.audiocpp_idle_stop_s, 0),

@@ -1,15 +1,16 @@
-"""Shared setup for the yue2.cpp engine tests: a fake install under a temp DPC home (binary,
-backbones, VAE, two-half voice adapters in safetensors), a supervisor that runs
-`_fake_yue2_server.py` in place of `yue-server`, and a rig with both music engines, a real
-job store, library and runner."""
+"""Shared setup for the YuE2 (on audio.cpp) engine tests: a fake install under a temp DPC home
+(fake `audiocpp_server`, YuE2 packages/companions, optional SheetSage2 / audio tokenizer, and
+two-half voice adapters in safetensors), a supervisor that runs `_fake_audiocpp_server.py`, and
+a rig with the music engine, a real job store, library, and runner."""
 
 import asyncio
 import json
 import stat
 import struct
-import sys
 from pathlib import Path
 
+from dpc_client_core.managers.local_engine_pin_fetcher import marker_path
+from dpc_client_core.music import audiocpp as ac
 from dpc_client_core.music import job_schemas as js
 from dpc_client_core.music.capabilities import MusicCapabilities
 from dpc_client_core.music.engines import MusicEngines
@@ -17,20 +18,25 @@ from dpc_client_core.music.identity import MediaTools
 from dpc_client_core.music.jobs import MusicJobStore
 from dpc_client_core.music.library import MusicLibrary
 from dpc_client_core.music.runner import MusicJobRunner
-from dpc_client_core.music.yue2 import BACKBONE_FILES, BINARY_NAME, VAE_FILES, Yue2Server, read_config
 
-from tests._acestep_helpers import fake_flac, fake_loudness, fake_qa, install_fake_engine, make_engine
+from tests._acestep_helpers import (
+    FakeAudioCppAceStepServer,
+    fake_flac,
+    fake_loudness,
+    fake_qa,
+    install_fake_engine,
+    make_engine,
+)
 
-FAKE_SERVER = Path(__file__).with_name("_fake_yue2_server.py")
+FAKE_SERVER = Path(__file__).with_name("_fake_audiocpp_server.py")
 VOICES = ("voice-ru-f-contralto-167", "voice-ru-m-bass-82")
+FakeYue2Server = FakeAudioCppAceStepServer
 
-
-class FakeYue2Server(Yue2Server):
-    """The real supervisor, launching the fake server script with the real flags."""
-
-    def build_command(self, port):
-        cmd = super().build_command(port)
-        return [sys.executable, str(FAKE_SERVER), *cmd[1:]]
+_MODE_MAP = {
+    "slow_synth": "slow_run",
+    "fail_synth": "fail_run",
+    "crash_on_synth": "crash_on_run",
+}
 
 
 def safetensors_bytes(keys, metadata=None) -> bytes:
@@ -47,31 +53,61 @@ def safetensors_bytes(keys, metadata=None) -> bytes:
     return struct.pack("<Q", len(hb)) + hb + data
 
 
-def install_fake_yue2(home: Path, *, binary=True, backbones=("stock",), vae=True, voices=VOICES,
-                      odd_adapter=False) -> Path:
-    build = home / "engines" / "yue2.cpp" / "build"
-    build.mkdir(parents=True, exist_ok=True)
+def install_fake_yue2(
+    home: Path,
+    *,
+    binary=True,
+    backbones=("stock",),
+    vae=True,
+    voices=VOICES,
+    odd_adapter=False,
+    sheetsage2=False,
+    tokenizer=False,
+) -> Path:
     if binary:
-        exe = build / BINARY_NAME
-        exe.write_bytes(b"fake yue-server")
+        exe = ac.default_binary(home)
+        exe.parent.mkdir(parents=True, exist_ok=True)
+        exe.write_bytes(b"fake audiocpp_server")
         exe.chmod(exe.stat().st_mode | stat.S_IXUSR)
-        (build / "version.h").write_text('#pragma once\n#define YUE2_VERSION "e646d52 (2026-11-17)"\n')
-        (build / ("ggml-cuda.dll" if sys.platform == "win32" else "libggml-cuda.so")).write_bytes(b"ggml")
-    models = home / "models" / "music" / "yue2"
+        marker_path(exe.parent).write_text(
+            json.dumps({"tag": exe.parent.parent.name, "platform": exe.parent.name}),
+            encoding="utf-8",
+        )
+    ac_models = ac.default_models_dir(home)
     for choice in backbones:
-        path = models / BACKBONE_FILES[choice][0]
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(f"backbone {choice}".encode())
-    if vae:
-        path = models / VAE_FILES[0]
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(b"vae f32")
+        prec_map = ac.YUE2_PRECISIONS.get(choice)
+        if not prec_map:
+            continue
+        prec = prec_map[ac.YUE2_DEFAULT_PRECISION]
+        pkg = ac_models / prec.package
+        pkg.parent.mkdir(parents=True, exist_ok=True)
+        pkg.write_bytes(f"backbone {choice}".encode())
+        if vae:
+            for comp in prec.companions:
+                cpath = ac_models / comp
+                cpath.parent.mkdir(parents=True, exist_ok=True)
+                cpath.write_bytes(b"vae f32")
+    if sheetsage2:
+        prec = ac.SHEETSAGE2_PRECISIONS[ac.SHEETSAGE2_PRECISION]
+        for rel in (prec.package, *prec.companions):
+            path = ac_models / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"fake sheetsage2")
+    if tokenizer:
+        prec = ac.YUE2_AUDIO_TOKENIZER_PRECISIONS[ac.YUE2_AUDIO_TOKENIZER_PRECISION]
+        for rel in (prec.package, *prec.companions):
+            path = ac_models / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"fake tokenizer")
+
+    models = home / "models" / "music" / "yue2"
     voices_dir = models / "loras" / "ruach-voices" / "voices"
     for name in voices:
         folder = voices_dir / name
         folder.mkdir(parents=True, exist_ok=True)
-        keys = [f"text_encoders.layers.{i}.lora_A.weight" for i in range(2)] + \
-               [f"diffusion_model.layers.{i}.lora_A.weight" for i in range(3)]
+        keys = [f"text_encoders.layers.{i}.lora_A.weight" for i in range(2)] + [
+            f"diffusion_model.layers.{i}.lora_A.weight" for i in range(3)
+        ]
         (folder / f"{name}-e029.safetensors").write_bytes(safetensors_bytes(keys, {"rank": "16", "who": name}))
     if voices:
         (voices_dir / "samples").mkdir(parents=True, exist_ok=True)
@@ -83,41 +119,47 @@ def install_fake_yue2(home: Path, *, binary=True, backbones=("stock",), vae=True
     return models
 
 
-def make_yue2(home: Path, *, settings=None, **kw) -> FakeYue2Server:
-    values = {"yue2_port": "0", **(settings or {})}
-
-    def get(section, key, fallback=None):
-        return values.get(key, fallback)
-
-    def config():
-        return read_config(get, home)
-    return FakeYue2Server(config(), dpc_home=home, config_source=config, **kw)
+def make_yue2(home: Path, *, settings=None, **kw) -> FakeAudioCppAceStepServer:
+    return make_engine(home, settings=settings, **kw)
 
 
 def yue2_params(**over):
-    params = {"lyrics": "[verse]\nТысячи умов, один огонь\nсветит сквозь ночь\n", "style": "indie rock, male vocal",
-              "variants": 2, "duration_s": 60, "seed": 42}
+    params = {
+        "lyrics": "[verse]\nТысячи умов, один огонь\nсветит сквозь ночь\n",
+        "style": "indie rock, male vocal",
+        "variants": 2,
+        "duration_s": 60,
+        "seed": 42,
+    }
     params.update(over)
     return params
 
 
 class DualRig:
-    """Both engines (yue2 fake, acestep fake), a job store, a library and a runner over one
-    temp DPC home."""
+    """One `audio.cpp` supervisor serving both YuE2 and ACE-Step, a job store, a library, and a
+    runner over one temp DPC home."""
 
     def __init__(self, home: Path, *, start_runner=True, yue2_settings=None, ace_settings=None):
         self.home = home
-        self.yue2 = make_yue2(home, settings=yue2_settings)
-        self.ace = make_engine(home, settings=ace_settings)
-        self.engines = MusicEngines({"yue2": self.yue2, "audiocpp": self.ace}, poll_s=0.05)
+        merged = {**(ace_settings or {}), **(yue2_settings or {})}
+        self.yue2 = self.ace = make_yue2(home, settings=merged)
+        self.engines = MusicEngines({ac.KEY: self.yue2}, default=js.ENGINE_YUE2, poll_s=0.05)
         self.store = MusicJobStore(home, capabilities=MusicCapabilities(engines=dict(self.engines.items())))
         self.store.open()
         self.library = MusicLibrary(home, tools=MediaTools(ffmpeg=None, ffprobe=None), save_delay_s=0.01)
         self.events = []
         self.runner = MusicJobRunner(
-            self.store, self.engines, self._library, dpc_home=home,
-            converter=fake_flac, on_job_change=self.events.append, card_poll_s=0.05, engine_poll_s=0.02,
-            loudness_meter=fake_loudness, qa_meter=fake_qa)
+            self.store,
+            self.engines,
+            self._library,
+            dpc_home=home,
+            converter=fake_flac,
+            on_job_change=self.events.append,
+            card_poll_s=0.05,
+            engine_poll_s=0.02,
+            loudness_meter=fake_loudness,
+            qa_meter=fake_qa,
+        )
         self._start_runner = start_runner
 
     async def _library(self):
@@ -157,14 +199,20 @@ class DualRig:
 
 def install_both(home: Path, **kw) -> None:
     install_fake_yue2(home, **kw)
-    install_fake_engine(home)
+    install_fake_engine(home, binary=False, models=True)
 
 
 def yue2_env(monkeypatch, modes="", record=None):
-    monkeypatch.setenv("FAKE_YUE2_MODE", modes)
-    monkeypatch.setenv("FAKE_AUDIOCPP_MODE", "ace_step")
-    monkeypatch.delenv("FAKE_AUDIOCPP_RECORD", raising=False)
+    parts = ["yue2", "ace_step"]
+    for raw in modes.split(","):
+        m = raw.strip()
+        if not m:
+            continue
+        mapped = _MODE_MAP.get(m, m)
+        if mapped not in parts:
+            parts.append(mapped)
+    monkeypatch.setenv("FAKE_AUDIOCPP_MODE", ",".join(parts))
     if record is not None:
-        monkeypatch.setenv("FAKE_YUE2_RECORD", str(record))
+        monkeypatch.setenv("FAKE_AUDIOCPP_RECORD", str(record))
     else:
-        monkeypatch.delenv("FAKE_YUE2_RECORD", raising=False)
+        monkeypatch.delenv("FAKE_AUDIOCPP_RECORD", raising=False)

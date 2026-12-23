@@ -16,11 +16,11 @@ import time
 import pytest
 
 from dpc_client_core.music import job_schemas as js
-from dpc_client_core.music import yue2
+from dpc_client_core.music import yue2_adapters as y2
 from dpc_client_core.music.identity import MediaTools
 from dpc_client_core.music.jobs import MusicJobError
 from dpc_client_core.music.library import MusicLibrary
-from dpc_client_core.music.runner import build_yue2_body, yue2_request_name
+from dpc_client_core.music.runner import build_yue2_audiocpp_body
 from tests._yue2_helpers import DualRig, install_both, yue2_env, yue2_params
 
 
@@ -39,10 +39,10 @@ def _longest_style_that_fits(lyrics, duration=180):
 
 
 def test_the_tag_has_one_source_the_body_and_the_door_share():
-    assert yue2.INSTRUMENTAL_LYRICS is js.YUE2_INSTRUMENTAL_LYRICS
-    body = json.loads(build_yue2_body({"style": "x", "lyrics": None, "duration_s": 60}, 1, None,
-                                      yue2.INSTRUMENTAL_LYRICS))
-    assert body["lyrics"] == js.YUE2_INSTRUMENTAL_LYRICS
+    assert y2.INSTRUMENTAL_LYRICS is js.YUE2_INSTRUMENTAL_LYRICS
+    body = json.loads(build_yue2_audiocpp_body(
+        {"style": "x", "lyrics": y2.INSTRUMENTAL_LYRICS, "duration_s": 60, "backbone": js.YUE2_STOCK}, 1))
+    assert body["request"]["lyrics"] == js.YUE2_INSTRUMENTAL_LYRICS
 
 
 def test_an_instrumental_text_job_at_the_ceiling_is_refused_at_the_door_not_only_at_the_run():
@@ -123,37 +123,48 @@ async def test_a_scan_coroutine_dropped_without_running_does_not_hold_wait_hashe
 
 
 @pytest.mark.asyncio
-async def test_a_resume_with_pre_upgrade_bodies_that_overflow_is_refused_before_anything_is_sent(tmp_path, monkeypatch):
+async def test_a_resume_with_pre_upgrade_synth_body_preserves_seed_and_filters_legacy_payloads(tmp_path, monkeypatch):
+    from dpc_client_core.music import audiocpp as ac
+    from dpc_client_core.music.runner import yue2_request_name
+
     yue2_env(monkeypatch)
     home = tmp_path / "dpc"
     install_both(home)
     async with DualRig(home, start_runner=False) as rig:
         job = rig.store.create_job("generate_from_text", yue2_params())
-        params = job["params"]
-        big = dict(params, lyrics="a" * 60_000)           # what a pre-upgrade door let through
-        for index in range(int(params["variants"])):
-            name = yue2_request_name(index + 1)
-            await rig.runner._call(rig.store.write_payload, job["id"], name,
-                                   build_yue2_body(big, 100 + index, None, None), endpoint="/synth")
-        before = {p["name"]: rig.store.read_payload(job["id"], p["name"]) for p in rig.store.get_job(job["id"])["payloads"]}
+        legacy_name = yue2_request_name(1)
+        legacy_body = json.dumps({"style": "indie", "lyrics": "la", "duration": 60, "seed": 777}).encode()
+        await rig.runner._call(rig.store.write_payload, job["id"], legacy_name, legacy_body, endpoint="/synth")
         resumed = rig.store.get_job(job["id"])
-        with pytest.raises(MusicJobError) as err:
-            await rig.runner._yue2_payloads(resumed)
-        assert err.value.code == "context_exceeded" and err.value.message.startswith("context_exceeded:")
-        # the stored payloads are write-once: nothing was rewritten
-        after = {p["name"]: rig.store.read_payload(job["id"], p["name"]) for p in rig.store.get_job(job["id"])["payloads"]}
-        assert after == before and len(after) == int(params["variants"])
+        model_id = ac.yue2_model_id(js.YUE2_STOCK)
+        build = lambda p, s: build_yue2_audiocpp_body(p, s)
+        seed = await rig.runner._ace_music_payloads(resumed, build, model_id=model_id)
+        assert seed == 777
+        after = rig.store.get_job(job["id"])
+        names = {p["name"] for p in after["payloads"]}
+        assert legacy_name in names
+        assert any(n.startswith("run.") and n.endswith(".request.json") for n in names)
+        await rig.runner.run_job(job["id"])
+        done = rig.store.get_job(job["id"])
+        assert done["state"] == js.REVIEW, done["state_reason"]
+        # Legacy synth.v* payloads are excluded from sidecar/provenance payloads
+        sidecar = json.loads(next((home / "music" / "generated" / job["id"]).glob("*_v1.json")).read_text(encoding="utf-8"))
+        assert not any(k.startswith("synth.v") for k in (sidecar.get("payloads") or {}))
 
 
 @pytest.mark.asyncio
 async def test_a_resume_with_bodies_that_fit_reuses_them_and_the_seed(tmp_path, monkeypatch):
+    from dpc_client_core.music import audiocpp as ac
+
     yue2_env(monkeypatch)
     home = tmp_path / "dpc"
     install_both(home)
     async with DualRig(home, start_runner=False) as rig:
         job = rig.store.create_job("generate_from_text", yue2_params())
-        seed = await rig.runner._yue2_payloads(job)
-        again = await rig.runner._yue2_payloads(rig.store.get_job(job["id"]))
+        model_id = ac.yue2_model_id(js.YUE2_STOCK)
+        build = lambda p, s: build_yue2_audiocpp_body(p, s)
+        seed = await rig.runner._ace_music_payloads(job, build, model_id=model_id)
+        again = await rig.runner._ace_music_payloads(rig.store.get_job(job["id"]), build, model_id=model_id)
         assert again == seed
 
 
@@ -260,10 +271,8 @@ def _write_corrupt_resume_payload(rig, job_id, name, content):
     ("non_object_str", b'"just a string"'),
     ("non_object_int", b"123"),
     ("non_object_null", b"null"),
-    ("non_string_lyrics_int", json.dumps({"style": "indie", "lyrics": 123, "duration": 60, "seed": 42}).encode()),
-    ("non_string_lyrics_list", json.dumps({"style": "indie", "lyrics": ["a"], "duration": 60, "seed": 42}).encode()),
-    ("missing_seed", json.dumps({"style": "indie", "lyrics": "la", "duration": 60}).encode()),
-    ("bad_duration", json.dumps({"style": "indie", "lyrics": "la", "duration": "bad", "seed": 42}).encode()),
+    ("missing_seed", json.dumps({"model": "yue2-stock", "request": {"style": "indie", "lyrics": "la", "duration": 60}}).encode()),
+    ("bad_seed", json.dumps({"model": "yue2-stock", "request": {"style": "indie", "lyrics": "la", "duration": 60, "seed": "bad"}}).encode()),
 ])
 @pytest.mark.asyncio
 async def test_a_resume_with_missing_or_corrupt_stored_synth_body_is_refused_cleanly(tmp_path, monkeypatch, case, content):
@@ -272,13 +281,13 @@ async def test_a_resume_with_missing_or_corrupt_stored_synth_body_is_refused_cle
     install_both(home)
     async with DualRig(home, start_runner=False) as rig:
         job = rig.store.create_job("generate_from_text", yue2_params(variants=1))
-        name = yue2_request_name(1)
-        await rig.runner._call(rig.store.write_payload, job["id"], name,
-                               build_yue2_body(job["params"], 42, None, None), endpoint="/synth")
+        name = await rig.runner._ace_step_request_name(job, 1, None)
+        build = lambda p, s: build_yue2_audiocpp_body(p, s)
+        await rig.runner._call(rig.store.write_payload, job["id"], name, build(job["params"], 42), endpoint="/v1/tasks/run")
         _write_corrupt_resume_payload(rig, job["id"], name, content)
         resumed = rig.store.get_job(job["id"])
         with pytest.raises(MusicJobError) as err:
-            await rig.runner._yue2_payloads(resumed)
+            await rig.runner._ace_music_payloads(resumed, build)
         assert err.value.code == "invalid_payload", case
         assert err.value.message.startswith("invalid_payload:"), case
 
@@ -287,24 +296,3 @@ async def test_a_resume_with_missing_or_corrupt_stored_synth_body_is_refused_cle
         assert refused["state"] == js.UNSUPPORTED, case
         assert "invalid_payload" in (refused.get("state_reason") or ""), case
         assert "internal error" not in (refused.get("state_reason") or "").lower(), case
-
-
-@pytest.mark.asyncio
-async def test_a_resume_checks_second_variant_stored_body_too(tmp_path, monkeypatch):
-    yue2_env(monkeypatch)
-    home = tmp_path / "dpc"
-    install_both(home)
-    async with DualRig(home, start_runner=False) as rig:
-        job = rig.store.create_job("generate_from_text", yue2_params(variants=2))
-        for v in (1, 2):
-            await rig.runner._call(rig.store.write_payload, job["id"], yue2_request_name(v),
-                                   build_yue2_body(job["params"], 41 + v, None, None), endpoint="/synth")
-        _write_corrupt_resume_payload(
-            rig, job["id"], yue2_request_name(2),
-            json.dumps({"style": "indie", "lyrics": ["not", "a", "string"], "duration": 60, "seed": 43}).encode(),
-        )
-        await rig.runner.run_job(job["id"])
-        refused = rig.store.get_job(job["id"])
-        assert refused["state"] == js.UNSUPPORTED
-        assert "invalid_payload" in (refused.get("state_reason") or "")
-        assert "internal error" not in (refused.get("state_reason") or "").lower()

@@ -846,3 +846,30 @@ def test_acestep_intent_node_uses_take_engine_or_defaults_to_audio_cpp():
         doc = lineage.build_lineage(jobs, takes, entry_of=lambda _lid: None, job_id=jid)
         intent = by_id(doc)[f"intent:{jid}"]
         assert intent["engine"] == expected, (jid, intent["engine"])
+
+
+def test_yue2_intent_node_uses_take_engine_or_defaults_to_audio_cpp():
+    J_NEW_EMPTY = "job_" + "1" * 16
+    J_NEW_TAKE = "job_" + "2" * 16
+    J_OLD_TAKE = "job_" + "3" * 16
+    T_NEW = "tak_" + "2" * 16
+    T_OLD = "tak_" + "3" * 16
+
+    jobs = [
+        job(J_NEW_EMPTY, takes=[], params={"lyrics": "la", "style": "folk", "engine": "yue2"}),
+        job(J_NEW_TAKE, takes=[T_NEW], params={"lyrics": "la", "style": "folk", "engine": "yue2"}),
+        job(J_OLD_TAKE, takes=[T_OLD], params={"lyrics": "la", "style": "folk", "engine": "yue2"}),
+    ]
+    takes = [
+        take(T_NEW, J_NEW_TAKE, 1, lib="trk_new_y2", engine="audio.cpp"),
+        take(T_OLD, J_OLD_TAKE, 1, lib="trk_old_y2", engine="yue2.cpp"),
+    ]
+
+    for jid, expected in [
+        (J_NEW_EMPTY, "audio.cpp"),
+        (J_NEW_TAKE, "audio.cpp"),
+        (J_OLD_TAKE, "yue2.cpp"),
+    ]:
+        doc = lineage.build_lineage(jobs, takes, entry_of=lambda _lid: None, job_id=jid)
+        intent = by_id(doc)[f"intent:{jid}"]
+        assert intent["engine"] == expected, (jid, intent["engine"])

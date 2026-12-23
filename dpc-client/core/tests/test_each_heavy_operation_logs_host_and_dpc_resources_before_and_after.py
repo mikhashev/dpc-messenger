@@ -843,11 +843,11 @@ def test_wiring_strata_supervisor_start(monkeypatch, caplog, tmp_path):
 
 
 def test_wiring_music_engine_start_and_stop_and_noops(monkeypatch, caplog, tmp_path):
-    from dpc_client_core.music.yue2 import Yue2Config, Yue2Server
+    from dpc_client_core.music.audiocpp import AudioCppConfig, AudioCppServer
 
     _stub_snapshot(monkeypatch)
-    eng = Yue2Server(
-        Yue2Config(binary=tmp_path / "yue2", models_dir=tmp_path / "models"),
+    eng = AudioCppServer(
+        AudioCppConfig(binary=tmp_path / "audiocpp_server", models_dir=tmp_path / "models"),
         dpc_home=tmp_path,
     )
     eng.card_lease._granted = True
@@ -858,7 +858,7 @@ def test_wiring_music_engine_start_and_stop_and_noops(monkeypatch, caplog, tmp_p
         asyncio.run(eng._start_child())
     recs = _resource_records(caplog, "engine_start")
     assert len(recs) == 2
-    assert "target=yue2_server[yue2.cpp]" in recs[0].getMessage()
+    assert "target=audiocpp_server[audio.cpp]" in recs[0].getMessage()
 
     # Stop when not running -> no-op, 0 [RESOURCE] logs
     eng._proc = None
@@ -883,7 +883,7 @@ def test_wiring_music_engine_start_and_stop_and_noops(monkeypatch, caplog, tmp_p
     assert stopped is True
     stop_recs = _resource_records(caplog, "engine_stop")
     assert len(stop_recs) == 2
-    assert "target=yue2_server[yue2.cpp](ui_stop)" in stop_recs[0].getMessage()
+    assert "target=audiocpp_server[audio.cpp](ui_stop)" in stop_recs[0].getMessage()
 
 
 def test_wiring_sleep_pipeline(monkeypatch, caplog, tmp_path):

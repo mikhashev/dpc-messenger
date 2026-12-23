@@ -543,7 +543,7 @@ async def test_the_owner_finishes_a_call_its_peer_lost_and_the_peer_fetches_it_a
             assert done["state"] == js.REVIEW, done.get("state_reason")
             [take] = n.peer_node.store.list_takes(job["id"])
             assert len(requests) == 2 and requests[0] == requests[1]       # the same request, the same id
-            assert len(list(n.saw.glob("*-synth.json"))) == 1              # the engine ran once
+            assert len(list(n.saw.glob("*-tasks-run.json"))) == 1              # the engine ran once
             assert len(list(n.owner._ledger.rows())) == 1 and len(list(n.peer._ledger.rows())) == 1
             assert folder.entries() == []                                  # taken: the owner's copy goes
             assert n.net.payloads("MUSIC_CALL_ACK")[-1]["status"] == "received"

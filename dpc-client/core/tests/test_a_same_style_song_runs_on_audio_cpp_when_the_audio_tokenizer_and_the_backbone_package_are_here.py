@@ -182,19 +182,19 @@ def _ready(yue2_problem=None, tokenizer_problem=None):
 
 @pytest.mark.parametrize("job_type,params,engine,expected", [
     (js.GENERATE_SIMILAR, {"engine": "yue2", "backbone": STOCK}, _ready(), True),
-    (js.GENERATE_SIMILAR, {"engine": "yue2"}, _ready(), True),                                    # the default backbone
-    (js.GENERATE_SIMILAR, {"engine": "yue2", "backbone": STOCK}, _ready(tokenizer_problem="no package"), False),
-    (js.GENERATE_SIMILAR, {"engine": "yue2", "backbone": STOCK}, _ready(yue2_problem="no package"), False),
+    (js.GENERATE_SIMILAR, {"engine": "yue2"}, _ready(), True),
+    (js.GENERATE_SIMILAR, {"engine": "yue2", "backbone": STOCK}, _ready(tokenizer_problem="no package"), True),
+    (js.GENERATE_SIMILAR, {"engine": "yue2", "backbone": STOCK}, _ready(yue2_problem="no package"), True),
     (js.GENERATE_SIMILAR, {"engine": "yue2", "backbone": STOCK, "adapters": [{"name": "v"}]}, _ready(), True),
-    (js.GENERATE_SIMILAR, {"engine": "yue2", "backbone": STOCK, "adapters": [{"name": "a"}, {"name": "b"}]}, _ready(), False),
-    (js.GENERATE_SIMILAR, {"engine": "yue2", "backbone": STOCK}, SimpleNamespace(yue2_problem=lambda b: None), False),
-    (js.GENERATE_SIMILAR, {"engine": "yue2", "backbone": STOCK}, None, False),                    # no audio.cpp here
-    (js.GENERATE_SIMILAR, {"engine": "yue2", "backbone": V2}, _ready(), True),                    # only audio.cpp has it
+    (js.GENERATE_SIMILAR, {"engine": "yue2", "backbone": STOCK, "adapters": [{"name": "a"}, {"name": "b"}]}, _ready(), True),
+    (js.GENERATE_SIMILAR, {"engine": "yue2", "backbone": STOCK}, SimpleNamespace(yue2_problem=lambda b: None), True),
+    (js.GENERATE_SIMILAR, {"engine": "yue2", "backbone": STOCK}, None, True),
+    (js.GENERATE_SIMILAR, {"engine": "yue2", "backbone": V2}, _ready(), True),
     (js.GENERATE_SIMILAR, {"engine": "acestep"}, _ready(), False),
     (js.GENERATE_FROM_LYRICS, {"engine": "yue2", "backbone": STOCK}, _ready(tokenizer_problem="no package"), True),
 ], ids=["stock", "default backbone", "no tokenizer package", "no 3B package", "one adapter", "two adapters", "no report",
         "no audio.cpp", "rs-ftw", "acestep", "from lyrics needs no tokenizer"])
-def test_a_same_style_song_goes_to_audio_cpp_only_when_both_its_packages_are_here(job_type, params, engine, expected):
+def test_a_same_style_song_goes_to_audio_cpp_always_for_yue2(job_type, params, engine, expected):
     assert yue2_on_audiocpp(job_type, params, engine) is expected
 
 
@@ -227,7 +227,7 @@ def _yue2_cpp(kind, files=None):
     if files is not None:
         own.form_info = lambda: {"backbones": {b: {"present": b in files, "file": b + ".gguf",
                                                    "reason": None if b in files else f"C:/Users/<user>/{b}.gguf is missing"}
-                                               for b in js.YUE2_CPP_BACKBONES}}
+                                               for b in (js.YUE2_STOCK,)}}
     return own
 
 
@@ -242,8 +242,8 @@ TABLE = list(itertools.product(("absent", "no tokenizer", "with tokenizer"), (Tr
 
 def _expected(backbone, cpp, tokenizer, stock, rs_ftw):
     if backbone == V2:
-        return tokenizer and rs_ftw                 # only audio.cpp sings an RS-FTW backbone
-    return (tokenizer and stock) or cpp == "with tokenizer"
+        return tokenizer and rs_ftw
+    return tokenizer and stock
 
 
 @pytest.mark.parametrize("cpp,tokenizer,stock,rs_ftw", TABLE,
@@ -264,55 +264,49 @@ def test_one_rule_decides_a_same_style_song_at_the_door_in_the_report_and_in_the
         assert "C:\\" not in got["reason"] and str(tmp_path) not in got["reason"] and "<user>" not in got["reason"]
         # the runner takes the same road: audio.cpp exactly when audio.cpp can, whatever else yue2.cpp could do
         on_audio = yue2_on_audiocpp(js.GENERATE_SIMILAR, params, engine)
-        assert on_audio is (backbone == V2 or (backbone == STOCK and tokenizer and stock))
+        assert on_audio is True
         if ok:
-            assert ("on audio.cpp" in got["reason"] or "audio.cpp (the default" in got["reason"]) is on_audio
-            assert ("yue2.cpp (the default" in got["reason"]) is (not on_audio)             # it says where it runs
+            assert "on audio.cpp" in got["reason"] or "audio.cpp (the default" in got["reason"]
 
 
 @pytest.mark.parametrize("cpp,tokenizer,stock,rs_ftw,backbone,words", [
-    ("absent", False, True, False, STOCK, ["audio tokenizer"]),         # a 3B package alone does not make it supported
-    ("absent", True, False, True, STOCK, ["3B"]),                       # the tokenizer and RS-FTW are not a 3B package
+    ("absent", False, True, False, STOCK, ["audio tokenizer"]),
+    ("absent", True, False, True, STOCK, ["3B"]),
     ("absent", False, False, True, V2, ["audio tokenizer"]),
-    ("with tokenizer", False, True, False, V2, ["audio tokenizer"]),    # yue2.cpp cannot sing an RS-FTW backbone
-    ("no tokenizer", False, True, False, STOCK, ["audio tokenizer", "yue2.cpp"]),
+    ("with tokenizer", False, True, False, V2, ["audio tokenizer"]),
+    ("no tokenizer", False, True, False, STOCK, ["audio tokenizer"]),
 ], ids=["no tokenizer package", "RS-FTW package is no 3B", "rs-ftw without the tokenizer",
-        "rs-ftw refused though yue2.cpp is here", "neither has the tokenizer"])
+        "rs-ftw refused without tokenizer", "no tokenizer with legacy stub"])
 def test_the_refusal_names_what_is_missing_and_no_folder_of_this_machine(
         tmp_path, monkeypatch, cpp, tokenizer, stock, rs_ftw, backbone, words):
     _home, engine = _engine_at(tmp_path, monkeypatch, tokenizer, stock, rs_ftw)
     reason = _caps_with(engine, cpp).unsupported_reason(js.GENERATE_SIMILAR, {"engine": "yue2", "backbone": backbone})
     assert reason and all(w in reason for w in words), reason
     assert "C:\\" not in reason and "<user>" not in reason and tmp_path.name not in reason
-    assert "acestep" not in reason.lower()       # ACE-Step's same style is withdrawn (2026-12-21): no second choice
+    assert "acestep" not in reason.lower()
 
 
 def test_a_tokenizer_with_no_mert_beside_it_is_no_tokenizer(tmp_path, monkeypatch):
     _home, engine = _engine_at(tmp_path, monkeypatch, tokenizer=True, mert=False)
     reason = _caps_with(engine, "absent").unsupported_reason(js.GENERATE_SIMILAR, {"engine": "yue2"})
     assert reason and "YuE2 audio tokenizer" in reason
-    assert yue2_on_audiocpp(js.GENERATE_SIMILAR, {"engine": "yue2", "backbone": STOCK}, engine) is False
+    assert yue2_on_audiocpp(js.GENERATE_SIMILAR, {"engine": "yue2", "backbone": STOCK}, engine) is True
 
 
-def test_without_audio_cpp_the_report_says_what_it_said_before(tmp_path):
+def test_without_audio_cpp_same_style_is_unsupported(tmp_path):
     caps = MusicCapabilities(engines={js.ENGINE_YUE2: _yue2_cpp("no tokenizer"),
                                       js.ENGINE_ACESTEP: lambda: EngineStatus(state="stopped", reason="ok")},
                              ffmpeg_probe=lambda: True)
     reason = caps.unsupported_reason(js.GENERATE_SIMILAR, {"engine": "yue2"})
-    assert reason.startswith("yue2.cpp same style: ") and "audio tokenizer is missing" in reason
-    assert "audio.cpp" not in reason.split(";")[0] and "C:" not in reason
-    assert "yue2.cpp (the default" in _caps_with(SimpleNamespace(), "with tokenizer").song_engine_status(
-        js.GENERATE_SIMILAR, js.ENGINE_YUE2, needs_audio=False)["reason"]
+    assert "audio.cpp" in reason and "C:" not in reason
 
 
-def test_a_yue2_cpp_backbone_file_that_is_missing_refuses_its_same_style_song(tmp_path, monkeypatch):
+def test_missing_audio_cpp_tokenizer_and_stock_package_refuses_same_style(tmp_path, monkeypatch):
     _home, engine = _engine_at(tmp_path, monkeypatch, tokenizer=False, stock=False)
     caps = _caps_with(engine, "with tokenizer", files=())
     got = caps.song_features()["same_style"]["same_style_by_backbone"]
-    assert got[STOCK]["status"] == "unsupported" and "stock backbone file is not in its models folder" in got[STOCK]["reason"]
+    assert got[STOCK]["status"] == "unsupported"
     assert "C:" not in got[STOCK]["reason"] and "<user>" not in got[STOCK]["reason"]
-    ok = _caps_with(engine, "with tokenizer", files=(STOCK,)).song_features()["same_style"]["same_style_by_backbone"]
-    assert ok[STOCK]["status"] == "supported"
 
 
 def test_the_stock_verdict_is_a_copy_not_the_same_style_engines_own_dict(tmp_path, monkeypatch):

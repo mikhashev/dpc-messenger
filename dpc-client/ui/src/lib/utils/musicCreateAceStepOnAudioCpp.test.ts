@@ -23,7 +23,7 @@ describe('ACE-Step on audio.cpp', () => {
         expect(liveEngineKeyOf('acestep', null, caps({ generate_from_text: 'acestep.cpp' }))).toBe('audiocpp');
         expect(liveEngineKeyOf('acestep', null, caps())).toBe('audiocpp');
         expect(liveEngineKeyOf('acestep', null, null)).toBe('audiocpp');
-        expect(liveEngineKeyOf('yue2', 'stock', here)).toBe('yue2');
+        expect(liveEngineKeyOf('yue2', 'stock', here)).toBe('audiocpp');
     });
 
     it('names the program the report says, acestep.cpp when it says nothing', () => {

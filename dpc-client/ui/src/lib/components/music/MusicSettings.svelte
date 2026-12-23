@@ -37,9 +37,7 @@
   } from '$lib/services/musicJobs';
   import {
     DESCRIBE_MODES,
-    ENGINE_DEVICES,
     LYRICS_TRANSCRIBERS,
-    YUE2_BACKBONES,
     describeLegacyWarning,
     emptyMusicSettings,
     isLegacyDescribeAlias,
@@ -324,60 +322,21 @@
     <span class="section-label">ENGINES</span>
   </div>
   <div class="ms-section" data-settings-section="engines">
-    <p class="muted tiny">binary, folders, port, idle stop and device of each engine — applied the next time that engine starts; a running engine keeps its current value until it is stopped</p>
+    <p class="muted tiny">folders, port, idle stop and YuE2 assets used by audio.cpp — applied the next time audio.cpp starts; a running engine keeps its current value until it is stopped</p>
     <div class="form-row">
       <div class="field">
-        <label class="field-label" for="ms-yue2-binary">YuE2 binary</label>
-        <input id="ms-yue2-binary" class="text-input" type="text" placeholder="(the build folder's yue-server)" bind:value={settingsDraft.yue2_binary} onchange={() => commit('yue2_binary')} />
-        {@render note('yue2_binary')}
-      </div>
-      <div class="field">
-        <label class="field-label" for="ms-yue2-models">YuE2 weights folder</label>
+        <label class="field-label" for="ms-yue2-models">YuE2 assets folder (tokenizer, adapters)</label>
         <input id="ms-yue2-models" class="text-input" type="text" placeholder="(the models folder)" bind:value={settingsDraft.yue2_models_dir} onchange={() => commit('yue2_models_dir')} />
+        <span class="muted tiny">reused in place by audio.cpp for pinned audio tokenizer / MERT files, default loras/ parent, and adapter split cache</span>
         {@render note('yue2_models_dir')}
       </div>
       <div class="field">
-        <label class="field-label" for="ms-yue2-backbone">Backbone</label>
-        <select id="ms-yue2-backbone" class="list-select" bind:value={settingsDraft.yue2_backbone} onchange={() => commit('yue2_backbone')}>
-          {#each YUE2_BACKBONES as b (b)}
-            <option value={b}>{b}</option>
-          {/each}
-        </select>
-        {@render note('yue2_backbone')}
-      </div>
-      <div class="field">
-        <label class="field-label" for="ms-yue2-port">Port</label>
-        <input id="ms-yue2-port" class="text-input num" type="number" min="0" max="65535" step="1" bind:value={settingsDraft.yue2_port} onchange={() => commit('yue2_port')} />
-        {@render note('yue2_port')}
-      </div>
-      <div class="field">
-        <label class="field-label" for="ms-yue2-idle">Idle stop (s)</label>
-        <input id="ms-yue2-idle" class="text-input num" type="number" min="0" step="1" bind:value={settingsDraft.yue2_idle_stop_s} onchange={() => commit('yue2_idle_stop_s')} />
-        {@render note('yue2_idle_stop_s')}
-      </div>
-      <div class="field">
-        <label class="field-label" for="ms-yue2-device">Device</label>
-        <select id="ms-yue2-device" class="list-select" bind:value={settingsDraft.yue2_device} onchange={() => commit('yue2_device')}>
-          {#each ENGINE_DEVICES as d (d)}
-            <option value={d}>{d === '' ? '(the engine picks)' : d}</option>
-          {/each}
-        </select>
-        {@render note('yue2_device')}
-      </div>
-      <div class="field">
-        <label class="field-label" for="ms-yue2-max-seq">Max sequence</label>
-        <input id="ms-yue2-max-seq" class="text-input num" type="number" min="0" step="1" bind:value={settingsDraft.yue2_max_seq} onchange={() => commit('yue2_max_seq')}
-          aria-describedby="ms-yue2-max-seq-note" />
-        <span id="ms-yue2-max-seq-note" class="muted tiny">0 = the model context (24576); lower trades song length for VRAM</span>
-        {@render note('yue2_max_seq')}
-      </div>
-      <div class="field">
-        <label class="field-label" for="ms-yue2-adapters">Voice adapters folder</label>
+        <label class="field-label" for="ms-yue2-adapters">Voice adapters folder (YuE2 on audio.cpp)</label>
         <input id="ms-yue2-adapters" class="text-input" type="text" placeholder="(the models folder's loras)" bind:value={settingsDraft.yue2_adapters_dir} onchange={() => commit('yue2_adapters_dir')} />
         {@render note('yue2_adapters_dir')}
       </div>
       <div class="field">
-        <label class="field-label" for="ms-yue2-instrumental">Instrumental adapter</label>
+        <label class="field-label" for="ms-yue2-instrumental">Instrumental adapter (YuE2 on audio.cpp)</label>
         <input id="ms-yue2-instrumental" class="text-input" type="text" placeholder="(YuE2-instrumental-cot-full-loras)" bind:value={settingsDraft.yue2_instrumental_adapter} onchange={() => commit('yue2_instrumental_adapter')} />
         <span class="muted tiny">a name in the adapters folders, or none; empty = the default adapter</span>
         {@render note('yue2_instrumental_adapter')}

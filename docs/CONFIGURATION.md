@@ -750,7 +750,7 @@ As of schema version **1.1**, device context includes a `special_instructions` b
 
 <!-- BEGIN GENERATED CONFIG REFERENCE -->
 
-Every section and key `_create_default_config` writes into a fresh `~/.dpc/config.ini`: **35 sections, 188 keys**. Generated from `settings.py` by `tools/config_reference.py` — edit the code, then re-run it; do not hand-edit between the markers.
+Every section and key `_create_default_config` writes into a fresh `~/.dpc/config.ini`: **35 sections, 182 keys**. Generated from `settings.py` by `tools/config_reference.py` — edit the code, then re-run it; do not hand-edit between the markers.
 
 An empty default means the key is written blank and the feature stays off until you fill it in. Every key also accepts an environment variable named `DPC_<SECTION>_<KEY>` in upper case.
 
@@ -993,15 +993,9 @@ An empty default means the key is written blank and the feature stays off until 
 | `default_engine` | `yue2` | Default music generation engine for new jobs (yue2 or acestep) |
 | `auto_align_lyrics` | `true` | Align generated vocal takes' known lyrics to audio, on the transcriber [music] lyrics_transcriber names: GigaAM v4 on audio.cpp when chosen and able (Russian and English lyrics), else local Whisper when available (writes synced .lrc + library lyrics) |
 | `lyrics_transcriber` | `whisper` | What the music player's lyrics Transcribe recognises the words with: whisper (the voice provider, today's path), qwen3_asr (Qwen3-ASR on audio.cpp) or gigaam_asr (GigaAM v4 on audio.cpp, Russian and English). With qwen3_asr or gigaam_asr the track's vocals are separated first (Mel-Band RoFormer on audio.cpp), and a missing server or package is a refusal, never a Whisper run behind your back. With gigaam_asr, Align, Auto-align and same-style's section words and takes also hear on GigaAM (word times, Russian and English lyrics only; another language, a missing package, or a model that answers a text with no word times goes to Whisper as before, and a silent answer is `no_speech`); qwen3_asr never serves them (its word times need a forced aligner). Read at every call; it governs only the player's lyrics, not chat or voice transcription. Stays whisper until DPC installs the audio.cpp server itself; then the default becomes qwen3_asr |
-| `yue2_binary` | *(empty)* | The yue2.cpp server DPC starts for music jobs, the default engine (ADR-051 D35). Empty = <DPC home>/engines/yue2.cpp/build/yue-server(.exe), or the first one found a few folders down |
-| `yue2_models_dir` | *(empty)* | The YuE2 weights folder. Empty = <DPC home>/models/music/yue2. Needs serveurperso/YuE2-3B-Q8_0.gguf and serveurperso/YuE2-Vae-F32.gguf |
-| `yue2_backbone` | `stock` | The backbone a start by hand loads: stock (rs-tw was retired; old records keep it). A job names its own |
-| `yue2_port` | `9994` | The loopback port of the yue2.cpp server (always 127.0.0.1). 0 = a free port at each start |
-| `yue2_idle_stop_s` | `300` | Stop the yue2.cpp server after this many idle seconds to free the GPU card; 0 = as soon as a job ends |
-| `yue2_adapters_dir` | *(empty)* | The LoRA adapters folder (one level: .safetensors files, or folders holding one). Empty = <yue2_models_dir>/loras/ruach-voices/voices. DPC splits each into music and sound halves under <yue2_models_dir>/loras/.split (yue2.cpp) and .split-audiocpp (audio.cpp) |
+| `yue2_models_dir` | *(empty)* | Legacy YuE2 folder kept for in-place reuse of pinned audio tokenizer / MERT files, default loras/ parent, and audio.cpp adapter split cache (.split-audiocpp). Empty = <DPC home>/models/music/yue2 |
+| `yue2_adapters_dir` | *(empty)* | The LoRA adapters folder (one level: .safetensors files, or folders holding one). Empty = <yue2_models_dir>/loras/ruach-voices/voices. DPC splits each into music and sound halves under <yue2_models_dir>/loras/.split-audiocpp (audio.cpp) |
 | `yue2_instrumental_adapter` | *(empty)* | The adapter an Instrumental job on YuE2 runs with (a name in the adapters folder or <yue2_models_dir>/loras, read after it). Empty = YuE2-instrumental-cot-full-loras; none = no adapter. Without it Instrumental jobs go to ACE-Step 1.5 on audio.cpp |
-| `yue2_device` | *(empty)* | Passed to yue2.cpp as --device (CUDA0, Vulkan0, MTL0, CPU). Empty = the engine picks the best device |
-| `yue2_max_seq` | `0` | Passed as --max-seq when above 0 (KV cache size; less VRAM, shorter songs). 0 = the model context |
 | `audiocpp_binary` | *(empty)* | The audio.cpp server (audiocpp_server) DPC starts (ADR-058), with model management off (its packages are registered at each start). Empty = the build DPC downloads after consent, <DPC home>/bin/audio.cpp/<tag>/<platform>/audiocpp_server(.exe); another path is an override, logged once and never replaced |
 | `audiocpp_port` | `9993` | The loopback port of the audio.cpp server (always 127.0.0.1). 0 = a free port at each start |
 | `audiocpp_idle_stop_s` | `300` | Stop the audio.cpp server after this many idle seconds; letting go of the card unloads its model earlier. 0 = as soon as a job ends |

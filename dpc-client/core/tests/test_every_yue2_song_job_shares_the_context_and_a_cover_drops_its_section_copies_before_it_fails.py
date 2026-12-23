@@ -63,8 +63,8 @@ def test_the_run_checks_the_new_songs_context_again_before_its_synth_bodies():
 def test_the_run_check_sits_before_the_new_songs_bodies_are_written():
     import inspect
     src = inspect.getsource(similar._prepare)
-    branch = src[src.index("elif key == js.ENGINE_YUE2 and job_type != js.COVER:"):]
-    assert branch.index("check_song_context(params)") < branch.index("build_yue2_song_body")
+    branch = src[src.index("elif key == js.ENGINE_YUE2:"):]
+    assert branch.index("check_song_context(params)") < branch.index("build_yue2_audiocpp_body(")
 
 
 # -- J: the 1 MiB bound counts the text as sent ---------------------------------------------------------
@@ -155,5 +155,5 @@ def test_the_copies_stay_when_the_cover_fits_or_does_not_fit_even_without_them(m
 
 def test_the_cover_path_tries_without_the_copies_before_its_context_check():
     import inspect
-    src = inspect.getsource(similar._cover_on_yue2)
+    src = inspect.getsource(similar._cover_on_audiocpp)
     assert src.index("_fit_without_copies(") < src.index("check_cover_context(")

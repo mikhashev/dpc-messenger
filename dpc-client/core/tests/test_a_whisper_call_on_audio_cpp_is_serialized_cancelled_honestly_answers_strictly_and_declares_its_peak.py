@@ -28,8 +28,7 @@ from dpc_client_core.music import audiocpp as ac
 from dpc_client_core.music import engine_base
 from dpc_client_core.music.engine_base import MusicEngineError
 from dpc_client_core.music.identity import MediaTools
-from dpc_client_core.music.yue2 import Yue2Server
-from tests._card_lease_helpers import BOUND, fast, hold_open, music, nothing_left, until as lease_until  # noqa: F401
+from tests._card_lease_helpers import BOUND, _YUE2_VRAM_ESTIMATE_MIB, fast, hold_open, music, nothing_left, until as lease_until  # noqa: F401
 from tests.test_a_transcription_server_of_its_own_runs_whisper_on_audio_cpp_beside_the_music_server import (
     a_voice, make_transcriber, runs, until, voice_env, whisper_package,
 )
@@ -298,7 +297,7 @@ async def busy_music():
 @pytest.mark.usefixtures("fast")
 async def test_a_voice_call_is_granted_beside_a_busy_music_job_when_the_declared_peaks_fit(tmp_path, monkeypatch, caplog):
     home, record, engine = here(tmp_path, monkeypatch)
-    need = Yue2Server.VRAM_ESTIMATE_MIB + ac.WHISPER_VRAM_MIB + 2048      # the music peak, ours, the desktop reserve
+    need = _YUE2_VRAM_ESTIMATE_MIB + ac.WHISPER_VRAM_MIB + 2048      # the music peak, ours, the desktop reserve
     m, over, task = await busy_music()
     try:
         for total in (need, TOTAL):                                       # exactly enough, and plenty
@@ -320,7 +319,7 @@ async def test_a_voice_call_is_granted_beside_a_busy_music_job_when_the_declared
 @pytest.mark.usefixtures("fast")
 async def test_a_voice_call_that_does_not_fit_beside_a_busy_music_job_waits_and_is_not_granted(tmp_path, monkeypatch, caplog):
     home, record, engine = here(tmp_path, monkeypatch)
-    need = Yue2Server.VRAM_ESTIMATE_MIB + ac.WHISPER_VRAM_MIB + 2048
+    need = _YUE2_VRAM_ESTIMATE_MIB + ac.WHISPER_VRAM_MIB + 2048
     m, over, task = await busy_music()
     try:
         card(monkeypatch, free=30000, total=need - 1)                     # one MiB short
@@ -330,7 +329,7 @@ async def test_a_voice_call_that_does_not_fit_beside_a_busy_music_job_waits_and_
         assert any("L11 says does_not_fit" in r.getMessage() for r in caplog.records)
         assert not engine.card_lease.granted and not engine.alive() and runs(record) == []
         # the neighbour: the card's live free memory vetoes it too, whatever the declared sum says
-        card(monkeypatch, free=ac.WHISPER_VRAM_MIB + Yue2Server.VRAM_ESTIMATE_MIB - 1)
+        card(monkeypatch, free=ac.WHISPER_VRAM_MIB + _YUE2_VRAM_ESTIMATE_MIB - 1)
         with pytest.raises(LeaseWaitedTooLong):
             await asyncio.wait_for(engine.transcribe(a_voice(tmp_path), wait_s=0.2), 30)
         assert not engine.alive()

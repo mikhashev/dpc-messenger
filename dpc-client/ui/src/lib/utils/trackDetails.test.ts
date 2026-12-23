@@ -91,4 +91,19 @@ describe('the tooltip on other kinds of track', () => {
         expect(trackDetailsText(opus, null, 'x').split('\n')[0]).toContain('OGG');
         expect(trackDetailsText(opus, null, 'x')).not.toContain('CODECS');
     });
+
+    it('falls back to lineage engine when provenance engine is absent (historical yue2.cpp vs audio.cpp)', () => {
+        const legacy = {
+            ...base,
+            source: { ...base.source, lineage: { relation: 'song_from_own_text', variant: 1, job_id: 'job_old', engine: 'yue2.cpp' } },
+            provenance: { seed: 7 },
+        } as unknown as LibraryEntry;
+        const modern = {
+            ...base,
+            source: { ...base.source, lineage: { relation: 'song_from_own_text', variant: 1, job_id: 'job_new', engine: 'audio.cpp' } },
+            provenance: { engine: 'audio.cpp', seed: 8 },
+        } as unknown as LibraryEntry;
+        expect(trackDetailsText(legacy, null, 'x').split('\n')[2]).toBe('yue2.cpp · seed 7');
+        expect(trackDetailsText(modern, null, 'x').split('\n')[2]).toBe('audio.cpp · seed 8');
+    });
 });

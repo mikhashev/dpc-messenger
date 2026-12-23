@@ -280,7 +280,7 @@ def test_another_node_is_not_asked_to_run_rs_ftw(backbone, refused):
 
 @pytest.mark.parametrize("backbone", ["rs-ftw-4.6b-v2", "rs-ftw-4.6b"])
 def test_yue2_cpp_is_never_started_with_an_rs_ftw_backbone(backbone):
-    assert backbone in js.YUE2_BACKBONES and backbone not in js.YUE2_CPP_BACKBONES
+    assert backbone in js.YUE2_BACKBONES and backbone != js.YUE2_STOCK
 
 
 # -- the capability report -------------------------------------------------------------------------

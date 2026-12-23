@@ -11,9 +11,7 @@ export type MusicSettingsSection = (typeof MUSIC_SETTINGS_SECTIONS)[number];
 /** Which section holds each `[music]` key. Every key of `MusicSettings` is here once. */
 export const SETTINGS_SECTION_OF: Record<keyof MusicSettings, MusicSettingsSection> = {
     export_dir: 'player', stream_port: 'player', poll_interval_s: 'player', stream_ranges_linux: 'player',
-    yue2_binary: 'engines', yue2_models_dir: 'engines', yue2_backbone: 'engines', yue2_port: 'engines',
-    yue2_idle_stop_s: 'engines', yue2_adapters_dir: 'engines', yue2_instrumental_adapter: 'engines',
-    yue2_device: 'engines', yue2_max_seq: 'engines',
+    yue2_models_dir: 'engines', yue2_adapters_dir: 'engines', yue2_instrumental_adapter: 'engines',
     audiocpp_binary: 'engines', audiocpp_port: 'engines', audiocpp_idle_stop_s: 'engines',
     audiocpp_models_dir: 'engines', audiocpp_mel_band_roformer_precision: 'engines',
     audiocpp_ace_music_precision: 'engines', audiocpp_ace_step_precision: 'engines',

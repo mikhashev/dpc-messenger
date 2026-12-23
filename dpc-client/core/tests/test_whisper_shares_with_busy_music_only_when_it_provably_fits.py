@@ -19,17 +19,15 @@ from dpc_client_core.managers import card_lease
 from dpc_client_core.managers import llama_server_supervisor as base_mod
 from dpc_client_core.managers.card_lease import LeaseRefusedForPeer, LeaseSkipped, LeaseWaitedTooLong
 from dpc_client_core.managers.llama_server_supervisor import LlamaServerSupervisor, serving_a_peer
-from dpc_client_core.music.yue2 import Yue2Server
 
 from tests._card_lease_helpers import (  # noqa: F401
-    BOUND, embedder, fast, hold_open, holding, music, nothing_left, until, waiting, whisper,
+    BOUND, _YUE2_VRAM_ESTIMATE_MIB as YUE2_PEAK, embedder, fast, hold_open, holding, music, nothing_left, until, waiting, whisper,
 )
 from tests.test_strata_supervisor import _FakeProc
 
 pytestmark = pytest.mark.usefixtures("fast")
 
 TOTAL = 32623  # this machine's card
-YUE2_PEAK = Yue2Server.VRAM_ESTIMATE_MIB
 PEAK = 4447  # Whisper turbo's worst band: 1547 weights + 2900 (derived, not measured)
 
 

@@ -671,7 +671,7 @@ def _edit_parts(args: Dict[str, Any], params: Dict[str, Any]) -> Dict[str, Any]:
 SONG_MODE_WORDS = {js.GENERATE_SIMILAR: "a new song in the same style as",
                    js.COVER: "a cover (same melody, new arrangement) of",
                    js.GENERATE_FROM_LYRICS: "a new song from the lyrics of"}
-_ENGINE_WORDS = {js.ENGINE_ACESTEP: "ACE-Step 1.5 (audio.cpp)", js.ENGINE_YUE2: "yue2.cpp"}
+_ENGINE_WORDS = {js.ENGINE_ACESTEP: "ACE-Step 1.5 (audio.cpp)", js.ENGINE_YUE2: "YuE2 (audio.cpp)"}
 
 
 def _song_split(params: Dict[str, Any]) -> tuple:

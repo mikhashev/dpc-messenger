@@ -1282,7 +1282,7 @@ async def test_cc87_important1_auto_align_runs_with_real_card_lease_after_warm_e
     else:
         yue2_env(monkeypatch)
         install_both(home)
-        rig_ctx = DualRig(home, yue2_settings={"yue2_idle_stop_s": "0.2"})
+        rig_ctx = DualRig(home, yue2_settings={"audiocpp_idle_stop_s": "0.2"})
 
     Settings(home)
     whisper = _make_fake_gpu_whisper(monkeypatch)

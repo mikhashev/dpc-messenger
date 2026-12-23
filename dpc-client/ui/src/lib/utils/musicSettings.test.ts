@@ -8,21 +8,11 @@ import {
     describeLegacyWarning,
     DESCRIBE_MODES,
     numberOr,
-    YUE2_BACKBONES,
-    ENGINE_DEVICES,
     MEL_BAND_ROFORMER_PRECISIONS,
     ACE_MUSIC_PRECISIONS,
     ACE_STEP_PRECISIONS,
     LYRICS_TRANSCRIBERS,
 } from './musicSettings';
-
-describe('the option lists', () => {
-    it('are the backend readers own sets — the backbones and the documented devices', () => {
-        expect(YUE2_BACKBONES).toEqual(['stock']);
-        // '' is the engine's own pick; the four spellings are what --device documents.
-        expect(ENGINE_DEVICES).toEqual(['', 'CUDA0', 'Vulkan0', 'MTL0', 'CPU']);
-    });
-});
 
 describe('numberOr', () => {
     it('takes a finite number of at least the minimum', () => {
@@ -73,8 +63,8 @@ describe('normaliseMusicSettings', () => {
         expect(normaliseMusicSettings({ audiocpp_port: -1 }).audiocpp_port).toBe(9993);
     });
 
-    it('0 is a valid port for every engine and the stream (a free port at each start); a negative falls back', () => {
-        for (const [k, dflt] of [['yue2_port', 9994], ['stream_port', 9996], ['audiocpp_port', 9993]] as const) {
+    it('0 is a valid port for audio.cpp and the stream (a free port at each start); a negative falls back', () => {
+        for (const [k, dflt] of [['stream_port', 9996], ['audiocpp_port', 9993]] as const) {
             expect(normaliseMusicSettings({ [k]: 0 })[k]).toBe(0);
             expect(normaliseMusicSettings({ [k]: 1 })[k]).toBe(1);
             expect(normaliseMusicSettings({ [k]: -1 })[k]).toBe(dflt);
@@ -82,14 +72,13 @@ describe('normaliseMusicSettings', () => {
     });
     it('takes the command answer as it is', () => {
         const s = normaliseMusicSettings({
-            yue2_port: 8500, yue2_backbone: 'stock', yue2_idle_stop_s: 120.5,
+            audiocpp_port: 8500, audiocpp_idle_stop_s: 120.5,
             agent_queue_max: 3, describe_alias: 'none', lrclib_enabled: false,
             export_dir: 'D:/exports', stream_ranges_linux: true, poll_interval_s: 30,
             yue2_instrumental_adapter: 'none',
         });
-        expect(s.yue2_port).toBe(8500);
-        expect(s.yue2_backbone).toBe('stock');
-        expect(s.yue2_idle_stop_s).toBe(120.5);
+        expect(s.audiocpp_port).toBe(8500);
+        expect(s.audiocpp_idle_stop_s).toBe(120.5);
         expect(s.agent_queue_max).toBe(3);
         expect(s.describe_alias).toBe('none');
         expect(s.lrclib_enabled).toBe(false);
@@ -103,17 +92,21 @@ describe('normaliseMusicSettings', () => {
         expect(normaliseMusicSettings({})).toEqual(emptyMusicSettings());
         expect(normaliseMusicSettings({ status: 'error' })).toEqual(emptyMusicSettings());
     });
-    it('keeps only the values a select may hold', () => {
-        // A stored device or backbone the reader would silently replace must not sit in
-        // a select whose options do not name it.
-        const s = normaliseMusicSettings({ yue2_backbone: 'turbo', yue2_device: 'cuda' });
-        expect(s.yue2_backbone).toBe('stock');
-        expect(s.yue2_device).toBe('');
-    });
-    it('keeps free text as free text, trimmed, and preserves legacy describe_alias verbatim', () => {
-        const s = normaliseMusicSettings({ yue2_binary: '  C:/yue-server.exe  ', describe_alias: ' other ' });
-        expect(s.yue2_binary).toBe('C:/yue-server.exe');
+    it('ignores retired yue2.cpp keys when loading legacy answers', () => {
+        const s = normaliseMusicSettings({
+            yue2_binary: 'C:/yue-server.exe',
+            yue2_backbone: 'stock',
+            yue2_port: 9994,
+            yue2_idle_stop_s: 300,
+            yue2_device: 'CUDA0',
+            yue2_max_seq: 8192,
+            yue2_models_dir: 'D:/yue2',
+            describe_alias: ' other ',
+        });
+        expect(s.yue2_models_dir).toBe('D:/yue2');
         expect(s.describe_alias).toBe('other');
+        expect('yue2_binary' in s).toBe(false);
+        expect('yue2_port' in s).toBe(false);
     });
     it('normalises describe_alias for the Auto / Off select while keeping legacy aliases', () => {
         expect(DESCRIBE_MODES.map((m) => m.value)).toEqual(['auto', 'none']);
@@ -139,16 +132,16 @@ describe('normaliseMusicSettings', () => {
 describe('musicSettingsPayload', () => {
     it('carries only the keys the draft changed — a key left alone keeps its stored value', () => {
         const loaded = emptyMusicSettings();
-        const draft = { ...loaded, yue2_port: 8500, lrclib_enabled: false };
-        expect(musicSettingsPayload(loaded, draft)).toEqual({ yue2_port: 8500, lrclib_enabled: false });
+        const draft = { ...loaded, audiocpp_port: 8500, lrclib_enabled: false };
+        expect(musicSettingsPayload(loaded, draft)).toEqual({ audiocpp_port: 8500, lrclib_enabled: false });
     });
     it('answers nothing when nothing changed', () => {
         const loaded = emptyMusicSettings();
         expect(musicSettingsPayload(loaded, { ...loaded })).toEqual({});
     });
     it('sees a change back to the loaded value as no change', () => {
-        const loaded = { ...emptyMusicSettings(), yue2_port: 8500 };
-        expect(musicSettingsPayload(loaded, { ...loaded, yue2_port: 8500 })).toEqual({});
+        const loaded = { ...emptyMusicSettings(), audiocpp_port: 8500 };
+        expect(musicSettingsPayload(loaded, { ...loaded, audiocpp_port: 8500 })).toEqual({});
     });
 });
 
