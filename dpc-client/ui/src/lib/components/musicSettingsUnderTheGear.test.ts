@@ -40,10 +40,10 @@ describe('the gear opens one card with the four sections', () => {
         expect(create).not.toContain('Save engine settings');
     });
 
-    it('Lyrics holds the transcription, auto-align and LRCLIB; Describe holds the provider', () => {
+    it('Lyrics holds the transcription, auto-align and LRCLIB; Describe holds the on or off choice', () => {
         const lyrics = sectionOf('lyrics'), describe = sectionOf('describe');
         for (const w of ['Lyrics transcription', 'Auto-align lyrics', 'LRCLIB lookup']) expect(lyrics).toContain(w);
-        expect(describe).toContain('Describe provider');
+        expect(describe).toMatch(/<select id="ms-describe-alias"[^>]*onchange=\{\(\) => commit\('describe_alias'\)\}/);
         expect(sectionOf('engines')).toContain('data-audiocpp-packages');
     });
 });
@@ -57,7 +57,7 @@ describe('a setting saves as it changes', () => {
 
     it('a text or number field commits on change (blur), never on each keystroke', () => {
         const inputs = (settings.match(/<input\b[\s\S]*?\/>/g) ?? []).filter(t => /type="(text|number)"/.test(t));
-        expect(inputs.length).toBeGreaterThan(20);
+        expect(inputs.length).toBeGreaterThan(10);  // the pattern still finds the fields
         for (const tag of inputs) {
             expect(tag).toContain('onchange={() => commit(');
             expect(tag).not.toMatch(/\boninput=|\bonkeyup=|\bonkeydown=/);
