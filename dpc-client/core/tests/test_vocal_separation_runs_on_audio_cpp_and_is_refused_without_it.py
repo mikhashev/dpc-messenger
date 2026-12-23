@@ -341,8 +341,9 @@ def test_the_models_folder_setting_is_saved_read_and_names_the_package(tmp_path,
         settings.set_music_settings(audiocpp_models_dir=5)
 
 
+@pytest.mark.parametrize("uses_card", [True, False])
 def test_the_agents_approval_card_states_the_card_for_vocal_separation(
-        tmp_path, monkeypatch):
+        tmp_path, monkeypatch, uses_card):
     import sys
     import types
     from dpc_client_core.dpc_agent.tools import music as agent_music
@@ -355,6 +356,9 @@ def test_the_agents_approval_card_states_the_card_for_vocal_separation(
     def fake_service(c, cmd, **kw):
         if cmd == "list_music_jobs":
             return {"status": "ok", "jobs": []}
+        if cmd == "get_music_capabilities":
+            return {"status": "ok", "capabilities": {
+                "job_types": {"separate_vocals": {"status": "supported", "engine": "audiocpp", "uses_card": uses_card}}}}
         if cmd == "check_music_job":
             return {"status": "ok", "repeat": None, "params": {
                 "source_track_id": "trk_1", "source_kind": "local", "source_title": "track_a",
@@ -376,8 +380,25 @@ def test_the_agents_approval_card_states_the_card_for_vocal_separation(
     monkeypatch.setitem(sys.modules, "dpc_client_core.dpc_agent.tools.core", core_mod)
 
     agent_music.music_propose_job(ctx, type="separate_vocals", params={"track_id": "trk_1"})
-    [on_audiocpp] = approvals
-    assert on_audiocpp["card"] and on_audiocpp["music"]["engine"] == "audio.cpp" and on_audiocpp["music"]["uses_gpu"]
+    [approval] = approvals
+    assert bool(approval["card"]) is uses_card
+    assert approval["music"]["engine"] == "audio.cpp"
+    assert approval["music"]["uses_gpu"] is uses_card
+    assert ("on the GPU" if uses_card else "on the CPU") in approval["about"]
+
+
+def test_wav_duration_s_handles_empty_and_corrupt_files(tmp_path):
+    import math
+
+    empty = tmp_path / "empty.wav"
+    empty.write_bytes(b"")
+    corrupt = tmp_path / "corrupt.wav"
+    corrupt.write_bytes(b"RIFF\x04\x00\x00\x00WAVEfmt ")
+    for bad in (empty, corrupt):
+        for rate in (44100, None):
+            dur = ac._wav_duration_s(bad, rate=rate, channels=2)
+            timeout = ac.mel_band_roformer_cpu_timeout_s(dur)
+            assert math.isfinite(timeout) and timeout >= ac.MEL_BAND_ROFORMER_CPU_TIMEOUT_BASE_S
 
 
 def test_on_cpu_backend_status_reports_cpu_with_slow_warning_and_uses_card_false(tmp_path, monkeypatch):

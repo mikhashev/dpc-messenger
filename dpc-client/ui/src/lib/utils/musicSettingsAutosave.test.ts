@@ -662,8 +662,7 @@ describe('review #954: the card and the player are wired to those rules (source 
     });
 });
 
-// Review of c4330b9b..b740a7b9 (Zcode): the save of describe_alias audiocpp answers with `warnings` when a provider alias
-// of that name is hidden by the reserved word (1c43700e); the card did not read them.
+// Generic autosave warning support (core `save_music_settings` may return `warnings`).
 describe('a save answered with warnings', () => {
     const NOTE = "the provider alias 'audiocpp' is not the describer: the word audiocpp is reserved for Music Flamingo on audio.cpp; rename the alias to use it";
 
@@ -702,5 +701,15 @@ describe('a save answered with warnings', () => {
         expect(card).toMatch(/function clearErrors[\s\S]*?const warned = \{ \.\.\.warnings \};\s*for \(const k of keys\) delete warned\[k\];\s*warnings = warned;/);
         // the describe field renders that note
         expect(card).toMatch(/commit\('describe_alias'\)[\s\S]*?\{@render note\('describe_alias'\)\}/);
+    });
+
+    it('the describe control is an Auto / Off select that displays legacy aliases with a warning (source guards)', () => {
+        const card = settingsCard.replace(/\r\n/g, '\n');
+        expect(card).toMatch(/<select id="ms-describe-alias"/);
+        expect(card).not.toMatch(/<input id="ms-describe-alias"/);
+        expect(card).toMatch(/DESCRIBE_MODES/);
+        expect(card).toMatch(/isLegacyDescribeAlias\(settingsDraft\.describe_alias\)/);
+        expect(card).toMatch(/disabled>\{settingsDraft\.describe_alias\} \(retired\)<\/option>/);
+        expect(card).toMatch(/data-describe-legacy-warning/);
     });
 });

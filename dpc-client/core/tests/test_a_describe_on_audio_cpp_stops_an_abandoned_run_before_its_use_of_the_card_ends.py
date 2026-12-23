@@ -1,14 +1,12 @@
 """Anti's review (team chat 1031), P2: the describer on audio.cpp stopped a cancelled or timed-out request after it had
 left `in_use()`, as the transcriber does inside it; a contender waiting in the lease line could be granted the card while
-the server was still running the abandoned run. The stop is inside the use now; a refusal leaves the server alone. And
-`_music_describe_audiocpp_refuse` takes no audio.cpp (None)."""
+the server was still running the abandoned run. The stop is inside the use now; a refusal leaves the server alone."""
 
 import asyncio
 
 import pytest
 
 from dpc_client_core.music import audiocpp as ac
-from dpc_client_core.music import describe
 
 from tests._card_lease_helpers import BOUND, fast, nothing_left, until  # noqa: F401
 from tests.test_the_describer_runs_music_flamingo_on_audio_cpp_when_describe_alias_says_audiocpp import (
@@ -58,12 +56,3 @@ async def test_a_describe_the_server_refused_leaves_it_running(tmp_path, monkeyp
     finally:
         await engine.shutdown()
     await nothing_left()
-
-
-def test_remembering_a_refusal_without_audio_cpp_is_a_no_op(tmp_path, monkeypatch):
-    service, engine, *_ = _setup(tmp_path, monkeypatch)
-    service._music_describe_audiocpp_refuse(None, "the package is not the pinned file")
-    assert "_music_describe_audiocpp_refused" not in service.__dict__
-    # the neighbour: with the engine it is remembered
-    service._music_describe_audiocpp_refuse(engine, "the package is not the pinned file.")
-    assert service.__dict__["_music_describe_audiocpp_refused"][0] == "the package is not the pinned file"

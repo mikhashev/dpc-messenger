@@ -905,11 +905,10 @@ class MusicCapabilities:
             return f"checking the audio tokenizer failed: {exc}"
 
     def describer_status(self) -> Dict[str, Any]:
-        """`{status, alias, runs_on, reason}` of the describer (`describe.py`): `supported` when an audio alias is set
-        up or audio.cpp's Music Flamingo is chosen and here; `runs_on` says where it runs (`js.RUNS_ON_LLAMA_SERVER` or
-        `js.RUNS_ON_AUDIOCPP`, None when it does not); `alias` is the provider's alias, None on audio.cpp, where
-        `reason` names the model. It is advice, so a same-style song runs without it, from what the person
-        types."""
+        """`{status, alias, runs_on, reason}` of the describer (`describe.py`): `supported` when Music Flamingo 2601 on
+        audio.cpp is enabled and here; `runs_on` says where it runs (`js.RUNS_ON_AUDIOCPP`, or None when it does not);
+        `alias` is None on audio.cpp, where `reason` names the model. It is advice, so a same-style song runs without
+        it, from what the person types."""
         if self._describer_probe is None:
             return {"status": UNSUPPORTED, "alias": None, "runs_on": None, "reason": "no describer is set up in this DPC"}
         try:

@@ -370,18 +370,19 @@ another language or a missing package goes to Whisper); `qwen3_asr` never serves
 
 ## Describing a Track
 
-`music_describe_track` asks the audio model (Music Flamingo) what a track or take sounds
+`music_describe_track` asks Music Flamingo 2601 on audio.cpp what a track or take sounds
 like: vocals, genre, instruments, mood, BPM, key, style. It describes; it never scores or
-ranks. On a cache miss it **borrows the GPU** (about 9.5 GB) from your turn's local model:
-that model stops, the describer runs (Music Flamingo on audio.cpp, or a describer alias), and
+ranks. On a cache miss it **borrows the GPU** (about 10.25 GiB) from your turn's local model:
+that model stops, Music Flamingo 2601 runs on audio.cpp, and
 your next step brings your model back. A cached description returns at once and uses no GPU.
 Pass lists (`track_ids`, `take_ids`) for several items so they share one borrow: a turn
 borrows at most twice. When the card cannot be borrowed (that limit, the turn's time for the
 card, another engine on the card or a request waiting for it) the answer is `card_busy`, and
-nothing was described. `refresh: true` re-runs it. It needs a describer: Music Flamingo 2601 on audio.cpp (`[music] describe_alias auto`, the default, when
-the server and the package are here; `audiocpp` insists on it) or an audio-capable provider (`music_flamingo` when
-loaded, or the alias named); without one you get `no_describer`. When someone other than the
-owner asked, the owner is asked first, with the GPU cost on the card.
+nothing was described. `refresh: true` re-runs it. It requires Music Flamingo 2601 on audio.cpp
+(`[music] describe_alias auto`, the default; `audiocpp` is accepted as an alias for `auto`;
+`none` turns it off). The `llama-server` describer path has been retired, so a legacy provider
+alias in `config.ini` leaves Describe off with `no_describer` until set to `auto`. When someone
+other than the owner asked, the owner is asked first, with the GPU cost on the card.
 
 ---
 
@@ -420,7 +421,7 @@ Failures read `⚠️ <doing> failed: <code>: <message>`.
 | `job ...: failed` with a `reason:` | The engine failed or the job was interrupted (for example `interrupted by restart`) | Report the reason; propose again only if the person agrees |
 | `music_wait refused: this turn has used its wait budget` | 900 s of waiting spent | `music_check` or `check_back` |
 | `⚠️ <tool>: the music service did not answer within 20 s.` | The service call timed out | Retry once with `music_check` |
-| `describing ... failed: no_describer: ...` | No audio describer provider | Tell the owner; skip the description |
+| `describing ... failed: no_describer: ...` | Music Flamingo 2601 on audio.cpp is unavailable, turned off, or `[music] describe_alias` holds a retired provider alias | Tell the owner (install the package under Engines or set Describe source to Auto); skip the description |
 | `describing ... failed: card_busy: the card was not borrowed from this turn's model ...` | Your turn could not lend the card to the describer: it has borrowed twice already, its time for the card ran out, or another engine or request stands in the way | Ask the person to describe it from the Music Player (it waits for the card, and the kept description then returns to you at once), or ask again in a later turn; do not retry in this turn |
 
 ---
@@ -443,7 +444,7 @@ Failures read `⚠️ <doing> failed: <code>: <message>`.
   like the other music engines: it shows in the engine status as `audiocpp`, holds the card as
   `music:audiocpp`, keeps one model loaded, and unloads it when it lets go of the card. A
   `separate_vocals` job runs on it when the server binary and the Mel-Band RoFormer package are both
-  there, always on the card; without either, it is unsupported and the capability's reason says why. A `generate_from_text` job on `acemusic` runs on
+  there (on the card when a usable GPU is present, or slowly on the CPU without one); without either, it is unsupported and the capability's reason says why. A `generate_from_text` job on `acemusic` runs on
   it with the ACE Music V1 Flash package, one request per variant; without the server or the package
   `acemusic` is `not_installed` and says which. Each package is loaded at the precision the person chose
   (`audiocpp_mel_band_roformer_precision`: `f16` default or `q8_0`; `audiocpp_ace_music_precision`:

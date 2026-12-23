@@ -3,6 +3,10 @@ import {
     emptyMusicSettings,
     musicSettingsPayload,
     normaliseMusicSettings,
+    normaliseDescribeAlias,
+    isLegacyDescribeAlias,
+    describeLegacyWarning,
+    DESCRIBE_MODES,
     numberOr,
     YUE2_BACKBONES,
     ENGINE_DEVICES,
@@ -107,10 +111,29 @@ describe('normaliseMusicSettings', () => {
         expect(s.yue2_device).toBe('');
         expect(s.acestep_device).toBe('');
     });
-    it('keeps free text as free text, trimmed', () => {
+    it('keeps free text as free text, trimmed, and preserves legacy describe_alias verbatim', () => {
         const s = normaliseMusicSettings({ yue2_binary: '  C:/yue-server.exe  ', describe_alias: ' other ' });
         expect(s.yue2_binary).toBe('C:/yue-server.exe');
         expect(s.describe_alias).toBe('other');
+    });
+    it('normalises describe_alias for the Auto / Off select while keeping legacy aliases', () => {
+        expect(DESCRIBE_MODES.map((m) => m.value)).toEqual(['auto', 'none']);
+        expect(normaliseDescribeAlias('auto')).toBe('auto');
+        expect(normaliseDescribeAlias(' AudioCpp ')).toBe('auto');
+        expect(normaliseDescribeAlias('none')).toBe('none');
+        expect(normaliseDescribeAlias('off')).toBe('none');
+        expect(normaliseDescribeAlias('false')).toBe('none');
+        expect(normaliseDescribeAlias('0')).toBe('none');
+        expect(normaliseDescribeAlias('')).toBe('none');
+        expect(normaliseDescribeAlias('music_flamingo')).toBe('music_flamingo');
+        expect(normaliseDescribeAlias(undefined)).toBe('auto');
+        expect(isLegacyDescribeAlias('auto')).toBe(false);
+        expect(isLegacyDescribeAlias('none')).toBe(false);
+        expect(isLegacyDescribeAlias('music_flamingo')).toBe(true);
+        expect(describeLegacyWarning('auto')).toBe('');
+        expect(describeLegacyWarning('music_flamingo')).toContain('music_flamingo');
+        expect(describeLegacyWarning('music_flamingo')).toContain('retired');
+        expect(describeLegacyWarning('music_flamingo', 'custom core reason')).toBe('custom core reason');
     });
 });
 

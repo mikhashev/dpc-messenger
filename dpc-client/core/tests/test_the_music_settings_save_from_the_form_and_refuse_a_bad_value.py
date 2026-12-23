@@ -236,26 +236,65 @@ class TestAnEngineFormSave:
 
 class TestTheAliasChecks:
     @pytest.mark.asyncio
-    async def test_a_describe_alias_no_loaded_provider_answers_to_is_refused(self, home, host):
+    @pytest.mark.parametrize("bad", ["ghost", "music_flamingo", "other", ""])
+    async def test_a_retired_or_unknown_describe_alias_is_refused(self, home, host, bad):
         Settings(home)
         before = (home / "config.ini").read_bytes()
         out = await MusicCommandsMixin.save_music_settings(
-            host, config={"describe_alias": "ghost", "turn_jobs_max": 2})
+            host, config={"describe_alias": bad, "turn_jobs_max": 2})
         assert out["status"] == "error" and "music.describe_alias" in out["message"]
         assert (home / "config.ini").read_bytes() == before
-        # The neighbour alone passes; auto and none name no alias and pass too.
+        # The neighbour alone passes.
         out = await MusicCommandsMixin.save_music_settings(host, config={"turn_jobs_max": 2})
         assert out["status"] == "ok"
-        for word in ("auto", "none"):
-            out = await MusicCommandsMixin.save_music_settings(host, config={"describe_alias": word})
-            assert out["status"] == "ok"
-            assert Settings(home).get("music", "describe_alias") == word
 
     @pytest.mark.asyncio
-    async def test_a_loaded_provider_alias_is_written_verbatim(self, home, host):
-        out = await MusicCommandsMixin.save_music_settings(host, config={"describe_alias": "other"})
+    @pytest.mark.parametrize("word, stored", [
+        ("auto", "auto"),
+        ("audiocpp", "auto"),
+        ("AUDIOCPP", "auto"),
+        ("none", "none"),
+        ("off", "none"),
+        ("false", "none"),
+        ("0", "none"),
+    ])
+    async def test_auto_audiocpp_and_off_words_are_saved_normalised(self, home, host, word, stored):
+        out = await MusicCommandsMixin.save_music_settings(host, config={"describe_alias": word})
         assert out["status"] == "ok"
-        assert Settings(home).get("music", "describe_alias") == "other"
+        assert Settings(home).get("music", "describe_alias") == stored
+
+    @pytest.mark.asyncio
+    async def test_a_legacy_describe_alias_is_returned_verbatim_and_kept_when_saving_other_keys(self, home, host):
+        host.settings.set("music", "describe_alias", "music_flamingo")
+        got = await MusicCommandsMixin.get_music_settings(host)
+        assert got["describe_alias"] == "music_flamingo"
+        out = await MusicCommandsMixin.save_music_settings(host, config={"turn_jobs_max": 3})
+        assert out["status"] == "ok"
+        assert Settings(home).get("music", "describe_alias") == "music_flamingo"
+        assert out["describe_alias"] == "music_flamingo"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("ini_body, form_want, alias_want, reason_part", [
+        ("[music]\n", "auto", "audiocpp", "describe_alias auto"),
+        ("[music]\ndescribe_alias =\n", "none", None, "turned off"),
+        ("", "auto", "audiocpp", "describe_alias auto"),
+    ], ids=["missing_key", "empty_key", "missing_music_section"])
+    async def test_missing_and_empty_describe_alias_match_music_describe_alias(
+            self, monkeypatch, tmp_path, ini_body, form_want, alias_want, reason_part):
+        home_dir = tmp_path / "case"
+        home_dir.mkdir()
+        (home_dir / "config.ini").write_text(ini_body, encoding="utf-8")
+        monkeypatch.setenv("DPC_HOME", str(home_dir))
+        monkeypatch.delenv("DPC_MUSIC_DESCRIBE_ALIAS", raising=False)
+        case_host = _Host(home_dir)
+        monkeypatch.setattr(case_host, "_music_describe_audiocpp_problem", lambda: None)
+
+        got = await MusicCommandsMixin.get_music_settings(case_host)
+        alias, reason = case_host._music_describe_alias()
+
+        assert got["describe_alias"] == form_want
+        assert alias == alias_want
+        assert reason_part in reason
 
     @pytest.mark.asyncio
     async def test_an_instrumental_adapter_the_folders_do_not_hold_is_refused(self, home, host):

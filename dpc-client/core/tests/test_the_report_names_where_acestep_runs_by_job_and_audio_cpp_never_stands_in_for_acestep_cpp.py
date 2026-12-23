@@ -43,14 +43,14 @@ def test_the_map_is_runs_on_by_job_and_its_values_are_the_one_vocabulary(tmp_pat
     assert {t: v["engine"] for t, v in again.items()} == {
         "generate_from_text": "acestep.cpp", "cover": "acestep.cpp", "edit": "acestep.cpp",
         "generate_similar": None, "generate_from_lyrics": None}
-    assert js.RUNS_ON_ENGINES == ("audio.cpp", "llama-server", "acestep.cpp", "yue2.cpp")
+    assert js.RUNS_ON_ENGINES == ("audio.cpp", "acestep.cpp", "yue2.cpp")
     # Neighbour: nowhere else in the report is there a `runs_on_by_job`, and the other engines carry neither field.
     assert [k for k, v in report["engines"].items() if "runs_on_by_job" in v]  == ["yue2", "acestep"]    # YuE2's: same shape
     assert [k for k, v in report["engines"].items() if "runs_on" in v] == []
 
 
 @pytest.mark.parametrize("probe,runs_on", [
-    ({"status": "supported", "alias": "a", "runs_on": "llama-server", "reason": "x"}, "llama-server"),
+    ({"status": "supported", "alias": "a", "runs_on": "llama-server", "reason": "x"}, None),  # retired
     ({"status": "supported", "alias": None, "runs_on": "audio.cpp", "reason": "x"}, "audio.cpp"),
     ({"status": "supported", "alias": "a", "runs_on": "llama.cpp", "reason": "x"}, None),     # not in the vocabulary
     ({"status": "supported", "alias": "a", "runs_on": "", "reason": "x"}, None),
@@ -72,7 +72,7 @@ def test_a_report_names_the_describer_on_audio_cpp_without_the_word_none(tmp_pat
     caps = _caps(audio)
     caps._describer_probe = lambda: {"status": "supported", "alias": "music_flamingo", "runs_on": "llama-server",
                                      "reason": "x"}
-    assert caps.describer_status()["alias"] == "music_flamingo"
+    assert caps.describer_status()["runs_on"] is None
 
 
 # -- review item 5 --------------------------------------------------------------------------------

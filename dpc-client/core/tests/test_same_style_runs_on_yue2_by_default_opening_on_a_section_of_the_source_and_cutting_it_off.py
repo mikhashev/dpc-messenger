@@ -532,11 +532,63 @@ class _Library:
         return self.path
 
 
+class _FakeAudioCppDescriber:
+    """Minimal audio.cpp engine stand-in for `describe_music_track` tests."""
+
+    def __init__(self, *, ready=True, problem=None, answer=None):
+        import contextlib
+        self._ready = ready
+        self._problem = problem or ("no Music Flamingo 2601 package (Q8_0)" if not ready else None)
+        self._answer = dict(answer or ANSWER)
+        self._alive = False
+        self.calls = []
+        self.card_lease = type("L", (), {
+            "_uses": [],
+            "release_when_empty": lambda *_a, **_kw: None,
+        })()
+        self._in_use_cm = contextlib.asynccontextmanager
+
+    def music_flamingo_problem(self):
+        return self._problem
+
+    def package_pin_problem(self, *_a, **_kw):
+        return None
+
+    def music_flamingo_registration(self):
+        return {"id": "music_flamingo_2601"}
+
+    def alive(self):
+        return self._alive
+
+    def in_use(self, *_a, **_kw):
+        @self._in_use_cm
+        async def _cm():
+            yield
+        return _cm()
+
+    async def start(self, models=None):
+        self._alive = True
+
+    async def stop(self, *_a, **_kw):
+        self._alive = False
+
+    async def run_task(self, _model_id, request, **_kw):
+        instruct = (request.get("options") or {}).get("instruct", "")
+        self.calls.append(instruct)
+        if "JSON object only" in instruct:
+            return {"text": json.dumps(self._answer), "timing": {"wall_ms": 1.0}}
+        return {"text": "A wistful Kazakh folk ballad with male vocals and dombra.", "timing": {"wall_ms": 1.0}}
+
+
 class _Service(MusicCommandsMixin):
-    def __init__(self, home, values, providers, library):
+    def __init__(self, home, values, providers, library, engine=None):
         self.settings = _Settings(home, values)
         self.llm_manager = type("M", (), {"providers": providers})()
         self._lib = library
+        if engine is not None:
+            from dpc_client_core.music import audiocpp as ac
+            from dpc_client_core.music.engines import MusicEngines
+            self._music_engines_instance = MusicEngines({ac.KEY: engine}, default=ac.KEY)
 
     async def _music(self):
         return self._lib
@@ -548,33 +600,34 @@ async def test_describe_source_answers_the_suggestion_and_keeps_it_by_the_audio_
     monkeypatch.setattr(describe, "ffmpeg_window_decoder", lambda *a, **k: _copy_decoder(seen))
     src = _write_source(tmp_path / "Two Strings.wav", 2.0)
     entry = {"id": TRACK, "content_hash": "md5:" + "d" * 32, "duration_s": 237.4, "title": "Two Strings"}
-    model = _Describer()
-    service = _Service(tmp_path / "dpc", {}, {"music_flamingo": model}, _Library(src, entry))
-    assert service._music_describe_alias()[0] == "music_flamingo"                 # the default when it is loaded
+    engine = _FakeAudioCppDescriber()
+    service = _Service(tmp_path / "dpc", {}, {}, _Library(src, entry), engine=engine)
+    assert service._music_describe_alias()[0] == "audiocpp"                       # the default: audio.cpp
     out = await service.describe_music_track(track_id=TRACK)
     assert out["status"] == "ok", out
     assert out["suggestion"] == {"caption": ANSWER["style"],
                                  "keep": {"genre": "kazakh folk", "bpm": 96, "key": "D minor", "timesig": "3/4",
                                           "mood": "wistful", "vocals": "vocals"}}
-    assert out["description"]["cached"] is False and len(model.calls) == 2      # each describe is two turns
+    assert out["description"]["cached"] is False and len(engine.calls) == 2      # each describe is two turns
     again = await service.describe_music_track(track_id=TRACK)
-    assert again["description"]["cached"] is True and len(model.calls) == 2      # the kept one, no second asking
+    assert again["description"]["cached"] is True and len(engine.calls) == 2     # the kept one, no second asking
     fresh = await service.describe_music_track(track_id=TRACK, refresh=True)
-    assert fresh["description"]["cached"] is False and len(model.calls) == 4
+    assert fresh["description"]["cached"] is False and len(engine.calls) == 4
     status = service._music_describer_status()
-    assert status["status"] == "supported" and status["alias"] == "music_flamingo"
+    assert status["status"] == "supported" and status["alias"] is None and status["runs_on"] == "audio.cpp"
 
-    off = _Service(tmp_path / "dpc2", {("music", "describe_alias"): "none"}, {"music_flamingo": model},
-                   _Library(src, entry))
+    off = _Service(tmp_path / "dpc2", {("music", "describe_alias"): "none"}, {},
+                   _Library(src, entry), engine=engine)
     answer = await off.describe_music_track(track_id=TRACK)
     assert answer["status"] == "error" and answer["code"] == "no_describer" and "turned off" in answer["message"]
-    none = _Service(tmp_path / "dpc3", {}, {}, _Library(src, entry))
-    assert none._music_describer_status()["status"] == "unsupported"
-    named = _Service(tmp_path / "dpc4", {("music", "describe_alias"): "other"}, {"music_flamingo": model},
-                     _Library(src, entry))
-    assert "not a loaded provider" in named._music_describe_alias()[1]
-    record = await none._music_describe_for_job(src, entry["content_hash"], 2.0, tmp_path / "w")
-    assert record["status"] == "skipped" and "music_flamingo" in record["reason"]
+    missing_ac = _Service(tmp_path / "dpc3", {}, {}, _Library(src, entry),
+                          engine=_FakeAudioCppDescriber(ready=False))
+    assert missing_ac._music_describer_status()["status"] == "unsupported"
+    legacy = _Service(tmp_path / "dpc4", {("music", "describe_alias"): "other"}, {"music_flamingo": object()},
+                      _Library(src, entry), engine=engine)
+    assert "retired" in legacy._music_describe_alias()[1] and "auto" in legacy._music_describe_alias()[1]
+    record = await missing_ac._music_describe_for_job(src, entry["content_hash"], 2.0, tmp_path / "w")
+    assert record["status"] == "skipped" and "Music Flamingo 2601" in record["reason"]
     missing = await service.describe_music_track(track_id="trk_ffffffffffffffff")
     assert missing["code"] == "invalid_source"
 
@@ -588,10 +641,14 @@ async def test_describe_then_edit_keep_reaches_yue2_style_and_style_sent_through
         path = _write_source(tmp_path / "music" / "Two Strings.wav")
         entry = await rig.library.register_generated(str(path), job_id="job_" + "1" * 16, lineage={"variant": 1})
         rig.library._entries[entry["id"]]["duration_s"] = 12.0
-        service = _Service(tmp_path, {}, {"music_flamingo": _Describer()}, rig.library)
+        service = _Service(tmp_path, {}, {}, rig.library, engine=_FakeAudioCppDescriber())
         service._music_jobs_instance = rig.store
         service._music_runner_instance = rig.runner
-        service._music_engines_instance = rig.engines
+        # Keep rig's yue2 engine while adding the fake audio.cpp describer engine.
+        from dpc_client_core.music import audiocpp as ac
+        from dpc_client_core.music.engines import MusicEngines
+        service._music_engines_instance = MusicEngines(
+            {**rig.engines._engines, ac.KEY: _FakeAudioCppDescriber()}, default=rig.engines.default)
 
         described = await service.describe_music_track(track_id=entry["id"])
         assert described["status"] == "ok", described

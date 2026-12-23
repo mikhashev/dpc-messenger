@@ -188,8 +188,8 @@ export function downloadState(
     return keys.some(k => f[k] !== s[k]) ? 'unsaved' : 'ready';
 }
 
-/** The warnings a written save carries (core `save_music_settings`: `warnings`, e.g. a provider alias the reserved
- *  describer word `audiocpp` hides): the non-empty strings, [] when the answer has none. The keys were still saved. */
+/** The warnings a written save carries (core `save_music_settings`: `warnings`, when any are returned):
+ *  the non-empty strings, [] when the answer has none. The keys were still saved. */
 export function saveWarnings(data: unknown): string[] {
     const list = (data as { warnings?: unknown } | null | undefined)?.warnings;
     if (!Array.isArray(list)) return [];

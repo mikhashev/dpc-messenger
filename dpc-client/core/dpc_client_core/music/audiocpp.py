@@ -331,7 +331,7 @@ def _wav_duration_s(path: Path, *, rate: Optional[int], channels: int) -> Option
         with wave.open(str(path), "rb") as wf:
             framerate = wf.getframerate()
             return wf.getnframes() / framerate if framerate > 0 else None
-    except (wave.Error, OSError):
+    except (wave.Error, OSError, EOFError, ValueError):
         pass
     if rate and rate > 0 and channels and channels > 0:
         try:

@@ -208,10 +208,9 @@ ENGINE_IDS = {ENGINE_YUE2: "yue2.cpp", ENGINE_ACESTEP: "acestep.cpp", ENGINE_ACE
 # The words a capability report's `runs_on*` field takes for the program that does the work (one vocabulary:
 # `engines.acestep.runs_on_by_job[job].engine`, `features.describe.runs_on`).
 RUNS_ON_AUDIOCPP = "audio.cpp"
-RUNS_ON_LLAMA_SERVER = "llama-server"
 RUNS_ON_ACESTEP_CPP = "acestep.cpp"
 RUNS_ON_YUE2_CPP = "yue2.cpp"
-RUNS_ON_ENGINES = (RUNS_ON_AUDIOCPP, RUNS_ON_LLAMA_SERVER, RUNS_ON_ACESTEP_CPP, RUNS_ON_YUE2_CPP)
+RUNS_ON_ENGINES = (RUNS_ON_AUDIOCPP, RUNS_ON_ACESTEP_CPP, RUNS_ON_YUE2_CPP)
 
 # Both engines.
 VARIANTS_MIN, VARIANTS_MAX, VARIANTS_DEFAULT = 1, 4, 2

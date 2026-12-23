@@ -258,6 +258,15 @@ def test_agent_music_propose_separate_vocals_and_take_line(tmp_path: Path, monke
         calls.append((cmd, kw))
         if cmd == "list_music_jobs":
             return {"status": "ok", "jobs": []}
+        if cmd == "get_music_capabilities":
+            return {
+                "status": "ok",
+                "capabilities": {
+                    "job_types": {
+                        "separate_vocals": {"status": "supported", "engine": "audiocpp", "uses_card": True}
+                    }
+                },
+            }
         if cmd == "check_music_job":
             return {
                 "status": "ok",

@@ -1031,10 +1031,15 @@ def music_propose_job(ctx: ToolContext, type: Optional[str] = None, params: Any 
     elif type in js.SONG_TYPES:
         about, parts, card = _song_about(type, final), _song_parts(type, final), {"cost": GPU_CARD_COST_LINE}
     elif type == js.SEPARATE_VOCALS:
-        # Vocal separation runs on audio.cpp (Mel-Band RoFormer, ADR-058), always on the card.
-        about = _separate_about(final, on_gpu=True)
-        parts = _separate_parts(final, on_gpu=True, engine="audio.cpp")
-        card = {"cost": GPU_CARD_COST_LINE}
+        # Vocal separation runs on audio.cpp (Mel-Band RoFormer, ADR-058): on the card when a usable GPU is
+        # present, or on the CPU otherwise (reported as `uses_card`).
+        caps = _service_call(ctx, "get_music_capabilities")
+        report = (caps.get("capabilities") if isinstance(caps, dict) else None) or {}
+        sv = (report.get("job_types") or {}).get(js.SEPARATE_VOCALS) if isinstance(report, dict) else None
+        on_gpu = bool(sv.get("uses_card", True)) if isinstance(sv, dict) else True
+        about = _separate_about(final, on_gpu=on_gpu)
+        parts = _separate_parts(final, on_gpu=on_gpu, engine="audio.cpp")
+        card = {"cost": GPU_CARD_COST_LINE} if on_gpu else {}
     else:
         about, parts, card = _approval_about(type, final), _approval_parts(type, final), {"cost": GPU_CARD_COST_LINE}
     if compute is not None:
