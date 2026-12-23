@@ -151,7 +151,7 @@ async def test_2_safetensors_yue2_instrumental_adapter_falls_back_cleanly_to_ace
         assert choice["engine"] == "acestep"
         assert choice["fell_back"]["from"] == "yue2"
         assert choice["fell_back"]["adapters"] == [adapter_name]
-        assert [t["engine"] for t in rig.store.list_takes(job["id"])] == ["acestep.cpp"]
+        assert [t["engine"] for t in rig.store.list_takes(job["id"])] == ["audio.cpp"]
 
 
 # -- 3: remove_region with cut_with_shift=True over whole <= 30s track ----------------------------
@@ -247,14 +247,14 @@ async def test_4_interrupted_edit_prepare_writes_missing_synth_payload_on_resume
         real_write = rig.store.write_payload
 
         def crash_before_synth(job_id, name, body, **kw):
-            if name == SYNTH_PAYLOAD:
-                raise OSError("simulated crash before writing synth.request.json")
+            if name == "run.v1.request.json":
+                raise OSError("simulated crash before writing run.v1.request.json")
             return real_write(job_id, name, body, **kw)
 
         monkeypatch.setattr(rig.store, "write_payload", crash_before_synth)
         with pytest.raises(OSError, match="simulated crash"):
             await rig.runner._edit_prepare(rig.store.get_job(job["id"]), out_dir, control)
-        monkeypatch.undo()
+        monkeypatch.setattr(rig.store, "write_payload", real_write)
 
         mid = rig.store.get_job(job["id"])
         assert [p["name"] for p in mid["payloads"]] == [EDIT_PAYLOAD]
@@ -265,9 +265,9 @@ async def test_4_interrupted_edit_prepare_writes_missing_synth_payload_on_resume
         done = await rig.wait_for(job["id"], DONE)
         assert done["state"] == js.REVIEW, done.get("state_reason")
         names = [p["name"] for p in done["payloads"]]
-        assert EDIT_PAYLOAD in names and SYNTH_PAYLOAD in names
-        synth_req = json.loads(rig.store.read_payload(job["id"], SYNTH_PAYLOAD))
-        assert synth_req["seed"] == edit_req["seed"]
+        assert EDIT_PAYLOAD in names and "run.v1.request.json" in names
+        run_req = json.loads(rig.store.read_payload(job["id"], "run.v1.request.json"))["request"]
+        assert run_req["seed"] == edit_req["seed"]
         assert len(rig.store.list_takes(job["id"])) == 2
 
 

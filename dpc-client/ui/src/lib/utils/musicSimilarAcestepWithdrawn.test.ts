@@ -33,9 +33,9 @@ describe('ACE-Step\'s withdrawn job types', () => {
     });
 
     it('a withdrawn type has no program, and the program words of the others are unchanged', () => {
-        expect(acestepProgramOf(REPORT, 'cover')).toBe('acestep.cpp');
+        expect(acestepProgramOf(REPORT, 'cover')).toBe('audio.cpp');
         expect(acestepProgramOf(REPORT)).toBe('audio.cpp');
-        expect(acestepProgramOf(REPORT, 'generate_similar')).toBe('acestep.cpp');      // never shown: the choice is disabled
+        expect(acestepProgramOf(REPORT, 'generate_similar')).toBe('audio.cpp');      // never shown: the choice is disabled
         expect(sameStyleAcestepProblem(REPORT)).toBe(WORDS);
         expect(sameStyleAcestepProblem(caps())).toBeNull();
     });

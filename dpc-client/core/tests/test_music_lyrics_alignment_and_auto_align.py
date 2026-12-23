@@ -1278,7 +1278,7 @@ async def test_cc87_important1_auto_align_runs_with_real_card_lease_after_warm_e
     if engine_name == "acestep":
         free_env(monkeypatch)
         install_fake_engine(home)
-        rig_ctx = Rig(home, converter=_make_realistic_fake_flac(20.0), engine_settings={"acestep_idle_stop_s": "0.2"})
+        rig_ctx = Rig(home, converter=_make_realistic_fake_flac(20.0), engine_settings={"audiocpp_idle_stop_s": "0.2"})
     else:
         yue2_env(monkeypatch)
         install_both(home)
@@ -1389,7 +1389,7 @@ async def test_cc87_important1_auto_align_stays_out_of_way_while_card_busy_or_wa
         async def _music(self):
             return self._lib
 
-    async with Rig(home, converter=_make_realistic_fake_flac(20.0), engine_settings={"acestep_idle_stop_s": "0.15"}) as rig:
+    async with Rig(home, converter=_make_realistic_fake_flac(20.0), engine_settings={"audiocpp_idle_stop_s": "0.15"}) as rig:
         svc = _Svc(rig.library)
         svc._music_runner_instance = rig.runner
 

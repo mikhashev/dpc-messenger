@@ -1922,13 +1922,13 @@ line under each agent in the sidebar; the open chat shows no line of its own (Mi
 ### `ace_step` / `acestep`
 
 - **Met in:** code, config, wire
-- **Meaning:** Two spellings that differ on purpose. `ace_step` is **audio.cpp**'s own family name for ACE-Step 1.5 and so DPC's key for its package (`AUDIOCPP_PACKAGE_SETS["ace_step"]`, `audiocpp_ace_step_precision`, `audiocpp-ace-step-models`); `acestep` is DPC's **music engine** key for the program acestep.cpp (`js.ENGINE_ACESTEP`, `SETS["acestep"]`, the download `acestep-models`) and for the song jobs that name it, whichever engine runs them. A package set under `acestep` would take acestep.cpp's download for its own.
+- **Meaning:** Two spellings kept distinct for compatibility. `ace_step` is **audio.cpp**'s family name for ACE-Step 1.5 Turbo and DPC's package download key (`AUDIOCPP_PACKAGE_SETS["ace_step"]`, `audiocpp_ace_step_precision`, `audiocpp-ace-step-models`); `acestep` is DPC's job-param engine word (`js.ENGINE_ACESTEP`), which now runs solely on **audio.cpp** after `acestep.cpp` was retired (ADR-058).
 - **Defined in:** [`audiocpp.py`](../dpc-client/core/dpc_client_core/music/audiocpp.py), [`music_model_fetcher.py`](../dpc-client/core/dpc_client_core/managers/music_model_fetcher.py)
 
 ### `runs_on_by_job`
 
 - **Met in:** code, wire
-- **Meaning:** A field of the music capability report's `engines.acestep`: for each ACE-Step job type, `{engine, reason}`, the program that runs it now (`audio.cpp` when its server and the chosen ACE-Step package are here, else `acestep.cpp`) and why. It is the map; `runs_on` is a plain string (`features.describe.runs_on`) naming the one program that does a thing. Every `runs_on*` value is one of the same words: `audio.cpp`, `acestep.cpp`, `yue2.cpp` (`job_schemas.RUNS_ON_ENGINES`). Anti and Zcode, team chat 1013-1015, 2026-12-20.
+- **Meaning:** A field of the music capability report's `engines.acestep`: for each ACE-Step job type, `{engine, reason}`, naming `audio.cpp` (or `null` for withdrawn types `generate_similar` and `generate_from_lyrics`) and why. Every `runs_on*` value is one of `audio.cpp` or `yue2.cpp` (`job_schemas.RUNS_ON_ENGINES`) since `acestep.cpp` was retired (ADR-058).
 - **Defined in:** [music/capabilities.py — `acestep_runs_on_by_job`](../dpc-client/core/dpc_client_core/music/capabilities.py), [music/job_schemas.py — `RUNS_ON_ENGINES`](../dpc-client/core/dpc_client_core/music/job_schemas.py)
 
 ### `describe_alias`

@@ -565,12 +565,12 @@ describe('an Instrumental job on YuE2 says which engine and adapter it will use'
     it('names the adapter and the fallback when the adapter is installed', () => {
         const text = instrumentalChoiceText({ engine: 'yue2', instrumental: true }, withAdapter);
         expect(text).toContain(INST);
-        expect(text).toContain('acestep.cpp makes it instead');
+        expect(text).toContain('ACE-Step 1.5 (audio.cpp) makes it instead');
     });
 
-    it('says the job goes to acestep.cpp, and why, when the adapter is missing', () => {
+    it('says the job goes to ACE-Step 1.5 (audio.cpp), and why, when the adapter is missing', () => {
         expect(instrumentalChoiceText({ engine: 'yue2', instrumental: true }, withoutAdapter))
-            .toBe(`Runs on acestep.cpp instead of YuE2: the YuE2 instrumental adapter ${INST} is not installed.`);
+            .toBe(`Runs on ACE-Step 1.5 (audio.cpp) instead of YuE2: the YuE2 instrumental adapter ${INST} is not installed.`);
     });
 
     it('says nothing for a song, for acestep, or when the core names no rule', () => {

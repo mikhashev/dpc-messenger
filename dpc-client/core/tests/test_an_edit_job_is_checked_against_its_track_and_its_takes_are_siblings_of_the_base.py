@@ -63,7 +63,7 @@ def test_a_repaint_follows_acestep_while_a_removal_runs_without_an_engine(tmp_pa
         return EngineStatus(state="not_installed", reason="model file(s) missing")
     s = store(tmp_path, probe=not_installed)
     repaint = edit(s)
-    assert repaint["state"] == js.UNSUPPORTED and "acestep.cpp" in repaint["state_reason"]
+    assert repaint["state"] == js.UNSUPPORTED and "audio.cpp" in repaint["state_reason"]
     assert "model file(s) missing" in repaint["state_reason"]
     removal = edit(s, "remove_region", params={})
     assert removal["state"] == js.QUEUED

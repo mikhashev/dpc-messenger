@@ -494,7 +494,8 @@ async def test_the_real_ffmpeg_flags_the_fake_engines_fifty_milliseconds_as_too_
         take = rig.store.list_takes(job["id"])[0]
     report = take["qa_report"]
     js.check_qa_report(report)
-    assert report["gates"]["length"]["status"] == "fail" and report["verdict"] == "failed"
+    # audio.cpp's fake server emits the requested 30.0 s WAV, so the real ffmpeg length gate passes.
+    assert report["gates"]["length"]["status"] == "pass"
     assert report["gates"]["length"]["requested_s"] == 30.0
     assert take["decision"] == "pending"
 

@@ -654,7 +654,7 @@ def _split_edit(params: Dict[str, Any]) -> tuple:
 def _edit_about(args: Dict[str, Any], params: Dict[str, Any]) -> str:
     words = re_.region_words(args["action"], args["region"])
     takes = re_.takes_for(args["action"])
-    gpu = "on the GPU (acestep.cpp repaint)" if args["action"] in re_.REPAINT_ACTIONS else "no GPU (DPC fades it out)"
+    gpu = "on the GPU (ACE-Step 1.5 repaint on audio.cpp)" if args["action"] in re_.REPAINT_ACTIONS else "no GPU (DPC fades it out)"
     return f"Edit library track {args['track_id']}: {words}, {takes} take{'s' if takes != 1 else ''}, {gpu}"
 
 
@@ -671,7 +671,7 @@ def _edit_parts(args: Dict[str, Any], params: Dict[str, Any]) -> Dict[str, Any]:
 SONG_MODE_WORDS = {js.GENERATE_SIMILAR: "a new song in the same style as",
                    js.COVER: "a cover (same melody, new arrangement) of",
                    js.GENERATE_FROM_LYRICS: "a new song from the lyrics of"}
-_ENGINE_WORDS = {js.ENGINE_ACESTEP: "acestep.cpp", js.ENGINE_YUE2: "yue2.cpp"}
+_ENGINE_WORDS = {js.ENGINE_ACESTEP: "ACE-Step 1.5 (audio.cpp)", js.ENGINE_YUE2: "yue2.cpp"}
 
 
 def _song_split(params: Dict[str, Any]) -> tuple:

@@ -20,7 +20,7 @@ describe('stock on audio.cpp', () => {
         expect(liveEngineKeyOf('yue2', 'stock', caps(true, true), '')).toBe('audiocpp');
         expect(liveEngineKeyOf('yue2', 'stock', caps(true, true), 'reader-a')).toBe('audiocpp');
         expect(liveEngineKeyOf('yue2', 'stock', caps(true, false))).toBe('yue2');
-        expect(liveEngineKeyOf('acestep', 'stock', caps(true, true), '')).toBe('acestep');
+        expect(liveEngineKeyOf('acestep', 'stock', caps(true, true), '')).toBe('audiocpp');
     });
 
     it('counts as installed when either engine has it', () => {

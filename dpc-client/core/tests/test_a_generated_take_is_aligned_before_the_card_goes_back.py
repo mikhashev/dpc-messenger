@@ -106,9 +106,10 @@ class _Setup:
 
     async def an_llm_queues_during(self, job_id: str, gate: asyncio.Event):
         """A llama-server start asked while the job holds the card; returns its task."""
+        expected_engine = "audiocpp" if self.name == "acestep" else self.name
         await wait_until(
             lambda: (self.rig.runner.current_job_id == job_id
-                     and self.rig.runner.current_engine == self.name
+                     and self.rig.runner.current_engine == expected_engine
                      and self.engine.alive())
         )
         llm = _llama()

@@ -130,7 +130,6 @@ async def test_a_regenerate_makes_two_takes_each_from_its_own_repaint_run_splice
         assert job["state"] == js.QUEUED and job["params"]["takes"] == 2
         # The job's own engine word is the spec's `acestep:repaint` whichever engine runs it; the take's names the one that did.
         assert job["params"]["engine"] == "acestep:repaint"
-        assert await rig.runner.acestep_runs_on_audiocpp(job) is True
         await rig.runner.run_job(job["id"])
         done = rig.store.get_job(job["id"])
         assert done["state"] == js.REVIEW, done.get("state_reason")
@@ -291,14 +290,11 @@ def test_without_audio_cpps_package_the_edit_is_judged_on_acestep_cpp_and_names_
                                                                                                          monkeypatch):
     _rec, home, audio = _rig_at(tmp_path, monkeypatch, package=False)
     caps = _caps(audio)
-    assert caps.report()["actions"]["regenerate_region"]["status"] == "supported"
-    assert "audio.cpp" not in caps.report()["actions"]["regenerate_region"]["reason"]    # acestep.cpp's own words
-    neither = _caps(audio, cpp_state="not_installed")
-    action = neither.report()["actions"]["regenerate_region"]
+    action = caps.report()["actions"]["regenerate_region"]
     assert action["status"] == "unsupported"
-    assert "needs acestep.cpp or audio.cpp's ACE-Step" in action["reason"] and "has no ACE-Step 1.5 Turbo package" in action["reason"]
-    assert str(tmp_path) not in json.dumps(neither.report()) and tmp_path.name not in json.dumps(neither.report())
-    store = MusicJobStore(home, capabilities=neither)
+    assert "needs ACE-Step 1.5 on audio.cpp" in action["reason"] and "has no ACE-Step 1.5 Turbo package" in action["reason"]
+    assert str(tmp_path) not in json.dumps(caps.report()) and tmp_path.name not in json.dumps(caps.report())
+    store = MusicJobStore(home, capabilities=caps)
     store.open()
     job = store.create_job("edit", {"caption": "x"}, track_id="trk_1", base_version_id=VERSION, action="regenerate_region",
                            comment_id="cmt_" + "a" * 16, region={"t_start": 2.0, "t_end": 4.0}, prompt="p",

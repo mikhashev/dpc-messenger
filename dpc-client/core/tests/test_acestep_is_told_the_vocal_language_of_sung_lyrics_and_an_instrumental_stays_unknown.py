@@ -17,7 +17,7 @@ from dpc_client_core.music import job_schemas as js
 from dpc_client_core.music import region_edit as re_
 from dpc_client_core.music import similar
 from dpc_client_core.music import vocal_language as vl
-from dpc_client_core.music.runner import build_lm_body, build_synth_body
+from dpc_client_core.music.runner import build_ace_step_body
 from dpc_client_core.music.jobs import MusicJobError
 from tests._acestep_helpers import Rig, files_in, free_env, from_text, install_fake_engine
 from tests.test_a_region_edit_runs_through_the_runner_into_sibling_takes_with_a_seam_report import (
@@ -32,7 +32,10 @@ UNTOLD = "la la la, na na na"
 
 
 def lm(params):
-    return json.loads(build_lm_body(params, 1))
+    req = json.loads(build_ace_step_body(params, 1))["request"]
+    if "language" in req:
+        req["vocal_language"] = req["language"]
+    return req
 
 
 def text_params(**over):
@@ -179,11 +182,10 @@ def test_an_instrumental_is_unknown_and_takes_no_other_language():
         song("cover", lyrics_mode="none", vocal_language="ru")
     with pytest.raises(js.ParamsError, match="instrumental"):
         song("generate_similar", vocal_language="ru")                      # same style defaults to none
-    # the LM writes its own guess over an `unknown`; the /synth body says unknown all the same
-    body = json.loads(build_synth_body({"lyrics": "[Instrumental]", "vocal_language": "en"}, seed=1, batch_size=1))
-    assert body["vocal_language"] == "unknown"
-    sung = json.loads(build_synth_body({"lyrics": RUSSIAN, "vocal_language": "ru"}, seed=1, batch_size=1))
-    assert sung["vocal_language"] == "ru"
+    inst = json.loads(build_ace_step_body(text_params(lyrics=None), 1))["request"]
+    assert inst["language"] == "unknown"
+    sung = json.loads(build_ace_step_body(text_params(lyrics=RUSSIAN, vocal_language="ru"), 1))["request"]
+    assert sung["language"] == "ru"
 
 
 # -- song jobs -------------------------------------------------------------------------------------
@@ -191,27 +193,13 @@ def test_an_instrumental_is_unknown_and_takes_no_other_language():
 
 def test_song_bodies_name_the_language_of_what_they_sing():
     lines = RUSSIAN.split("\n")
-    cover = lambda **kw: json.loads(similar.build_cover_body(song("cover", **kw), 1))
-    assert cover(lyrics=lines)["vocal_language"] == "ru"
-    assert cover(lyrics=FRENCH.split("\n"))["vocal_language"] == "fr"
-    assert cover(lyrics=lines, vocal_language="uk")["vocal_language"] == "uk"
-    assert "vocal_language" not in cover(lyrics=[UNTOLD])
+    cover = lambda **kw: json.loads(similar.build_ace_step_cover_body(song("cover", **kw), 1))["request"]
+    assert cover(lyrics=lines)["language"] == "ru"
+    assert cover(lyrics=FRENCH.split("\n"))["language"] == "fr"
+    assert cover(lyrics=lines, vocal_language="uk")["language"] == "uk"
+    assert "language" not in cover(lyrics=[UNTOLD])
     none = cover(lyrics_mode="none")
-    assert none["lyrics"] == "" and none["vocal_language"] == "unknown"
-
-    def similar_lm(source_language=None, **kw):
-        return json.loads(similar.build_song_lm_body(song("generate_similar", **kw), 1, source_language))
-
-    assert similar_lm(lyrics_mode="reuse", lyrics=lines)["vocal_language"] == "ru"
-    assert similar_lm("fr")["vocal_language"] == "unknown"                 # lyrics_mode none: instrumental
-    # new lyrics the LM writes: no text to read, the theme is not lyrics
-    new = similar_lm(lyrics_mode="new", lyrics_theme="ночные улицы")
-    assert new["lyrics"] == "" and "vocal_language" not in new
-    assert similar_lm("fr", lyrics_mode="new")["vocal_language"] == "fr"
-    assert similar_lm("fr", lyrics_mode="new", vocal_language="ja")["vocal_language"] == "ja"
-    # lines given as new lyrics are text: they are read, not the source
-    assert similar_lm("fr", lyrics_mode="new", lyrics=lines)["vocal_language"] == "ru"
-    assert "vocal_language" not in similar_lm("fr", lyrics_mode="new", lyrics=[UNTOLD])
+    assert none["lyrics"] == "" and none["language"] == "unknown"
 
     record = song("cover", lyrics=lines)
     assert "vocal_language" not in record and js.check_params_song("cover", record) is None
@@ -232,8 +220,7 @@ async def test_a_russian_job_records_ru_as_sent_and_an_instrumental_goes_as_unkn
             rig.runner.wake()
             done = await rig.wait_for(job["id"], DONE)
             assert done["state"] == js.REVIEW, done.get("state_reason")
-            for name in ("lm.request.json", "synth.request.json"):
-                assert json.loads(rig.store.read_payload(job["id"], name)).get("vocal_language") == want, name
+            assert json.loads(rig.store.read_payload(job["id"], "run.v1.request.json"))["request"].get("language") == want
             folder = rig.runner.generated_root / job["id"]
             side = json.loads(next(folder / n for n in files_in(folder) if n.endswith(".json"))
                               .read_text(encoding="utf-8"))
@@ -250,7 +237,7 @@ async def test_a_russian_cover_runs_with_ru_and_same_style_on_acestep_is_refused
         job = rig.propose("cover", entry, {"caption": "folk", "lyrics": lines, "engine": "acestep", "variants": 1})
         done = await rig.wait_for(job["id"], DONE)
         assert done["state"] == js.REVIEW, done.get("state_reason")
-        assert json.loads(rig.store.read_payload(job["id"], "synth.request.json"))["vocal_language"] == "ru"
+        assert json.loads(rig.store.read_payload(job["id"], "run.v1.request.json"))["request"]["language"] == "ru"
         assert sidecar_of(rig.store.list_takes(job["id"])[0])["vocal_language_sent"] == "ru"
         # Same style on ACE-Step was withdrawn (Mike's call, 2026-12-21): refused at the door, no job is made.
         with pytest.raises(MusicJobError, match="no longer makes a same-style song"):
@@ -322,7 +309,7 @@ async def test_a_repaint_names_the_language_of_the_lyrics_it_sends(tmp_path, mon
         job = rig.propose(entry, "regenerate_region", {"t_start": 2.0, "t_end": 4.0}, {"caption": "folk", **extra})
         done = await rig.wait_for(job["id"], DONE)
         assert done["state"] == js.REVIEW, done.get("state_reason")
-        assert json.loads(rig.store.read_payload(job["id"], "synth.request.json")).get("vocal_language") == want
+        assert json.loads(rig.store.read_payload(job["id"], "run.v1.request.json"))["request"].get("language") == want
         assert edit_sidecar_of(rig.store.list_takes(job["id"])[0])["vocal_language_sent"] == want
 
 
@@ -343,7 +330,7 @@ async def test_a_repaint_keeps_the_language_the_base_sang_the_same_words_in(tmp_
         job = rig.propose(entry, "regenerate_region", {"t_start": 2.0, "t_end": 4.0}, {"caption": "folk", **extra})
         done = await rig.wait_for(job["id"], DONE)
         assert done["state"] == js.REVIEW, done.get("state_reason")
-        assert json.loads(rig.store.read_payload(job["id"], "synth.request.json")).get("vocal_language") == want
+        assert json.loads(rig.store.read_payload(job["id"], "run.v1.request.json"))["request"].get("language") == want
 
 
 @pytest.mark.parametrize("text", ["Она зна све о нама", "Она не знае дека сум тука"])

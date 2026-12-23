@@ -22,7 +22,7 @@ from dpc_client_core.music.capabilities import EngineStatus, MusicCapabilities
 from dpc_client_core.music.jobs import MusicJobStore
 from dpc_client_core.music.qa import not_measured_record
 from dpc_client_core.music.runner import (
-    MusicJobRunner, ace_step_on_audiocpp, build_ace_step_body, build_lm_body, build_synth_body, variant_seed,
+    MusicJobRunner, build_ace_step_body, variant_seed,
 )
 from tests._acestep_helpers import fake_flac, free_env, install_fake_engine, make_engine as make_cpp_engine
 from tests._music_job_commands_helpers import Service, without_tools
@@ -71,29 +71,20 @@ def _ready(problem=None):
     return SimpleNamespace(ace_step_problem=lambda: problem)
 
 
-@pytest.mark.parametrize("job_type,params,engine,expected", [
-    (js.GENERATE_FROM_TEXT, {"engine": "acestep"}, _ready(), True),
-    (js.COVER, {"engine": "acestep"}, _ready(), True),
-    ("edit", {"engine": "acestep"}, _ready(), True),
-    (js.GENERATE_SIMILAR, {"engine": "acestep"}, _ready(), False),              # not moved: they run on acestep.cpp
-    (js.GENERATE_FROM_LYRICS, {"engine": "acestep"}, _ready(), False),
-    (js.GENERATE_FROM_TEXT, {"engine": "acestep"}, _ready("no package"), False),
-    (js.GENERATE_FROM_TEXT, {"engine": "yue2"}, _ready(), False),               # another engine's job
-    (js.GENERATE_FROM_TEXT, {"engine": "acemusic"}, _ready(), False),
-    (js.GENERATE_FROM_TEXT, {"engine": "acestep"}, SimpleNamespace(), False),   # a stand-in with no report
-    (js.GENERATE_FROM_TEXT, {"engine": "acestep"}, None, False),                # no audio.cpp here
-    (js.GENERATE_FROM_TEXT, {"engine": "ace-step-1.5:text2music"}, _ready(), True),   # the old word still means acestep
-], ids=["from text", "cover", "edit", "same style", "from lyrics", "no package", "yue2", "acemusic", "no report",
-        "no audio.cpp", "legacy word"])
-def test_a_job_goes_to_audio_cpp_only_for_its_types_and_only_when_audio_cpp_can(job_type, params, engine, expected):
-    assert ace_step_on_audiocpp(job_type, params, engine) is expected
+@pytest.mark.parametrize("job_type,engine,expected", [
+    (js.GENERATE_FROM_TEXT, _ready(), None),
+    (js.COVER, _ready(), None),
+    ("edit", _ready(), None),
+    (js.GENERATE_FROM_TEXT, _ready("no package"), "no package"),
+    (js.GENERATE_FROM_TEXT, None, "audio.cpp is not set up in this DPC"),
+], ids=["from text", "cover", "edit", "no package", "no audio.cpp"])
+def test_a_job_goes_to_audio_cpp_only_for_its_types_and_only_when_audio_cpp_can(job_type, engine, expected):
+    assert ac.ace_step_audiocpp_problem(job_type, engine) == expected
 
 
 def test_a_failing_report_means_audio_cpp_cannot_and_the_job_stays_on_acestep_cpp():
     def broken():
         raise RuntimeError("stat failed")
-    assert ace_step_on_audiocpp(js.GENERATE_FROM_TEXT, {"engine": "acestep"},
-                                SimpleNamespace(ace_step_problem=broken)) is False
     assert ac.ace_step_audiocpp_problem(js.GENERATE_FROM_TEXT, SimpleNamespace(ace_step_problem=broken)) == (
         "audio.cpp could not be asked whether ACE-Step can run there")
 
@@ -103,9 +94,9 @@ def test_a_failing_report_means_audio_cpp_cannot_and_the_job_stays_on_acestep_cp
 
 @pytest.mark.parametrize("lyrics,language,sent_language", [
     (RUSSIAN_LYRICS, "ru", "ru"),           # the person's choice
-    (RUSSIAN_LYRICS, None, "ru"),           # read from the lyrics, as acestep.cpp does
+    (RUSSIAN_LYRICS, None, "ru"),           # read from the lyrics
     ("[verse]\nla la la\nla la la", None, None),   # Latin text names no language: none is sent, the planner chooses
-    (None, None, "unknown"),                # an instrumental: the marker and `unknown`, as acestep.cpp sends it
+    (None, None, "unknown"),                # an instrumental: the marker and `unknown`
 ], ids=["chosen", "read from Cyrillic", "Latin names none", "instrumental"])
 def test_the_body_is_acestep_cpps_request_in_audio_cpps_fields(lyrics, language, sent_language):
     params = _params(lyrics=lyrics, **({"vocal_language": language} if language else {}))
@@ -115,13 +106,6 @@ def test_the_body_is_acestep_cpps_request_in_audio_cpps_fields(lyrics, language,
     assert request == {"text": params["style"], "lyrics": lyrics if lyrics is not None else "[Instrumental]",
                        "task_route": "text2music", **({"language": sent_language} if sent_language else {}),
                        "duration_sec": 10.0, "seed": 7, "num_inference_steps": 8}
-    # The same caption, lyrics, language, duration, steps and seed acestep.cpp is asked: the A/B on one seed.
-    lm = json.loads(build_lm_body(params, 7))
-    synth = json.loads(build_synth_body(lm, seed=7, batch_size=1))
-    assert (request["text"], request["lyrics"], request.get("language")) == (
-        lm["caption"], lm["lyrics"], lm.get("vocal_language"))
-    assert (request["duration_sec"], request["seed"], request["num_inference_steps"]) == (
-        lm["duration"], synth["seed"], synth["inference_steps"])
 
 
 def test_the_body_sends_nothing_the_engines_own_defaults_decide():
@@ -280,33 +264,16 @@ async def test_without_the_server_or_the_package_the_job_runs_on_acestep_cpp_as_
         _package(ac.default_models_dir(home), "q8_0")           # the chosen precision is bf16
     if what == "no package":
         pass
-    install_fake_engine(home)
     audio = make_engine(home)
     cpp = make_cpp_engine(home)
     svc = Service(home)
     store = MusicJobStore(home, capabilities=_caps(audio, cpp.status))
     store.open()
     job = store.create_job(js.GENERATE_FROM_TEXT, _params(lyrics="[verse]\nla la", variants=2, duration_s=30))
-    assert job["state"] == js.QUEUED, job
-    runner = MusicJobRunner(
-        store, {js.ENGINE_YUE2: SimpleNamespace(alive=lambda: False), js.ENGINE_ACESTEP: cpp, ac.KEY: audio},
-        svc._music, dpc_home=home, converter=fake_flac, engine_poll_s=0.02,
-        loudness_meter=lambda _p: {"lufs_i": -14.0, "lra": 4.0, "true_peak_dbtp": -1.5, "measured_by": "test",
-                                   "measured_at": "2026-12-20T00:00:00Z"},
-        qa_meter=lambda _p, **kw: not_measured_record("test", requested_s=kw.get("requested_s"),
-                                                      length_mode=kw.get("length_mode")))
-    try:
-        assert await runner.acestep_runs_on_audiocpp(store.get_job(job["id"])) is False
-        await runner.run_job(job["id"])
-        done = store.get_job(job["id"])
-        assert done["state"] == js.REVIEW, done
-        assert starts(rec) == [] and not audio.alive()          # audio.cpp was not started
-        assert {t["engine"] for t in store.list_takes(job["id"])} == {"acestep.cpp"}
-        assert [p["name"] for p in done["payloads"]][:2] == ["lm.request.json", "lm.result.json"]
-    finally:
-        await cpp.shutdown()
-        await audio.shutdown()
-        await svc.stop_music_library()
+    assert job["state"] == js.UNSUPPORTED, job
+    assert starts(rec) == [] and not audio.alive()          # audio.cpp was not started
+    await audio.shutdown()
+    await svc.stop_music_library()
 
 
 # -- what the capability report and the door say -------------------------------------------------------------------
@@ -354,16 +321,12 @@ def test_where_audio_cpp_cannot_the_report_follows_acestep_cpp_and_names_why_whe
     _home, audio = _audio_at(tmp_path, monkeypatch, binary=binary, package=package)
     caps = _caps(audio)
     entry = caps.report()["engines"]["acestep"]
-    assert (entry["state"], entry["id"]) == ("stopped", "acestep.cpp")      # acestep.cpp's own, as before
-    assert {v["engine"] for t, v in entry["runs_on_by_job"].items() if v["engine"] is not None} == {"acestep.cpp"}
+    assert (entry["state"], entry["available"], entry["id"]) == ("not_installed", False, "audio.cpp")
+    assert {v["engine"] for t, v in entry["runs_on_by_job"].items() if v["engine"] is not None} == {"audio.cpp"}
     assert why_in_reason in entry["runs_on_by_job"]["generate_from_text"]["reason"]
-    assert str(tmp_path) not in json.dumps(caps.report()) and tmp_path.name not in json.dumps(caps.report())
-    # Neither engine here: the reason says both.
-    missing = _caps(audio, cpp_state="not_installed")
-    entry = missing.report()["engines"]["acestep"]
-    assert entry["available"] is False and entry["reason"].startswith("the stand-in's own; audio.cpp: ")
     assert why_in_reason in entry["reason"]
-    reason = missing.unsupported_reason(js.GENERATE_FROM_TEXT, {"engine": "acestep", "lyrics": None, "style": "x"})
+    assert str(tmp_path) not in json.dumps(caps.report()) and tmp_path.name not in json.dumps(caps.report())
+    reason = caps.unsupported_reason(js.GENERATE_FROM_TEXT, {"engine": "acestep", "lyrics": None, "style": "x"})
     assert reason == entry["reason"]
 
 
@@ -377,7 +340,7 @@ def test_audio_cpp_alone_is_enough_for_what_it_carries_and_a_peers_steps_need_ac
     assert report["job_types"]["cover"]["status"] == "supported"
     assert report["actions"]["fix_seam"]["status"] == "supported"
     assert "acestep" not in report["features"]["same_style"]["same_style_engines"]
-    # A peer's step runs on acestep.cpp only, which is not here.
+    # A peer's step ran on acestep.cpp only, which is retired.
     steps = caps.peer_report(["acestep.generate", "acestep.cover", "acestep.repaint"])["steps"]
     assert {s: steps[s]["status"] for s in ("acestep.generate", "acestep.cover", "acestep.repaint")} == {
         "acestep.generate": "unavailable", "acestep.cover": "unavailable", "acestep.repaint": "unavailable"}
@@ -387,10 +350,10 @@ def test_the_other_precision_chosen_in_the_setting_makes_the_rule_follow_it(tmp_
     home = tmp_path / "dpc"
     install_binary(home)
     _package(ac.default_models_dir(home), "q8_0", monkeypatch)
-    assert _caps(make_engine(home)).report()["engines"]["acestep"]["id"] == "acestep.cpp"
+    assert _caps(make_engine(home)).report()["engines"]["acestep"]["available"] is False
     chosen = make_engine(home, {"audiocpp_ace_step_precision": "q8_0"})
     entry = _caps(chosen).report()["engines"]["acestep"]
-    assert entry["id"] == "audio.cpp" and "(Q8_0)" in entry["reason"]
+    assert entry["id"] == "audio.cpp" and entry["available"] is True and "(Q8_0)" in entry["reason"]
 
 
 def test_a_single_test_probe_without_audio_cpp_among_the_engines_is_unchanged():

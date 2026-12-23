@@ -235,7 +235,8 @@ async def test_an_admitted_peer_gets_every_step_with_the_shared_ones_marked(tmp_
     assert payload["status"] == "success"
     assert set(payload["steps"]) == set(MUSIC_STEPS)
     assert payload["steps"]["yue2.synth"] == {"status": "shared", "state": "running"}
-    assert payload["steps"]["acestep.generate"] == {"status": "shared", "state": "stopped"}
+    # acestep.cpp is retired, so peer acestep.* steps are always unavailable/not_installed.
+    assert payload["steps"]["acestep.generate"] == {"status": "unavailable", "state": "not_installed"}
     assert payload["steps"]["describe"] == {"status": "not_shared"}
     assert payload["adapters"] == []
 

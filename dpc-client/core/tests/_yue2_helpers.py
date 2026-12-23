@@ -109,7 +109,7 @@ class DualRig:
         self.home = home
         self.yue2 = make_yue2(home, settings=yue2_settings)
         self.ace = make_engine(home, settings=ace_settings)
-        self.engines = MusicEngines({"yue2": self.yue2, "acestep": self.ace}, poll_s=0.05)
+        self.engines = MusicEngines({"yue2": self.yue2, "audiocpp": self.ace}, poll_s=0.05)
         self.store = MusicJobStore(home, capabilities=MusicCapabilities(engines=dict(self.engines.items())))
         self.store.open()
         self.library = MusicLibrary(home, tools=MediaTools(ffmpeg=None, ffprobe=None), save_delay_s=0.01)
@@ -162,8 +162,8 @@ def install_both(home: Path, **kw) -> None:
 
 def yue2_env(monkeypatch, modes="", record=None):
     monkeypatch.setenv("FAKE_YUE2_MODE", modes)
-    monkeypatch.setenv("FAKE_ACESTEP_MODE", "")
-    monkeypatch.delenv("FAKE_ACESTEP_RECORD", raising=False)
+    monkeypatch.setenv("FAKE_AUDIOCPP_MODE", "ace_step")
+    monkeypatch.delenv("FAKE_AUDIOCPP_RECORD", raising=False)
     if record is not None:
         monkeypatch.setenv("FAKE_YUE2_RECORD", str(record))
     else:

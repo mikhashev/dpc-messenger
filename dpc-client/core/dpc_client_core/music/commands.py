@@ -149,7 +149,6 @@ from urllib.request import url2pathname
 
 from ..local_api import slow_command
 from . import job_schemas as js
-from .acestep import AceStepServer, read_config
 from . import audiocpp as ac
 from .audiocpp import KEY as AUDIOCPP_KEY, AudioCppServer, read_config as read_audiocpp_config
 from .comments import ORIGINAL_VERSION_ID, MusicComments
@@ -1487,13 +1486,10 @@ class MusicCommandsMixin:
 
     def _music_engine_set(self) -> MusicEngines:
         """The music engine supervisors, built on first use; each re-reads its settings
-        before each start. audio.cpp (ADR-058) is one of them for its start, stop, status and the
-        one-engine-on-the-card rule; vocal separation and the `acemusic` song engine run on it."""
+        before each start. audio.cpp (ADR-058) runs ACE-Step 1.5 Turbo, ACE Music V1 Flash,
+        vocal separation, Music Flamingo 2601, and YuE2 packages."""
         if self._music_engines_instance is None:
             home = self.settings.dpc_home_dir
-
-            def ace_config():
-                return read_config(self.settings.get, home)
 
             def yue2_config():
                 return read_yue2_config(self.settings.get, home)
@@ -1503,19 +1499,21 @@ class MusicCommandsMixin:
             self._music_engines_instance = MusicEngines({
                 js.ENGINE_YUE2: Yue2Server(yue2_config(), dpc_home=home, config_source=yue2_config,
                                            on_change=self._music_engine_changed),
-                js.ENGINE_ACESTEP: AceStepServer(ace_config(), dpc_home=home, config_source=ace_config,
-                                                 on_change=self._music_engine_changed),
                 AUDIOCPP_KEY: AudioCppServer(audiocpp_config(), dpc_home=home, config_source=audiocpp_config,
                                              on_change=self._music_engine_changed),
             }, default=self._music_default_engine())
         return self._music_engines_instance
 
     def _music_engine(self, engine: Any = None) -> Any:
-        """One engine's supervisor: `engine` is `yue2`, `acestep` or `audiocpp`, None the default
-        (`invalid_engine` for anything else)."""
+        """One engine's supervisor: `engine` is `yue2`, `acestep` (mapped to `audiocpp`) or `audiocpp`,
+        None the default (`invalid_engine` for anything else)."""
         if engine is not None and not isinstance(engine, str):
             raise MusicEngineError("invalid_engine", "engine must be a string: yue2, acestep or audiocpp")
-        return self._music_engine_set().get(engine)
+        engines = self._music_engine_set()
+        key = engine if engine is not None else engines.default
+        if key == js.ENGINE_ACESTEP:
+            key = AUDIOCPP_KEY
+        return engines.get(key)
 
     def _music_broadcast(self, event: str, payload: Dict[str, Any]) -> None:
         """Send an event to the UI when one is connected; never raises."""
@@ -1718,7 +1716,7 @@ class MusicCommandsMixin:
     def _music_settings_check_instrumental_adapter(self, config: Mapping[str, Any]) -> None:
         """Refuse a `yue2_instrumental_adapter` the adapters folders do not hold. The reader
         takes any name — an absent one means the engine's `missing` state and Instrumental
-        jobs fall back to acestep.cpp — so the form stops a typo here; empty (the default
+        jobs fall back to ACE-Step 1.5 on audio.cpp — so the form stops a typo here; empty (the default
         adapter) and `none` (no adapter) pass. The folders are read the way
         `Yue2Server.adapter_dirs` reads them (yue2.py): `yue2_adapters_dir`, then the loras
         folder of the models folder."""
@@ -1886,9 +1884,16 @@ class MusicCommandsMixin:
         try:
             if engine == AUDIOCPP_KEY:
                 return await self._music_install_audiocpp_server()
+            if engine == js.ENGINE_ACESTEP:
+                return {"status": "error", "code": "retired_engine",
+                        "message": "acestep.cpp has been retired; ACE-Step 1.5 Turbo runs on audio.cpp "
+                                   "(download package key 'ace_step' instead)"}
             if isinstance(engine, str) and engine in music_model_fetcher.AUDIOCPP_PACKAGE_SETS:
                 chosen = self._music_engine("audiocpp")
                 models = music_model_fetcher.AUDIOCPP_PACKAGE_SETS[engine]
+            elif engine is None and self._music_engine_set().default == js.ENGINE_ACESTEP:
+                chosen = self._music_engine(AUDIOCPP_KEY)
+                models = music_model_fetcher.AUDIOCPP_ACE_STEP_MODELS
             else:
                 chosen = self._music_engine(engine)
                 models = music_model_fetcher.for_engine(chosen.KEY)

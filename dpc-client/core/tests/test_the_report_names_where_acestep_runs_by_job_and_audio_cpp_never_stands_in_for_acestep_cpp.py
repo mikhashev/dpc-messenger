@@ -37,13 +37,13 @@ def test_the_map_is_runs_on_by_job_and_its_values_are_the_one_vocabulary(tmp_pat
     assert set(carried) == {"generate_from_text", "cover", "edit"}
     assert {v["engine"] for v in carried.values()} == {"audio.cpp"}
     assert all(v["engine"] in js.RUNS_ON_ENGINES and v["reason"] for v in carried.values())
-    # Neighbour: with no ACE-Step package on audio.cpp the carried jobs name acestep.cpp, the withdrawn ones still none
+    # Neighbour: with no ACE-Step package on audio.cpp, acestep.cpp is retired so carried jobs still name audio.cpp.
     _home, bare = _audio_at(tmp_path / "bare", monkeypatch, package=False)
     again = _caps(bare).report()["engines"]["acestep"]["runs_on_by_job"]
     assert {t: v["engine"] for t, v in again.items()} == {
-        "generate_from_text": "acestep.cpp", "cover": "acestep.cpp", "edit": "acestep.cpp",
+        "generate_from_text": "audio.cpp", "cover": "audio.cpp", "edit": "audio.cpp",
         "generate_similar": None, "generate_from_lyrics": None}
-    assert js.RUNS_ON_ENGINES == ("audio.cpp", "acestep.cpp", "yue2.cpp")
+    assert js.RUNS_ON_ENGINES == ("audio.cpp", "yue2.cpp")
     # Neighbour: nowhere else in the report is there a `runs_on_by_job`, and the other engines carry neither field.
     assert [k for k, v in report["engines"].items() if "runs_on_by_job" in v]  == ["yue2", "acestep"]    # YuE2's: same shape
     assert [k for k, v in report["engines"].items() if "runs_on" in v] == []
@@ -102,12 +102,13 @@ def test_a_withdrawn_job_is_unsupported_on_acestep_whoever_is_installed(tmp_path
 def test_a_peers_acestep_steps_are_unavailable_on_audio_cpp_alone_and_available_with_acestep_cpp(tmp_path, monkeypatch):
     _home, audio = _audio_at(tmp_path, monkeypatch)
     steps = ["acestep.generate", "acestep.cover", "acestep.repaint"]
+    # acestep.cpp is retired, so peer acestep.* steps stay unavailable even with audio.cpp or a legacy probe.
     only_audio = _caps(audio, cpp_state="not_installed").peer_report(steps)["steps"]
     assert {s: only_audio[s]["status"] for s in steps} == {s: "unavailable" for s in steps}
-    assert all(only_audio[s]["state"] == "not_installed" for s in steps)         # acestep.cpp's own state, not audio.cpp's
+    assert all(only_audio[s]["state"] == "not_installed" for s in steps)
     both = _caps(audio, cpp_state="stopped").peer_report(steps)["steps"]
-    assert {s: both[s]["status"] for s in steps} == {s: "shared" for s in steps}
-    assert all(both[s]["state"] == "stopped" for s in steps)
+    assert {s: both[s]["status"] for s in steps} == {s: "unavailable" for s in steps}
+    assert all(both[s]["state"] == "not_installed" for s in steps)
 
 
 def test_the_yue2_step_follows_the_same_check_so_the_two_engines_agree(tmp_path, monkeypatch):

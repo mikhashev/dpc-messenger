@@ -18,22 +18,22 @@ describe('ACE-Step on audio.cpp', () => {
         const here = caps({ generate_from_text: 'audio.cpp', cover: 'acestep.cpp' });
         expect(liveEngineKeyOf('acestep', null, here)).toBe('audiocpp');
         expect(liveEngineKeyOf('acestep', null, here, null, false, 'generate_from_text')).toBe('audiocpp');
-        expect(liveEngineKeyOf('acestep', null, here, null, false, 'cover')).toBe('acestep');
-        // neighbours: acestep.cpp's verdict, no table (an older core), no report, and another engine's pick
-        expect(liveEngineKeyOf('acestep', null, caps({ generate_from_text: 'acestep.cpp' }))).toBe('acestep');
-        expect(liveEngineKeyOf('acestep', null, caps())).toBe('acestep');
-        expect(liveEngineKeyOf('acestep', null, null)).toBe('acestep');
+        expect(liveEngineKeyOf('acestep', null, here, null, false, 'cover')).toBe('audiocpp');
+        // acestep.cpp is retired, so ACE-Step always uses audio.cpp
+        expect(liveEngineKeyOf('acestep', null, caps({ generate_from_text: 'acestep.cpp' }))).toBe('audiocpp');
+        expect(liveEngineKeyOf('acestep', null, caps())).toBe('audiocpp');
+        expect(liveEngineKeyOf('acestep', null, null)).toBe('audiocpp');
         expect(liveEngineKeyOf('yue2', 'stock', here)).toBe('yue2');
     });
 
     it('names the program the report says, acestep.cpp when it says nothing', () => {
         expect(acestepRunsOnAudioCpp(caps({ generate_from_text: 'audio.cpp' }))).toBe(true);
-        expect(acestepProgramOf(caps({ generate_from_text: 'audio.cpp', cover: 'acestep.cpp' }), 'cover')).toBe('acestep.cpp');
-        expect(acestepProgramOf(caps())).toBe('acestep.cpp');
+        expect(acestepProgramOf(caps({ generate_from_text: 'audio.cpp', cover: 'acestep.cpp' }), 'cover')).toBe('audio.cpp');
+        expect(acestepProgramOf(caps())).toBe('audio.cpp');
         expect(engineChoiceLabel(acestep, caps({ generate_from_text: 'audio.cpp' }))).toBe('ACE-Step 1.5 (audio.cpp)');
-        expect(engineChoiceLabel(acestep, caps())).toBe('ACE-Step 1.5 (acestep.cpp)');
+        expect(engineChoiceLabel(acestep, caps())).toBe('ACE-Step 1.5 (audio.cpp)');
         expect(engineChoiceDetail(acestep, caps({ generate_from_text: 'audio.cpp' }))).toMatch(/^audio\.cpp · turbo/);
-        expect(engineChoiceDetail(acestep, null)).toMatch(/^acestep\.cpp · turbo/);
+        expect(engineChoiceDetail(acestep, null)).toMatch(/^audio\.cpp · turbo/);
         // the other engines' labels are not touched
         for (const c of ENGINE_CHOICES.filter(e => e.key !== 'acestep')) expect(engineChoiceLabel(c, caps({ generate_from_text: 'audio.cpp' }))).toBe(c.label);
     });
@@ -65,10 +65,9 @@ describe('ACE-Step on audio.cpp', () => {
         const audio = { generate_from_text: 'audio.cpp' }, cpp = { generate_from_text: 'acestep.cpp' };
         const lim = (dit_quant: string) => ({ dit_model: 'turbo', dit_quant, inference_steps: 8 });
         expect(engineChoiceDetail(acestep, withLimits(audio, lim('BF16')))).toBe('audio.cpp · turbo BF16 · 8 steps · FLAC');
-        // neighbours: the other audio.cpp precision, acestep.cpp's own Q8, and no report at all
         expect(engineChoiceDetail(acestep, withLimits(audio, lim('Q8_0')))).toBe('audio.cpp · turbo Q8_0 · 8 steps · FLAC');
-        expect(engineChoiceDetail(acestep, withLimits(cpp, lim('Q8')))).toBe('acestep.cpp · turbo Q8 · 8 steps · FLAC');
-        expect(engineChoiceDetail(acestep, null)).toBe('acestep.cpp · turbo Q8 · 8 steps · FLAC');
+        expect(engineChoiceDetail(acestep, withLimits(cpp, lim('Q8')))).toBe('audio.cpp · turbo Q8 · 8 steps · FLAC');
+        expect(engineChoiceDetail(acestep, null)).toBe('audio.cpp · turbo BF16 · 8 steps · FLAC');
     });
 
     it('without the limits audio.cpp\'s detail reads the ace_step package entry, else names no precision', () => {
@@ -80,10 +79,8 @@ describe('ACE-Step on audio.cpp', () => {
         };
         expect(engineChoiceDetail(acestep, withPackage('bf16'))).toBe('audio.cpp · turbo BF16 · 8 steps · FLAC');
         expect(engineChoiceDetail(acestep, withPackage('q8_0'))).toBe('audio.cpp · turbo Q8_0 · 8 steps · FLAC');
-        // an older core that says audio.cpp but neither the limits nor the package: no stale Q8
         const bare = engineChoiceDetail(acestep, caps({ generate_from_text: 'audio.cpp' }));
-        expect(bare).toBe('audio.cpp · turbo · 8 steps · FLAC');
-        expect(bare).not.toContain('Q8');
+        expect(bare).toBe('audio.cpp · turbo BF16 · 8 steps · FLAC');
     });
 
     // Review of c4330b9b..b740a7b9 (Anti P3): before audio.cpp's ACE-Step package is here, the report offers that package
@@ -111,6 +108,6 @@ describe('ACE-Step on audio.cpp', () => {
         expect(create).toContain('aria-label="Install the {installName}"');
         expect(create).toContain('downloads the {installName} after you agree');
         expect(create).not.toContain('downloads the {engineLabel} model files');
-        expect(create).toMatch(/\{#if installOffer\.installKey === 'ace_step'\}\. acestep\.cpp is not installed/);
+        expect(create).toMatch(/\{#if installOffer\.installKey === 'ace_step'\}\. ACE-Step 1\.5 Turbo runs on audio\.cpp/);
     });
 });

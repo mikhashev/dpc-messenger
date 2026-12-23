@@ -84,7 +84,7 @@ def test_a_refusal_writes_nothing_so_a_refusing_key_never_reaches_the_file(tmp_p
     settings = Settings(tmp_path)
     before = (tmp_path / "config.ini").read_bytes()
     with pytest.raises(ValueError):
-        settings.set_music_settings(acestep_port="a%(x)s%b")  # a port takes no percent
+        settings.set_music_settings(yue2_port="a%(x)s%b")  # a port takes no percent
     assert (tmp_path / "config.ini").read_bytes() == before
 
 

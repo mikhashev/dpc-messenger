@@ -12,7 +12,7 @@ import pytest
 from dpc_client_core.local_api import ALLOWED_COMMANDS
 from dpc_client_core.music import commands
 from dpc_client_core.music.commands import MUSIC_COMMANDS
-from tests._acestep_helpers import FakeAceStepServer, fake_flac, free_env, from_text, install_fake_engine, wait_until
+from tests._acestep_helpers import FakeAudioCppAceStepServer, fake_flac, free_env, from_text, install_fake_engine, wait_until
 from tests._music_job_commands_helpers import Service, without_tools
 
 
@@ -26,9 +26,9 @@ class Events:
 
 def service_at(home, monkeypatch):
     without_tools(monkeypatch)
-    monkeypatch.setattr(commands, "AceStepServer", FakeAceStepServer)
+    monkeypatch.setattr(commands, "AudioCppServer", FakeAudioCppAceStepServer)
     service = Service(home)
-    service.settings.get = lambda section, key, fallback=None: "0" if key == "acestep_port" else fallback
+    service.settings.get = lambda section, key, fallback=None: "0" if key == "audiocpp_port" else fallback
     service.local_api = Events()
     return service
 

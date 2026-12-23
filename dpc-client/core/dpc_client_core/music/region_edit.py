@@ -12,14 +12,11 @@ library.
 `fix_seam` a window of at least `FIX_SEAM_WINDOW_S` around the seam). `params.splice_bounds` is where the
 take joins the source (null = the allowed zone). intent ⊆ splice bounds ⊆ allowed zone.
 
-**regenerate_region / fix_seam: acestep.cpp repaint.** acestep.cpp's `ace-server` serves repaint
-(`POST /synth` multipart, part `request` with `task_type: "repaint"`, `repainting_start` /
-`repainting_end` in seconds, part `audio` the source; tools/ace-server.cpp `handle_synth`,
-src/pipeline-synth.cpp `run_repaint`). The engine regenerates whole 25 Hz latent frames
+**regenerate_region / fix_seam: ACE-Step 1.5 Turbo repaint on audio.cpp.** audio.cpp serves repaint
+(`POST /v1/tasks/run`, `task_route: "repaint"`, `repaint_start` / `repaint_end` in seconds,
+`request.audio` the source). The engine regenerates whole 25 Hz latent frames
 (1920 samples at 48 kHz), so the window sent is the allowed zone widened to that grid
-(`engine_window`). It answers wav32 so the server does not peak-normalise the output
-(ace-server.cpp `synth_worker`: `audio_normalize` is skipped for `WAV_F32`), which would change the level
-of the whole file against the source. **Forge's option A** (SPEC §4): the runner splices only the
+(`engine_window`). **Forge's option A** (SPEC §4): the runner splices only the
 splice bounds of the engine's output back into the control, so the take is the control's length by
 construction and everything outside the splice bounds is the control's samples, unchanged.
 

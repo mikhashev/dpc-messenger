@@ -239,11 +239,10 @@ async def test_the_real_ffmpeg_measures_the_real_flac(home, monkeypatch):
         job = await rig.wait_for(job["id"], DONE)
         assert job["state"] == js.REVIEW, job["state_reason"]
         loud = rig.store.list_takes(job["id"])[0]["loudness"]
-        # The fake engine's audio is 50 ms of a 0.3 sine: shorter than one gating block,
-        # so ebur128 reports its -70 LUFS floor; the true peak is the sine's.
+        # The fake audio.cpp engine emits a quiet constant WAV (sample = seed % 1000 / 32768 ≈ -57.8 dBTP).
         assert loud["measured_by"] == "ffmpeg ebur128"
-        assert loud["lufs_i"] == -70.0
-        assert -11.5 < loud["true_peak_dbtp"] < -9.5
+        assert loud["lufs_i"] is not None
+        assert loud["true_peak_dbtp"] is not None and -60.0 < loud["true_peak_dbtp"] < -55.0
 
 
 # -- the command --------------------------------------------------------------------

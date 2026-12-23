@@ -17,9 +17,9 @@ import pytest
 
 from dpc_client_core.managers import card_lease
 
+from dpc_client_core.music import audiocpp as ac
 from dpc_client_core.music import job_schemas as js
 from dpc_client_core.music import yue2
-from dpc_client_core.music.acestep import AceStepServer
 from dpc_client_core.music.yue2 import Yue2Server
 
 from tests._acestep_helpers import free_env, install_fake_engine, make_engine, wait_until
@@ -41,11 +41,11 @@ def lease_of(engine):
 
 def test_each_engine_has_one_music_lease_with_its_declared_peak(tmp_path):
     home = tmp_path / "dpc"
-    yue2, ace = make_yue2(home), make_engine(home)
+    yue2, audio = make_yue2(home), make_engine(home)
     assert card_lease.lease_named("music:yue2") is yue2.card_lease
-    assert card_lease.lease_named("music:acestep") is ace.card_lease
+    assert card_lease.lease_named("music:audiocpp") is audio.card_lease
     for engine, peak, display in ((yue2, Yue2Server.VRAM_ESTIMATE_MIB, "yue2.cpp"),
-                                  (ace, AceStepServer.VRAM_ESTIMATE_MIB, "acestep.cpp")):
+                                  (audio, ac.AudioCppServer.VRAM_ESTIMATE_MIB, "audio.cpp")):
         lease = engine.card_lease
         assert (lease.kind, lease.ENGINE, lease.display, lease.vram_mib) == ("music", engine.ENGINE, display, peak)
         assert lease.yield_cost == "engine" and lease.waits_for_engines is True and lease.shares_with is None
@@ -57,7 +57,7 @@ async def test_a_start_takes_the_card_and_a_persons_stop_lets_it_go(ace):
     engine = make_engine(ace)
     try:
         await asyncio.wait_for(engine.start(), 30)
-        assert holding() == ["music:acestep"] and lease_of(engine).state == "running"
+        assert holding() == ["music:audiocpp"] and lease_of(engine).state == "running"
         assert not lease_of(engine)._busy_for_the_card(lease_of(engine).state), "idle: no job"
         assert await engine.stop("ui_stop") is True
         assert holding() == [] and not lease_of(engine).granted
@@ -87,7 +87,7 @@ async def test_a_booting_engine_is_busy_for_the_card(ace, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_the_idle_stop_lets_go(ace):
-    engine = make_engine(ace, settings={"acestep_idle_stop_s": "0.2"})
+    engine = make_engine(ace, settings={"audiocpp_idle_stop_s": "0.2"})
     try:
         await asyncio.wait_for(engine.start(), 30)
         assert lease_of(engine).granted
@@ -127,7 +127,7 @@ async def test_a_child_that_exits_on_its_own_lets_go(ace):
 
 @pytest.mark.asyncio
 async def test_a_failed_start_lets_go(ace, monkeypatch):
-    monkeypatch.setenv("FAKE_ACESTEP_MODE", "exit_at_start")
+    monkeypatch.setenv("FAKE_AUDIOCPP_MODE", "exit_at_start")
     engine = make_engine(ace)
     with pytest.raises(Exception) as err:
         await asyncio.wait_for(engine.start(), 30)

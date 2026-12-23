@@ -176,11 +176,11 @@ async def test_without_the_adapter_an_instrumental_job_goes_to_acestep_and_says_
         job = await rig.wait_for(job["id"], ("review", "failed"))
         assert job["state"] == "review", job["state_reason"]
         assert not rig.yue2.alive()
-        assert [t["engine"] for t in rig.store.list_takes(job["id"])] == ["acestep.cpp"]
+        assert [t["engine"] for t in rig.store.list_takes(job["id"])] == ["audio.cpp"]
         out = home / "music" / "generated" / job["id"]
         sidecar = json.loads(next(out.glob("*_v1.json")).read_text(encoding="utf-8"))
-        assert sidecar["engine"] == "acestep.cpp" and sidecar["engine_choice"]["engine"] == "acestep"
-        assert sidecar["licence"]["key"] == "mit" and sidecar["licence"]["non_commercial"] is False
+        assert sidecar["engine"] == "audio.cpp" and sidecar["engine_choice"]["engine"] == "acestep"
+        assert sidecar["licence"]["key"] == "apache-2.0+mit" and sidecar["licence"]["non_commercial"] is False
 
 
 @pytest.mark.asyncio
@@ -201,18 +201,18 @@ async def test_an_adapter_that_does_not_load_moves_the_running_job_to_acestep(tm
         assert "did not load" in choice["reason"] and str(tmp_path) not in json.dumps(choice)
         assert [h["state"] for h in job["history"]] == ["queued", "running", "review"]
         names = [p["name"] for p in job["payloads"]]
-        assert "synth.v1.request.json" in names and "lm.request.json" in names
-        assert [t["engine"] for t in rig.store.list_takes(job["id"])] == ["acestep.cpp"]
+        assert "synth.v1.request.json" in names and "run.v1.request.json" in names
+        assert [t["engine"] for t in rig.store.list_takes(job["id"])] == ["audio.cpp"]
         assert not rig.yue2.alive()
         out = home / "music" / "generated" / job["id"]
         sidecar = json.loads(next(out.glob("*_v1.json")).read_text(encoding="utf-8"))
         assert sidecar["engine_choice"]["fell_back"]["from"] == "yue2"
         # The job holds the YuE2 request it wrote and never sent, but the take's record names only what
-        # acestep.cpp was sent and answered (Zcode, follow-up 10 review, P2).
-        assert set(sidecar["payloads"]) == {"lm.request.json", "lm.result.json", "synth.request.json"}
+        # audio.cpp was sent and answered (Zcode, follow-up 10 review, P2).
+        assert set(sidecar["payloads"]) == {"run.v1.request.json"}
         assert not any(name.startswith("synth.v") for name in sidecar["payloads"])
-        # The take is acestep's: MIT, not the CC BY-NC of the YuE2 parts it fell back from.
-        assert sidecar["licence"]["key"] == "mit" and sidecar["licence"]["non_commercial"] is False
+        # The take is ACE-Step on audio.cpp: Apache-2.0 engine + MIT weights, not YuE2's CC BY-NC.
+        assert sidecar["licence"]["key"] == "apache-2.0+mit" and sidecar["licence"]["non_commercial"] is False
 
 
 @pytest.mark.asyncio
@@ -230,4 +230,4 @@ async def test_an_adapter_gone_before_the_run_moves_the_queued_job_to_acestep(tm
         assert job["state"] == "review", job["state_reason"]
         assert job["engine_choice"]["fell_back"]["from"] == "yue2"
         assert "no longer offered" in job["engine_choice"]["reason"]
-        assert [t["engine"] for t in rig.store.list_takes(job["id"])] == ["acestep.cpp"]
+        assert [t["engine"] for t in rig.store.list_takes(job["id"])] == ["audio.cpp"]

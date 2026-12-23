@@ -28,7 +28,7 @@ def test_without_an_engine_only_the_removal_runs_because_it_needs_no_model():
     assert actions["remove_region"]["status"] == "supported" and "no model" in actions["remove_region"]["reason"]
     for repaint in ("regenerate_region", "fix_seam"):
         assert actions[repaint]["status"] == "unsupported"
-        assert "acestep.cpp" in actions[repaint]["reason"] and "engine adapter not built" in actions[repaint]["reason"]
+        assert "audio.cpp" in actions[repaint]["reason"] and "engine adapter not built" in actions[repaint]["reason"]
     assert report["job_types"]["edit"]["status"] == "supported"
     assert {k for k, v in report["job_types"].items() if v["status"] == "supported"} == {"edit"}
 
@@ -91,7 +91,7 @@ def test_the_limits_are_the_slice_one_decisions_per_engine():
     assert (g["seed"]["min"], g["seed"]["max"]) == (0, 2 ** 32 - 1)
     ace = g["engines"]["acestep"]
     assert ace["duration_s"] == {"min": 10, "max": 600, "default": 120}
-    assert (ace["dit_model"], ace["dit_quant"], ace["inference_steps"]) == ("turbo", "Q8", 8)
+    assert (ace["dit_model"], ace["dit_quant"], ace["inference_steps"]) == ("turbo", "BF16", 8)
     yue = g["engines"]["yue2"]
     assert yue["audiocpp_backbones"] == ["rs-ftw-4.6b-v2", "rs-ftw-4.6b"]   # they run on audio.cpp (2026-12-18)
     assert yue["duration_is_cap"] is True and yue["backbones"] == ["stock", "rs-ftw-4.6b-v2", "rs-ftw-4.6b"] and yue["cot_default"] == "full"

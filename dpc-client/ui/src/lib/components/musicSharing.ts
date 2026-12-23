@@ -19,9 +19,9 @@ export interface MusicRules {
 
 /** The steps `music.steps` may name (firewall.py MUSIC_STEPS). Only `yue2.synth` runs on another node now. */
 export const MUSIC_STEP_CHOICES: readonly { name: string; remote: boolean; meaning: string }[] = [
-  { name: 'acestep.generate', remote: false, meaning: 'make a track with acestep.cpp' },
-  { name: 'acestep.cover', remote: false, meaning: 'cover a track with acestep.cpp' },
-  { name: 'acestep.repaint', remote: false, meaning: 'repaint a part of a track with acestep.cpp' },
+  { name: 'acestep.generate', remote: false, meaning: 'make a track with acestep.cpp (retired)' },
+  { name: 'acestep.cover', remote: false, meaning: 'cover a track with acestep.cpp (retired)' },
+  { name: 'acestep.repaint', remote: false, meaning: 'repaint a part of a track with acestep.cpp (retired)' },
   { name: 'yue2.synth', remote: true, meaning: 'make a track with YuE2' },
   { name: 'yue2.transcribe', remote: false, meaning: 'transcribe lyrics with YuE2' },
   { name: 'yue2.tokenize', remote: false, meaning: 'tokenize audio with YuE2' },

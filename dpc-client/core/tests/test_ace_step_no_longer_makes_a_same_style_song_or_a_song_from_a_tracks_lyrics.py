@@ -127,9 +127,17 @@ def _stopped(key):
     return lambda: EngineStatus(state="stopped", reason="installed", key=key)
 
 
+def _audiocpp_stopped():
+    from types import SimpleNamespace
+    return SimpleNamespace(
+        status=lambda: EngineStatus(state="stopped", reason="installed", key="audiocpp"),
+        ace_step_problem=lambda: None,
+    )
+
+
 def test_the_report_offers_yue2_alone_for_the_two_types_whatever_the_default_is():
     for default in ("yue2", "acestep"):
-        caps = MusicCapabilities(engines={"yue2": _stopped("yue2"), "acestep": _stopped("acestep")},
+        caps = MusicCapabilities(engines={"yue2": _stopped("yue2"), "audiocpp": _audiocpp_stopped()},
                                  default_engine=default, ffmpeg_probe=lambda: True)
         report = caps.report()
         song = report["limits"]["song"]
@@ -142,7 +150,7 @@ def test_the_report_offers_yue2_alone_for_the_two_types_whatever_the_default_is(
         for t in js.ACESTEP_WITHDRAWN_SONG_TYPES:
             assert by_job[t] == {"engine": None, "reason": js.ACESTEP_WITHDRAWN_WORDS}
         for t in ("generate_from_text", "cover", "edit"):
-            assert by_job[t]["engine"] in ("audio.cpp", "acestep.cpp")
+            assert by_job[t]["engine"] == "audio.cpp"
         ref = report["features"]["audio_reference"]
         assert ref["status"] == "unsupported" and REASON in ref["reason"]
         assert report["features"]["cover"]["cover_engines"]["acestep"]["status"] == "supported"
@@ -150,7 +158,7 @@ def test_the_report_offers_yue2_alone_for_the_two_types_whatever_the_default_is(
 
 
 def test_a_job_type_status_with_acestep_names_the_withdrawal_and_with_yue2_does_not():
-    caps = MusicCapabilities(engines={"yue2": _stopped("yue2"), "acestep": _stopped("acestep")},
+    caps = MusicCapabilities(engines={"yue2": _stopped("yue2"), "audiocpp": _audiocpp_stopped()},
                              ffmpeg_probe=lambda: True)
     for job_type in js.ACESTEP_WITHDRAWN_SONG_TYPES:
         st = caps.song_type_status(job_type, {"engine": "acestep"})
@@ -162,14 +170,15 @@ def test_a_job_type_status_with_acestep_names_the_withdrawal_and_with_yue2_does_
 
 def test_the_peer_report_advertises_no_acestep_step_for_the_two_types_and_none_of_its_steps_changed():
     # The peer steps are the engines' calls (generate, cover, repaint); a same-style song or a song from lyrics was never one.
+    # acestep.cpp is retired, so peer acestep.* steps are always unavailable.
     assert [s for s in MUSIC_STEPS if s.startswith("acestep.")] == ["acestep.generate", "acestep.cover", "acestep.repaint"]
     assert {s: STEP_ENGINES[s] for s in MUSIC_STEPS if s.startswith("acestep.")} == {
         "acestep.generate": "acestep", "acestep.cover": "acestep", "acestep.repaint": "acestep"}
-    caps = MusicCapabilities(engines={"yue2": _stopped("yue2"), "acestep": _stopped("acestep")},
+    caps = MusicCapabilities(engines={"yue2": _stopped("yue2"), "audiocpp": _audiocpp_stopped()},
                              ffmpeg_probe=lambda: True)
     steps = caps.peer_report(["acestep.generate", "acestep.cover", "acestep.repaint"])["steps"]
     assert {s: steps[s]["status"] for s in steps if s.startswith("acestep.")} == {
-        "acestep.generate": "shared", "acestep.cover": "shared", "acestep.repaint": "shared"}
+        "acestep.generate": "unavailable", "acestep.cover": "unavailable", "acestep.repaint": "unavailable"}
 
 
 # -- the fall-back to ACE-Step ------------------------------------------------------------------------------------

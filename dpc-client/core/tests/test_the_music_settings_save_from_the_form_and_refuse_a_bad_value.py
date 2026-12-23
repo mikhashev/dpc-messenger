@@ -99,7 +99,6 @@ class TestTheCommands:
     async def test_the_get_command_answers_the_readers_defaults(self, home, host):
         config = await MusicCommandsMixin.get_music_settings(host)
         assert config["status"] == "ok"
-        assert config["acestep_port"] == 9995 and config["acestep_idle_stop_s"] == 300.0
         assert config["yue2_port"] == 9994 and config["yue2_backbone"] == "stock"
         assert config["yue2_max_seq"] == 0
         assert config["agent_queue_max"] == 2 and config["turn_jobs_max"] == 1
@@ -169,7 +168,7 @@ class TestAnEngineFormSave:
         assert stored["yue2_port"] == 9994, "the refused value"
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("key", ["yue2_port", "acestep_port", "stream_port"])
+    @pytest.mark.parametrize("key", ["yue2_port", "audiocpp_port", "stream_port"])
     async def test_port_zero_is_a_free_port_at_each_start_and_is_written(self, home, host, key):
         """The three readers take 0 (engine_base.py's port(); `_music_stream_port`), the
         stream server binds 0 and then keeps the port it was given, and the template's own
@@ -185,16 +184,15 @@ class TestAnEngineFormSave:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("config, key", [
         ({"yue2_port": 70000}, "music.yue2_port"),
-        ({"acestep_port": "many"}, "music.acestep_port"),
+        ({"audiocpp_port": "many"}, "music.audiocpp_port"),
         ({"stream_port": 70000}, "music.stream_port"),
         ({"yue2_backbone": "turbo"}, "music.yue2_backbone"),
         ({"yue2_backbone": "rs-tw"}, "music.yue2_backbone"),
         ({"yue2_idle_stop_s": -5}, "music.yue2_idle_stop_s"),
-        ({"acestep_idle_stop_s": "soon"}, "music.acestep_idle_stop_s"),
+        ({"audiocpp_idle_stop_s": "soon"}, "music.audiocpp_idle_stop_s"),
         ({"poll_interval_s": 0}, "music.poll_interval_s"),
         ({"poll_interval_s": -1}, "music.poll_interval_s"),
         ({"yue2_device": "cuda"}, "music.yue2_device"),      # the documented set is CUDA0/…
-        ({"acestep_device": "mps"}, "music.acestep_device"),
         ({"yue2_max_seq": -2}, "music.yue2_max_seq"),
         # `_music_positive_int` replaces a figure below 1 with the default, so the writer
         # refuses it rather than letting a written 0 silently mean 2.

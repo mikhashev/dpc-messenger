@@ -52,7 +52,8 @@ def test_the_limits_name_the_precision_and_the_batch_of_the_engine_that_runs_a_s
 @pytest.mark.parametrize("binary, package", [(True, False), (False, True), (False, False)])
 def test_the_limits_are_acestep_cpps_own_where_audio_cpp_does_not_run_it(tmp_path, monkeypatch, binary, package):
     limits = _caps(_audio(tmp_path, monkeypatch, binary=binary, package=package)).report()["engines"]["acestep"]["limits"]
-    assert limits["dit_quant"] == "Q8" and limits["synth_batch"] == "variants in one request"
+    assert limits["dit_quant"] == "BF16" and limits["synth_batch"] == "1 per variant, seed + variant index"
+    assert limits["runs_on"] == "audio.cpp"
 
 
 def test_acestep_cpp_not_installed_and_audio_cpp_here_offers_audio_cpps_package(tmp_path, monkeypatch):
@@ -65,10 +66,10 @@ def test_acestep_cpp_not_installed_and_audio_cpp_here_offers_audio_cpps_package(
 def test_acestep_cpp_here_keeps_its_own_install_line_whatever_audio_cpp_has(tmp_path, monkeypatch):
     audio = _audio(tmp_path, monkeypatch, package=False)
     entry = _caps(audio, _Cpp(binary_present=True)).report()["engines"]["acestep"]
-    assert entry["install"] == {"binary_present": True, "model_files_present": False, "download_name": "acestep-models"}
+    assert entry["install"]["install_key"] == "ace_step" and entry["install"]["binary_present"] is True
 
 
 def test_neither_program_here_says_the_program_is_missing_through_acestep_cpps_line(tmp_path, monkeypatch):
     audio = _audio(tmp_path, monkeypatch, binary=False, package=False)
     entry = _caps(audio, _Cpp(binary_present=False)).report()["engines"]["acestep"]
-    assert entry["install"]["binary_present"] is False and "install_key" not in entry["install"]
+    assert entry["install"]["binary_present"] is False and entry["install"]["install_key"] == "ace_step"

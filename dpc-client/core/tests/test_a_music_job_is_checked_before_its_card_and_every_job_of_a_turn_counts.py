@@ -95,7 +95,7 @@ async def test_a_job_core_would_make_unsupported_asks_nothing_and_makes_no_job(b
         reg = registry_for(ctx)
         for turn in ("turn-1", "turn-1", "turn-2"):
             out = await call(reg, ctx, "music_propose_job", type="generate_from_text", turn=turn, params=from_text())
-            assert "unsupported" in out and "binary is missing" in out and "Nothing was asked" in out, out
+            assert "unsupported" in out and "audio.cpp is not installed" in out and "Nothing was asked" in out, out
         assert person.asked == []
         assert rig.store.list_jobs() == []
 

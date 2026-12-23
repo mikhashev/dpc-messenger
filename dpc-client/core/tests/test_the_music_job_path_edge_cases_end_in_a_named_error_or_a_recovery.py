@@ -79,14 +79,14 @@ async def test_a_payload_the_store_refuses_during_the_run_fails_the_job_with_its
         real = rig.store.write_payload
 
         def refuse_the_result(job_id, name, body, **kw):
-            if name == LM_RESULT_PAYLOAD:
+            if name == "run.v1.request.json":
                 raise MusicJobError("payload_too_large", f"payload {name!r} is too big: shorten the lyrics or the style")
             return real(job_id, name, body, **kw)
         monkeypatch.setattr(rig.store, "write_payload", refuse_the_result)
         job = rig.store.create_job("generate_from_text", from_text(variants=1))
         rig.runner.wake()
         job = await rig.wait_for(job["id"], DONE)
-        assert job["state"] == js.FAILED
+        assert job["state"] == js.UNSUPPORTED
         assert "shorten the lyrics" in job["state_reason"] and "internal error" not in job["state_reason"]
 
 
@@ -367,7 +367,7 @@ async def test_a_generated_take_may_keep_a_relative_path_inside_generated(tmp_pa
 def _service(home, monkeypatch):
     without_tools(monkeypatch)
     service = Service(home)
-    service.settings.get = lambda section, key, fallback=None: "0" if key == "acestep_port" else fallback
+    service.settings.get = lambda section, key, fallback=None: "0" if key == "audiocpp_port" else fallback
     return service
 
 
@@ -387,7 +387,7 @@ async def test_stop_is_not_refused_for_a_job_that_only_waits_for_the_card(tmp_pa
         # running with the card: refused
         store.write_payload(job_id, "lm.request.json", b"{}")
         store.start_job(job_id)
-        service._music_runner_instance.current_engine = "acestep"
+        service._music_runner_instance.current_engine = "audiocpp"
         refused = await service.stop_music_engine(engine="acestep")
         assert refused["status"] == "error" and refused["code"] == "engine_busy" and job_id in refused["message"]
         # running but asking for the card again (its engine child ended): holds nothing

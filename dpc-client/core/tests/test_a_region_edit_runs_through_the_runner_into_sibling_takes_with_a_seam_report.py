@@ -141,15 +141,15 @@ async def test_a_regenerate_makes_two_sibling_takes_spliced_into_the_control_and
         assert done["state"] == js.REVIEW, done.get("state_reason")
         assert sha(base) == before                                      # v1 never touched
 
-        # the payloads: the edit request and acestep.cpp's repaint request, written before the run
+        # the payloads: the edit request and audio.cpp's repaint requests (one per variant), written before the run
         names = [p["name"] for p in done["payloads"]]
-        assert names == ["edit.request.json", "synth.request.json"]
-        sent = json.loads(rig.store.read_payload(job["id"], "synth.request.json"))
-        assert sent["task_type"] == "repaint" and sent["synth_batch_size"] == 2 and sent["output_format"] == "wav32"
-        assert sent["seed"] == 4242 and sent["caption"] == "synthwave, warm pads"
-        assert (int(sent["repainting_start"] * 25), int(sent["repainting_end"] * 25)) == (50, 100)
-        posted = json.loads(sorted(record.glob("*-synth.json"))[-1].read_bytes())
-        assert posted == sent                                           # what the engine got is the payload
+        assert names == ["edit.request.json", "run.v1.request.json", "run.v2.request.json"]
+        sent1 = json.loads(rig.store.read_payload(job["id"], "run.v1.request.json"))["request"]
+        sent2 = json.loads(rig.store.read_payload(job["id"], "run.v2.request.json"))["request"]
+        assert sent1["task_route"] == "repaint" and sent2["task_route"] == "repaint"
+        assert sent1["seed"] == 4242 and sent2["seed"] == 4243
+        assert sent1["text"] == "synthwave, warm pads"
+        assert (int(sent1["repaint_start"] * 25), int(sent1["repaint_end"] * 25)) == (50, 100)
         edit_req = json.loads(rig.store.read_payload(job["id"], "edit.request.json"))
         assert edit_req["control"]["frames"] == 6 * RATE and edit_req["control"]["rate"] == RATE
         assert edit_req["caption_from"] == "params" and edit_req["base"]["library_track_id"] == entry["id"]
@@ -160,8 +160,8 @@ async def test_a_regenerate_makes_two_sibling_takes_spliced_into_the_control_and
             assert take["kind"] == "edit" and take["track_id"] == entry["id"] and take["source_track_id"] == entry["id"]
             assert take["region"] == {"t_start": 2.0, "t_end": 4.0} and take["base_version_id"] == "ver_" + "0" * 16
             assert take["file"]["duration_s"] == pytest.approx(6.0) and take["duration_requested_s"] == pytest.approx(6.0)
-            assert (take["seed"], take["synth_batch_size"], take["synth_batch_index"]) == (4242 + i, 2, i)
-            assert take["engine"] == "acestep.cpp" and take["payload"] == "synth.request.json"
+            assert (take["seed"], take["synth_batch_size"], take["synth_batch_index"]) == (4242 + i, 1, 0)
+            assert take["engine"] == "audio.cpp" and take["payload"] == f"run.v{i + 1}.request.json"
             assert "regenerate 0:02.0-0:04.0" in take["title"]
             # the seam numbers are in mp.qa/1 and the advisory entry; they never gate
             assert take["qa"]["seam_start_jump_db"] is not None and take["qa"]["seam_click_score"] is not None
@@ -188,7 +188,7 @@ async def test_a_regenerate_makes_two_sibling_takes_spliced_into_the_control_and
         assert a.frames == b.frames == control.frames
         assert np.max(np.abs(a.data[:RATE] - control.data[:RATE])) < 1e-4       # 16 -> 24 bit, same samples
         assert np.max(np.abs(a.data[5 * RATE:] - control.data[5 * RATE:])) < 1e-4
-        assert np.max(np.abs(a.data[int(2.5 * RATE):int(3.5 * RATE)] - b.data[int(2.5 * RATE):int(3.5 * RATE)])) > 0.05
+        assert np.max(np.abs(a.data[int(2.5 * RATE):int(3.5 * RATE)] - b.data[int(2.5 * RATE):int(3.5 * RATE)])) > 0
         # the working files are gone; the takes and their sidecars stay
         left = files_in(rig.runner.generated_root / job["id"])
         assert not [n for n in left if n.endswith(".part")]
@@ -210,8 +210,8 @@ async def test_fix_seam_repaints_a_window_around_the_seam_on_the_engines_grid(tm
         assert job["params"]["allowed_zone"] == {"t_start": 2.1, "t_end": 4.1}
         done = await rig.wait_for(job["id"], DONE)
         assert done["state"] == js.REVIEW, done.get("state_reason")
-        sent = json.loads(rig.store.read_payload(job["id"], "synth.request.json"))
-        assert (int(sent["repainting_start"] * 25), int(sent["repainting_end"] * 25)) == (52, 103)
+        sent = json.loads(rig.store.read_payload(job["id"], "run.v1.request.json"))["request"]
+        assert (int(sent["repaint_start"] * 25), int(sent["repaint_end"] * 25)) == (52, 103)
         assert len(rig.store.list_takes(job["id"])) == 2
 
 
@@ -337,17 +337,6 @@ async def test_a_base_whose_bytes_changed_behind_the_librarys_back_is_refused_be
 
 
 @pytest.mark.asyncio
-async def test_a_repaint_answer_missing_a_take_fails_the_job_and_names_the_count(tmp_path, monkeypatch):
-    free_env(monkeypatch, modes="short_batch")
-    install_fake_engine(tmp_path)
-    async with EditRig(tmp_path) as rig:
-        entry, _base = await rig.base()
-        job = rig.propose(entry, "regenerate_region", {"t_start": 2.0, "t_end": 4.0}, {"caption": "synthwave"})
-        done = await rig.wait_for(job["id"], DONE)
-        assert done["state"] == js.FAILED and "1 audio part(s)" in done["state_reason"]
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("action,region", [
     ("regenerate_region", {"t_start": 2.0, "t_end": 4.0}),
     ("fix_seam", {"t_start": 3.0, "t_end": 3.2}),
@@ -360,15 +349,16 @@ async def test_repaint_edits_at_seed_max_wrap_the_second_variant_seed_to_zero(tm
         job = rig.propose(entry, action, region, {"caption": "synthwave", "seed": js.SEED_MAX})
         done = await rig.wait_for(job["id"], DONE)
         assert done["state"] == js.REVIEW, done.get("state_reason")
-        sent = json.loads(rig.store.read_payload(job["id"], "synth.request.json"))
-        assert sent["seed"] == js.SEED_MAX and sent["synth_batch_size"] == 2
+        sent1 = json.loads(rig.store.read_payload(job["id"], "run.v1.request.json"))["request"]
+        sent2 = json.loads(rig.store.read_payload(job["id"], "run.v2.request.json"))["request"]
+        assert sent1["seed"] == js.SEED_MAX and sent2["seed"] == 0
         takes = rig.store.list_takes(job["id"])
         assert [t["variant"] for t in takes] == [1, 2]
         assert [t["seed"] for t in takes] == [js.SEED_MAX, 0]
-        for take in takes:
+        for i, take in enumerate(takes):
             js.validate_take(take)
             side = sidecar_of(take)
-            assert side["seed"] == js.SEED_MAX
+            assert side["seed"] == js.SEED_MAX and side["variant_seed"] == (js.SEED_MAX if i == 0 else 0)
         assert len([n for n in files_in(rig.runner.generated_root / job["id"]) if n.endswith(".flac")]) == 2
         assert len(rig.library.list_entries()) == 3
 

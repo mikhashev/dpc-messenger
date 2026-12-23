@@ -45,7 +45,7 @@ export const WEB_PENDING =
     'Listening to and downloading web tracks will come with the Yandex Music / SoundCloud integration; until then ' +
     "a web track's audio cannot go to the engine. A same-style song from its description works now.";
 export const REFERENCE_NOTE =
-    "The source's audio goes to acestep.cpp as a timbre reference; whether it steers the style beyond timbre is not verified.";
+    "The source's audio goes to ACE-Step 1.5 on audio.cpp as a timbre reference; whether it steers the style beyond timbre is not verified.";
 /** Same style on yue2.cpp (core similar.py `_same_style_on_yue2`): what goes in and what is not known. */
 export const YUE2_SAME_STYLE_NOTE =
     "YuE2 opens on the chosen section of this track's own audio codes and writes on from it; each take is cut where " +

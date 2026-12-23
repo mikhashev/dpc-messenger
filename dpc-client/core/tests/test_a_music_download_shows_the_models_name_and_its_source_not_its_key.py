@@ -133,8 +133,8 @@ class TestTheService:
         assert (entry["state"], entry["display_name"]) == ("missing", "YuE2 3B (Q8_0) for audio.cpp")
         assert entry["file_count"] == 6 and len(entry["missing_files"]) == 6
         # Never asked for this session: the default entry is named and counted as well.
-        ace = host.service.get_status("acestep-models")
-        assert (ace["state"], ace["display_name"], ace["file_count"]) == ("missing", "ACE-Step 1.5 for acestep.cpp", 4)
+        yue = host.service.get_status("yue2-models")
+        assert (yue["state"], yue["display_name"], yue["file_count"]) == ("missing", "YuE2 3B (Q8_0) for yue2.cpp", 2)
         # A download that lists no files gets neither field.
         assert set(host.service.get_status("strata")) <= {"state", "error"}
         # The key stays the key.

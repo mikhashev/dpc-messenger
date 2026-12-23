@@ -53,7 +53,7 @@ describe('the engine the panel starts and stops', () => {
     it('is audio.cpp for an RS-FTW backbone and yue2.cpp for the others', () => {
         expect(liveEngineKeyOf('yue2', 'rs-ftw-4.6b-v2', null)).toBe('audiocpp');
         expect(liveEngineKeyOf('yue2', 'stock', null)).toBe('yue2');
-        expect(liveEngineKeyOf('acestep', 'rs-ftw-4.6b-v2', null)).toBe('acestep');   // a backbone left from yue2
+        expect(liveEngineKeyOf('acestep', 'rs-ftw-4.6b-v2', null)).toBe('audiocpp');   // acestep always runs on audio.cpp
         const ace = { engines: { acemusic: { available: true } } } as unknown as MusicCapabilities;
         expect(liveEngineKeyOf('acemusic', undefined, ace)).toBe('audiocpp');
         expect(liveEngineKeyOf('acemusic', undefined, null)).toBe('acemusic');

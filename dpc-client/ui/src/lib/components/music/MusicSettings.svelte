@@ -385,37 +385,6 @@
     </div>
     <div class="form-row">
       <div class="field">
-        <label class="field-label" for="ms-ace-binary">ACE-Step binary</label>
-        <input id="ms-ace-binary" class="text-input" type="text" placeholder="(the build folder's ace-server)" bind:value={settingsDraft.acestep_binary} onchange={() => commit('acestep_binary')} />
-        {@render note('acestep_binary')}
-      </div>
-      <div class="field">
-        <label class="field-label" for="ms-ace-models">ACE-Step GGUF folder</label>
-        <input id="ms-ace-models" class="text-input" type="text" placeholder="(the models folder)" bind:value={settingsDraft.acestep_models_dir} onchange={() => commit('acestep_models_dir')} />
-        {@render note('acestep_models_dir')}
-      </div>
-      <div class="field">
-        <label class="field-label" for="ms-ace-port">Port</label>
-        <input id="ms-ace-port" class="text-input num" type="number" min="0" max="65535" step="1" bind:value={settingsDraft.acestep_port} onchange={() => commit('acestep_port')} />
-        {@render note('acestep_port')}
-      </div>
-      <div class="field">
-        <label class="field-label" for="ms-ace-idle">Idle stop (s)</label>
-        <input id="ms-ace-idle" class="text-input num" type="number" min="0" step="1" bind:value={settingsDraft.acestep_idle_stop_s} onchange={() => commit('acestep_idle_stop_s')} />
-        {@render note('acestep_idle_stop_s')}
-      </div>
-      <div class="field">
-        <label class="field-label" for="ms-ace-device">Device</label>
-        <select id="ms-ace-device" class="list-select" bind:value={settingsDraft.acestep_device} onchange={() => commit('acestep_device')}>
-          {#each ENGINE_DEVICES as d (d)}
-            <option value={d}>{d === '' ? '(the engine picks)' : d}</option>
-          {/each}
-        </select>
-        {@render note('acestep_device')}
-      </div>
-    </div>
-    <div class="form-row">
-      <div class="field">
         <label class="field-label" for="ms-ac-binary">audio.cpp server</label>
         <input id="ms-ac-binary" class="text-input" type="text" placeholder="(the build DPC downloads)" bind:value={settingsDraft.audiocpp_binary} onchange={() => commit('audiocpp_binary')} />
         {@render note('audiocpp_binary')}
@@ -433,7 +402,7 @@
       <div class="field">
         <label class="field-label" for="ms-ac-models">audio.cpp model packages folder</label>
         <input id="ms-ac-models" class="text-input" type="text" placeholder="(~/.dpc/models/audio-cpp)" bind:value={settingsDraft.audiocpp_models_dir} onchange={() => commit('audiocpp_models_dir')} />
-        <span class="muted tiny">vocal separation, ACE Music and YuE2 run on audio.cpp when their packages are in it</span>
+        <span class="muted tiny">vocal separation, ACE-Step 1.5, ACE Music, Describe and YuE2 run on audio.cpp when their packages are in it</span>
         {@render note('audiocpp_models_dir')}
       </div>
     </div>

@@ -215,7 +215,7 @@ def test_adapters_fit_and_slot_resolution(tmp_path):
 
 def _rig(tmp_path, monkeypatch, *, with_ace=False, inst_name="test-inst", extra_settings=None):
     rec = tmp_path / "rec"
-    fake_env(monkeypatch, rec, "yue2")
+    fake_env(monkeypatch, rec, "yue2,ace_step" if with_ace else "yue2")
     monkeypatch.setattr(mp_prov, "_DEVICE_CACHE", {"gpu": "Test GPU", "driver": "580.0", "source": "test"})
     without_tools(monkeypatch)
     home = tmp_path / "dpc"
@@ -227,6 +227,11 @@ def _rig(tmp_path, monkeypatch, *, with_ace=False, inst_name="test-inst", extra_
     caps_map = {ac.KEY: ac_engine, js.ENGINE_YUE2: lambda: EngineStatus(state="not_installed", reason="absent")}
     if with_ace:
         install_fake_engine(home)
+        real_pin_problem = ac_engine.package_pin_problem
+        monkeypatch.setattr(
+            ac_engine, "package_pin_problem",
+            lambda family, *args, **kwargs: None if family == ac.ACE_STEP_FAMILY else real_pin_problem(family, *args, **kwargs),
+        )
         ace_engine = make_ace(home)
         engines_map[js.ENGINE_ACESTEP] = ace_engine
         caps_map[js.ENGINE_ACESTEP] = ace_engine
