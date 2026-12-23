@@ -16,8 +16,8 @@ job store, which keeps the state machine; every store call goes through
 
 **One job**, in order:
 
-1. **The LM payload.** The `/lm` body is built from the params and a seed (the job's, or
-   one drawn here) and written as payload `lm.request.json` before anything is sent. A job
+1. **The request payloads.** Each body is built from the params and a seed (the job's, or
+   one drawn here) and written as a payload before anything is sent. A job
    resumed after a restart reuses the bytes already on disk, so its seed does not change.
 2. **The card** (decision 32; ADR-052 slice S4, section 3.2). The job holds its engine's card
    lease (`music:<key>`) through `engine.in_use(...)`, one use from before `start_job` to the
@@ -38,7 +38,7 @@ job store, which keeps the state machine; every store call goes through
 4. **Generation request** (historical `acestep.cpp` used `POST /lm` -> `lm.result.json` then
    one batched `POST /synth` -> `synth.request.json`; `acestep.cpp` is retired and ACE-Step
    now runs solely on `audio.cpp`, see "ACE-Step on audio.cpp" below).
-6. **Files.** The multipart answer is streamed to `<DPC home>/music/generated/<job_id>/
+5. **Files.** The multipart answer is streamed to `<DPC home>/music/generated/<job_id>/
    synth.multipart.part`; each audio part becomes `<slug>_v<n>.wav.part`, is converted to
    `<slug>_v<n>.flac.part` by ffmpeg (FLAC, 24-bit, lossless), checked lossless (the FLAC
    STREAMINFO MD5 must equal the MD5 of the WAV's PCM data) and renamed to
@@ -48,7 +48,7 @@ job store, which keeps the state machine; every store call goes through
    (`<DPC home>/music` may be watched) and for a Delete to leave
    behind. Its sha256 and PCM MD5 stay in the sidecar. `.part` is not an audio extension,
    so the library never sees a half-written file.
-7. **Record.** Basic Vorbis tags (title, artist, genre, date, comment, `DPC_*` ids) are written by
+6. **Record.** Basic Vorbis tags (title, artist, genre, date, comment, `DPC_*` ids) are written by
    ffmpeg. Then the full provenance record `mp.provenance/1` (`provenance.py`, PROVENANCE §2:
    genotype with the `audio_codes` or the YuE2 score and semantic tokens, substrate with the
    weights and binaries by sha256 and the hidden genes batch size and index, phenotype with the
@@ -61,7 +61,7 @@ job store, which keeps the state machine; every store call goes through
    `library_track_id`. A record the guard refuses or that cannot be built is logged, the file gets
    no record, and the sidecar falls back to the older `dpc.take-sidecar/1` subset: a take is never
    lost to its metadata.
-8. **Loudness.** The staged FLAC is measured with ffmpeg `ebur128` (integrated LUFS, LRA, true
+7. **Loudness.** The staged FLAC is measured with ffmpeg `ebur128` (integrated LUFS, LRA, true
    peak; `loudness.py`) before the record is built, for the record and for the review's
    level-matched A/B (decision 37). A failed
    measurement is logged and leaves the take's `loudness` null: it is advisory (decision
@@ -70,7 +70,7 @@ job store, which keeps the state machine; every store call goes through
    and brought to one loudness, about -14 LUFS under a -1 dBTP true-peak ceiling, by one gain
    (`take_level.py`); the levelled audio is what the FLAC, the hashes and the library hold, and the
    take's `dpc_postprocess.level` records before, gain and after.
-9. **Stage-1 QA** (`qa.py`, SPEC §8 "What gates a take"). The same staged FLAC goes through one
+8. **Stage-1 QA** (`qa.py`, SPEC §8 "What gates a take"). The same staged FLAC goes through one
    ffmpeg pass (`astats` for the clipped samples, `silencedetect` for the silence; the loudness
    record above gives the integrated loudness and true peak, so ebur128 is not run twice) and the
    take gets a valid `mp.qa/1` as `qa` and the four gates and a verdict as `qa_report` (length

@@ -302,7 +302,7 @@ _NOTE_MAX = 300
 
 
 def adapter_not_built_probe() -> EngineStatus:
-    """The probe until the acestep.cpp adapter exists."""
+    """The probe of an engine this DPC has no adapter for."""
     return EngineStatus(state="not_built", reason="engine adapter not built")
 
 
