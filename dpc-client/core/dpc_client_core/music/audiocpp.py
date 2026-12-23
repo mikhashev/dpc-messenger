@@ -791,7 +791,7 @@ def read_config(get: Callable[[str, str, str], Any], dpc_home: Path) -> AudioCpp
     s = SettingsReader(get)
     default = default_binary(home)
     binary = s.path("audiocpp_binary") or default
-    from . import yue2 as _yue2
+    from . import yue2_adapters as _yue2
     y_models = s.path("yue2_models_dir") or home / "models" / "music" / "yue2"
     raw_inst = s.text("yue2_instrumental_adapter")
     inst = None if raw_inst.lower() == "none" else (raw_inst or _yue2.DEFAULT_INSTRUMENTAL_ADAPTER)
@@ -1522,7 +1522,7 @@ class AudioCppServer(SupervisedEngine):
     def yue2_adapter_dirs(self) -> List[Path]:
         """The folders YuE2 adapters are read from, in order: `yue2_adapters_dir`, then
         `<yue2_models_dir>/loras` (once, when they are the same folder)."""
-        from . import yue2 as _yue2
+        from . import yue2_adapters as _yue2
         now = self._settings_now()
         y_models = now.yue2_models_dir
         primary = now.yue2_adapters_dir
@@ -1541,7 +1541,7 @@ class AudioCppServer(SupervisedEngine):
 
     def yue2_adapters(self) -> List[Dict[str, Any]]:
         """Every YuE2 adapter in the source folders, offered or not (`problem`)."""
-        from . import yue2 as _yue2
+        from . import yue2_adapters as _yue2
         inst = self._settings_now().yue2_instrumental_adapter
         out: List[Dict[str, Any]] = []
         first: Dict[str, str] = {}
@@ -1562,7 +1562,7 @@ class AudioCppServer(SupervisedEngine):
 
     def yue2_purpose_adapters(self, all_adapters: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Dict[str, Any]]:
         """The adapter of each purpose (`instrumental`), matching `Yue2Server.purpose_adapters`."""
-        from . import yue2 as _yue2
+        from . import yue2_adapters as _yue2
         name = self._settings_now().yue2_instrumental_adapter
         found = {a["name"]: a for a in (self.yue2_adapters() if all_adapters is None else all_adapters)}
         a = found.get(name) if name else None
@@ -1582,7 +1582,7 @@ class AudioCppServer(SupervisedEngine):
 
     def yue2_instrumental_lyrics_for(self, adapters: Sequence[Mapping[str, Any]]) -> Optional[str]:
         """`[instrumental]` when the instrumental adapter is among `adapters`, else None."""
-        from . import yue2 as _yue2
+        from . import yue2_adapters as _yue2
         name = self._settings_now().yue2_instrumental_adapter
         if name and any(str(a.get("name")) == name for a in adapters):
             return _yue2.INSTRUMENTAL_LYRICS
@@ -1591,7 +1591,7 @@ class AudioCppServer(SupervisedEngine):
     def yue2_form_info(self) -> Dict[str, Any]:
         """Adapter fields for the Create form when yue2.cpp is absent or unavailable. No local paths:
         this dict feeds `capabilities.report()`."""
-        from . import yue2 as _yue2
+        from . import yue2_adapters as _yue2
         all_adapters = self.yue2_adapters()
         return {
             "adapters": [{"name": a["name"], "file": a["path"].name, "kind": a["kind"], "layout": a["layout"],
@@ -1605,16 +1605,16 @@ class AudioCppServer(SupervisedEngine):
     @property
     def yue2_split_dir(self) -> Path:
         """audio.cpp's own derived adapter cache (NAR keys remapped to `model.layers.<L>.nar_<proj>`)."""
-        from . import yue2 as _yue2
+        from . import yue2_adapters as _yue2
         y_models = self._settings_now().yue2_models_dir or (self.dpc_home / "models" / "music" / "yue2")
         return y_models / _yue2.LORAS_SUBDIR / _yue2.AUDIOCPP_SPLIT_DIRNAME
 
     def _yue2_manifest_path(self) -> Path:
-        from . import yue2 as _yue2
+        from . import yue2_adapters as _yue2
         return self.yue2_split_dir / _yue2.SPLIT_MANIFEST
 
     def read_yue2_adapter_manifest(self) -> Dict[str, Any]:
-        from . import yue2 as _yue2
+        from . import yue2_adapters as _yue2
         try:
             doc = json.loads(self._yue2_manifest_path().read_text(encoding="utf-8"))
         except (OSError, ValueError):
@@ -1667,7 +1667,7 @@ class AudioCppServer(SupervisedEngine):
     def prepare_yue2_adapters(self) -> Dict[str, Any]:
         """Bring `.split-audiocpp/` up to date with the YuE2 adapter folders, remapping NAR keys
         for audio.cpp (`yue2.remap_audiocpp_nar_key`). Blocking."""
-        from . import yue2 as _yue2
+        from . import yue2_adapters as _yue2
         with self._adapter_split_lock:
             offered = self.yue2_offered_adapters()
             old = self.read_yue2_adapter_manifest()

@@ -1202,7 +1202,7 @@ class MusicJobRunner:
     @staticmethod
     def _adapter_mentioned(name: str, message: str) -> bool:
         """Whether `name` or either of its split filenames appears in `message`."""
-        from .yue2 import split_name as yue2_split_name
+        from .yue2_adapters import split_name as yue2_split_name
 
         if name in message:
             return True

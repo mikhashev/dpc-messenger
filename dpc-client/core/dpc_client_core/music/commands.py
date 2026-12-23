@@ -177,7 +177,8 @@ from .spectrogram import check_window, get_spectrogram, grid_report, load_grid
 from .runner import MusicJobRunner
 from . import describe as mp_describe
 from .stream import DEFAULT_STREAM_PORT, MusicStreamServer
-from .yue2 import Yue2Server, read_config as read_yue2_config, scan_adapters
+from .yue2 import Yue2Server, read_config as read_yue2_config
+from .yue2_adapters import scan_adapters
 
 LOCAL_WHISPER_TYPE = "local_whisper"
 # The rate audio.cpp's speech-recognition models take (docs/models/qwen3_asr.md and gigaam_asr.md: 16 kHz mono WAV).
