@@ -97,7 +97,6 @@ JUMP_WINDOW_MS = 20.0             # SPEC §8: RMS of 20 ms before vs 20 ms after
 CLICK_SPAN_MS = 10.0
 LOCAL_WINDOW_MS = 250.0
 
-ENGINE_OUTPUT_FORMAT = "wav32"    # float: ace-server skips its peak normalisation for it
 CONTROL_FORMAT = "wav s24 48 kHz stereo"
 
 _PARAM_KEYS = ("engine", "takes", "seed", "allowed_zone", "splice_bounds", "crossfade_ms", "caption", "lyrics",
@@ -336,22 +335,6 @@ def engine_window(allowed: Tuple[float, float], control_frames: int, rate: int =
     sent_end = min(round(f1 / GRID_HZ + WINDOW_NUDGE_S, 4), source_s)
     return EngineWindow(f0, f1, round(f0 / GRID_HZ + WINDOW_NUDGE_S, 4), sent_end,
                         clamped_to_source=wanted > whole)
-
-
-def build_repaint_request(*, caption: str, lyrics: str, window: EngineWindow, seed: int, takes: int,
-                          inference_steps: int, synth_model: str, vae: str,
-                          vocal_language: Optional[str] = None) -> bytes:
-    """The `request` part of acestep.cpp's `/synth` multipart for a repaint (ARCHITECTURE.md "Repaint";
-    request.cpp field names). One request with `synth_batch_size` = the takes: the source is shared by
-    the batch (ace-server.cpp `handle_synth`) and variant i gets seed + i (`synth_worker`)."""
-    import json
-    req = {"task_type": "repaint", "caption": caption, "lyrics": lyrics,
-           "repainting_start": window.sent_start_s, "repainting_end": window.sent_end_s,
-           "seed": int(seed), "synth_batch_size": int(takes), "inference_steps": int(inference_steps),
-           "output_format": ENGINE_OUTPUT_FORMAT, "synth_model": synth_model, "vae": vae}
-    if vocal_language:
-        req["vocal_language"] = vocal_language
-    return json.dumps(req, ensure_ascii=False).encode("utf-8")
 
 
 # -- WAV in and out ------------------------------------------------------------------------

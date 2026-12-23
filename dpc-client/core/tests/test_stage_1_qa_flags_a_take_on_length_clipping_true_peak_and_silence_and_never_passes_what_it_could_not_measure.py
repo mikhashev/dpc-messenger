@@ -484,7 +484,7 @@ async def test_a_yue2_take_is_judged_against_its_duration_as_a_cap(home):
 async def test_the_real_ffmpeg_flags_the_fake_engines_fifty_milliseconds_as_too_short(home, monkeypatch):
     from dpc_client_core.music.loudness import ffmpeg_loudness_meter
     from dpc_client_core.music.qa import ffmpeg_qa_meter
-    free_env(monkeypatch)
+    free_env(monkeypatch, "short_audio")
     async with Rig(home, converter=ffmpeg_converter(), loudness_meter=ffmpeg_loudness_meter(),
                    qa_meter=ffmpeg_qa_meter()) as rig:
         job = rig.store.create_job("generate_from_text", from_text(variants=1, duration_s=30))
@@ -494,8 +494,7 @@ async def test_the_real_ffmpeg_flags_the_fake_engines_fifty_milliseconds_as_too_
         take = rig.store.list_takes(job["id"])[0]
     report = take["qa_report"]
     js.check_qa_report(report)
-    # audio.cpp's fake server emits the requested 30.0 s WAV, so the real ffmpeg length gate passes.
-    assert report["gates"]["length"]["status"] == "pass"
+    assert report["gates"]["length"]["status"] == "fail" and report["verdict"] == "failed"
     assert report["gates"]["length"]["requested_s"] == 30.0
     assert take["decision"] == "pending"
 

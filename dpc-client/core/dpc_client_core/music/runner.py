@@ -30,22 +30,14 @@ job store, which keeps the state machine; every store call goes through
    (Mike #70), else waited for. The job card's "Stop X" is the person's press, through the
    existing `stop_local_engine` command with the holder's alias. The job's expected time
    (`job_schemas.music_expected_s`) is what the waiters behind it count.
-3. `queued -> running`; the server is started when it is not running (`AceStepServer.start`,
-   one try; a failure fails the job with the engine's reason and log tail). A child that ended
+3. `queued -> running`; the engine server is started when it is not running (one try; a
+   failure fails the job with the engine's reason and log tail). A child that ended
    under the job's use let the card go (L8): the start asks for it again and the job waits
    `running`, its `card_wait` shown the same way (the runner's second gate: it ends only on a
    real cancel, never on the job's state).
-4. **`POST /lm`**, polled through `/job` until done. The answer (the JSON with
-   `audio_codes`, the only thing that makes the song repeatable: PROVENANCE §1) is written
-   as payload `lm.result.json`.
-5. **`POST /synth`, once, with `synth_batch_size` = the job's variants.** This is what the
-   trial client did (`run_trial.py`: one request, `synth_batch_size` 2, the variants read
-   in wire order). Batch size changes the audio even of variant 0 (measured 2026-11-21), so
-   it is part of each take's identity: every take records `synth_batch_size` and its
-   `synth_batch_index`, and the engine's seed of variant i is `seed + i` (acestep.cpp
-   `synth_worker`). The body is the LM answer with `output_format: wav24`,
-   `synth_batch_size`, `seed`, `inference_steps: 8` and the model names set, written as
-   payload `synth.request.json` before it is sent.
+4. **Generation request** (historical `acestep.cpp` used `POST /lm` -> `lm.result.json` then
+   one batched `POST /synth` -> `synth.request.json`; `acestep.cpp` is retired and ACE-Step
+   now runs solely on `audio.cpp`, see "ACE-Step on audio.cpp" below).
 6. **Files.** The multipart answer is streamed to `<DPC home>/music/generated/<job_id>/
    synth.multipart.part`; each audio part becomes `<slug>_v<n>.wav.part`, is converted to
    `<slug>_v<n>.flac.part` by ffmpeg (FLAC, 24-bit, lossless), checked lossless (the FLAC
@@ -131,14 +123,15 @@ the way of every take (FLAC, QA with the duration as an exact length, the record
 once per job; a package whose sha256 differs from its pin fails the job before the start. A cancel drops the
 request in flight and stops the server (it has no cancel for a run), so the card is free at once.
 
-**ACE-Step on audio.cpp.** A `generate_from_text` job on the engine `acestep` runs on audio.cpp, family `ace_step`, route
-`text2music`, when the server and the ACE-Step 1.5 Turbo package are both here (`ac.ace_step_audiocpp_problem`, the one
-rule the capability report and the form's "runs on" words ask too, decided once at the start of the run:
-`acestep_runs_on_audiocpp`); else on acestep.cpp as before. The same path as ACE Music: one `POST /v1/tasks/run` per
-variant with seed `seed + i` (acestep.cpp's batch gives variant i the same seed), the lease `music:audiocpp`, each body
-written as `run.v<n>.request.json` before the card wait, the package's sha256 checked against its pin before the
-start. The caption, lyrics (`[Instrumental]` for none, as acestep.cpp sends it), `vocal_language`, duration and the 8
-turbo steps are acestep.cpp's own; the planner's and the sampler's settings are the engine's own on both. audio.cpp's
+**ACE-Step on audio.cpp.** A `generate_from_text` job on the engine `acestep` runs solely on audio.cpp, family
+`ace_step`, route `text2music` (`acestep.cpp` is retired, ADR-058). It refuses before the card when the server or the
+ACE-Step 1.5 Turbo package is missing (`ac.ace_step_audiocpp_problem`, the one rule the capability report, the form's
+"runs on" words and the door all ask). The same path as ACE Music: one `POST /v1/tasks/run` per
+variant with seed `seed + i`, the lease `music:audiocpp`, each body
+written as `run.v<n>.request.json` before the card wait (or `run.ace_step.v<n>.request.json` when a YuE2-on-audio.cpp
+job already wrote `run.v<n>.request.json` and fell back to ACE-Step), the package's sha256 checked against its pin before the
+start. The caption, lyrics (`[Instrumental]` for none), `vocal_language`, duration and the 8
+turbo steps are preserved; the planner's and the sampler's settings are the engine's own. audio.cpp's
 answer holds no audio codes, so the take has no genome id: the request, the seed and the package repeat it. Covers and
 region edits run there the same way (`similar.py`, `_edit_on_the_card_audiocpp`).
 
@@ -227,8 +220,7 @@ SEPARATION_PAYLOAD = "separate.json"
 SOURCE_PEAKS_PAYLOAD = "source.peaks.json"   # the source's one measurement, kept with the job (follow-up 22)
 EDIT_SCHEMA = "dpc.region-edit/1"
 SIDECAR_SCHEMA = "dpc.take-sidecar/1"
-INSTRUMENTAL_LYRICS = "[Instrumental]"   # acestep.cpp's instrumental marker (request.cpp)
-CODES_HZ = 5.0                            # audio_codes run at 5 Hz: received length = codes x 0.2 s
+INSTRUMENTAL_LYRICS = "[Instrumental]"   # ACE-Step's instrumental marker
 FFMPEG_TIMEOUT_S = 600.0
 YUE2_BATCH_NOTE = ("batch 1 per variant: the CUDA flash-attention mask bug at batch > 1 is unfixed in ggml "
                    "ef4555b7 (ai-studio engine/yue2-cpp/BUILD.md)")

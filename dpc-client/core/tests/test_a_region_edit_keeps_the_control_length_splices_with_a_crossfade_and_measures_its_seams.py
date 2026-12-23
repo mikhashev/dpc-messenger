@@ -145,16 +145,6 @@ def test_a_source_that_is_not_a_whole_number_of_latent_frames_never_gets_a_windo
     assert "clamped_to_source" not in re_.engine_window((1.0, 2.0), control_frames=frames).as_dict()
 
 
-def test_the_repaint_request_is_acestep_cpps_repaint_with_every_take_in_one_batch_and_float_output():
-    w = re_.engine_window((10, 14), control_frames=60 * RATE)
-    body = json.loads(re_.build_repaint_request(caption="indie rock", lyrics="[verse]\nla", window=w, seed=7,
-                                                takes=2, inference_steps=8, synth_model="dit.gguf", vae="vae.gguf"))
-    assert body["task_type"] == "repaint" and body["synth_batch_size"] == 2 and body["seed"] == 7
-    assert body["output_format"] == "wav32"           # ace-server skips its peak normalisation for float
-    assert (body["repainting_start"], body["repainting_end"]) == (w.sent_start_s, w.sent_end_s)
-    assert body["caption"] == "indie rock" and body["synth_model"] == "dit.gguf" and body["vae"] == "vae.gguf"
-
-
 # -- the splice -------------------------------------------------------------------------------------
 
 def test_a_repaint_take_is_the_control_outside_the_splice_the_engine_inside_and_exactly_the_controls_length():

@@ -916,7 +916,7 @@ class MusicCapabilities:
         if js.acestep_withdrawn(job_type, key):
             return {"status": UNSUPPORTED, "reason": js.ACESTEP_WITHDRAWN_WORDS}
         if key == js.ENGINE_ACESTEP and self._engines:
-            engine = self.acestep_status_for(job_type)   # audio.cpp's or acestep.cpp's, by the runner's own rule
+            engine = self.acestep_status_for(job_type)   # always audio.cpp (acestep.cpp is retired)
         else:
             engine = (statuses or {}).get(key) or self.engine_status(key)
         same_style_yue2 = job_type == js.GENERATE_SIMILAR and key == js.ENGINE_YUE2

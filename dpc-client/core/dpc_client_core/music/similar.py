@@ -1054,7 +1054,7 @@ async def _cover_on_yue2(runner: Any, job: dict, prepared: _Prepared, engine: An
     await runner._start_engine(job_id, js.ENGINE_YUE2, engine, backbone=backbone, adapters=[])
     problem = getattr(engine, "transcriber_problem", lambda: "the supervisor does not report a transcriber")()
     if problem:
-        raise _JobFailure(f"yue2.cpp cannot transcribe the source: {problem}. A cover on acestep.cpp runs without "
+        raise _JobFailure(f"yue2.cpp cannot transcribe the source: {problem}. A cover on ACE-Step (audio.cpp) runs without "
                           "it (engine acestep)")
     have = {p["name"] for p in (await runner._get(job_id) or {}).get("payloads") or []}
     source_s = prepared.dress.qa_override["requested_s"] if prepared.dress.qa_override else float(params["duration_s"])

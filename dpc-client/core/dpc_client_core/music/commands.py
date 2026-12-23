@@ -1869,9 +1869,10 @@ class MusicCommandsMixin:
 
     @slow_command
     async def install_music_model_files(self, engine: Any = None) -> Dict[str, Any]:
-        """Ask the owner to download an engine's model files (`engine`: yue2, acestep, or an
-        audio.cpp package: `mel_band_roformer`, `acemusic`, `yue2-rs-ftw-4.6b-v2` or `yue2-rs-ftw-4.6b`; the
-        default engine when omitted), or the audio.cpp server itself (`audiocpp`, `managers/audiocpp_fetcher.py`): the Create
+        """Ask the owner to download an engine's model files (`engine`: `yue2` or an audio.cpp package such as
+        `ace_step`, `mel_band_roformer`, `acemusic`, `yue2-rs-ftw-4.6b-v2` or `yue2-rs-ftw-4.6b`; omitted uses the
+        default engine, mapping `acestep` to `ace_step`; explicit `engine="acestep"` returns `retired_engine`), or the
+        audio.cpp server itself (`audiocpp`, `managers/audiocpp_fetcher.py`): the Create
         panel's "Install model files" and the engine settings' Download buttons. It raises the model download
         consent dialog (`model_download_required` for the set's download name, with the weights' `licence`; an
         audio.cpp package's purpose names the precision `[music] audiocpp_<package>_precision` chooses); the
@@ -1879,7 +1880,7 @@ class MusicCommandsMixin:
         (`managers/music_model_fetcher.py`). The press is the owner's own request, so it is asked again each
         time and clears an earlier "don't remind me" (`reset_decline`). Files already present are answered at
         once with no dialog; a second press while the download runs gets the "already downloading" answer. Of the
-        engine programs only the audio.cpp server is downloaded here; yue2.cpp and acestep.cpp are not."""
+        engine programs only the audio.cpp server is downloaded here; yue2.cpp is not (`acestep.cpp` is retired)."""
         from ..managers import music_model_fetcher
         try:
             if engine == AUDIOCPP_KEY:

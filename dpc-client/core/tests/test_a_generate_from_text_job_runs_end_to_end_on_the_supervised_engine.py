@@ -240,6 +240,28 @@ async def test_a_failed_synth_fails_the_job_with_the_reason(home, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_an_engine_that_dies_mid_job_fails_it_and_the_next_job_restarts_it(home, monkeypatch):
+    free_env(monkeypatch, "crash_on_run")
+    async with Rig(home) as rig:
+        job = rig.store.create_job("generate_from_text", from_text())
+        rig.runner.wake()
+        job = await rig.wait_for(job["id"], DONE)
+        assert job["state"] == js.FAILED
+        assert "audio.cpp" in job["state_reason"]
+        await wait_until(lambda: rig.engine.state == "error")
+        assert not rig.engine.card_lease.granted
+
+        monkeypatch.setenv("FAKE_AUDIOCPP_MODE", "ace_step")
+        retry = rig.store.create_job("generate_from_text", from_text(variants=1))
+        assert retry["state"] == js.UNSUPPORTED  # proposals see the error state
+        await rig.engine.start()
+        again = rig.store.create_job("generate_from_text", from_text(variants=1))
+        rig.runner.wake()
+        again = await rig.wait_for(again["id"], DONE)
+        assert again["state"] == js.REVIEW, again["state_reason"]
+
+
+@pytest.mark.asyncio
 async def test_a_restart_resumes_queued_jobs_with_the_seed_already_written(home, monkeypatch):
     free_env(monkeypatch)
     strata = on_the_card("strata-a", "strata")

@@ -348,9 +348,9 @@ Synced lyrics come with the `[mm:ss]` each line starts at. A take that stopped a
 its last lines with no voice, and the alignment spreads them over the last second: those lines
 are marked `<- not sung`, with a note naming the first one.
 
-For acestep.cpp and ACE Music (`acemusic`) the language of sung lyrics is a param, `vocal_language` (a code such as `en`
+For ACE-Step 1.5 (`acestep` on `audio.cpp`) and ACE Music (`acemusic`) the language of sung lyrics is a param, `vocal_language` (a code such as `en`
 or `ru`; a code DPC does not know is refused with the list of accepted ones). Since commit
-`0b3d8633` DPC tells acestep.cpp the language instead of letting its model guess:
+`0b3d8633` DPC tells ACE-Step the language instead of letting its model guess:
 
 - Left out, DPC reads it from the lyrics text, and names none when it cannot tell.
 - With no text to read it from (`lyrics_mode: "new"` and no lyrics, where the engine writes

@@ -401,6 +401,68 @@ def test_instrumental_adapter_sends_tag_and_falls_back_when_missing_or_bad(tmp_p
     assert first_yue2_run["request"]["lyrics"] == y2.INSTRUMENTAL_LYRICS
 
 
+def test_yue2_audiocpp_fallback_uses_distinct_ace_step_payload_names(tmp_path, monkeypatch):
+    home, rec, ac_engine, _caps, store, runner, _library = _rig(
+        tmp_path, monkeypatch, with_ace=True, inst_name="test-inst")
+    loras = home / "models" / "music" / "yue2" / "loras"
+    inst_path = _write_adapter(loras, "test-inst.safetensors", ["layers.0.self_attn.q_proj.lora_A.weight"], name="test-inst")
+
+    async def scenario():
+        runner.start()
+        try:
+            # Case A: mid-run fallback after YuE2 already wrote run.v1/v2.request.json on audio.cpp.
+            monkeypatch.setenv("FAKE_AUDIOCPP_BAD_LORA", "yue2.ar_lora")
+            j_mid = store.create_job(js.GENERATE_FROM_TEXT, {
+                "engine": "yue2", "backbone": STOCK, "style": "ambient piano",
+                "lyrics": None, "duration_s": 30, "variants": 2, "seed": 21,
+            })
+            j_mid = await _wait_done(store, j_mid["id"])
+            assert j_mid["state"] == js.REVIEW, j_mid.get("state_reason")
+            mid_names = {p["name"] for p in j_mid["payloads"]}
+            assert {"run.v1.request.json", "run.v2.request.json",
+                    "run.ace_step.v1.request.json", "run.ace_step.v2.request.json"} <= mid_names
+            mid_takes = store.list_takes(j_mid["id"])
+            assert [t["engine"] for t in mid_takes] == ["audio.cpp", "audio.cpp"]
+            assert [t["payload"] for t in mid_takes] == [
+                "run.ace_step.v1.request.json", "run.ace_step.v2.request.json",
+            ]
+            out_mid = home / "music" / "generated" / j_mid["id"]
+            for sidecar_path in sorted(out_mid.glob("*.json")):
+                side = json.loads(sidecar_path.read_text(encoding="utf-8"))
+                assert set(side["payloads"]) == {"run.ace_step.v1.request.json", "run.ace_step.v2.request.json"}
+
+            # Case B (neighbour): pre-card fallback before YuE2 writes run.v1.request.json.
+            await runner.stop()
+            await ac_engine.stop("ui_stop")
+            monkeypatch.delenv("FAKE_AUDIOCPP_BAD_LORA", raising=False)
+            j_pre = store.create_job(js.GENERATE_FROM_TEXT, {
+                "engine": "yue2", "backbone": STOCK, "style": "ambient piano",
+                "lyrics": None, "duration_s": 30, "variants": 1, "seed": 22,
+            })
+            inst_path.unlink()
+            runner.start()
+            j_pre = await _wait_done(store, j_pre["id"])
+            assert j_pre["state"] == js.REVIEW, j_pre.get("state_reason")
+            pre_names = {p["name"] for p in j_pre["payloads"]}
+            assert "run.v1.request.json" in pre_names
+            assert not any(n.startswith("run.ace_step.") for n in pre_names)
+            [pre_take] = store.list_takes(j_pre["id"])
+            assert pre_take["payload"] == "run.v1.request.json"
+            out_pre = home / "music" / "generated" / j_pre["id"]
+            pre_side = json.loads(next(out_pre.glob("*.json")).read_text(encoding="utf-8"))
+            assert set(pre_side["payloads"]) == {"run.v1.request.json"}
+        finally:
+            await runner.stop()
+            await ac_engine.stop("ui_stop")
+
+    asyncio.run(scenario())
+
+    runs = _recorded(rec, "tasks-run")
+    ace_runs = [r for r in runs if r.get("model") == "ace_step"]
+    assert len(ace_runs) == 3
+    assert [r["request"]["seed"] for r in ace_runs] == [21, 22, 22]
+
+
 # -- 4. capabilities.py -------------------------------------------------------------------------
 
 

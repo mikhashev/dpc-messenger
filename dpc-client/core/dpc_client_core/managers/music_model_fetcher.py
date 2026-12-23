@@ -2,8 +2,7 @@
 Music Model Fetcher: the model files of the music engines, from Hugging Face, pinned.
 
 Download modules in the sense of `ModelDownloadService` (`_OTHER_DOWNLOADS`): `yue2-models`
-(yue2.cpp's YuE2 3B Q8 backbone and its VAE), `acestep-models` (acestep.cpp's four GGUF files),
-and one per audio.cpp package DPC runs (ADR-058): `audiocpp-mel-band-roformer-models`, `audiocpp-ace-music-models`, `audiocpp-sheetsage2-models`,
+(yue2.cpp's YuE2 3B Q8 backbone and its VAE), and one per audio.cpp package DPC runs (ADR-058): `audiocpp-ace-step-models`, `audiocpp-mel-band-roformer-models`, `audiocpp-ace-music-models`, `audiocpp-sheetsage2-models`,
 `audiocpp-qwen3-asr-models`, `audiocpp-gigaam-asr-models`, `audiocpp-gigaam-vad-models`, `audiocpp-rosvot-models`,
 `audiocpp-whisper-large-v3-turbo-models`, `audiocpp-yue2-audio-tokenizer-models` (the tokenizer head and the MERT
 file it reads, `AudioCppPackageSet.COMPANIONS`, for a same-style song on audio.cpp),
@@ -24,8 +23,7 @@ where a program is missing the Create panel says so and offers nothing.
 
 **Where the files go** is where each engine reads them first: yue2.cpp's `serveurperso/`
 subfolder of `[music] yue2_models_dir` (`music/yue2.py` `BACKBONE_FILES["stock"]`,
-`VAE_FILES`), acestep.cpp's `[music] acestep_models_dir` itself (`music/acestep.py`
-`MODEL_FILES`). The service gets the folder from `download_config(settings)`, read the way
+`VAE_FILES`), and audio.cpp's `[music] audiocpp_models_dir`. The service gets the folder from `download_config(settings)`, read the way
 the engine reads it (`read_config`), so a folder the person set is the one filled.
 
 **Present** means the pinned file is at its place with the pinned size, or (yue2.cpp) the
