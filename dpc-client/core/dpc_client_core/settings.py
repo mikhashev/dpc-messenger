@@ -308,7 +308,6 @@ _PERCENT_LITERAL_KEYS: FrozenSet[tuple] = frozenset({
     ('music', 'yue2_instrumental_adapter'),  # set_music_settings
     ('music', 'audiocpp_binary'),          # set_music_settings (the path parameters)
     ('music', 'audiocpp_models_dir'),      # set_music_settings (the path parameters)
-    ('music', 'describe_alias'),           # set_music_settings
     ('music', 'export_dir'),               # set_music_settings
     ('knowledge', 'cold_fallback_provider'),  # set_knowledge_extraction_settings
     ('voice_messages', 'mime_types'),      # set_voice_messages_settings
