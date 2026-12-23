@@ -287,9 +287,9 @@ def test_yue2_cpp_is_never_started_with_an_rs_ftw_backbone(backbone):
 
 
 @pytest.mark.parametrize("yue2_state,package,available,engine_id", [
-    ("stopped", True, True, "acestep.cpp"),         # yue2.cpp answers for YuE2 as before (the probe's default id)
-    ("not_installed", True, True, "audio.cpp"),     # only audio.cpp: YuE2 runs there with RS-FTW
-    ("not_installed", False, False, "acestep.cpp"),  # neither: yue2.cpp's own reason
+    ("stopped", True, True, "audio.cpp"),           # probe has default engine_id (audio.cpp)
+    ("not_installed", True, True, "audio.cpp"),       # only audio.cpp: YuE2 runs there with RS-FTW
+    ("not_installed", False, False, "audio.cpp"),     # neither: probe's default engine_id
 ], ids=["yue2.cpp here", "only audio.cpp", "neither"])
 def test_yue2_is_offered_on_audio_cpp_when_yue2_cpp_is_missing(tmp_path, yue2_state, package, available, engine_id):
     home = tmp_path / "dpc"

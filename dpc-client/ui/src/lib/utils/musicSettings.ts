@@ -14,12 +14,6 @@
 
 /** The `[music]` keys the two music forms cover, as the command answers them. */
 export interface MusicSettings {
-    // acestep.cpp — read at every start of that engine
-    acestep_binary: string;
-    acestep_models_dir: string;
-    acestep_port: number;
-    acestep_idle_stop_s: number;
-    acestep_device: string;
     // yue2.cpp — read at every start of that engine
     yue2_binary: string;
     yue2_models_dir: string;
@@ -38,7 +32,7 @@ export interface MusicSettings {
     // the precision of each audio.cpp package (audio.cpp's own words) — read at every job
     audiocpp_mel_band_roformer_precision: string;
     audiocpp_ace_music_precision: string;
-    /** ACE-Step 1.5 Turbo on audio.cpp (family `ace_step`; acestep.cpp's own key is `acestep`, a different word). */
+    /** ACE-Step 1.5 Turbo on audio.cpp (family `ace_step`). */
     audiocpp_ace_step_precision: string;
     audiocpp_qwen3_asr_precision: string;
     audiocpp_gigaam_asr_precision: string;
@@ -120,8 +114,6 @@ export function describeLegacyWarning(alias: string, capsReason?: string | null)
 /** The reader's own defaults, shown while the form waits for the command's answer. */
 export function emptyMusicSettings(): MusicSettings {
     return {
-        acestep_binary: '', acestep_models_dir: '', acestep_port: 9995, acestep_idle_stop_s: 300,
-        acestep_device: '',
         yue2_binary: '', yue2_models_dir: '', yue2_backbone: 'stock', yue2_port: 9994,
         yue2_idle_stop_s: 300, yue2_adapters_dir: '', yue2_instrumental_adapter: '',
         yue2_device: '', yue2_max_seq: 0,
@@ -160,11 +152,6 @@ export function normaliseMusicSettings(data: any): MusicSettings {
     };
     const backbone = text('yue2_backbone', base.yue2_backbone);
     return {
-        acestep_binary: text('acestep_binary', base.acestep_binary),
-        acestep_models_dir: text('acestep_models_dir', base.acestep_models_dir),
-        acestep_port: figure('acestep_port', base.acestep_port, 0),
-        acestep_idle_stop_s: figure('acestep_idle_stop_s', base.acestep_idle_stop_s, 0),
-        acestep_device: ENGINE_DEVICES.includes(text('acestep_device', '')) ? text('acestep_device', '') : '',
         yue2_binary: text('yue2_binary', base.yue2_binary),
         yue2_models_dir: text('yue2_models_dir', base.yue2_models_dir),
         yue2_backbone: YUE2_BACKBONES.includes(backbone) ? backbone : base.yue2_backbone,

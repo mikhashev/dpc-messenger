@@ -407,7 +407,7 @@ async def _rig(tmp_path, monkeypatch, describer=None):
     record = tmp_path / "posts"
     monkeypatch.setenv("FAKE_YUE2_MODE", "")
     monkeypatch.setenv("FAKE_YUE2_RECORD", str(record))
-    monkeypatch.setenv("FAKE_ACESTEP_MODE", "")
+    monkeypatch.setenv("FAKE_AUDIOCPP_MODE", "")
     models = install_fake_yue2(tmp_path, voices=())
     install_fake_engine(tmp_path)
     _install_tokenizer(models)

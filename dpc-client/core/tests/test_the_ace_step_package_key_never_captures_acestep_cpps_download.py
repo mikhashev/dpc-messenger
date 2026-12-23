@@ -51,8 +51,7 @@ def host(tmp_path):
 
 def test_the_two_words_are_two_sets_and_no_package_set_is_filed_under_acestep():
     assert "acestep" not in mmf.AUDIOCPP_PACKAGE_SETS and mmf.AUDIOCPP_PACKAGE_SETS["ace_step"] is mmf.AUDIOCPP_ACE_STEP_MODELS
-    assert mmf.SETS["acestep"] is mmf.ACESTEP_MODELS and mmf.SETS["ace_step"] is mmf.AUDIOCPP_ACE_STEP_MODELS
-    assert mmf.ACESTEP_MODELS.DOWNLOAD_NAME == "acestep-models"
+    assert "acestep" not in mmf.SETS and mmf.SETS["ace_step"] is mmf.AUDIOCPP_ACE_STEP_MODELS
     assert mmf.AUDIOCPP_ACE_STEP_MODELS.DOWNLOAD_NAME == "audiocpp-ace-step-models"
     # The package set's engine word is the key it is downloaded by, and audio.cpp's family word.
     assert (mmf.AUDIOCPP_ACE_STEP_MODELS.ENGINE, mmf.AUDIOCPP_ACE_STEP_MODELS.FAMILY) == ("ace_step", ac.ACE_STEP_FAMILY)
@@ -64,12 +63,11 @@ def test_the_two_words_are_two_sets_and_no_package_set_is_filed_under_acestep():
 @pytest.mark.asyncio
 async def test_downloading_acestep_still_reaches_acestep_cpps_set_and_ace_step_reaches_audio_cpps(host):
     out = await CoreService.install_music_model_files(host, "acestep")
-    assert out["download_name"] == "acestep-models" and host.asked == ["acestep"]
-    [required] = host.api.named("model_download_required")
-    assert required["model_name"] == "acestep-models"
+    assert out["status"] == "error" and out["code"] == "retired_engine" and "ace_step" in out["message"]
+    assert host.api.named("model_download_required") == []
     # The neighbour: the audio.cpp package word reaches the audio.cpp engine and its own set.
     out = await CoreService.install_music_model_files(host, "ace_step")
-    assert out["download_name"] == "audiocpp-ace-step-models" and host.asked == ["acestep", "audiocpp"]
+    assert out["download_name"] == "audiocpp-ace-step-models" and host.asked == ["audiocpp"]
 
 
 @pytest.mark.asyncio

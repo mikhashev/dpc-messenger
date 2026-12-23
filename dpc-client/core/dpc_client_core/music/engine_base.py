@@ -1,7 +1,7 @@
 """What the DPC-supervised music engines share (ADR-051 D30, D35; SPEC §12 decisions 31, 40).
 
-DPC runs two music engines as child servers: acestep.cpp (`music/acestep.py`) and yue2.cpp
-(`music/yue2.py`). Both come from the same author and speak the same job protocol on
+DPC runs music engines as child servers: yue2.cpp (`music/yue2.py`) and audio.cpp
+(`music/audiocpp.py`, ADR-058; legacy `acestep.cpp` is retired). The yue2.cpp supervisor speaks its job protocol on
 loopback: `GET /health` answers `{"status": "ok"}`, `GET /props` names the version and the
 models, a job is a `POST` that answers `{"id": ...}`, `GET /job?id=N` polls it,
 `GET /job?id=N&result=1` fetches the result, and `POST /job?id=N&cancel=1` cancels it.

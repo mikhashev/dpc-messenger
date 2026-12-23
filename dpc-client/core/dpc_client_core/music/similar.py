@@ -119,7 +119,6 @@ from . import qc as qc_
 from . import rosvot_score as rs
 from . import vocal_language
 from . import web_sources
-from .acestep import MODEL_FILES
 from .engine_base import MusicEngineError
 from .jobs import MusicJobError
 
@@ -174,8 +173,8 @@ INSTRUMENTAL_LYRICS = "[Instrumental]"
 TITLE_PREFIX = {js.GENERATE_SIMILAR: "Same style as", js.COVER: "Cover of",
                 js.GENERATE_FROM_LYRICS: "From the lyrics of"}
 TASK_TYPE = {js.GENERATE_SIMILAR: "text2music", js.COVER: "cover", js.GENERATE_FROM_LYRICS: "text2music"}
-ENGINE_IDS = {js.ENGINE_ACESTEP: "acestep.cpp", js.ENGINE_YUE2: "yue2.cpp"}
-# acestep.cpp's LM metadata a kept attribute fills (src/request.h: bpm, keyscale, timesignature).
+ENGINE_IDS = {js.ENGINE_ACESTEP: "audio.cpp", js.ENGINE_YUE2: "yue2.cpp"}
+# ACE-Step metadata a kept attribute fills (audio.cpp options: bpm, keyscale, timesignature).
 KEEP_TO_LM = {"bpm": "bpm", "key": "keyscale", "timesig": "timesignature"}
 # yue2.cpp's semantic preset caps the music at 9000 frames (e646d52 src/sampling.h:47).
 YUE2_SEMANTIC_MAX_TOKENS = 9000
@@ -261,43 +260,6 @@ def text_view(params: Mapping[str, Any], style: Optional[str] = None) -> Dict[st
 def _keep_metadata(params: Mapping[str, Any]) -> Dict[str, Any]:
     keep = params.get("keep") or {}
     return {lm_key: keep[k] for k, lm_key in KEEP_TO_LM.items() if k in keep}
-
-
-def build_song_lm_body(params: Mapping[str, Any], seed: int, source_language: Optional[str] = None) -> bytes:
-    """acestep.cpp's `/lm` body for a text2music song job: the from-text body with the lyrics as sent
-    and the kept metadata."""
-    from .runner import build_lm_body, vocal_language_for
-    req = json.loads(build_lm_body(text_view(params), seed).decode("utf-8"))
-    req["lyrics"] = engine_lyrics(params)
-    # Again, against the lyrics this body sends: the text view has none for new lyrics the LM writes.
-    req.pop("vocal_language", None)
-    language = vocal_language_for(params, req["lyrics"], source_language)
-    if language:
-        req["vocal_language"] = language
-    req.update(_keep_metadata(params))
-    return json.dumps(req, ensure_ascii=False).encode("utf-8")
-
-
-def build_cover_body(params: Mapping[str, Any], seed: int) -> bytes:
-    """acestep.cpp's `/synth` request of a cover (the source goes beside it as the `audio` part). A cover runs no
-    LM, so the `vocal_language` here is all acestep.cpp is told (else `unknown`, src/pipeline-synth-ops.cpp:417)."""
-    from .runner import vocal_language_for
-    language = vocal_language_for(params, engine_lyrics(params))
-    req: Dict[str, Any] = {
-        "task_type": "cover",
-        "caption": caption_sent(params),
-        "lyrics": lyrics_text(params) or "",
-        **({"vocal_language": language} if language else {}),
-        "audio_cover_strength": params["cover_strength"],
-        **_keep_metadata(params),
-        "seed": seed,
-        "synth_batch_size": params["variants"],
-        "inference_steps": js.FROM_TEXT_INFERENCE_STEPS,
-        "output_format": js.ENGINE_OUTPUT_FORMAT,
-        "synth_model": MODEL_FILES["dit"],
-        "vae": MODEL_FILES["vae"],
-    }
-    return json.dumps(req, ensure_ascii=False).encode("utf-8")
 
 
 def build_yue2_song_body(params: Mapping[str, Any], seed: int, abc: Optional[str] = None, *,
@@ -487,9 +449,9 @@ def on_audiocpp(runner: Any, job: Mapping[str, Any]) -> bool:
 
 
 def on_ace_step(runner: Any, job: Mapping[str, Any]) -> bool:
-    """Whether a song job runs ACE-Step on audio.cpp, as `runner.acestep_runs_on_audiocpp` decided at the start of its
-    run (only a cover moves: `audiocpp.ACE_STEP_ON_AUDIOCPP_JOBS`)."""
-    return bool(runner._acestep_on_audiocpp.get(job["id"]))
+    """Whether a song job runs ACE-Step on audio.cpp: always true for `engine == 'acestep'`
+    (`acestep.cpp` is retired)."""
+    return job["params"].get("engine") == js.ENGINE_ACESTEP
 
 
 def build_ace_step_cover_body(params: Mapping[str, Any], seed: int) -> bytes:
@@ -527,11 +489,9 @@ async def run_song_job(runner: Any, job: dict) -> None:
     try:
         if key == js.ENGINE_YUE2:
             await runner.yue2_runs_on_audiocpp(job)
-        elif key == js.ENGINE_ACESTEP:
-            await runner.acestep_runs_on_audiocpp(job)
-        engine = runner.engines.find(ac.KEY if on_audiocpp(runner, job) or on_ace_step(runner, job) else key)
+        engine = runner.engines.find(ac.KEY if on_audiocpp(runner, job) or key == js.ENGINE_ACESTEP else key)
         vram_mib: Optional[int] = None
-        if on_ace_step(runner, job):
+        if key == js.ENGINE_ACESTEP:
             ask = getattr(engine, "ace_step_problem", None)
             if engine is None or not callable(ask):
                 await runner._refuse(job_id, f"audio.cpp is not set up in this DPC; {ac.ACE_STEP_NAME} runs on it")
@@ -668,8 +628,7 @@ async def _track_language(runner: Any, library: Any, track_id: str) -> Optional[
 
 async def _prepare(runner: Any, job: dict, out_dir: Path, source_wav: Path) -> _Prepared:
     """The source, the decoded audio and the payloads, while the job is still `queued`."""
-    from .runner import LM_PAYLOAD, SYNTH_PAYLOAD, _JobFailure, _file_sha256, job_request_title, read_wav_info, \
-        variant_seed, yue2_request_name
+    from .runner import _JobFailure, _file_sha256, job_request_title, read_wav_info, variant_seed, yue2_request_name
     job_id, job_type, params = job["id"], job["type"], job["params"]
     track_id = job["track_id"]
     library = await runner._library()
@@ -748,13 +707,7 @@ async def _prepare(runner: Any, job: dict, out_dir: Path, source_wav: Path) -> _
 
     lm_body = b""
     key = params["engine"]
-    if key == js.ENGINE_ACESTEP and job_type != js.COVER:
-        if LM_PAYLOAD in have:
-            lm_body = await runner._call(runner.store.read_payload, job_id, LM_PAYLOAD)
-        else:
-            lm_body = build_song_lm_body(params, seed, await _source_language(runner, library, track_id, params))
-            await runner._call(runner.store.write_payload, job_id, LM_PAYLOAD, lm_body, endpoint="/lm")
-    elif key == js.ENGINE_ACESTEP and on_ace_step(runner, job):
+    if key == js.ENGINE_ACESTEP:
         from .runner import ace_music_request_name
         for index in range(int(params["variants"])):
             name = ace_music_request_name(index + 1)
@@ -762,9 +715,6 @@ async def _prepare(runner: Any, job: dict, out_dir: Path, source_wav: Path) -> _
                 await runner._call(runner.store.write_payload, job_id, name,
                                    build_ace_step_cover_body(params, variant_seed(seed, index)),
                                    endpoint="/v1/tasks/run")
-    elif key == js.ENGINE_ACESTEP and SYNTH_PAYLOAD not in have:
-        await runner._call(runner.store.write_payload, job_id, SYNTH_PAYLOAD, build_cover_body(params, seed),
-                           endpoint="/synth")
     elif key == js.ENGINE_YUE2 and job_type == js.GENERATE_SIMILAR:
         pass        # its bodies wait for the codes, on the card (`_same_style_on_yue2`)
     elif key == js.ENGINE_YUE2 and job_type == js.COVER and on_audiocpp(runner, job):
@@ -796,8 +746,6 @@ async def _prepare(runner: Any, job: dict, out_dir: Path, source_wav: Path) -> _
     for k in ("kept", "melody_source", "cover_strength", "cot", "vocal_only", "lyrics_source", js.VOCAL_NOTES_PARAM):
         if k in params:
             song[k] = params[k]
-    if job_type != js.COVER and params["reference"] == "audio" and key == js.ENGINE_ACESTEP:
-        song["reference_role"] = "acestep.cpp ref_audio: a timbre reference; style steering not verified"
     style: Optional[str] = None
     if job_type == js.GENERATE_SIMILAR and key == js.ENGINE_YUE2:
         song["reference_role"] = (f"audio.cpp semantic_prefix: {SIMILAR_UNVERIFIED}" if on_audiocpp(runner, job)
@@ -856,12 +804,10 @@ async def _on_the_card(runner: Any, job: dict, prepared: _Prepared, engine: Any)
     runner._song_dress[job_id] = prepared.dress
     engine_job: List[Optional[str]] = [None]
     try:
-        if job_type == js.COVER and key == js.ENGINE_ACESTEP and on_ace_step(runner, job):
+        if job_type == js.COVER and key == js.ENGINE_ACESTEP:
             await runner._produce_ace_music(job_id, text_view(params), prepared.seed, engine,
                                             runner._song_precision.get(job_id), ace_step=True,
                                             source=prepared.source_wav, task_type=TASK_TYPE[job_type])
-        elif job_type == js.COVER and key == js.ENGINE_ACESTEP:
-            await _cover_on_acestep(runner, job, prepared, engine, engine_job)
         elif job_type == js.COVER and on_audiocpp(runner, job):
             await _cover_on_audiocpp(runner, job, prepared, engine)
         elif job_type == js.COVER:
@@ -873,11 +819,8 @@ async def _on_the_card(runner: Any, job: dict, prepared: _Prepared, engine: Any)
         elif on_audiocpp(runner, job):
             await runner._produce_yue2_on_audiocpp(job_id, text_view(params), prepared.seed, engine,
                                                    runner._song_precision.get(job_id))
-        elif key == js.ENGINE_YUE2:
-            await runner._produce_yue2(job_id, text_view(params), prepared.seed, engine, engine_job)
         else:
-            await runner._produce(job_id, text_view(params), prepared.lm_body, prepared.seed, engine_job, engine,
-                                  synth_files=prepared.files or None)
+            await runner._produce_yue2(job_id, text_view(params), prepared.seed, engine, engine_job)
     except _Cancelled:
         if engine_job[0] is not None and engine.alive():
             await engine.cancel(engine_job[0])
@@ -887,72 +830,6 @@ async def _on_the_card(runner: Any, job: dict, prepared: _Prepared, engine: Any)
         logger.warning("music: %s job %s failed: %s", job_type, job_id, reason)
         if not await runner._cancelled(job_id):
             await runner._fail(job_id, reason)
-
-
-async def _cover_on_acestep(runner: Any, job: dict, prepared: _Prepared, engine: Any,
-                            engine_job: List[Optional[str]]) -> None:
-    """One multipart `/synth` (task cover, the source as `audio`) with every variant in its batch."""
-    from .runner import SYNTH_PAYLOAD, _JobFailure, _range_sha256, job_request_title, multipart_boundary, slug_of, \
-        split_multipart_file
-    job_id, params = job["id"], job["params"]
-    variants = int(params["variants"])
-    view = text_view(params)
-    await runner._progress(job_id, 0.05)
-    await runner._start_engine(job_id, js.ENGINE_ACESTEP, engine)
-    await runner._progress(job_id, 0.1)
-    synth_body = await runner._call(runner.store.read_payload, job_id, SYNTH_PAYLOAD)
-    out_dir = runner.generated_root / job_id
-    multipart = out_dir / MULTIPART_PART
-    ctype, _ = await runner._engine_job(job_id, engine, "/synth", synth_body, engine_job, dest=multipart,
-                                        files=prepared.files)
-    await runner._check(job_id)
-    parts = await asyncio.to_thread(split_multipart_file, multipart, multipart_boundary(ctype))
-    audio = [(h, a, b) for h, a, b in parts if "audio/" in h.lower()]
-    latents = [(h, a, b) for h, a, b in parts if "audio/" not in h.lower()]
-    if len(audio) != variants:
-        raise _JobFailure(f"acestep.cpp returned {len(audio)} audio part(s) for a cover of {variants} variants")
-    await runner._progress(job_id, 0.8)
-    identity = await asyncio.to_thread(engine.identity)
-    request = json.loads(synth_body.decode("utf-8"))
-    now = await runner._get(job_id)
-    source_job = now or job
-    payloads = {p["name"]: p["sha256"] for p in source_job.get("payloads") or []
-                if p["name"] in (SONG_PAYLOAD, SYNTH_PAYLOAD)}
-    seed = prepared.seed
-    req_title = job_request_title(source_job)
-    slug = slug_of(req_title or f"{params['source_title']}-cover")
-    version = identity.get("version") or ""
-    for index, (_h, a, b) in enumerate(audio):
-        await runner._check(job_id)
-        variant = index + 1
-        latent_sha = None
-        if index < len(latents):
-            latent_sha = await asyncio.to_thread(_range_sha256, multipart, latents[index][1], latents[index][2])
-
-        def make_record(facts: Dict[str, Any], index: int = index, variant: int = variant) -> Dict[str, Any]:
-            return prov.build_acestep_record(
-                job_id=job_id, variant=variant, params=view, identity=identity, lm_request=request, lm_result={},
-                synth_request=request, seed=seed, batch_size=variants, batch_index=index, window_s=None,
-                payloads=payloads, requested_by=source_job.get("requested_by"),
-                job_request=source_job.get("request"), **facts)
-
-        await runner._store_take(
-            job_id, view, out_dir, slug, variant, multipart, a, b, latent_sha=latent_sha, provenance=make_record,
-            artist="DPC (acestep.cpp)",
-            comment=(f"Cover by DPC with acestep.cpp {version} of library track {job['track_id']}; job {job_id}, "
-                     f"variant {variant}, seed {seed}, synth batch {index}/{variants}").replace("  ", " "),
-            tags={"DPC_SEED": str(seed), "DPC_SYNTH_BATCH_SIZE": str(variants), "DPC_SYNTH_BATCH_INDEX": str(index),
-                  "DPC_COVER_OF": str(params.get("source_content_hash") or "")},
-            record={"engine": {k: identity.get(k) for k in ("engine", "version", "binaries", "server_args")},
-                    "models": identity.get("models"), "payloads": payloads, "seed": seed,
-                    "variant_seed": seed + index, "synth_batch_size": variants, "synth_batch_index": index,
-                    "inference_steps": js.FROM_TEXT_INFERENCE_STEPS, "synth_model": MODEL_FILES["dit"],
-                    "audio_cover_strength": params["cover_strength"]},
-            take={"seed": seed, "synth_batch_size": variants, "synth_batch_index": index, "payload": SYNTH_PAYLOAD,
-                  "engine": identity.get("engine") or "acestep.cpp", "lm_seed": None})
-        await runner._progress(job_id, round(0.8 + 0.2 * variant / variants, 4))
-    await runner._check(job_id)
-    await runner._complete_generation(job_id)
 
 
 async def _transcribe(runner: Any, job_id: str, engine: Any, wav: Path, melody_only: bool,
@@ -1177,7 +1054,7 @@ async def _cover_on_yue2(runner: Any, job: dict, prepared: _Prepared, engine: An
     await runner._start_engine(job_id, js.ENGINE_YUE2, engine, backbone=backbone, adapters=[])
     problem = getattr(engine, "transcriber_problem", lambda: "the supervisor does not report a transcriber")()
     if problem:
-        raise _JobFailure(f"yue2.cpp cannot transcribe the source: {problem}. A cover on acestep.cpp runs without "
+        raise _JobFailure(f"yue2.cpp cannot transcribe the source: {problem}. A cover on ACE-Step (audio.cpp) runs without "
                           "it (engine acestep)")
     have = {p["name"] for p in (await runner._get(job_id) or {}).get("payloads") or []}
     source_s = prepared.dress.qa_override["requested_s"] if prepared.dress.qa_override else float(params["duration_s"])

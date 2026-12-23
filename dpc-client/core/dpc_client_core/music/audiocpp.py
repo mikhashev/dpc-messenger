@@ -661,7 +661,7 @@ def ace_step_audiocpp_problem(job_type: str, engine: Any) -> Optional[str]:
     it does: the ONE rule the runner, the capability report, the form's "runs on" words and the door all ask, so the
     engine a job runs on, the one the report names and the reason of a refusal never disagree. audio.cpp runs it when the
     job type is one it carries (`ACE_STEP_ON_AUDIOCPP_JOBS`) and both its server and the chosen ACE-Step package are here
-    (`AudioCppServer.ace_step_problem`); otherwise acestep.cpp does, as before. A type withdrawn from ACE-Step
+    (`AudioCppServer.ace_step_problem`; `acestep.cpp` is retired, ADR-058). A type withdrawn from ACE-Step
     answers `ACE_STEP_WITHDRAWN`: no ACE-Step engine runs it. No path in the words: the report
     reaches peers. Blocking (a few `stat`s)."""
     if job_type not in ACE_STEP_ON_AUDIOCPP_JOBS:

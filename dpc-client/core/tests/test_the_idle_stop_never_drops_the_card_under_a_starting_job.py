@@ -65,7 +65,7 @@ def _gate_stop_wait(monkeypatch, engine, proc):
 
 @pytest.mark.asyncio
 async def test_idle_unload_waiting_in_proc_wait_keeps_the_card_when_in_use_enters_and_starts(ace, monkeypatch):
-    engine = make_engine(ace, settings={"acestep_idle_stop_s": "0.1"})
+    engine = make_engine(ace, settings={"audiocpp_idle_stop_s": "0.1"})
     allow_exit = asyncio.Event()
     try:
         await asyncio.wait_for(engine.start(), 30)
@@ -93,7 +93,7 @@ async def test_idle_unload_waiting_in_proc_wait_keeps_the_card_when_in_use_enter
         await asyncio.wait_for(job, 30)
         assert started_ok is True
         assert engine.alive() and engine.state == "running"
-        assert holding() == ["music:acestep"]
+        assert holding() == ["music:audiocpp"]
 
         # The new child also gets a working idle timer that unloads once idle again.
         await wait_until(lambda: not engine.alive(), timeout=10)
@@ -107,7 +107,7 @@ async def test_idle_unload_waiting_in_proc_wait_keeps_the_card_when_in_use_enter
 
 @pytest.mark.asyncio
 async def test_idle_loop_rechecks_busy_under_the_lock_before_stopping(ace, monkeypatch):
-    engine = make_engine(ace, settings={"acestep_idle_stop_s": "0.1"})
+    engine = make_engine(ace, settings={"audiocpp_idle_stop_s": "0.1"})
     try:
         await asyncio.wait_for(engine.start(), 30)
         proc = engine._proc
@@ -144,7 +144,7 @@ async def test_idle_loop_rechecks_busy_under_the_lock_before_stopping(ace, monke
 
 @pytest.mark.asyncio
 async def test_idle_loop_stands_down_when_draining_starts_before_lock(ace, monkeypatch):
-    engine = make_engine(ace, settings={"acestep_idle_stop_s": "0.1"})
+    engine = make_engine(ace, settings={"audiocpp_idle_stop_s": "0.1"})
     try:
         await asyncio.wait_for(engine.start(), 30)
         lock = engine._the_lock()
@@ -180,7 +180,7 @@ async def test_idle_loop_stands_down_when_draining_starts_before_lock(ace, monke
 @pytest.mark.asyncio
 async def test_runner_job_completes_when_arriving_during_idle_unload_proc_wait(ace, monkeypatch):
     allow_exit = asyncio.Event()
-    async with Rig(ace, start_runner=False, engine_settings={"acestep_idle_stop_s": "0.1"}) as rig:
+    async with Rig(ace, start_runner=False, engine_settings={"audiocpp_idle_stop_s": "0.1"}) as rig:
         try:
             await asyncio.wait_for(rig.engine.start(), 30)
             in_wait, allow_exit = _gate_stop_wait(monkeypatch, rig.engine, rig.engine._proc)
@@ -203,7 +203,7 @@ async def test_runner_job_completes_when_arriving_during_idle_unload_proc_wait(a
 
 @pytest.mark.asyncio
 async def test_contender_waiting_during_idle_unload_proc_wait_still_gets_the_released_card(ace, monkeypatch, fast):
-    engine = make_engine(ace, settings={"acestep_idle_stop_s": "0.1"})
+    engine = make_engine(ace, settings={"audiocpp_idle_stop_s": "0.1"})
     allow_exit = asyncio.Event()
     try:
         await asyncio.wait_for(engine.start(), 30)

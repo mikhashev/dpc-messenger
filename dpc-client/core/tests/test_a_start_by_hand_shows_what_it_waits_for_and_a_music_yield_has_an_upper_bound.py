@@ -19,7 +19,7 @@ from dpc_client_core.managers import card_lease
 from dpc_client_core.managers import llama_server_supervisor as base_mod
 from dpc_client_core.music import commands
 from dpc_client_core.music.engine_base import STOP_GRACE_S, card_wait_words_for_a_start
-from tests._acestep_helpers import FakeAceStepServer
+from tests._acestep_helpers import FakeAudioCppAceStepServer
 from tests._card_lease_helpers import BOUND, fast, music, nothing_left, until, whisper  # noqa: F401
 from tests._music_job_commands_helpers import Service, without_tools
 from tests._yue2_helpers import FakeYue2Server, install_both, yue2_env
@@ -34,10 +34,10 @@ def _row(alias):
 
 def _service(home, monkeypatch):
     without_tools(monkeypatch)
-    monkeypatch.setattr(commands, "AceStepServer", FakeAceStepServer)
+    monkeypatch.setattr(commands, "AudioCppServer", FakeAudioCppAceStepServer)
     monkeypatch.setattr(commands, "Yue2Server", FakeYue2Server)
     service = Service(home)
-    service.settings.get = lambda section, key, fallback=None: "0" if key in ("acestep_port", "yue2_port") else fallback
+    service.settings.get = lambda section, key, fallback=None: "0" if key in ("audiocpp_port", "yue2_port") else fallback
     events = []
     service._music_broadcast = lambda event, payload: events.append((event, payload))
     return service, events
@@ -153,8 +153,8 @@ async def test_a_start_by_hand_behind_the_other_music_engine_says_at_most_thirty
         starting = asyncio.create_task(svc.start_music_engine(engine="yue2"))
         await until(lambda: any(_waits(events)))
         shown = next(w for w in _waits(events) if w)
-        assert shown["behind"] == ["acestep.cpp"] and shown["wait_s"] == 30.0 and shown["upper_bound"] is True
-        assert shown["text"].endswith("acestep.cpp is letting go, at most about 30 s"), shown["text"]
+        assert shown["behind"] == ["audio.cpp"] and shown["wait_s"] == 30.0 and shown["upper_bound"] is True
+        assert shown["text"].endswith("audio.cpp is letting go, at most about 30 s"), shown["text"]
         gate.set()
         started = await asyncio.wait_for(starting, 30)
         assert started["status"] == "ok" and _waits(events)[-1] is None

@@ -154,11 +154,11 @@ describe('a refused save', () => {
     it('a batch of two that are both bad: each shows its own message', async () => {
         const { r, release, head } = gated(() => refused('no', 'config'));
         r.form.yue2_port = 70000;
-        r.form.acestep_port = 70001;
-        void r.auto.commit('yue2_port'); void r.auto.commit('acestep_port');
+        r.form.audiocpp_port = 70001;
+        void r.auto.commit('yue2_port'); void r.auto.commit('audiocpp_port');
         release();
         await head;
-        expect(r.log.filter(l => l.startsWith('refused:'))).toEqual(['refused:yue2_port:no', 'refused:acestep_port:no']);
+        expect(r.log.filter(l => l.startsWith('refused:'))).toEqual(['refused:yue2_port:no', 'refused:audiocpp_port:no']);
     });
 
     it('a single key refused as "config" shows the message once and is not retried', async () => {
@@ -239,10 +239,10 @@ describe('a load that lands while the form is held', () => {
 describe('draftForKeys', () => {
     it('takes only the named keys from the form and the rest from the stored copy', () => {
         const stored = emptyMusicSettings();
-        const form = { ...stored, yue2_port: 1, acestep_port: 2 };
+        const form = { ...stored, yue2_port: 1, audiocpp_port: 2 };
         const out = draftForKeys(stored, form, ['yue2_port']);
         expect(out.yue2_port).toBe(1);
-        expect(out.acestep_port).toBe(stored.acestep_port);
+        expect(out.audiocpp_port).toBe(stored.audiocpp_port);
     });
 });
 
@@ -276,13 +276,13 @@ describe('an emptied number field', () => {
         const r = rig(async () => { if (first) { first = false; await gate; } return ok(); });
         r.form.describe_alias = 'one';
         const head = r.auto.commit('describe_alias');
-        (r.form as any).acestep_port = null;
+        (r.form as any).audiocpp_port = null;
         r.form.lrclib_enabled = false;
-        void r.auto.commit('acestep_port'); void r.auto.commit('lrclib_enabled');
+        void r.auto.commit('audiocpp_port'); void r.auto.commit('lrclib_enabled');
         release();
         await head;
         expect(r.sent).toEqual([{ describe_alias: 'one' }, { lrclib_enabled: false }]);
-        expect(r.log).toContain(`refused:acestep_port:${NUMBER_NEEDED_TEXT}`);
+        expect(r.log).toContain(`refused:audiocpp_port:${NUMBER_NEEDED_TEXT}`);
     });
 
     it('isMissingNumber: only a number-valued setting can be missing', () => {

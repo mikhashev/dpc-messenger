@@ -462,7 +462,7 @@ def test_a_yue2_cpp_song_keeps_yue2_cpp_in_its_lineage_and_an_audio_cpp_song_nam
     assert _dress("audio.cpp").lineage(1)["engine"] == "audio.cpp"
     acestep = _dress()
     acestep.params = {**acestep.params, "engine": "acestep"}
-    assert acestep.lineage(1)["engine"] == "acestep.cpp"
+    assert acestep.lineage(1)["engine"] == "audio.cpp"
 
 
 @pytest.mark.parametrize("song,score,expected", [

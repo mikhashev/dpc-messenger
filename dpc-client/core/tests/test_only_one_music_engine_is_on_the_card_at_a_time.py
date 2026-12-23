@@ -16,7 +16,7 @@ import pytest
 
 from dpc_client_core.music import commands
 from dpc_client_core.music.engine_base import MusicEngineError
-from tests._acestep_helpers import FakeAceStepServer, fake_flac, wait_until
+from tests._acestep_helpers import FakeAudioCppAceStepServer, fake_flac, wait_until
 from tests._music_job_commands_helpers import Service, without_tools
 from tests._yue2_helpers import DualRig, FakeYue2Server, install_both, yue2_env, yue2_params
 
@@ -62,11 +62,11 @@ async def test_a_busy_engine_is_waited_for_never_stopped(tmp_path, monkeypatch):
         assert rig.ace.alive() and not rig.yue2.alive()   # waiting, nothing stopped
         waiting = rig.store.get_job(job["id"])
         assert waiting["state"] == "queued"
-        assert waiting["card_wait"]["holders"] == [{"alias": "music:acestep", "engine": "acestep.cpp"}]
+        assert waiting["card_wait"]["holders"] == [{"alias": "music:audiocpp", "engine": "audio.cpp"}]
         with pytest.raises(MusicEngineError) as err:
             async with rig.engines.exclusive("yue2", wait=False):
                 pass
-        assert err.value.code == "engine_busy" and "acestep.cpp" in err.value.message
+        assert err.value.code == "engine_busy" and "audio.cpp" in err.value.message
         release.set()
         await holder
         job = await rig.wait_for(job["id"], ("review", "failed"))
@@ -100,10 +100,10 @@ async def test_a_job_cancelled_while_waiting_for_the_other_engine_ends_cancelled
 
 def service_at(home, monkeypatch):
     without_tools(monkeypatch)
-    monkeypatch.setattr(commands, "AceStepServer", FakeAceStepServer)
+    monkeypatch.setattr(commands, "AudioCppServer", FakeAudioCppAceStepServer)
     monkeypatch.setattr(commands, "Yue2Server", FakeYue2Server)
     service = Service(home)
-    service.settings.get = lambda section, key, fallback=None: "0" if key in ("acestep_port", "yue2_port") else fallback
+    service.settings.get = lambda section, key, fallback=None: "0" if key in ("audiocpp_port", "yue2_port") else fallback
     return service
 
 
@@ -118,9 +118,9 @@ async def test_the_engine_commands_default_to_yue2_and_switch_engines(tmp_path, 
         assert status["status"] == "ok" and status["default_engine"] == "yue2"
         assert status["engine"]["key"] == "yue2" and status["engine"]["state"] == "stopped"
         # audio.cpp (ADR-058) is in the engine set for its start, stop and status; no job names it.
-        assert set(status["engines"]) == {"yue2", "acestep", "audiocpp"}
+        assert set(status["engines"]) == {"yue2", "audiocpp"}
         ace = await service.get_music_engine_status(engine="acestep")
-        assert ace["engine"]["key"] == "acestep"
+        assert ace["engine"]["key"] == "audiocpp"
         bad = await service.get_music_engine_status(engine="suno")
         assert bad["status"] == "error" and bad["code"] == "invalid_engine"
 
@@ -136,9 +136,9 @@ async def test_the_engine_commands_default_to_yue2_and_switch_engines(tmp_path, 
         assert stopped["status"] == "ok" and stopped["stopped"] is True
         caps = (await service.get_music_capabilities())["capabilities"]
         assert caps["default_engine"] == "yue2" and set(caps["engines"]) == {"yue2", "acestep", "acemusic"}
-        # ACE Music runs on audio.cpp (ADR-058 decision 4), which this DPC has not installed.
+        # ACE Music runs on audio.cpp (ADR-058 decision 4), whose package this DPC has not downloaded.
         assert caps["engines"]["acemusic"]["state"] == "not_installed"
-        assert caps["engines"]["acemusic"]["reason"].startswith("audio.cpp is not installed: the person downloads")
+        assert caps["engines"]["acemusic"]["reason"].startswith("audio.cpp has no ACE Music V1 Flash package")
         assert caps["engines"]["yue2"]["adapters"]
     finally:
         await service.stop_music_jobs()

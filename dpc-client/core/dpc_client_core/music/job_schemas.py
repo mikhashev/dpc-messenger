@@ -203,14 +203,13 @@ FROM_TEXT_ENGINES = (ENGINE_YUE2, ENGINE_ACESTEP, ENGINE_ACEMUSIC)
 DEFAULT_FROM_TEXT_ENGINE = ENGINE_YUE2             # Mike #198, 2026-11-21
 LEGACY_ACESTEP_ENGINE = "ace-step-1.5:text2music"  # the one value before 2026-11-21
 FROM_TEXT_ENGINE = LEGACY_ACESTEP_ENGINE           # the old name, kept for callers
-ENGINE_IDS = {ENGINE_YUE2: "yue2.cpp", ENGINE_ACESTEP: "acestep.cpp", ENGINE_ACEMUSIC: "audio.cpp"}
+ENGINE_IDS = {ENGINE_YUE2: "yue2.cpp", ENGINE_ACESTEP: "audio.cpp", ENGINE_ACEMUSIC: "audio.cpp"}
 
 # The words a capability report's `runs_on*` field takes for the program that does the work (one vocabulary:
 # `engines.acestep.runs_on_by_job[job].engine`, `features.describe.runs_on`).
 RUNS_ON_AUDIOCPP = "audio.cpp"
-RUNS_ON_ACESTEP_CPP = "acestep.cpp"
 RUNS_ON_YUE2_CPP = "yue2.cpp"
-RUNS_ON_ENGINES = (RUNS_ON_AUDIOCPP, RUNS_ON_ACESTEP_CPP, RUNS_ON_YUE2_CPP)
+RUNS_ON_ENGINES = (RUNS_ON_AUDIOCPP, RUNS_ON_YUE2_CPP)
 
 # Both engines.
 VARIANTS_MIN, VARIANTS_MAX, VARIANTS_DEFAULT = 1, 4, 2
@@ -923,7 +922,7 @@ SONG_TYPES = (GENERATE_SIMILAR, COVER, GENERATE_FROM_LYRICS)
 # Same style and a song from a track's lyrics are withdrawn from ACE-Step (Mike's call, 2026-12-21: their quality is
 # poor): YuE2 makes them, and it is the default song engine. A cover, a song from text and the region edits stay on
 # ACE-Step. `SONG_ENGINES` is what a stored job record may name (old records stay readable); what the door takes and the
-# report offers is `song_engines_offered`. acestep.cpp's code for the pair is not deleted yet.
+# report offers is `song_engines_offered`. acestep.cpp is retired; ACE-Step runs on audio.cpp only.
 ACESTEP_WITHDRAWN_SONG_TYPES = (GENERATE_SIMILAR, GENERATE_FROM_LYRICS)
 ACESTEP_WITHDRAWN_WORDS = ("ACE-Step no longer makes a same-style song or a song from a track's lyrics (their quality "
                            "is poor): YuE2 makes them, and it is the default song engine (engine yue2)")
@@ -1241,11 +1240,11 @@ def _song_lyrics(job_type: str, engine: str, params: Mapping[str, Any]) -> Dict[
         if job_type == COVER and engine == ENGINE_YUE2:
             raise SongParamsError("missing_lyrics", "lyrics", "a cover on yue2.cpp sings the source's melody "
                                   "from its score with the original lyrics: without them it cannot run (a technical "
-                                  "limit; a cover on acestep.cpp works without lyrics)")
+                                  "limit; a cover on ACE-Step (audio.cpp) works without lyrics)")
     elif mode == "reuse" and lines is None:
         if job_type == COVER and engine == ENGINE_YUE2:
             raise SongParamsError("missing_lyrics", "lyrics", "a cover on yue2.cpp sings the source's melody with its "
-                                  "lyrics, and the track has none stored (a technical limit; a cover on acestep.cpp "
+                                  "lyrics, and the track has none stored (a technical limit; a cover on ACE-Step (audio.cpp) "
                                   "works without lyrics)")
         raise ParamsError("lyrics", "lyrics_mode reuse needs the track's lyrics lines; the track has none stored")
     if mode != "new" and theme is not None:
@@ -1298,7 +1297,7 @@ def _song_duration(job_type: str, engine: str, params: Mapping[str, Any], src_s:
                                   f"room in its {YUE2_CONTEXT}-position context for the music (shorten the text, or "
                                   "cover on acestep)")
         if src_s > ceiling:
-            why = (f"DPC's {dmax} s bound for acestep.cpp" if engine == ENGINE_ACESTEP else
+            why = (f"DPC's {dmax} s bound for ACE-Step (audio.cpp)" if engine == ENGINE_ACESTEP else
                    f"yue2.cpp's {YUE2_CONTEXT}-position context is shared: {YUE2_FRAME_RATE} frames a second of music, "
                    f"{YUE2_SCORE_TOKENS_PER_S} tokens a second reserved for the score and about "
                    f"{YUE2_PROMPT_FIXED_TOKENS + math.ceil(text_bytes * YUE2_TEXT_TOKENS_PER_BYTE)} for the text")
@@ -1537,7 +1536,7 @@ def normalize_params_song(job_type: str, params: Any, *, track_id: Optional[str]
                                   "goes to the engine only once the track is read")
         if src_s > REFERENCE_AUDIO_MAX_S:
             raise SongParamsError("source_too_long", "track_id", f"the source is {src_s:g} s; a reference audio takes "
-                                  f"at most {REFERENCE_AUDIO_MAX_S:g} s (acestep.cpp's longest song, {DURATION_MAX_S} s, "
+                                  f"at most {REFERENCE_AUDIO_MAX_S:g} s (ACE-Step's longest song, {DURATION_MAX_S} s, "
                                   f"plus {SOURCE_AUDIO_MARGIN_S:g} s)")
     out["reference_uri"] = song_source_uri(out["source_track_id"]) if reference == "audio" else None
     if params.get("reference_uri") not in (None, out["reference_uri"]):

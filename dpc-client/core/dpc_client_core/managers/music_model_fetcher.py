@@ -2,8 +2,7 @@
 Music Model Fetcher: the model files of the music engines, from Hugging Face, pinned.
 
 Download modules in the sense of `ModelDownloadService` (`_OTHER_DOWNLOADS`): `yue2-models`
-(yue2.cpp's YuE2 3B Q8 backbone and its VAE), `acestep-models` (acestep.cpp's four GGUF files),
-and one per audio.cpp package DPC runs (ADR-058): `audiocpp-mel-band-roformer-models`, `audiocpp-ace-music-models`, `audiocpp-sheetsage2-models`,
+(yue2.cpp's YuE2 3B Q8 backbone and its VAE), and one per audio.cpp package DPC runs (ADR-058): `audiocpp-ace-step-models`, `audiocpp-mel-band-roformer-models`, `audiocpp-ace-music-models`, `audiocpp-sheetsage2-models`,
 `audiocpp-qwen3-asr-models`, `audiocpp-gigaam-asr-models`, `audiocpp-gigaam-vad-models`, `audiocpp-rosvot-models`,
 `audiocpp-whisper-large-v3-turbo-models`, `audiocpp-yue2-audio-tokenizer-models` (the tokenizer head and the MERT
 file it reads, `AudioCppPackageSet.COMPANIONS`, for a same-style song on audio.cpp),
@@ -24,8 +23,7 @@ where a program is missing the Create panel says so and offers nothing.
 
 **Where the files go** is where each engine reads them first: yue2.cpp's `serveurperso/`
 subfolder of `[music] yue2_models_dir` (`music/yue2.py` `BACKBONE_FILES["stock"]`,
-`VAE_FILES`), acestep.cpp's `[music] acestep_models_dir` itself (`music/acestep.py`
-`MODEL_FILES`). The service gets the folder from `download_config(settings)`, read the way
+`VAE_FILES`), and audio.cpp's `[music] audiocpp_models_dir`. The service gets the folder from `download_config(settings)`, read the way
 the engine reads it (`read_config`), so a folder the person set is the one filled.
 
 **Present** means the pinned file is at its place with the pinned size, or (yue2.cpp) the
@@ -265,8 +263,6 @@ class _RangeNotContinued(DownloadError):
 
 YUE2_REPO = "Serveurperso/YuE2-GGUF"
 YUE2_REVISION = "e630f2b8f6aedf8254c3186438633c1b5eeaf80a"
-ACESTEP_REPO = "Serveurperso/ACE-Step-1.5-GGUF"
-ACESTEP_REVISION = "666ac70204440867d8c01ba4b119cc79c95b370a"
 # audio.cpp's packages, from the repositories its model manager downloads them from
 # (model_specs/mel_band_roformer.json and ace_music.json `package_defaults.download.repo`, which say
 # `main`; DPC pins the commit). Tree listings and commits read 2026-12-17; the F16 Mel-Band RoFormer and
@@ -289,17 +285,6 @@ YUE2_FILES: Tuple[PinnedFile, ...] = (
                3810232064, "41121ce97786d7795a325bcf123ca196956c03bb252c9e75384cfc1f2fc19e6b", "backbone"),
     PinnedFile(YUE2_REPO, YUE2_REVISION, "YuE2-Vae-F32.gguf", "serveurperso/YuE2-Vae-F32.gguf",
                530497344, "93e49dfb1970e89ad64cacb17cf13b5d05f6bb30ef7ed3adae3050bcb728638a", "vae"),
-)
-
-ACESTEP_FILES: Tuple[PinnedFile, ...] = (
-    PinnedFile(ACESTEP_REPO, ACESTEP_REVISION, "acestep-5Hz-lm-4B-Q8_0.gguf", "acestep-5Hz-lm-4B-Q8_0.gguf",
-               4457323648, "972f91147a167f0c041f1b158d67985a82c0f6a852e68cdf70e46030cf08b1bc", "lm"),
-    PinnedFile(ACESTEP_REPO, ACESTEP_REVISION, "acestep-v15-turbo-Q8_0.gguf", "acestep-v15-turbo-Q8_0.gguf",
-               2549528000, "288f708a61cfc241013a98a62f98ba331f83fe34d0d3559acdd9b0f6a2f7cd6b", "dit"),
-    PinnedFile(ACESTEP_REPO, ACESTEP_REVISION, "Qwen3-Embedding-0.6B-Q8_0.gguf", "Qwen3-Embedding-0.6B-Q8_0.gguf",
-               784144960, "972f23255e46adfe744a0eb9a0039f3c63988f65753b0968d776e8b27168c321", "text_encoder"),
-    PinnedFile(ACESTEP_REPO, ACESTEP_REVISION, "vae-BF16.gguf", "vae-BF16.gguf",
-               337420928, "0599862ac5d15cd308e1d2e368373aea6c02e25ebd1737ad4a4562a0901b0ef8", "vae"),
 )
 
 
@@ -721,10 +706,7 @@ class MusicModelSet:
     def download_config(self, settings: Any) -> Dict[str, Any]:
         """`{"models_dir": ...}` as the engine reads it from `[music]` (its `read_config`)."""
         home = Path(settings.dpc_home_dir)
-        if self.ENGINE == "yue2":
-            from ..music.yue2 import read_config
-        else:
-            from ..music.acestep import read_config
+        from ..music.yue2 import read_config
         return {"models_dir": str(read_config(settings.get, home).models_dir)}
 
     def models_dir(self, config: Optional[Dict[str, Any]] = None) -> Path:
@@ -848,20 +830,6 @@ YUE2_MODELS = MusicModelSet(
     models_subdir=("yue2",),
 )
 
-ACESTEP_MODELS = MusicModelSet(
-    engine="acestep",
-    download_name="acestep-models",
-    name="ACE-Step 1.5 for acestep.cpp",
-    purpose=("Making songs with acestep.cpp in the Music Player's Create panel (the ACE-Step 1.5 4B LM, "
-             "turbo DiT, text encoder and VAE)"),
-    consequence="acestep.cpp stays not installed in the Create panel until its model files are downloaded.",
-    licence={"key": "mit",
-             "url": f"https://huggingface.co/{ACESTEP_REPO}/blob/{ACESTEP_REVISION}/LICENSE",
-             "note": "MIT: commercial use allowed"},
-    files=ACESTEP_FILES,
-    models_subdir=("ace-step",),
-)
-
 
 class AudioCppPackageSet(MusicModelSet):
     """One audio.cpp model package (ADR-058) as a download module: every precision audio.cpp offers is pinned
@@ -979,8 +947,8 @@ AUDIOCPP_ACE_STEP_MODELS = AudioCppPackageSet(
     default_precision="bf16",
     precisions=ACE_STEP_FILES,
     download_name="audiocpp-ace-step-models",
-    purpose="Making songs, covers and region edits with ACE-Step 1.5 Turbo on audio.cpp instead of acestep.cpp",
-    consequence="ACE-Step 1.5 keeps running on acestep.cpp until its audio.cpp package is downloaded.",
+    purpose="Making songs, covers and region edits with ACE-Step 1.5 Turbo on audio.cpp",
+    consequence="ACE-Step 1.5 Turbo stays not installed on audio.cpp until its package is downloaded.",
     licence={"key": "mit",
              "url": f"https://huggingface.co/{AUDIOCPP_GGUF_REPO}/blob/{AUDIOCPP_GGUF_REVISION}/README.md",
              "note": "MIT (the original weights, ACE-Step/Ace-Step1.5): commercial use allowed"},
@@ -1163,7 +1131,6 @@ AUDIOCPP_YUE2_STOCK_MODELS = AudioCppPackageSet(
 
 SETS: Dict[str, MusicModelSet] = {
     "yue2": YUE2_MODELS,
-    "acestep": ACESTEP_MODELS,
     "mel_band_roformer": AUDIOCPP_MEL_BAND_ROFORMER_MODELS,
     "acemusic": AUDIOCPP_ACE_MUSIC_MODELS,
     "ace_step": AUDIOCPP_ACE_STEP_MODELS,
@@ -1200,8 +1167,8 @@ AUDIOCPP_PACKAGE_SETS: Dict[str, AudioCppPackageSet] = {
 
 
 def for_engine(engine: str) -> MusicModelSet:
-    """The model set of `yue2`, `acestep`, or of an audio.cpp package: `mel_band_roformer`,
-    `acemusic`, `yue2-rs-ftw-4.6b-v2`, `yue2-rs-ftw-4.6b`, `yue2-stock`; KeyError for anything else."""
+    """The model set of `yue2`, or of an audio.cpp package: `mel_band_roformer`,
+    `acemusic`, `ace_step`, `yue2-rs-ftw-4.6b-v2`, `yue2-rs-ftw-4.6b`, `yue2-stock`; KeyError for anything else."""
     return SETS[engine]
 
 

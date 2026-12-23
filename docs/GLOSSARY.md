@@ -435,19 +435,19 @@ Every term, alphabetically; a leading underscore or backtick is ignored for the 
 ### region edit
 
 - **Met in:** code, screen, wire
-- **Meaning:** A music job of type `edit` with one of the built actions: `regenerate_region` and `fix_seam` (acestep.cpp repaints the region and DPC splices it back into the track, two takes) and `remove_region` (DPC fades the region to silence, one take, no engine and no GPU). Proposed from the player's comment form ("Propose edit") or by an agent's `music_propose_job` with type `edit`. Every take is a new file and a new library entry (lineage `region_edit`), a sibling of the other takes; the edited track is never changed. A take keeps the track's length (SPEC decision 23) except a **cut with shift**. Its seam numbers are advisory and never gate (decision 29). `extend_ending` is not built.
+- **Meaning:** A music job of type `edit` with one of the built actions: `regenerate_region` and `fix_seam` (ACE-Step 1.5 on `audio.cpp` repaints the region and DPC splices it back into the track, two takes) and `remove_region` (DPC fades the region to silence, one take, no engine and no GPU). Proposed from the player's comment form ("Propose edit") or by an agent's `music_propose_job` with type `edit`. Every take is a new file and a new library entry (lineage `region_edit`), a sibling of the other takes; the edited track is never changed. A take keeps the track's length (SPEC decision 23) except a **cut with shift**. Its seam numbers are advisory and never gate (decision 29). `extend_ending` is not built.
 - **Defined in:** [music/region_edit.py — the module docstring](../dpc-client/core/dpc_client_core/music/region_edit.py), [music/runner.py — "Region edits"](../dpc-client/core/dpc_client_core/music/runner.py)
 
 ### edit zones
 
 - **Met in:** code, wire
-- **Meaning:** The three ranges of a **region edit** (SPEC flow 3): the **intent** zone is the job's `region` (where the problem is, at most 30 s); the **allowed** zone, `params.allowed_zone`, is what the engine may rework (null means the intent zone; for `fix_seam` at least a 2 s window around the seam); the **splice bounds**, `params.splice_bounds`, are where the take joins the track (null means the allowed zone). Intent ⊆ splice bounds ⊆ allowed. The engine window sent to acestep.cpp is the allowed zone widened to its 25 Hz latent grid; the crossfades lie inside the splice bounds.
+- **Meaning:** The three ranges of a **region edit** (SPEC flow 3): the **intent** zone is the job's `region` (where the problem is, at most 30 s); the **allowed** zone, `params.allowed_zone`, is what the engine may rework (null means the intent zone; for `fix_seam` at least a 2 s window around the seam); the **splice bounds**, `params.splice_bounds`, are where the take joins the track (null means the allowed zone). Intent ⊆ splice bounds ⊆ allowed. The engine window sent to ACE-Step 1.5 on `audio.cpp` is the allowed zone widened to its 25 Hz latent grid; the crossfades lie inside the splice bounds.
 - **Defined in:** [music/region_edit.py — `normalize_params_edit`, `zones_of`, `engine_window`](../dpc-client/core/dpc_client_core/music/region_edit.py)
 
 ### control (region edit)
 
 - **Met in:** code, wire
-- **Meaning:** The edited track decoded by ffmpeg to 48 kHz stereo 24-bit PCM: what a **region edit** sends to acestep.cpp as the source audio, what the take is spliced into, and the length a take must keep (the stage-1 length mode `same`, `length_mismatch` otherwise). It is a working file (`control.wav.part`) and is deleted after the job; the job's `edit.request.json` payload records its sha256 and frames, and a resumed job must decode to the same control. Not the **Control** of the agent screens.
+- **Meaning:** The edited track decoded by ffmpeg to 48 kHz stereo 24-bit PCM: what a **region edit** sends to ACE-Step 1.5 on `audio.cpp` as the source audio, what the take is spliced into, and the length a take must keep (the stage-1 length mode `same`, `length_mismatch` otherwise). It is a working file (`control.wav.part`) and is deleted after the job; the job's `edit.request.json` payload records its sha256 and frames, and a resumed job must decode to the same control. Not the **Control** of the agent screens.
 - **Defined in:** [music/runner.py — `ffmpeg_control_decoder`, `_edit_prepare`](../dpc-client/core/dpc_client_core/music/runner.py)
 
 ### `separate_vocals`
@@ -1922,13 +1922,13 @@ line under each agent in the sidebar; the open chat shows no line of its own (Mi
 ### `ace_step` / `acestep`
 
 - **Met in:** code, config, wire
-- **Meaning:** Two spellings that differ on purpose. `ace_step` is **audio.cpp**'s own family name for ACE-Step 1.5 and so DPC's key for its package (`AUDIOCPP_PACKAGE_SETS["ace_step"]`, `audiocpp_ace_step_precision`, `audiocpp-ace-step-models`); `acestep` is DPC's **music engine** key for the program acestep.cpp (`js.ENGINE_ACESTEP`, `SETS["acestep"]`, the download `acestep-models`) and for the song jobs that name it, whichever engine runs them. A package set under `acestep` would take acestep.cpp's download for its own.
+- **Meaning:** Two spellings kept distinct for compatibility. `ace_step` is **audio.cpp**'s family name for ACE-Step 1.5 Turbo and DPC's package download key (`AUDIOCPP_PACKAGE_SETS["ace_step"]`, `audiocpp_ace_step_precision`, `audiocpp-ace-step-models`); `acestep` is DPC's job-param engine word (`js.ENGINE_ACESTEP`), which now runs solely on **audio.cpp** after `acestep.cpp` was retired (ADR-058).
 - **Defined in:** [`audiocpp.py`](../dpc-client/core/dpc_client_core/music/audiocpp.py), [`music_model_fetcher.py`](../dpc-client/core/dpc_client_core/managers/music_model_fetcher.py)
 
 ### `runs_on_by_job`
 
 - **Met in:** code, wire
-- **Meaning:** A field of the music capability report's `engines.acestep`: for each ACE-Step job type, `{engine, reason}`, the program that runs it now (`audio.cpp` when its server and the chosen ACE-Step package are here, else `acestep.cpp`) and why. It is the map; `runs_on` is a plain string (`features.describe.runs_on`) naming the one program that does a thing. Every `runs_on*` value is one of the same words: `audio.cpp`, `acestep.cpp`, `yue2.cpp` (`job_schemas.RUNS_ON_ENGINES`). Anti and Zcode, team chat 1013-1015, 2026-12-20.
+- **Meaning:** A field of the music capability report's `engines.acestep`: for each ACE-Step job type, `{engine, reason}`, naming `audio.cpp` (or `null` for withdrawn types `generate_similar` and `generate_from_lyrics`) and why. Every `runs_on*` value is one of `audio.cpp` or `yue2.cpp` (`job_schemas.RUNS_ON_ENGINES`) since `acestep.cpp` was retired (ADR-058).
 - **Defined in:** [music/capabilities.py — `acestep_runs_on_by_job`](../dpc-client/core/dpc_client_core/music/capabilities.py), [music/job_schemas.py — `RUNS_ON_ENGINES`](../dpc-client/core/dpc_client_core/music/job_schemas.py)
 
 ### `describe_alias`

@@ -52,17 +52,10 @@ def test_the_cover_body_is_acestep_cpps_request_in_audio_cpps_fields():
         "text": "bossa nova, nylon guitar", "lyrics": "\n".join(LINES), "task_route": "cover", "language": "en",
         "seed": 5, "num_inference_steps": 8,
         "options": {"audio_cover_strength": 0.6, "bpm": 92, "keyscale": "E minor", "timesignature": "4"}}
-    # What acestep.cpp is asked of the same job, field for field where the two engines have one.
-    theirs = json.loads(similar.build_cover_body(_params(keep={"bpm": 92, "key": "E minor", "timesig": "4"}), 5))
-    assert (theirs["caption"], theirs["lyrics"], theirs["seed"], theirs["inference_steps"]) == (
-        body["request"]["text"], body["request"]["lyrics"], body["request"]["seed"],
-        body["request"]["num_inference_steps"])
-    assert (theirs["audio_cover_strength"], theirs["bpm"], theirs["keyscale"], theirs["timesignature"]) == (
-        0.6, 92, "E minor", "4")
 
 
 @pytest.mark.parametrize("params,language", [
-    ({}, "en"),                                     # read from the lines, as acestep.cpp's cover does
+    ({}, "en"),                                     # read from the lines
     ({"vocal_language": "es"}, "es"),               # the person's choice
     ({"lyrics": ["[verse]", "Тихо падает снег на крыши домов", "И город спит, и я не сплю с тобой"]}, "ru"),
     ({"lyrics": None, "lyrics_mode": "none"}, "unknown"),     # an instrumental cover: no lyrics, language `unknown`
@@ -73,8 +66,6 @@ def test_the_language_and_the_empty_lyrics_follow_acestep_cpps_cover_rule(params
     assert request["lyrics"] == ("\n".join(params["lyrics"]) if params.get("lyrics") else
                                  ("\n".join(LINES) if "lyrics" not in params else ""))
     assert "duration_sec" not in request                        # the take is as long as the source
-    theirs = json.loads(similar.build_cover_body(_params(**params), 1))
-    assert theirs.get("vocal_language") == language and theirs["lyrics"] == request["lyrics"]
 
 
 def test_a_kept_attribute_that_is_not_kept_sends_no_option_and_the_strength_alone_goes():
@@ -270,5 +261,5 @@ async def test_without_the_package_the_cover_is_judged_on_acestep_cpp_and_refuse
         entry, _base = await rig.source()
         job = rig.propose("cover", entry, {"caption": "punk", "lyrics": LINES, "engine": "acestep"})
         assert job["state"] == js.UNSUPPORTED
-        assert job["state_reason"].startswith("acestep.cpp: ") and "has no ACE-Step 1.5 Turbo package" in job["state_reason"]
+        assert job["state_reason"].startswith("ACE-Step 1.5 (audio.cpp): ") and "has no ACE-Step 1.5 Turbo package" in job["state_reason"]
         assert str(tmp_path) not in job["state_reason"] and tmp_path.name not in job["state_reason"]

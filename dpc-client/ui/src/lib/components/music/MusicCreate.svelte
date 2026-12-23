@@ -394,7 +394,7 @@
       <div class="form-row" data-install-model-files>
         <button type="button" class="small-btn" onclick={installModelFiles} disabled={installBusy}
           aria-label="Install the {installName}">{installBusy ? 'Asking…' : 'Install model files'}</button>
-        <span class="muted tiny">downloads the {installName} after you agree; the size, free space and licence are shown first{#if installOffer.installKey === 'ace_step'}. acestep.cpp is not installed, so ACE-Step's songs from text, covers and region edits run on audio.cpp once this package is here; same style and a song from a track's lyrics still need acestep.cpp{/if}{#if selectedEngine === 'yue2'}. This is enough for songs from text; an instrumental also needs the instrumental adapter, and a cover or same style needs more parts, which this download does not bring yet{/if}</span>
+        <span class="muted tiny">downloads the {installName} after you agree; the size, free space and licence are shown first{#if installOffer.installKey === 'ace_step'}. ACE-Step 1.5 Turbo runs on audio.cpp for songs from text, covers and region edits{/if}{#if selectedEngine === 'yue2'}. This is enough for songs from text; an instrumental also needs the instrumental adapter, and a cover or same style needs more parts, which this download does not bring yet{/if}</span>
       </div>
     {:else if installOffer?.kind === 'program_missing'}
       <p class="warn-text" role="status" data-engine-program-missing>{engineProgramMissingText(engineLabel, caps)}</p>

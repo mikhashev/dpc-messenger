@@ -794,7 +794,7 @@ export type EngineKey = 'yue2' | 'acestep' | 'acemusic';
 export const DEFAULT_ENGINE: EngineKey = 'yue2';
 export const ENGINE_CHOICES: readonly { key: EngineKey; label: string; detail: string }[] = [
     { key: 'yue2', label: 'YuE2 (yue2.cpp)', detail: 'yue2.cpp · YuE2 3B Q8 · one run per variant · FLAC' },
-    { key: 'acestep', label: 'ACE-Step 1.5 (acestep.cpp)', detail: 'acestep.cpp · turbo Q8 · 8 steps · FLAC' },
+    { key: 'acestep', label: 'ACE-Step 1.5 (audio.cpp)', detail: 'audio.cpp · turbo BF16 · 8 steps · FLAC' },
     { key: 'acemusic', label: 'ACE Music V1 Flash (audio.cpp)', detail: aceMusicDetail('Q8_0') },
 ];
 /** The engines `[music] default_engine` may name: the song jobs' default too, so not ACE Music, which makes
@@ -823,23 +823,18 @@ export function engineChoiceDetail(choice: { key: EngineKey; detail: string },
     return choice.key === 'acemusic' ? aceMusicDetail(aceMusicPrecisionLabel(caps)) : choice.detail;
 }
 
-/** ACE-Step's line: the program `runs_on_by_job` names for a song from text and the DiT, precision and steps the report's
- *  limits give (core `_engine_limits`: `dit_quant` is audio.cpp's chosen `[music] audiocpp_ace_step_precision` when the
- *  song runs there, acestep.cpp's Q8 otherwise). Without the limits: acestep.cpp's Q8, or on audio.cpp the precision its
- *  `ace_step` package entry names; with neither, no precision rather than a stale one. */
+/** ACE-Step's line: always audio.cpp, with the DiT, precision and steps the report's limits or its `ace_step`
+ *  package entry give. */
 function aceStepDetail(caps: MusicCapabilities | null | undefined): string {
-    const program = acestepProgramOf(caps);
     const limits = caps?.engines?.acestep?.limits ?? {};
     const model = typeof limits.dit_model === 'string' && limits.dit_model ? limits.dit_model : 'turbo';
     const steps = Number.isInteger(limits.inference_steps) && limits.inference_steps > 0 ? limits.inference_steps : 8;
     let quant = typeof limits.dit_quant === 'string' && limits.dit_quant ? limits.dit_quant : '';
-    if (!quant && program === 'audio.cpp') {
+    if (!quant) {
         const pkg = caps?.audiocpp?.packages?.find(p => p.family === 'ace_step');
-        quant = pkg?.precision ? (pkg.precisions?.find(p => p.precision === pkg.precision)?.label ?? pkg.precision.toUpperCase()) : '';
-    } else if (!quant) {
-        quant = 'Q8';
+        quant = pkg?.precision ? (pkg.precisions?.find(p => p.precision === pkg.precision)?.label ?? pkg.precision.toUpperCase()) : 'BF16';
     }
-    return `${program} · ${model}${quant ? ` ${quant}` : ''} · ${steps} steps · FLAC`;
+    return `audio.cpp · ${model}${quant ? ` ${quant}` : ''} · ${steps} steps · FLAC`;
 }
 
 /** What the Create panel's install line downloads: the engine's own model files, or, when the report offers audio.cpp's
@@ -859,7 +854,7 @@ export function installModelFilesName(engineLabel: string, offer: EngineInstallO
 export function engineChoiceLabel(choice: { key: EngineKey; label: string },
                                   caps: MusicCapabilities | null | undefined): string {
     if (choice.key === 'yue2') return choice.label.replace(/\(yue2\.cpp\)$/, `(${yue2ProgramOf(caps)})`);
-    return choice.key === 'acestep' ? choice.label.replace(/\(acestep\.cpp\)$/, `(${acestepProgramOf(caps)})`) : choice.label;
+    return choice.key === 'acestep' ? choice.label.replace(/\((?:acestep|audio)\.cpp\)$/, `(${acestepProgramOf(caps)})`) : choice.label;
 }
 
 export function isEngineKey(value: unknown): value is EngineKey {
@@ -1007,15 +1002,15 @@ export function runsOnText(caps: MusicCapabilities | null | undefined, backbone:
 /** The job type the Create panel makes (a song from text), the one `acestepRunsOnAudioCpp` reads when none is named. */
 const TEXT_JOB_TYPE = 'generate_from_text';
 
-/** Whether the core's `runs_on_by_job` puts ACE-Step's `jobType` on audio.cpp (not acestep.cpp). A report without
- *  the table (an older core) says acestep.cpp, the engine it always was. */
+/** Whether ACE-Step's `jobType` runs on audio.cpp (`acestep.cpp` is retired, so every non-withdrawn job does). */
 export function acestepRunsOnAudioCpp(caps: MusicCapabilities | null | undefined, jobType?: string | null): boolean {
-    return caps?.engines?.acestep?.runs_on_by_job?.[jobType || TEXT_JOB_TYPE]?.engine === 'audio.cpp';
+    const entry = caps?.engines?.acestep?.runs_on_by_job?.[jobType || TEXT_JOB_TYPE];
+    return entry?.engine !== null;
 }
 
-/** The engine program ACE-Step's `jobType` runs on, as a person reads it: `audio.cpp` or `acestep.cpp`. */
-export function acestepProgramOf(caps: MusicCapabilities | null | undefined, jobType?: string | null): string {
-    return acestepRunsOnAudioCpp(caps, jobType) ? 'audio.cpp' : 'acestep.cpp';
+/** The engine program ACE-Step runs on (`acestep.cpp` is retired). */
+export function acestepProgramOf(_caps?: MusicCapabilities | null | undefined, _jobType?: string | null): string {
+    return 'audio.cpp';
 }
 
 /** The engine program YuE2's `jobType` (a song from text when none is named) runs on with the stock backbone and no
@@ -1068,7 +1063,7 @@ export function liveEngineKeyOf(selected: string, backbone: string | null | unde
                                 caps: MusicCapabilities | null | undefined, voice?: string | null,
                                 instrumental?: boolean | null, jobType?: string | null): string {
     if (selected === 'acemusic' && caps?.engines?.acemusic?.available) return 'audiocpp';
-    if (selected === 'acestep' && acestepRunsOnAudioCpp(caps, jobType)) return 'audiocpp';
+    if (selected === 'acestep') return 'audiocpp';
     if (selected === 'yue2' && (runsOnAudioCpp(backbone) || stockOnAudioCpp(caps, backbone, voice, instrumental, jobType))) return 'audiocpp';
     return selected;
 }
@@ -1140,9 +1135,9 @@ export function instrumentalChoiceText(form: Pick<FromTextForm, 'engine' | 'inst
     if (!rule) return '';
     if (rule.engine === 'yue2') {
         const name = rule.adapters?.[0] ?? 'the instrumental adapter';
-        return `Runs on YuE2 with the instrumental adapter ${name}${rule.fallback === 'acestep' ? '; if it does not load, acestep.cpp makes it instead' : ''}.`;
+        return `Runs on YuE2 with the instrumental adapter ${name}${rule.fallback === 'acestep' ? '; if it does not load, ACE-Step 1.5 (audio.cpp) makes it instead' : ''}.`;
     }
-    return `Runs on acestep.cpp instead of YuE2: ${rule.reason.replace(/^[^:]*:\s*acestep\.cpp,\s*because\s*/i, '')}.`;
+    return `Runs on ACE-Step 1.5 (audio.cpp) instead of YuE2: ${rule.reason.replace(/^[^:]*:\s*(?:ACE-Step 1\.5 \(audio\.cpp\)|acestep\.cpp),\s*because\s*/i, '')}.`;
 }
 
 /** The voice adapter a job names, leaving out the adapters its engine choice added. */

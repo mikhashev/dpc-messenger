@@ -20,7 +20,7 @@ Three engines make songs, all started and stopped by DPC on the one GPU card:
 | Engine | Job-param word | Used for |
 |---|---|---|
 | YuE2 | `yue2` | Songs from text: the default engine. Also same style, cover and a song from a track's lyrics. Runs on yue2.cpp or on audio.cpp, by backbone (see "YuE2's model") |
-| ACE-Step | `acestep` | Songs from text when asked, covers and region repaints (`regenerate_region`, `fix_seam`). Runs on audio.cpp (ACE-Step 1.5 Turbo) when its server and package are here, else on acestep.cpp. Not offered for same style or a song from a track's lyrics: DPC refuses those on `acestep`, and YuE2 makes them |
+| ACE-Step | `acestep` | Songs from text when asked, covers and region repaints (`regenerate_region`, `fix_seam`). Runs solely on audio.cpp (ACE-Step 1.5 Turbo); `acestep.cpp` is retired (ADR-058). Not offered for same style or a song from a track's lyrics: DPC refuses those on `acestep`, and YuE2 makes them |
 | ACE Music V1 Flash on audio.cpp | `acemusic` | Songs from text when asked, only those (no same style, cover or lyrics song yet); offered when the audio.cpp server and its ACE Music package are installed. Its licence asks for the credit "ACE Music" (https://acemusic.ai) wherever its music is made or played: name it when you tell the person about such a song |
 
 What the person sees: a **library** of tracks (watched folders, generated songs, playlists),
@@ -88,13 +88,13 @@ Call `music_capabilities` first. Read `default_engine`, each engine's `state`
 missing; do not propose a job for that engine (see "Errors").
 
 The same report says which program will run a job. For ACE-Step, `engines.acestep.runs_on_by_job`
-gives, per job type, `{engine, reason}` with `engine` `audio.cpp` or `acestep.cpp` and the reason
-(the package is here, or what keeps the job on acestep.cpp); `engine` is null for same style and a
+gives, per job type, `{engine, reason}` with `engine` `audio.cpp` and the reason
+(the package is here, or what is missing); `engine` is null for same style and a
 song from a track's lyrics, which ACE-Step no longer makes, and the reason says so. For YuE2,
 `engines.yue2.runs_on_by_job` gives the same per job type for the stock backbone with no adapter,
 `runs_on_by_backbone` for a song from text on each backbone, and `runs_on_with_adapter` for one
 with an adapter; `engine` is `audio.cpp` or `yue2.cpp`. For the describer,
-`features.describe.runs_on` is `audio.cpp` or `llama-server`.
+`features.describe.runs_on` is `audio.cpp`.
 
 ### 2. Propose ONE job
 
@@ -147,7 +147,7 @@ Limits worth knowing before you ask:
   the instrumental adapter by rule. A backbone whose file is missing, or an adapter the folder
   does not hold, is refused before the person is asked. None of the three exist on `acestep`.
 - **Edit actions.** `regenerate_region` and `fix_seam` repaint the region on the GPU, on
-  audio.cpp's ACE-Step when its server and package are here, else on **acestep.cpp**, and make
+  audio.cpp's ACE-Step 1.5 Turbo, and make
   2 takes. `remove_region` fades the region to silence in DPC's own code,
   makes 1 take and uses no GPU. A region is at most **30 s** and at least 50 ms, and must lie
   inside the track. The track is never changed: every take is a new file. You cannot ask for
@@ -327,7 +327,7 @@ and in a multi-node group, because playlists belong to the owner's personal libr
 2. `music_propose_job` with `type: "edit"`, `params: {"track_id": "trk_...", "action":
    "regenerate_region", "region": {"t_start": 70, "t_end": 76}, "text": "the vocal cracks;
    keep the same line, clean"}`. The card names `regenerate 1:10.0-1:16.0`, 2 takes,
-   acestep.cpp repaint (the card says "acestep.cpp repaint" whichever program runs it). A region
+   ACE-Step 1.5 repaint on audio.cpp. A region
    over 30 s is refused before the card.
 3. The two takes are new files beside the original. Say so: the original is untouched.
 
@@ -348,9 +348,9 @@ Synced lyrics come with the `[mm:ss]` each line starts at. A take that stopped a
 its last lines with no voice, and the alignment spreads them over the last second: those lines
 are marked `<- not sung`, with a note naming the first one.
 
-For acestep.cpp and ACE Music (`acemusic`) the language of sung lyrics is a param, `vocal_language` (a code such as `en`
+For ACE-Step 1.5 (`acestep` on `audio.cpp`) and ACE Music (`acemusic`) the language of sung lyrics is a param, `vocal_language` (a code such as `en`
 or `ru`; a code DPC does not know is refused with the list of accepted ones). Since commit
-`0b3d8633` DPC tells acestep.cpp the language instead of letting its model guess:
+`0b3d8633` DPC tells ACE-Step the language instead of letting its model guess:
 
 - Left out, DPC reads it from the lyrics text, and names none when it cannot tell.
 - With no text to read it from (`lyrics_mode: "new"` and no lyrics, where the engine writes
@@ -409,8 +409,8 @@ Failures read `⚠️ <doing> failed: <code>: <message>`.
 
 | What you see | Meaning | Do |
 |---|---|---|
-| `music_propose_job failed: unsupported: ... the acestep.cpp server binary is missing (...)` or `model file(s) missing in ...: ...` | That engine is not installed | Tell the owner what is missing; propose with the other engine if `music_capabilities` shows it `available`; missing model files the person installs from Create, the audio.cpp server from the engine settings; acestep.cpp and yue2.cpp are built by hand |
-| `unsupported: needs acestep.cpp or audio.cpp's ACE-Step: ...` | A repaint edit with neither program ready | The same; `remove_region` needs only ffmpeg |
+| `music_propose_job failed: unsupported: ...` (audio.cpp server or package missing) | That engine is not installed | Tell the owner what is missing; propose with the other engine if `music_capabilities` shows it `available`; missing packages and the audio.cpp server are downloaded from the engine settings; yue2.cpp is built by hand |
+| `unsupported: needs ACE-Step 1.5 on audio.cpp: ...` | A repaint edit with audio.cpp or ACE-Step missing | The same; `remove_region` needs only ffmpeg |
 | `ffmpeg is not on PATH; an edit decodes the track with it (install ffmpeg)` | Edits need ffmpeg | Tell the owner to install it |
 | `music_propose_job: type is required ...` / `type is an argument beside params, not inside it` | `type` was left out, or written inside `params` | Call again with `type` and `params` as two arguments; nothing was asked |
 | `invalid_params: ...` (names the field) | A param is out of range or wrongly typed | Fix it from the message; nothing was asked |
@@ -431,12 +431,10 @@ Failures read `⚠️ <doing> failed: <code>: <message>`.
 - **No keeping, discarding, rejecting or exporting by an agent.** The A/B review's Keep and
   Discard, "accept as a new version", and the MP3 / Opus export are the person's actions in
   the window. There is no accept-as-v2.
-- **You cannot install an engine.** The person can install an engine's model files from
-  the Create panel ("Install model files", with consent); the acestep.cpp and yue2.cpp
-  programs are still built by hand, and the audio.cpp server is a download of its own (below). DPC starts
-  and stops them. You cannot install any of them. Paths:
-  [CONFIGURATION.md `[music]`](../CONFIGURATION.md#music). On Linux and macOS acestep.cpp has no
-  recipe yet and reports `not_installed`.
+- **You cannot install an engine.** The person can install model packages and the audio.cpp
+  server from the engine settings (with consent); the yue2.cpp program is still built by hand.
+  DPC starts and stops them. You cannot install any of them. Paths:
+  [CONFIGURATION.md `[music]`](../CONFIGURATION.md#music).
 - **Several models run on audio.cpp.** Vocal separation, `acemusic`, ACE-Step (songs from text, covers
   and repaints), YuE2 (by backbone, above), the describer (Music Flamingo) and speech to text for the
   lyrics all run there. DPC starts, watches and stops the audio.cpp server (`audiocpp_server`,

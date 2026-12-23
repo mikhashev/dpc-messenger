@@ -40,7 +40,7 @@ describe('YuE2 on audio.cpp', () => {
         for (const c of ENGINE_CHOICES.filter(e => e.key === 'acemusic')) expect(engineChoiceLabel(c, caps(ON_AUDIO))).toBe(c.label);
         // ACE-Step's own word moves on its own table, not on YuE2's
         const ace = ENGINE_CHOICES.find(e => e.key === 'acestep')!;
-        expect(engineChoiceLabel(ace, caps(ON_AUDIO))).toBe('ACE-Step 1.5 (acestep.cpp)');
+        expect(engineChoiceLabel(ace, caps(ON_AUDIO))).toBe('ACE-Step 1.5 (audio.cpp)');
     });
 
     it('the detail names the program, the 3B package\'s precision on audio.cpp, and what runs elsewhere with a backbone or an adapter', () => {

@@ -74,7 +74,7 @@ describe('normaliseMusicSettings', () => {
     });
 
     it('0 is a valid port for every engine and the stream (a free port at each start); a negative falls back', () => {
-        for (const [k, dflt] of [['acestep_port', 9995], ['yue2_port', 9994], ['stream_port', 9996], ['audiocpp_port', 9993]] as const) {
+        for (const [k, dflt] of [['yue2_port', 9994], ['stream_port', 9996], ['audiocpp_port', 9993]] as const) {
             expect(normaliseMusicSettings({ [k]: 0 })[k]).toBe(0);
             expect(normaliseMusicSettings({ [k]: 1 })[k]).toBe(1);
             expect(normaliseMusicSettings({ [k]: -1 })[k]).toBe(dflt);
@@ -106,10 +106,9 @@ describe('normaliseMusicSettings', () => {
     it('keeps only the values a select may hold', () => {
         // A stored device or backbone the reader would silently replace must not sit in
         // a select whose options do not name it.
-        const s = normaliseMusicSettings({ yue2_backbone: 'turbo', yue2_device: 'cuda', acestep_device: 'gpu' });
+        const s = normaliseMusicSettings({ yue2_backbone: 'turbo', yue2_device: 'cuda' });
         expect(s.yue2_backbone).toBe('stock');
         expect(s.yue2_device).toBe('');
-        expect(s.acestep_device).toBe('');
     });
     it('keeps free text as free text, trimmed, and preserves legacy describe_alias verbatim', () => {
         const s = normaliseMusicSettings({ yue2_binary: '  C:/yue-server.exe  ', describe_alias: ' other ' });

@@ -36,23 +36,21 @@ async def test_an_acestep_take_carries_the_full_record_in_its_flac_and_the_same_
         assert job["state"] == js.REVIEW, job["state_reason"]
         takes = rig.store.list_takes(job["id"])
         out = home / "music" / "generated" / job["id"]
-        lm_result = json.loads(rig.store.read_payload(job["id"], "lm.result.json"))[0]
         for take in takes:
             flac = out / f"indie-rock-warm-guitars_v{take['variant']}.flac"
             rec = tag_of(flac)
             side = json.loads(flac.with_suffix(".json").read_text(encoding="utf-8"))
-            assert rec["schema"] == "mp.provenance/1" and rec["engine"] == "acestep.cpp" and rec["job_id"] == job["id"]
+            assert rec["schema"] == "mp.provenance/1" and rec["engine"] == "audio.cpp" and rec["job_id"] == job["id"]
             # the sidecar is the same record plus the ids the store assigns after the file exists
             assert {k: v for k, v in side.items() if k not in ("take_id", "library_track_id", "embedded_in_file")} == rec
             assert side["take_id"] == take["id"] and side["embedded_in_file"] is True
-            assert rec["audio_codes"] == lm_result["audio_codes"] and rec["codes_count"] == 150
-            assert rec["audio_codes_sha256"] == pv.text_sha256(lm_result["audio_codes"])
-            assert (rec["seed"], rec["synth_batch_size"], rec["synth_batch_index"]) == (42, 2, take["synth_batch_index"])
+            assert (rec["seed"], rec["variant_seed"], rec["synth_batch_size"], rec["synth_batch_index"]) == (
+                42, 42 + take["variant"] - 1, 1, 0)
             assert rec["lyrics"] == "[verse]\nТысячи умов, один огонь\n" and rec["lyrics_prep"] is None
             assert rec["caption_sent"] == "indie rock, warm guitars" and rec["task_type"] == "text2music"
             assert rec["payloads"] == {p["name"]: p["sha256"] for p in job["payloads"]}
             assert rec["loudness"]["lufs_i"] == take["loudness"]["lufs_i"]            # measured once, kept in both
-            assert rec["genome_sha256"].startswith("sha256:") and rec["render_sha256"] != rec["genome_sha256"]
+            assert rec["genome_sha256"] == pv.NOT_STORED and rec["render_sha256"] == pv.NOT_STORED
             # rule 1: the decoded audio is the engine's PCM, after the tag as before it
             # the take is levelled before it is converted (take_level.py): the file holds the levelled PCM and
             # engine_output the engine's own, so the two differ exactly when a gain was applied
@@ -67,8 +65,9 @@ async def test_an_acestep_take_carries_the_full_record_in_its_flac_and_the_same_
             assert tags["LYRICS"] == tags["UNSYNCEDLYRICS"] == rec["lyrics"]
             assert str(tmp_path) not in tags[pv.TAG]
             entry = next(e for e in rig.library.list_entries() if e["id"] == take["library_track_id"])
-            assert entry["provenance"]["engine"] == "acestep.cpp" and entry["provenance"]["has_codes"] is True
-            assert entry["provenance"]["seed"] == 42 and entry["provenance"]["genome_sha256"] == rec["genome_sha256"]
+            assert entry["provenance"]["engine"] == "audio.cpp" and entry["provenance"]["has_codes"] is False
+            assert entry["provenance"]["seed"] == 42
+            assert entry["provenance"].get("genome_sha256") is None
 
 
 @pytest.mark.asyncio

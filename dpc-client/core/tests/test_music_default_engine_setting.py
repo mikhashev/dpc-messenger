@@ -16,7 +16,7 @@ from dpc_client_core.music import commands, job_schemas as js
 from dpc_client_core.music.capabilities import EngineStatus, MusicCapabilities
 from dpc_client_core.music.commands import MUSIC_COMMANDS, MusicCommandsMixin
 from dpc_client_core.settings import Settings
-from tests._acestep_helpers import FakeAceStepServer, free_env, install_fake_engine
+from tests._acestep_helpers import FakeAudioCppAceStepServer, free_env, install_fake_engine
 from tests._music_job_commands_helpers import without_tools
 from tests._yue2_helpers import FakeYue2Server, install_both, install_fake_yue2, yue2_env
 
@@ -28,10 +28,10 @@ class _RealSettingsService(MusicCommandsMixin):
 
 def _service_at(home: Path, monkeypatch) -> _RealSettingsService:
     without_tools(monkeypatch)
-    monkeypatch.setattr(commands, "AceStepServer", FakeAceStepServer)
+    monkeypatch.setattr(commands, "AudioCppServer", FakeAudioCppAceStepServer)
     monkeypatch.setattr(commands, "Yue2Server", FakeYue2Server)
     svc = _RealSettingsService(home)
-    svc.settings.set("music", "acestep_port", "0")
+    svc.settings.set("music", "audiocpp_port", "0")
     svc.settings.set("music", "yue2_port", "0")
     return svc
 
@@ -81,10 +81,18 @@ def test_setting_and_validating_default_engine_in_settings(tmp_path, caplog):
 # -- MusicCapabilities: fallback & licences --------------------------------------
 
 
+def _audiocpp_probe(state="stopped", reason="installed", problem=None):
+    from types import SimpleNamespace
+    return SimpleNamespace(
+        status=lambda: EngineStatus(state=state, reason=reason, key="audiocpp"),
+        ace_step_problem=lambda: problem,
+    )
+
+
 def test_capabilities_expose_licence_metadata_and_configured_default():
     installed = {
         "yue2": lambda: EngineStatus(state="stopped", reason="installed", key="yue2"),
-        "acestep": lambda: EngineStatus(state="stopped", reason="installed", key="acestep"),
+        "audiocpp": _audiocpp_probe("stopped", "installed", None),
     }
     caps = MusicCapabilities(engines=installed, default_engine="acestep")
     report = caps.report()
@@ -104,7 +112,7 @@ def test_capabilities_expose_licence_metadata_and_configured_default():
     yue_info = report["engines"]["yue2"]
     assert ace_info["default"] is True and ace_info["configured_default"] is True
     assert yue_info["default"] is False and yue_info["configured_default"] is False
-    assert ace_info["licence_key"] == "mit" and ace_info["non_commercial"] is False
+    assert ace_info["licence_key"] == "apache-2.0+mit" and ace_info["non_commercial"] is False
     assert "MIT" in ace_info["licence_summary"] and "commercial" in ace_info["licence_summary"].lower()
     assert "cc-by-nc-4.0" in yue_info["licence_key"] and yue_info["non_commercial"] is True
     assert "CC BY-NC 4.0" in yue_info["licence_summary"] and "non-commercial" in yue_info["licence_summary"].lower()
@@ -113,7 +121,7 @@ def test_capabilities_expose_licence_metadata_and_configured_default():
 def test_uninstalled_configured_default_falls_back_to_installed_engine_with_reason():
     only_ace = {
         "yue2": lambda: EngineStatus(state="not_installed", reason="yue-server binary is missing", key="yue2"),
-        "acestep": lambda: EngineStatus(state="stopped", reason="installed", key="acestep"),
+        "audiocpp": _audiocpp_probe("stopped", "installed", None),
     }
     report = MusicCapabilities(engines=only_ace, default_engine="yue2").report()
     assert report["configured_default_engine"] == "yue2"
@@ -127,7 +135,7 @@ def test_uninstalled_configured_default_falls_back_to_installed_engine_with_reas
 
     only_yue = {
         "yue2": lambda: EngineStatus(state="stopped", reason="installed", key="yue2"),
-        "acestep": lambda: EngineStatus(state="not_installed", reason="ace-server missing", key="acestep"),
+        "audiocpp": _audiocpp_probe("not_installed", "audio.cpp missing", "audio.cpp missing"),
     }
     report2 = MusicCapabilities(engines=only_yue, default_engine="acestep").report()
     assert report2["configured_default_engine"] == "acestep"
@@ -137,7 +145,7 @@ def test_uninstalled_configured_default_falls_back_to_installed_engine_with_reas
 
     neither = {
         "yue2": lambda: EngineStatus(state="not_installed", reason="yue missing", key="yue2"),
-        "acestep": lambda: EngineStatus(state="not_installed", reason="ace missing", key="acestep"),
+        "audiocpp": _audiocpp_probe("not_installed", "ace missing", "ace missing"),
     }
     report3 = MusicCapabilities(engines=neither, default_engine="acestep").report()
     assert report3["configured_default_engine"] == "acestep"
@@ -182,7 +190,7 @@ async def test_set_music_default_engine_updates_capabilities_and_omitted_job_eng
         assert svc.settings.get_music_default_engine() == "acestep"
 
         status = await svc.get_music_engine_status()
-        assert status["default_engine"] == "acestep" and status["engine"]["key"] == "acestep"
+        assert status["default_engine"] == "acestep" and status["engine"]["key"] == "audiocpp"
 
         # check_music_job and propose_music_job without explicit engine use acestep.
         checked = await svc.check_music_job(

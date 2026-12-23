@@ -20,7 +20,7 @@ import pytest
 from dpc_client_core.managers import card_lease
 from dpc_client_core.managers.card_lease import LeaseWaitedTooLong
 from dpc_client_core.music import commands
-from tests._acestep_helpers import FakeAceStepServer
+from tests._acestep_helpers import FakeAudioCppAceStepServer
 from tests._card_lease_helpers import BOUND, fast, holding, hold_open, nothing_left, swap, until, whisper  # noqa: F401
 from tests._music_job_commands_helpers import Service, without_tools
 from tests._yue2_helpers import FakeYue2Server, install_both, yue2_env
@@ -31,10 +31,10 @@ pytestmark = pytest.mark.usefixtures("fast", "card")
 
 def service_at(home, monkeypatch):
     without_tools(monkeypatch)
-    monkeypatch.setattr(commands, "AceStepServer", FakeAceStepServer)
+    monkeypatch.setattr(commands, "AudioCppServer", FakeAudioCppAceStepServer)
     monkeypatch.setattr(commands, "Yue2Server", FakeYue2Server)
     service = Service(home)
-    service.settings.get = lambda section, key, fallback=None: "0" if key in ("acestep_port", "yue2_port") else fallback
+    service.settings.get = lambda section, key, fallback=None: "0" if key in ("audiocpp_port", "yue2_port") else fallback
     return service
 
 

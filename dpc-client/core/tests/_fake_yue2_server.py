@@ -33,10 +33,24 @@ import sys
 
 from aiohttp import web
 
-from _fake_acestep_server import wav24
 import io
 import math
 import wave
+
+
+def wav24(seconds, freq, sample_rate=48000, channels=2):
+    n = int(seconds * sample_rate)
+    data = bytearray()
+    for i in range(n):
+        v = int(0.3 * 8388607 * math.sin(2 * math.pi * freq * i / sample_rate))
+        sample = (v & 0xFFFFFF).to_bytes(3, "little")
+        data += sample * channels
+    block = channels * 3
+    guid_pcm = struct.pack("<IHH8s", 1, 0x0000, 0x0010, b"\x80\x00\x00\xaa\x00\x38\x9b\x71")
+    fmt = struct.pack("<HHIIHHHHI", 0xFFFE, channels, sample_rate, sample_rate * block, block, 24, 22, 24,
+                      3) + guid_pcm
+    body = b"WAVE" + b"fmt " + struct.pack("<I", len(fmt)) + fmt + b"data" + struct.pack("<I", len(data)) + bytes(data)
+    return b"RIFF" + struct.pack("<I", len(body)) + body
 
 BOUNDARY = "yue2-batch-boundary"
 # 4/4 at 120 BPM: a bar is 2 s. An intro bar with no voice, two verse bars, two chorus bars.

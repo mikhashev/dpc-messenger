@@ -1,59 +1,72 @@
-"""Shared setup for the acestep.cpp engine and job runner tests: a fake install under a temp
-DPC home, a supervisor that runs `_fake_acestep_server.py` in place of `ace-server`, a
-pure-Python stand-in for the ffmpeg FLAC conversion, and a runner wired to a real job
+"""Shared setup for the ACE-Step (on audio.cpp) engine and job runner tests: a fake install under a
+temp DPC home, a supervisor that runs `_fake_audiocpp_server.py` in place of `audiocpp_server` (mode
+`ace_step`), a pure-Python stand-in for the ffmpeg FLAC conversion, and a runner wired to a real job
 store and library."""
 
 import asyncio
+import json
 import stat
 import struct
 import sys
 from pathlib import Path
 
-from dpc_client_core.music.acestep import BINARY_NAME, MODEL_FILES, AceStepServer, read_config
-from dpc_client_core.music.capabilities import MusicCapabilities
-from dpc_client_core.music.identity import MediaTools
+from dpc_client_core.managers.local_engine_pin_fetcher import marker_path
+from dpc_client_core.music import audiocpp as ac
 from dpc_client_core.music import job_schemas as js
 from dpc_client_core.music import qa as qa_module
+from dpc_client_core.music.capabilities import EngineStatus, MusicCapabilities
+from dpc_client_core.music.identity import MediaTools
 from dpc_client_core.music.jobs import MusicJobStore
 from dpc_client_core.music.library import MusicLibrary
 from dpc_client_core.music.runner import MusicJobRunner, pcm_md5_and_sha256, read_wav_info
 
-FAKE_SERVER = Path(__file__).with_name("_fake_acestep_server.py")
+FAKE_SERVER = Path(__file__).with_name("_fake_audiocpp_server.py")
 _TERMINAL_STATES = frozenset((js.REVIEW, js.FAILED, js.CANCELLED, js.UNSUPPORTED))
+_MODE_MAP = {
+    "slow_synth": "slow_run",
+    "fail_synth": "fail_run",
+    "exit_at_start": "exit_at_start",
+}
 
 
-class FakeAceStepServer(AceStepServer):
-    """The real supervisor, launching the fake server script with the real flags."""
+class FakeAudioCppAceStepServer(ac.AudioCppServer):
+    """The real audio.cpp supervisor, launching the fake server script with the real flags.
+    Accepts tiny stand-in package files without mutating the global pin table."""
 
     def build_command(self, port):
         cmd = super().build_command(port)
         return [sys.executable, str(FAKE_SERVER), *cmd[1:]]
 
+    def package_pin_problem(self, family, precision, backbone=None):
+        return None
 
-def install_fake_engine(home: Path, *, binary=True, models=tuple(MODEL_FILES.values())) -> None:
-    build = home / "engines" / "acestep.cpp" / "build"
-    build.mkdir(parents=True, exist_ok=True)
+
+def install_fake_engine(home: Path, *, binary=True, models=True) -> None:
     if binary:
-        exe = build / BINARY_NAME
-        exe.write_bytes(b"fake ace-server")
+        exe = ac.default_binary(home)
+        exe.parent.mkdir(parents=True, exist_ok=True)
+        exe.write_bytes(b"fake audiocpp_server")
         exe.chmod(exe.stat().st_mode | stat.S_IXUSR)
-        (build / "version.h").write_text('#pragma once\n#define ACE_VERSION "fake0000 (2026-11-21)"\n')
-        (build / ("ggml-cuda.dll" if sys.platform == "win32" else "libggml-cuda.so")).write_bytes(b"ggml")
-    folder = home / "models" / "music" / "ace-step"
-    folder.mkdir(parents=True, exist_ok=True)
-    for name in models:
-        (folder / name).write_bytes(name.encode())
+        marker_path(exe.parent).write_text(
+            json.dumps({"tag": exe.parent.parent.name, "platform": exe.parent.name}),
+            encoding="utf-8",
+        )
+    if models:
+        pkg = ac.default_models_dir(home) / ac.ACE_STEP_PRECISIONS[ac.ACE_STEP_DEFAULT_PRECISION].package
+        pkg.parent.mkdir(parents=True, exist_ok=True)
+        pkg.write_bytes(b"fake ace-step package")
 
 
-def make_engine(home: Path, *, settings=None, **kw) -> FakeAceStepServer:
-    values = {"acestep_port": "0", **(settings or {})}
+def make_engine(home: Path, *, settings=None, **kw) -> FakeAudioCppAceStepServer:
+    values = {"audiocpp_port": "0", **(settings or {})}
 
     def get(section, key, fallback=None):
         return values.get(key, fallback)
 
     def config():
-        return read_config(get, home)
-    return FakeAceStepServer(config(), dpc_home=home, config_source=config, **kw)
+        return ac.read_config(get, home)
+
+    return FakeAudioCppAceStepServer(config(), dpc_home=home, config_source=config, **kw)
 
 
 def fake_flac(wav: Path, flac: Path, tags) -> None:
@@ -80,18 +93,25 @@ def fake_loudness(flac: Path) -> dict:
 
 
 class Rig:
-    """An engine, a job store, a library and a runner over one temp DPC home."""
+    """An audio.cpp engine (ACE-Step 1.5), a job store, a library and a runner over one temp DPC home."""
 
     def __init__(self, home: Path, *, converter=fake_flac, engine_settings=None, start_runner=True,
                  loudness_meter=fake_loudness, qa_meter=None):
         self.home = home
         self.engine = make_engine(home, settings=engine_settings)
-        self.store = MusicJobStore(home, capabilities=MusicCapabilities(self.engine.status))
+        no_yue2 = lambda: EngineStatus(state="not_installed", reason="not installed in test", supervised=True)
+        self.store = MusicJobStore(
+            home,
+            capabilities=MusicCapabilities(
+                engines={js.ENGINE_YUE2: no_yue2, ac.KEY: self.engine},
+                default_engine=js.ENGINE_ACESTEP,
+            ),
+        )
         self.store.open()
         self.library = MusicLibrary(home, tools=MediaTools(ffmpeg=None, ffprobe=None), save_delay_s=0.01)
         self.events = []
         self.runner = MusicJobRunner(
-            self.store, self.engine, self._library, dpc_home=home,
+            self.store, {ac.KEY: self.engine}, self._library, dpc_home=home,
             converter=converter, on_job_change=self.events.append, card_poll_s=0.05, engine_poll_s=0.02,
             loudness_meter=loudness_meter, qa_meter=qa_meter or fake_qa)
         self._start_runner = start_runner
@@ -134,7 +154,7 @@ async def wait_until(predicate, timeout=30.0, step=0.02):
 
 
 def from_text(**over):
-    """acestep.cpp job params (yue2 is the default engine since 2026-11-21, so these name it)."""
+    """ACE-Step job params (yue2 is the default engine, so these name `acestep`)."""
     params = {"lyrics": "[verse]\nТысячи умов, один огонь\n", "style": "indie rock, warm guitars", "variants": 2,
               "duration_s": 30, "seed": 42, "engine": "acestep"}
     params.update(over)
@@ -146,11 +166,16 @@ def files_in(folder: Path):
 
 
 def free_env(monkeypatch, modes="", record=None):
-    monkeypatch.setenv("FAKE_ACESTEP_MODE", modes)
+    parts = ["ace_step"]
+    for token in (m.strip() for m in modes.split(",") if m.strip()):
+        mapped = _MODE_MAP.get(token, token)
+        if mapped not in parts:
+            parts.append(mapped)
+    monkeypatch.setenv("FAKE_AUDIOCPP_MODE", ",".join(parts))
     if record is not None:
-        monkeypatch.setenv("FAKE_ACESTEP_RECORD", str(record))
+        monkeypatch.setenv("FAKE_AUDIOCPP_RECORD", str(record))
     else:
-        monkeypatch.delenv("FAKE_ACESTEP_RECORD", raising=False)
+        monkeypatch.delenv("FAKE_AUDIOCPP_RECORD", raising=False)
 
 
 def fake_qa(flac: Path, *, requested_s=None, length_mode="exact", duration_s=None, loudness=None, tool_version=None,
@@ -159,7 +184,19 @@ def fake_qa(flac: Path, *, requested_s=None, length_mode="exact", duration_s=Non
     gates = {name: qa_module._gate(js.GATE_PASS, "fake QA") for name in js.QA_GATES}
     loud = loudness or {}
     return qa_module.build_record(
-        gates=gates, measurements={"duration_s": duration_s, "duration_requested_s": requested_s,
-                                   "length_mode": length_mode},
-        integrated_lufs=loud.get("lufs_i"), true_peak_dbtp=loud.get("true_peak_dbtp"), clipped_samples=0,
-        measured_by="fake QA", measured_at="2026-11-25T08:00:00Z")
+        gates=gates,
+        measurements={
+            "duration_s": duration_s,
+            "duration_requested_s": requested_s,
+            "length_mode": length_mode,
+            "length_delta_s": 0.0 if duration_s is not None and requested_s is not None else None,
+            "max_silence_s": 0.0,
+            "sample_rate": 48000,
+            "channels": 2,
+        },
+        integrated_lufs=loud.get("lufs_i"),
+        true_peak_dbtp=loud.get("true_peak_dbtp"),
+        clipped_samples=0,
+        measured_by="fake QA",
+        measured_at="2026-11-21T20:00:00Z",
+    )

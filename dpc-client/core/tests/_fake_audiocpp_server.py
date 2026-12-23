@@ -290,6 +290,9 @@ def main():
         if audio is not None and not os.path.isfile(audio):
             return error(400, f"audio file not found: {audio}", "invalid_request_error")
         make_resident(model)
+        if "crash_on_run" in modes:
+            print("[FakeAudioCpp] crashing on /v1/tasks/run on purpose", flush=True)
+            os._exit(1)
         if "slow_run" in modes and os.environ.get("FAKE_AUDIOCPP_SLOW_MODEL", model) == model:
             await asyncio.sleep(float(os.environ.get("FAKE_AUDIOCPP_SLOW_S", "5")))
         if "separation" in modes and registered[model]["task"] == "sep":
@@ -324,7 +327,10 @@ def main():
             if route == "text2music":
                 if audio is not None:
                     return error(400, "this stand-in refuses source audio on text2music", "invalid_request_error")
-                frames = int(round(float(request.get("duration_sec", 30)) * 48000))
+                if "short_audio" in modes:
+                    frames = int(round(0.05 * 48000))
+                else:
+                    frames = int(round(float(request.get("duration_sec", 30)) * 48000))
             else:
                 if audio is None:
                     return error(500, f"ACE-Step route {route} requires source audio", "server_error")

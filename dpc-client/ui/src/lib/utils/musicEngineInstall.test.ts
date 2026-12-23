@@ -61,7 +61,7 @@ describe('what the engine card offers for a not-installed engine', () => {
 
 describe('the music model downloads the consent panel asks again on each press', () => {
     it('the engines and audio.cpp\'s packages, and nothing else', () => {
-        expect([...MUSIC_MODEL_DOWNLOADS]).toEqual(['yue2-models', 'acestep-models',
+        expect([...MUSIC_MODEL_DOWNLOADS]).toEqual(['yue2-models',
                                                     'audio.cpp',
                                                     'audiocpp-mel-band-roformer-models', 'audiocpp-ace-music-models',
                                                     'audiocpp-yue2-rs-ftw-4.6b-v2-models',
@@ -73,7 +73,7 @@ describe('the music model downloads the consent panel asks again on each press',
         expect(isMusicModelDownload('audiocpp-mel-band-roformer-models')).toBe(true);
         expect(isMusicModelDownload('audiocpp')).toBe(false);
         expect(isMusicModelDownload('yue2-models')).toBe(true);
-        expect(isMusicModelDownload('acestep-models')).toBe(true);
+        expect(isMusicModelDownload('acestep-models')).toBe(false);
         expect(isMusicModelDownload('vocal-separator-models')).toBe(false);
         expect(isMusicModelDownload('strata-model')).toBe(false);
         expect(isMusicModelDownload('yue2')).toBe(false);

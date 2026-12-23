@@ -85,15 +85,13 @@ class TestThePins:
         assert mmf.for_engine("ace_step") is mmf.AUDIOCPP_ACE_STEP_MODELS
         assert mmf.for_package("ace_step") is mmf.AUDIOCPP_ACE_STEP_MODELS
         assert mmf.AUDIOCPP_ACE_STEP_MODELS.DOWNLOAD_NAME == "audiocpp-ace-step-models"
-        assert mmf.for_engine("acestep") is mmf.ACESTEP_MODELS      # acestep.cpp's four files, as before
+        assert "acestep" not in mmf.SETS                           # acestep.cpp is retired
         assert mmf.for_package("ace_music") is mmf.AUDIOCPP_ACE_MUSIC_MODELS
         assert mmf.AUDIOCPP_ACE_STEP_MODELS.NAME == "ACE-Step 1.5 Turbo"
 
     def test_acestep_cpps_files_are_another_layout_and_cannot_serve_audio_cpps_family(self):
-        # acestep.cpp's DiT, LM, text encoder and VAE are four GGUFs of their own architectures, and the planner is
-        # the 4B LM; audio.cpp's family loads one GGUF holding all four under its own namespaces (1.7B planner).
-        assert {f.role for f in mmf.ACESTEP_MODELS.FILES} == {"lm", "dit", "text_encoder", "vae"}
-        assert {f.name for f in mmf.ACESTEP_MODELS.FILES}.isdisjoint({f.name for f in mmf.AUDIOCPP_ACE_STEP_MODELS.FILES})
+        # audio.cpp's family loads one self-contained GGUF holding DiT, planner LM, text encoder and VAE.
+        assert not hasattr(mmf, "ACESTEP_MODELS")
         assert len(mmf.AUDIOCPP_ACE_STEP_MODELS.FILES) == 2 and all(
             f.size > 6_000_000_000 for f in mmf.AUDIOCPP_ACE_STEP_MODELS.FILES)
 

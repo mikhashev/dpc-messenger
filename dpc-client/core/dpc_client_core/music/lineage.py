@@ -113,7 +113,7 @@ NOTES = [
 
 _ENGINE_IDS = {
     "yue2": "yue2.cpp",
-    "acestep": "acestep.cpp",
+    "acestep": "audio.cpp",
     "ace-step-1.5:text2music": "acestep.cpp",
     "audio-separator": "audio-separator",
 }
@@ -145,9 +145,13 @@ def _is_graph_job(job: Mapping[str, Any]) -> bool:
     return job.get("type") == EDIT_TYPE and bool(job.get("track_id")) and job.get("action") not in (None, NOTE_ACTION)
 
 
-def _engine_of(take: Optional[Mapping[str, Any]], job: Mapping[str, Any]) -> Optional[str]:
+def _engine_of(take: Optional[Mapping[str, Any]], job: Mapping[str, Any],
+               takes: Any = ()) -> Optional[str]:
     if take and isinstance(take.get("engine"), str) and take["engine"]:
         return take["engine"]
+    for t in takes or ():
+        if isinstance(t, Mapping) and isinstance(t.get("engine"), str) and t["engine"]:
+            return t["engine"]
     params = job.get("params") or {}
     eng = params.get("engine")
     if isinstance(eng, str) and eng:
@@ -630,7 +634,7 @@ def build_lineage(jobs: Iterable[Mapping[str, Any]], takes: Iterable[Mapping[str
             intent_node: Dict[str, Any] = {
                 "id": parent_id, "kind": "intent", "label": style or "generate from text",
                 "generation": 0, "created_at": job.get("created_at"), "job_id": jid,
-                "engine": _engine_of(None, job), "params": _intent_params(job, jtakes),
+                "engine": _engine_of(None, job, jtakes), "params": _intent_params(job, jtakes),
                 "job_state": job.get("state"), "state_reason": job.get("state_reason"),
                 "requested_by": copy.deepcopy(req_by),
             }
@@ -647,7 +651,7 @@ def build_lineage(jobs: Iterable[Mapping[str, Any]], takes: Iterable[Mapping[str
                 "id": parent_id, "kind": "intent",
                 "label": _clip((job.get("params") or {}).get("caption"), 60) or relation,
                 "generation": 0, "created_at": job.get("created_at"), "job_id": jid,
-                "engine": _engine_of(None, job), "params": _song_intent_params(job, jtakes), "relation": relation,
+                "engine": _engine_of(None, job, jtakes), "params": _song_intent_params(job, jtakes), "relation": relation,
                 "job_state": job.get("state"), "state_reason": job.get("state_reason"),
                 "requested_by": copy.deepcopy(req_by),
             }

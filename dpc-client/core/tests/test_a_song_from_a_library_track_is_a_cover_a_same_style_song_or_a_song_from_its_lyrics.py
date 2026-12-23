@@ -184,9 +184,9 @@ def test_each_song_type_and_engine_says_whether_it_runs_with_the_reason():
     assert same["status"] == "unsupported" and "does not report the audio tokenizer" in same["reason"]
     assert "acestep" not in same["reason"].lower()
     cover = report["features"]["cover"]["cover_engines"]
-    assert cover["acestep"]["status"] == "supported" and "task cover" in cover["acestep"]["reason"]
+    assert cover["acestep"]["status"] == "supported" and "route cover" in cover["acestep"]["reason"]
     assert cover["yue2"]["status"] == "unsupported" and "transcriber" in cover["yue2"]["reason"]
-    assert "acestep.cpp runs without it" in cover["yue2"]["reason"]          # the fallback is offered
+    assert "ACE-Step 1.5 (audio.cpp) runs without it" in cover["yue2"]["reason"]          # the fallback is offered
     assert report["features"]["cover"]["default_engine"] == "yue2"
     assert report["features"]["cover"]["fallback_engine"] == "acestep"
     assert report["features"]["web_source_audio"]["status"] == "planned"
@@ -256,14 +256,19 @@ async def test_an_acestep_cover_sends_the_source_as_audio_and_makes_new_tracks_t
         assert job["state"] == js.QUEUED and job["params"]["duration_s"] == 12.0
         done = await rig.wait_for(job["id"], DONE)
         assert done["state"] == js.REVIEW, done.get("state_reason")
-        assert [p["name"] for p in done["payloads"]] == ["song.request.json", "synth.request.json"]
-        sent = json.loads(rig.store.read_payload(job["id"], "synth.request.json"))
-        assert sent["task_type"] == "cover" and sent["audio_cover_strength"] == 0.6 and sent["bpm"] == 92
-        assert sent["caption"] == "bossa nova, nylon guitar" and sent["lyrics"] == "\n".join(LINES)
-        assert sent["synth_batch_size"] == 2 and sent["seed"] == 777 and sent["output_format"] == "wav24"
+        assert [p["name"] for p in done["payloads"]] == ["song.request.json", "run.v1.request.json", "run.v2.request.json"]
+        sent1 = json.loads(rig.store.read_payload(job["id"], "run.v1.request.json"))
+        sent2 = json.loads(rig.store.read_payload(job["id"], "run.v2.request.json"))
+        assert sent1["model"] == "ace_step" and sent2["model"] == "ace_step"
+        r1, r2 = sent1["request"], sent2["request"]
+        assert r1["task_route"] == "cover" and r1["options"]["audio_cover_strength"] == 0.6 and r1["options"]["bpm"] == 92
+        assert r1["text"] == "bossa nova, nylon guitar" and r1["lyrics"] == "\n".join(LINES)
+        assert r1["seed"] == 777 and r2["seed"] == 778
         assert not list(record.glob("*-lm.json"))                                   # a cover has no LM pass
-        parts = json.loads(sorted(record.glob("*-synth-parts.json"))[-1].read_bytes())
-        assert parts["parts"] == ["request", "audio"] and parts["sizes"]["audio"] > 12 * RATE * 6
+        runs = sorted(record.glob("*-tasks-run.json"))
+        assert len(runs) == 2
+        recorded1 = json.loads(runs[0].read_bytes())
+        assert recorded1["_input_wav"] == {"rate": RATE, "channels": 2} and recorded1["_input_frames"] == 12 * RATE
         song = json.loads(rig.store.read_payload(job["id"], "song.request.json"))
         assert song["relation"] == "cover of" and song["source"]["library_track_id"] == entry["id"]
         assert song["source_audio"]["frames"] == 12 * RATE and song["source_audio"]["sha256"].startswith("sha256:")
@@ -272,13 +277,13 @@ async def test_an_acestep_cover_sends_the_source_as_audio_and_makes_new_tracks_t
         assert [t["variant"] for t in takes] == [1, 2]
         for i, take in enumerate(takes):
             assert take["kind"] == "new_track" and take["track_id"] is None and take["source_track_id"] == entry["id"]
-            assert take["title"] == f"Cover of Night Drive (v{i + 1})" and take["engine"] == "acestep.cpp"
-            assert (take["seed"], take["synth_batch_size"], take["synth_batch_index"]) == (777, 2, i)
+            assert take["title"] == f"Cover of Night Drive (v{i + 1})" and take["engine"] == "audio.cpp"
+            assert (take["seed"], take["synth_batch_size"], take["synth_batch_index"]) == (777 + i, 1, 0)
             assert take["qc"]["flow"] == "cover" and take["qa_report"]["verdict"] == "passed"
             lib = rig.library.get_entry(take["library_track_id"])
             lineage = lib["source"]["lineage"]
             assert lineage["relation"] == "cover of" and lineage["source_track_id"] == entry["id"]
-            assert lineage["source_name"] == "Night Drive" and lineage["engine"] == "acestep.cpp"
+            assert lineage["source_name"] == "Night Drive" and lineage["engine"] == "audio.cpp"
             side = sidecar_of(take)
             assert side["relation"] == "cover of" and side["task_type"] == "cover"
             assert side["parents"][0]["library_track_id"] == entry["id"] and side["parents"][0]["role"] == "source"

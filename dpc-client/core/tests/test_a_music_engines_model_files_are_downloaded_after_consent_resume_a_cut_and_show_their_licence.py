@@ -27,7 +27,7 @@ from dpc_client_core import model_download_service as mds
 from dpc_client_core.local_api import ALLOWED_COMMANDS
 from dpc_client_core.managers import music_model_fetcher as mmf
 from dpc_client_core.model_download_service import ModelDownloadService
-from dpc_client_core.music import acestep, yue2
+from dpc_client_core.music import yue2
 from dpc_client_core.music.capabilities import MusicCapabilities
 from dpc_client_core.music.commands import MUSIC_COMMANDS
 from dpc_client_core.service import CoreService
@@ -112,7 +112,7 @@ def _pin(site: _Site, name: str, data: bytes, target: str = None, role: str = "x
                           sha or hashlib.sha256(data).hexdigest(), role)
 
 
-def _small_set(files, engine="acestep"):
+def _small_set(files, engine="yue2"):
     return mmf.MusicModelSet(engine=engine, download_name=f"test-{engine}-models", purpose="p", consequence="c",
                              licence={"key": "mit", "url": "u", "note": "n"}, files=files,
                              models_subdir=("x",))
@@ -130,25 +130,22 @@ class TestThePins:
         yue2_targets = {f.role: f.target for f in mmf.YUE2_MODELS.FILES}
         assert yue2_targets == {"backbone": yue2.BACKBONE_FILES["stock"][0], "vae": yue2.VAE_FILES[0]}
         assert yue2_targets["backbone"].startswith("serveurperso/")
-        assert {f.role: f.target for f in mmf.ACESTEP_MODELS.FILES} == dict(acestep.MODEL_FILES)
 
     def test_every_file_is_pinned_by_repo_commit_sha256_and_size(self):
-        for f in mmf.YUE2_MODELS.FILES + mmf.ACESTEP_MODELS.FILES:
+        for f in mmf.YUE2_MODELS.FILES:
             assert len(f.revision) == 40 and int(f.revision, 16) >= 0
             assert len(f.sha256) == 64 and int(f.sha256, 16) >= 0
             assert f.size > 100_000_000
             assert f.url() == f"https://huggingface.co/{f.repo}/resolve/{f.revision}/{f.name}"
         assert {f.repo for f in mmf.YUE2_MODELS.FILES} == {"Serveurperso/YuE2-GGUF"}
-        assert {f.repo for f in mmf.ACESTEP_MODELS.FILES} == {"Serveurperso/ACE-Step-1.5-GGUF"}
 
     def test_the_two_downloads_are_registered_in_both_tables(self):
-        for models in (mmf.YUE2_MODELS, mmf.ACESTEP_MODELS):
-            assert mds._OTHER_DOWNLOADS[models.DOWNLOAD_NAME] is models
-            assert mds._KNOWN_CONSENT_MODELS[models.DOWNLOAD_NAME]["purpose"] == models.PURPOSE
+        models = mmf.YUE2_MODELS
+        assert mds._OTHER_DOWNLOADS[models.DOWNLOAD_NAME] is models
+        assert mds._KNOWN_CONSENT_MODELS[models.DOWNLOAD_NAME]["purpose"] == models.PURPOSE
         assert mmf.YUE2_MODELS.DOWNLOAD_NAME == "yue2-models"
-        assert mmf.ACESTEP_MODELS.DOWNLOAD_NAME == "acestep-models"
+        assert "acestep-models" not in mds._OTHER_DOWNLOADS
         assert mmf.YUE2_MODELS.LICENCE["key"] == "cc-by-nc-4.0" and "non-commercial" in mmf.YUE2_MODELS.LICENCE["note"]
-        assert mmf.ACESTEP_MODELS.LICENCE["key"] == "mit"
 
 
 # -- one file: full, resumed, restarted, refused ------------------------------------------------
@@ -367,10 +364,9 @@ class TestTheCommand:
 
     @pytest.mark.asyncio
     async def test_acestep_asks_for_its_own_set_and_its_own_licence(self, host):
-        await _install(host, "acestep")
-        [payload] = host.api.named("model_download_required")
-        assert payload["model_name"] == "acestep-models" and payload["licence"]["key"] == "mit"
-        assert payload["cache_path"] == str(host.home / "models" / "music" / "ace-step")
+        out = await _install(host, "acestep")
+        assert out["status"] == "error" and out["code"] == "retired_engine" and "ace_step" in out["message"]
+        assert host.api.named("model_download_required") == []
 
     @pytest.mark.asyncio
     async def test_a_models_folder_set_in_music_settings_is_the_one_filled(self, host, tmp_path):
@@ -428,13 +424,11 @@ class TestTheCommand:
 
     @pytest.mark.asyncio
     async def test_no_program_no_dialog_and_the_answer_says_why(self, host):
-        # Zcode #177, 5: the rule holds outside the UI too; acestep with its program still asks.
+        # Zcode #177, 5: the rule holds outside the UI too.
         host._music_engine("yue2").binary_present = False
         out = await _install(host, "yue2")
         assert out["status"] == "error" and out["code"] == "program_missing" and "program" in out["message"]
         assert host.api.named("model_download_required") == []
-        out = await _install(host, "acestep")
-        assert out["status"] == "ok" and out["asked"] is True
 
     @pytest.mark.asyncio
     async def test_an_unknown_engine_is_refused(self, host):
@@ -500,30 +494,20 @@ def _binary(home: Path, engine: str, name: str) -> None:
 
 def _report(home: Path):
     get = lambda section, key, fallback=None: fallback  # noqa: E731
-    engines = {"yue2": yue2.Yue2Server(yue2.read_config(get, home), dpc_home=home),
-               "acestep": acestep.AceStepServer(acestep.read_config(get, home), dpc_home=home)}
+    engines = {"yue2": yue2.Yue2Server(yue2.read_config(get, home), dpc_home=home)}
     return MusicCapabilities(engines=engines).report()["engines"]
 
 
 class TestTheReport:
     def test_program_here_and_model_files_missing_is_what_the_button_needs(self, tmp_path):
         _binary(tmp_path, "yue2.cpp", yue2.BINARY_NAME)
-        _binary(tmp_path, "acestep.cpp", acestep.BINARY_NAME)
         engines = _report(tmp_path)
         assert engines["yue2"]["state"] == "not_installed"
         assert engines["yue2"]["install"] == {"binary_present": True, "model_files_present": False,
                                               "download_name": "yue2-models"}
-        assert engines["acestep"]["install"] == {"binary_present": True, "model_files_present": False,
-                                                 "download_name": "acestep-models"}
 
     def test_program_missing_is_said_whatever_the_model_files(self, tmp_path):
-        models = tmp_path / "models" / "music" / "ace-step"
-        models.mkdir(parents=True)
-        for name in acestep.MODEL_FILES.values():
-            (models / name).write_bytes(b"m")
         engines = _report(tmp_path)
-        assert engines["acestep"]["install"]["binary_present"] is False
-        assert engines["acestep"]["install"]["model_files_present"] is True
         assert engines["yue2"]["install"]["binary_present"] is False
         assert engines["yue2"]["install"]["model_files_present"] is False
 
@@ -542,7 +526,7 @@ class TestTheReport:
 
     @pytest.mark.skipif(os.name == "nt", reason="the execute bit is a POSIX matter")
     def test_a_program_without_the_execute_bit_is_not_present(self, tmp_path):
-        _binary(tmp_path, "acestep.cpp", acestep.BINARY_NAME)
-        exe = tmp_path / "engines" / "acestep.cpp" / "build" / acestep.BINARY_NAME
+        _binary(tmp_path, "yue2.cpp", yue2.BINARY_NAME)
+        exe = tmp_path / "engines" / "yue2.cpp" / "build" / yue2.BINARY_NAME
         exe.chmod(0o644)
-        assert _report(tmp_path)["acestep"]["install"]["binary_present"] is False
+        assert _report(tmp_path)["yue2"]["install"]["binary_present"] is False
