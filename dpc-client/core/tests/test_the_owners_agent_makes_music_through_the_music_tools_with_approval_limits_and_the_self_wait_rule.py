@@ -209,20 +209,20 @@ async def test_a_turn_someone_else_asked_for_is_offered_the_tools_and_a_refused_
 
 
 @pytest.mark.asyncio
-async def test_a_local_alias_hold_with_a_queued_job_answers_queued_after_this_turn_at_once(home):
+async def test_a_local_alias_hold_with_a_queued_job_answers_queued_after_this_turn_at_once(home, monkeypatch):
+    waits = []  # "at once" is no pause between polls, not a number of seconds: a loaded machine is slow
+    monkeypatch.setattr(music_tools, "_sleep_watching", lambda ctx, seconds: waits.append(seconds) or True)
     async with Rig(home, start_runner=False) as rig:  # nothing runs the job: it stays queued
         ctx = make_ctx(home, MusicService(home, rig, Person(True)))
         reg = registry_for(ctx)
         await call(reg, ctx, "music_propose_job", type="generate_from_text", params=from_text())
         [job] = rig.store.list_jobs()
         async with card_held_for("strata-27b", "accepted_request", agent_id=AGENT, conversation_id=CHAT):
-            began = time.monotonic()
             out = await call(reg, ctx, "music_wait", job_id=job["id"], timeout=600)
-            took = time.monotonic() - began
         delay = int(round(music_tools.UNKNOWN_ETA_S + music_tools.CHECK_BACK_COLD_START_S))
         assert out.startswith(f"job {job['id']}: queued; it starts after this turn ends"), out
         assert "'strata-27b'" in out and f"check_back in about {delay} s" in out
-        assert took < 2.0
+        assert waits == []
         assert rig.store.get_job(job["id"])["state"] == js.QUEUED
 
 

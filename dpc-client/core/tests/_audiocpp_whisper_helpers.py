@@ -1,6 +1,8 @@
 """A `local_whisper` provider over `_fake_audiocpp_server.py`, a real child process, in a DPC home of the test's own: no
 model, no card, and ffmpeg is a recorded stand-in. `ffmpeg` is an autouse fixture where it is imported."""
 
+import stat
+
 import pytest
 
 from dpc_client_core.managers import audiocpp_fetcher
@@ -46,6 +48,7 @@ def audiocpp_here(tmp_path, monkeypatch, *, binary=True, package=True, modes="",
         own_binary = home / "own" / "audiocpp_server"
         own_binary.parent.mkdir(parents=True, exist_ok=True)
         own_binary.write_bytes(b"fake audiocpp_server")
+        own_binary.chmod(own_binary.stat().st_mode | stat.S_IXUSR)  # off Windows a server without it is refused
     voice_env(monkeypatch, tmp_path / "record", modes)
     settings = {} if own_binary is None else {"audiocpp_binary": str(own_binary)}
     monkeypatch.setattr(wp, "_audiocpp_home", home)
