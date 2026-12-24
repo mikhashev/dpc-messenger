@@ -141,7 +141,7 @@ sudo apt install -y nodejs
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 # The system libraries Tauri 2 builds the desktop window against (WebKitGTK and the rest):
 sudo apt install libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev \
-  libayatana-appindicator3-dev librsvg2-dev
+  libayatana-appindicator3-dev librsvg2-dev libdbus-1-dev
 # The media plugins WebKitGTK plays voice messages and music through in the window. Without
 # them the terminal prints "WebKit wasn't able to find a WebVTT encoder" and "GStreamer element
 # fakevideosink not found". A backend-only node needs none of them.
@@ -152,7 +152,7 @@ The UI needs Node 20 or newer (`node --version`). Ubuntu 24.04's own `nodejs` pa
 18, which `npm install` warns about (`EBADENGINE`) and the UI tests do not run on; the
 NodeSource lines above install Node 22 LTS with npm. A backend-only node needs none of Node,
 Rust or the Tauri libraries. The first `npm run tauri dev` compiles the Rust shell, which takes
-minutes once; a build that stops at `webkit2gtk-sys`, `javascriptcore` or `openssl-sys` lacks
+minutes once; a build that stops at `webkit2gtk-sys`, `javascriptcore`, `libdbus-sys` or `openssl-sys` lacks
 the libraries above.
 
 Voice recording requires:
