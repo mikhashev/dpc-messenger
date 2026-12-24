@@ -50,10 +50,10 @@ cd ../ui
 npm install
 ```
 
-> **NVIDIA GPU users:** a plain `uv sync` installs no PyTorch. Local voice
-> transcription and agent memory search come with
-> `uv sync --extra voice-memory --inexact`, which installs a CUDA build of
-> PyTorch. If you have a very new card (Blackwell — RTX 50-series,
+> **NVIDIA GPU users:** a plain `uv sync` installs no PyTorch. Agent memory
+> search comes with `uv sync --extra voice-memory --inexact`, which installs a
+> CUDA build of PyTorch; local voice transcription needs no PyTorch (see
+> [First run](#first-run-model-downloads)). If you have a very new card (Blackwell — RTX 50-series,
 > RTX PRO 4500, etc.) and later see a `sm_120 is not compatible` warning, see
 > [GPU acceleration](#gpu-acceleration) below for the one-line fix.
 
@@ -386,8 +386,8 @@ If you cannot meet this, stop here: the steps below will not produce a working s
 ### Footprint
 
 This role does not use torch, transformers, sentence-transformers or faiss, and a plain
-`uv sync` no longer installs them: they sit in the optional `voice-memory` extra (local
-Whisper voice transcription and agent memory search). The default install is the size
+`uv sync` no longer installs them: they sit in the optional `voice-memory` extra (agent
+memory search). The default install is the size
 of the rest of the client.
 
 ---
@@ -395,8 +395,9 @@ of the rest of the client.
 ## First run: model downloads
 
 DPC does not download these models on its own. Agent memory needs an embedding
-model (`BAAI/bge-m3`, ~2.3 GB) and voice transcription needs Whisper
-(`openai/whisper-large-v3-turbo`, ~1.6 GB). When one is missing, the
+model (`BAAI/bge-m3`, ~2.3 GB). Local voice transcription needs the audio.cpp server
+(0.05 to 0.86 GB, by platform), its Whisper large-v3-turbo package (0.93 GB) and
+[ffmpeg](https://ffmpeg.org/) on `PATH`; it needs no extra. When a download is missing, the
 app opens a **Download Required** dialog that names the model, says what
 it is for and how large it is, and shows where it will be stored. Choose
 **Download**, **Not now**, or **Don't remind me**. The dialog is asked
@@ -406,9 +407,14 @@ a progress bar, so the app stays usable.
 Until you agree, the feature that needs the model stays off: memory
 search reports that it is unavailable and Active Recall is skipped (for
 Whisper, voice messages are not transcribed). Nothing hangs and nothing
-is fetched behind your back. After the download the model is cached in
-`~/.cache/huggingface/` and reused, so you answer **once**; downloading
-needs an internet connection.
+is fetched behind your back. After the download the model is kept (`bge-m3` in
+`~/.cache/huggingface/`, the audio.cpp files under `~/.dpc/`) and reused, so you answer
+**once**; downloading needs an internet connection. A Whisper model an earlier DPC put in
+`~/.cache/huggingface/` is no longer used, and DPC does not delete it.
+
+audio.cpp has no DPC build for some machines (Windows on ARM, Linux on ARM): build it yourself
+and name it in `[music] audiocpp_binary`, or choose a cloud or a peer's voice provider
+([CONFIGURATION.md](docs/CONFIGURATION.md)).
 
 ---
 
@@ -416,10 +422,11 @@ needs an internet connection.
 
 PyTorch is installed by the optional `voice-memory` extra
 (`uv sync --extra voice-memory --inexact`), which brings a CUDA build for
-NVIDIA GPUs (used for local Whisper transcription and agent-memory embeddings).
+NVIDIA GPUs (used for agent-memory embeddings).
 No NVIDIA GPU? The app still runs — PyTorch falls back to CPU, just slower.
-Without the extra there is no PyTorch and those two features are off; the
-backend says so once in its log at start.
+Without the extra there is no PyTorch and memory search is off; the
+backend says so once in its log at start. Local Whisper runs on audio.cpp, which
+brings its own CUDA, Vulkan or Metal and uses no PyTorch.
 
 **Troubleshooting — `NVIDIA ... with CUDA capability sm_120 is not
 compatible` or `no kernel image is available for execution on the
@@ -444,20 +451,16 @@ cd dpc-client/core
 uv pip install torch --index-url https://download.pytorch.org/whl/rocm6.2
 ```
 
-**Apple Silicon (M1/M2/M3/M4) — MLX:** GPU-accelerated local Whisper through MLX is the
-optional `mlx` extra (`mlx>=0.4.0`, `mlx-whisper>=0.2.0`), off by default. Add it with
-`uv sync --extra mlx --inexact`, or take it with `uv sync --all-extras`: its lines carry
-`sys_platform == 'darwin' and platform_machine == 'arm64'`, so it installs on Apple Silicon
-and is skipped on Windows, Linux and Intel macOS. Without it the client falls back to an
-OpenAI-compatible transcription API or skips transcription. An older note put its size at
-about 500 MB; that figure has not been re-measured.
+**Apple Silicon (M1/M2/M3/M4):** local Whisper runs on audio.cpp's Metal build, downloaded from
+the app like on any other machine; no extra is needed and the former `mlx` extra is gone. That
+build is cross-compiled and has not yet been run on a real Mac.
 
 ---
 
 ## Optional features
 
 The default `uv sync` is lean: it does not install the machine-learning stack
-(torch, transformers, sentence-transformers, faiss, librosa), which is the
+(torch, transformers, sentence-transformers, faiss), which is the
 `voice-memory` extra below. Extras add optional capabilities and can be enabled at any
 time. (Before the extra existed the default install carried that stack: about 3.0 GB
 to download on Windows, 4.2 GB on Linux, measured 2026-10-31.)
@@ -475,12 +478,11 @@ uv sync --all-extras
 
 | Extra | What it adds |
 |---|---|
-| `voice-memory` | torch, transformers, sentence-transformers, faiss, librosa — local Whisper voice transcription and agent memory search (bge-m3). Needs `uv`: a packaged app without it cannot add this |
+| `voice-memory` | torch, transformers, sentence-transformers, faiss — agent memory search (bge-m3). Local voice transcription no longer needs it. Needs `uv`: a packaged app without it cannot add this |
 | `browser` | camoufox — headless browser tool for agents |
 | `graph-grafeo` | grafeo 0.5.42 — the Grafeo graph store and retrieval backend (`[knowledge_graph] backend = grafeo`) |
 | `graph-ner` | gliner — named-entity extraction (includes `voice-memory`, gliner runs on torch) |
 | `pdf` | pypdfium2 — PDF reading for `read_document` |
-| `mlx` | macOS Apple Silicon only — GPU Whisper via MLX |
 
 `--all-extras` replaced a hand-written list of `--extra` flags in the developer notes on
 2026-09-18. The list had fallen behind `pyproject.toml` — it named three extras where six
@@ -494,7 +496,7 @@ on an untested OS. An extra that is not declared is not ignored: uv refuses with
 > itself is a separate one-time download, pinned to release `v152.0.4-beta.28`
 > (the dialog shows its size for this platform). The first browser tool call that
 > needs it is refused and the app offers the download in the same dialog it
-> uses for the Whisper model, with a progress bar. A browser already installed
+> uses for a model, with a progress bar. A browser already installed
 > by other means keeps working while the camoufox package supports its
 > version. `uv run camoufox fetch` is not the supported path: it installs the
 > package's newest release over the pinned one, which only the backend's start

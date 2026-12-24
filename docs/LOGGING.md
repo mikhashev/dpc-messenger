@@ -116,15 +116,13 @@ module_levels = dpc_client_core.webrtc_peer:DEBUG,dpc_client_core.p2p_manager:DE
 
 ## Quieted Third-Party Loggers
 
-`numba`, `librosa` and `urllib3` are held at WARNING by `run_service.py`'s
-`setup_logging()` regardless of the global `log_level` — confirmed cause,
-2026-09-14: a single voice transcription (`librosa.load()` in
-`whisper_provider.py`) triggers numba's JIT pipeline, and its
-bytecode/SSA/type-inference dumps at DEBUG took the owner's log from 21 900
-to 61 500 lines in about 40 minutes, rotating real entries out of the 10MB
-file. To re-enable one of them, add it to the `[logging.modules]` section of
+`urllib3` is held at WARNING by `run_service.py`'s `setup_logging()` regardless
+of the global `log_level`: at DEBUG it writes a line per HTTP request and
+rotates real entries out of the 10MB file. (`numba` and `librosa` were on this
+list until the transformers Whisper that used them was retired, 2026-12-24.)
+To re-enable it, add it to the `[logging.modules]` section of
 `~/.dpc/config.ini` with the level you want (this section is the actual
-per-module override mechanism this build reads — `numba = DEBUG`, not the
+per-module override mechanism this build reads — `urllib3 = DEBUG`, not the
 `module_levels = a:DEBUG,b:INFO` single-line form shown above, which nothing
 in the code parses); overrides there are applied after the quiet list, so
 they win.

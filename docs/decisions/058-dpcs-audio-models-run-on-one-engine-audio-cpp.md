@@ -437,3 +437,30 @@ it hears no Latin-script song, so 13 songs count there. One RTX PRO 4500; the ol
    0.789 against 0.783), so the Whisper path does not separate.
 4. **Known limits.** On one song of the 16 the new engine found 36 of 41 lines where the old one found 37; on another,
    coverage fell from 0.91 to 0.86. The comparison covers one machine and one library.
+
+## Amendment 2026-12-24 — The transformers and mlx Whisper are retired
+
+Fifth and last retirement slice of `THE-OLD-AUDIO-ENGINES-STAY-AFTER-AUDIO-CPP-REPLACES-THEM` (Mike's call, team chat
+1190; the plan and its review, team chat 1240-1246). It replaces points 2, 6 and 7 of the amendment of 2026-12-20: the
+transformers Whisper is no longer where a call goes when audio.cpp cannot take it.
+
+1. **`audio.cpp` only.** Every call of a `local_whisper` alias, on every platform, is heard by Whisper large-v3-turbo Q8_0
+   on the alias's own `audiocpp_server`, the music player's word-timestamp calls included. The transformers and mlx
+   paths, the Whisper model child (ADR-055 S2), `torch.compile`, the Hugging Face download and the `mlx` extra are
+   removed. The card queue, the CPU twin (ADR-052 L12), the idle stop and the handover in a providers reload stay. A
+   lease is always `whisper:<alias>:audio.cpp`; the plain `whisper:<alias>` is gone.
+2. **`providers.json` is not touched.** The type stays `local_whisper`. Another `model` is heard by large-v3-turbo with
+   one WARNING, and the voice settings and the provider form say so (`local_whisper_notes`, in place of
+   `audiocpp_fallbacks`). `device: mlx` or `mps`, and `auto` on Apple Silicon, are Metal. Settings audio.cpp has no key for
+   are ignored. `task: translate` is refused with its reason, because audio.cpp's Whisper only transcribes here.
+3. **A failure is the call's.** What is missing is said: the server or the package opens the download consent dialog; no
+   DPC build for the machine names the route of an own build (`[music] audiocpp_binary`); no ffmpeg, an undecodable file
+   and a build that refuses `auto` are readable errors without a dialog. A failed server is stopped, as before.
+4. **Estimates are audio.cpp's own.** CUDA's start figures were measured on one RTX PRO 4500 on 2026-12-24. The CPU's speed
+   and memory are estimates, never measured; Metal and Vulkan have no figure until a call has run.
+5. **Settings.** `[background_models] whisper_idle_s` is removed (ignored when still in `config.ini`);
+   `[local_transcription] idle_unload_s` is the one idle setting.
+6. **Files and records.** A Whisper copy in the Hugging Face cache is no longer used and is not deleted; the download
+   dialog says so. Records that name `local_whisper` or `local_whisper_mlx` stay readable.
+7. **Unverified.** No call has been heard on a real Mac: the Metal build is cross-compiled. Neither Vulkan on Linux nor the
+   CPU has been timed.

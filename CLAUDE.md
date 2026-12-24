@@ -120,8 +120,8 @@ uv run pytest                     # tests; --cov=dpc_client_core for coverage
 ```
 
 > ⚠️ **`uv sync` is declarative, not additive.** A bare `uv sync` uninstalls every optional
-> extra installed earlier (`browser`, `graph-ner`, `graph-grafeo`, `pdf`, `voice-memory`,
-> `mlx`), and `uv sync --extra X` keeps X and drops the rest. Re-sync with
+> extra installed earlier (`browser`, `graph-ner`, `graph-grafeo`, `pdf`, `voice-memory`),
+> and `uv sync --extra X` keeps X and drops the rest. Re-sync with
 > `uv sync --all-extras`; add one extra without touching the others with
 > `uv sync --extra X --inexact`; check first with `uv sync --dry-run`, which prints what would
 > be uninstalled. `--all-extras` is safe on every OS only because **each extra carries its own
