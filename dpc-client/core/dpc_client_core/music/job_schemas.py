@@ -42,9 +42,8 @@ converts to FLAC.
   360 (the engine's own ceiling). `backbone` `stock` (default; `rs-tw` was retired for new jobs); `cot` `full`
   (default), `melody` or `off`; `adapters` `[{name, music, sound}]`, at most 4, each
   strength 0-2, default music 0.45 / sound 0.35 (Ruach's voice README); `{name, scale}` is
-  short for both halves at `scale`. yue2.cpp takes one strength per adapter file, so DPC
-  splits a two-half adapter into a music (AR) and a sound (NAR) file and stacks both
-  (`music/yue2.py`). Whether a named adapter exists
+  short for both halves at `scale`. audio.cpp takes one AR and one NAR adapter per session
+  (`music/yue2_adapters.py`). Whether a named adapter exists
   is the capabilities' check at propose time (`MusicCapabilities.check_params`), since it
   depends on the files present. Batch 1 per variant (the CUDA flash-attention mask bug at
   batch > 1 in ggml ef4555b7): variant i runs alone with seed and lm_seed `seed + i`.
@@ -111,15 +110,15 @@ record without them is valid against both shapes:
   `scores` and `confidence` are null unless the judge is `done`; `stage1` is the stage-1
   summary (`qa.qa_summary`); `lyrics_wer` the advisory WER entry (`status` measured or
   not_measured, never a gate); `lyrics_heard` the share of the job's lyric words Whisper heard in
-  a same-style take on yue2.cpp (`status` measured or not_measured; `value` 0-1; the takes of such a
+  a same-style take on YuE2 (`status` measured or not_measured; `value` 0-1; the takes of such a
   job are ranked by it, Mike's call, DPC Project team chat 410, 2026-12-17); `caveat` the line the UI
   shows; `assembled_at`. QC never accepts or rejects a take: no key here is a decision.
 - `mp.take/1`: `loudness`, `{lufs_i, lra, true_peak_dbtp, measured_by, measured_at}` or
   null: the ffmpeg ebur128 measurement the level-matched A/B needs (decision 37,
   `loudness.py`). It is not `qa`, because a loudness-only record is not a valid `mp.qa/1`
   (every field required, no extras). Advisory, never a gate (decision 29).
-- `mp.take/1`: `engine` (the engine id that made it, `yue2.cpp` or `acestep.cpp`) and
-  `lm_seed` (the seed of the token draw, which yue2.cpp takes apart from the noise seed),
+- `mp.take/1`: `engine` (the engine id that made it: `audio.cpp`, or `yue2.cpp` / `acestep.cpp` in older takes) and
+  `lm_seed` (the seed of the token draw, which yue2.cpp took apart from the noise seed),
   both optional, so takes written before 2026-11-21 still load.
 """
 
@@ -610,7 +609,7 @@ def engine_of(params: Any) -> str:
 
 def duration_is_cap(take: Any, params: Any) -> bool:
     """Whether a take's `duration_s` was a cap rather than the length asked for: YuE2 ends a song itself, on
-    yue2.cpp (the take's engine) and on audio.cpp (the take's engine `audio.cpp` in a job whose engine is `yue2`;
+    yue2.cpp (an older take's engine) and on audio.cpp (the take's engine `audio.cpp` in a job whose engine is `yue2`;
     ACE Music there makes the length asked for). A take that names no engine is taken at the length asked for."""
     engine = str(take.get("engine") or "") if isinstance(take, Mapping) else ""
     if engine.startswith("yue2"):
@@ -947,7 +946,7 @@ def refuse_withdrawn_song(job_type: str, params: Any) -> None:
         raise ParamsError("engine", ACESTEP_WITHDRAWN_WORDS)
 
 
-# Mike 2026-11-26: a cover runs on yue2.cpp's score chain by default; acestep.cpp `cover` is the second choice. The
+# Mike 2026-11-26: a cover runs on YuE2's score chain by default; ACE-Step's `cover` is the second choice. The
 # same day, for Same style too: "For Cover or Same style add the choice of engine. We have two and YuE2 is the
 # default" (a continuation of a section of the source, music/similar.py; acestep.cpp text2music is the second).
 SONG_DEFAULT_ENGINE = {GENERATE_SIMILAR: ENGINE_YUE2, GENERATE_FROM_LYRICS: ENGINE_YUE2, COVER: ENGINE_YUE2}
@@ -1034,7 +1033,7 @@ def song_caption_sent(caption: Any, theme: Optional[str]) -> str:
     return f"{text}, lyrics about {theme}" if theme else text
 
 
-# What a yue2.cpp request sends as its lyrics for an Instrumental job that runs the instrumental adapter (its README's
+# What a YuE2 request sends as its lyrics for an Instrumental job that runs the instrumental adapter (its README's
 # bare form: the model picks the structure). One source: `yue2.INSTRUMENTAL_LYRICS` (the request body) and the door's
 # count (`normalize_params_from_text` via `yue2_text_overflow`) both read it, so they cannot drift (follow-up 23,
 # Zcode #214).
@@ -1042,7 +1041,7 @@ YUE2_INSTRUMENTAL_LYRICS = "[instrumental]"
 
 
 def song_text_sent(style: str, lyrics: Optional[str]) -> str:
-    """The text part of a yue2.cpp prompt as the run counts it: the style, a newline, the lyrics."""
+    """The text part of a YuE2 prompt as the run counts it: the style, a newline, the lyrics."""
     return style + "\n" + (lyrics or "")
 
 
@@ -1052,7 +1051,7 @@ def yue2_context_left(budget: int, prompt_tokens: int) -> int:
 
 
 def yue2_cover_door_max_s(text_bytes: int) -> float:
-    """The longest source a cover on yue2.cpp is taken at the door, with the context shared with the text and
+    """The longest source a cover on YuE2 is taken at the door, with the context shared with the text and
     with a score of `YUE2_SCORE_TOKENS_PER_S` a second (a score is not known before it is transcribed):
     frames (`yue2_cover_frames`) + score + text + the end token fit the context."""
     fixed = YUE2_CONTEXT - 1 - YUE2_FRAME_RATE - 1 - YUE2_PROMPT_FIXED_TOKENS - math.ceil(
@@ -1075,7 +1074,7 @@ def yue2_cover_tag_reserve_bytes(source_s: float) -> int:
 
 
 def yue2_song_context(sent_bytes: int, duration_s: float, abc_bytes: int = 0) -> Dict[str, int]:
-    """The context numbers of a yue2.cpp `/synth` whose text is `sent_bytes` and whose `duration` is
+    """The context numbers of a YuE2 request whose text is `sent_bytes` and whose `duration` is
     `duration_s` (the semantic budget the body carries, `yue2_semantic_budget`): `left` is negative when the
     prompt, the budget and the end token do not fit (src/generate.h:77-83)."""
     budget = yue2_semantic_budget({"duration": duration_s})
@@ -1085,9 +1084,9 @@ def yue2_song_context(sent_bytes: int, duration_s: float, abc_bytes: int = 0) ->
 
 
 def yue2_text_overflow(style: str, lyrics: Optional[str], duration_s: float) -> Optional[str]:
-    """Why the text of a `generate_from_text` job on yue2.cpp does not fit the context with the frames its
+    """Why the text of a `generate_from_text` job on YuE2 does not fit the context with the frames its
     `duration_s` cap lets run and the end token (no score), or None when it fits. The text counted is the exact
-    text the `/synth` body carries (`song_text_sent` of the style and the lyrics, nothing collapsed); the door
+    text the request carries (`song_text_sent` of the style and the lyrics, nothing collapsed); the door
     (`normalize_params_from_text`) and the run (`runner._yue2_payloads`) both ask this one function (follow-up 22,
     Zcode #211)."""
     sent = len(song_text_sent(style, lyrics).encode("utf-8"))
@@ -1113,14 +1112,13 @@ _SONG_KEYS = ("source_track_id", "source_kind", "source_title", "source_content_
               "lyrics_theme",
               "reference", "reference_uri", "variants", "duration_s", "engine", "seed", "vocal_language")
 _SONG_COVER_KEYS = ("kept", "melody_source", "cover_strength", "vocal_only", "lyrics_times", VOCAL_NOTES_PARAM)
-# Same style on yue2.cpp (Mike 2026-11-26, option 3 "both"): Music Flamingo describes the source and a section of the
-# source's own semantic codes opens the song (yue2.cpp `source_tokens`, `source_start`, `source_end`; e646d52
-# src/pipeline.h:352-411). `source_section` `{start_s, end_s}` is that section, on whole frames (25 a second, the
+# Same style on YuE2 (Mike 2026-11-26, option 3 "both"): Music Flamingo describes the source and a section of the
+# source's own semantic codes opens the song (audio.cpp `options.semantic_prefix`). `source_section` `{start_s, end_s}` is that section, on whole frames (25 a second, the
 # engine rounds the bounds to frames), 10 to 60 s long, the source's first 30 s by default. The section opens the
 # take and is rendered in it, and the requested length counts it (the engine's own rule), so the run asks for
 # section + `duration_s` and cuts the section off each take (`similar._same_style_on_yue2`); `duration_s` is the
 # length of the new part. `keep_from_source` names the kept attributes whose value the describer fills (a Keep box
-# checked with no value typed). The section and the target together stay under yue2.cpp's 9000-frame semantic cap.
+# checked with no value typed). The section and the target together stay under YuE2's 9000-frame semantic cap.
 # `section_words_first` (Mike's call, DPC Project team chat 410, 2026-12-17; on by default): Whisper's words of the
 # section open the lyrics sent, under a `[verse]` tag, so the model sings the section's own words there and goes on
 # to the job's lines (`similar._section_words`). A record written before the switch has no key, reads as written and
@@ -1271,10 +1269,10 @@ def _song_duration(job_type: str, engine: str, params: Mapping[str, Any], src_s:
                    text_bytes: int = 0, *, section_s: float = 0.0, check_context: bool = True) -> float:
     dmin, dmax, ddefault = DURATION_LIMITS[engine]
     if section_s:
-        # Same style on yue2.cpp: `duration_s` is the new part, asked for with the section (`_similar_section`).
+        # Same style on YuE2: `duration_s` is the new part, asked for with the section (`_similar_section`).
         return _similar_duration(params, src_s, section_s, dmin)
     if job_type == COVER:
-        # acestep.cpp takes the length from the source (docs/ARCHITECTURE.md, Cover); yue2.cpp is asked for it
+        # ACE-Step takes the length from the source (docs/ARCHITECTURE.md, Cover); YuE2 is asked for it
         # (music/similar.py `yue2_cover_length`).
         if src_s is None:
             raise SongParamsError("track_not_ready", "track_id", "the source's length is not known yet; propose the "
@@ -1314,7 +1312,7 @@ def _song_duration(job_type: str, engine: str, params: Mapping[str, Any], src_s:
 
 
 def _similar_duration(params: Mapping[str, Any], src_s: Optional[float], section_s: float, dmin: float) -> float:
-    """The new part's length of a same-style song on yue2.cpp: from `dmin` up to what the semantic cap leaves after
+    """The new part's length of a same-style song on YuE2: from `dmin` up to what the semantic cap leaves after
     the section (`SIMILAR_YUE2_MAX_TOTAL_S`); by default the source's length, held to that."""
     dmax = SIMILAR_YUE2_MAX_TOTAL_S - section_s
     fallback = min(max(math.ceil(src_s or 0), dmin), math.floor(dmax))
@@ -1406,12 +1404,12 @@ def _song_yue2(job_type: str, params: Mapping[str, Any], *, allow_legacy_backbon
 
 
 def _on_frames(seconds: float) -> float:
-    """Seconds on whole frames of yue2.cpp's 25 a second (the engine rounds a bound to the nearest frame)."""
+    """Seconds on whole frames of YuE2's 25 a second (the engine rounds a bound to the nearest frame)."""
     return round(round(float(seconds) * YUE2_FRAME_RATE) / YUE2_FRAME_RATE, 3)
 
 
 def _similar_section(raw: Any, src_s: Optional[float]) -> Dict[str, float]:
-    """The section of the source that opens a same-style song on yue2.cpp, `{start_s, end_s}` on whole frames:
+    """The section of the source that opens a same-style song on YuE2, `{start_s, end_s}` on whole frames:
     the first `SIMILAR_SECTION_DEFAULT_S` by default, a given one within the source and `SIMILAR_SECTION_MIN_S` to
     `SIMILAR_SECTION_MAX_S` long. `source_too_short` for a source shorter than the shortest section."""
     if src_s is None:
@@ -1455,7 +1453,7 @@ def _keep_from_source(raw: Any, keep: Mapping[str, Any]) -> List[str]:
 
 
 def _section_words_first(raw: Any) -> bool:
-    """Same style on yue2.cpp's `section_words_first`: true or false, the words `true` / `false` in any case (an
+    """Same style on YuE2's `section_words_first`: true or false, the words `true` / `false` in any case (an
     agent's tool call may send them as text), `SECTION_WORDS_FIRST_DEFAULT` when left out."""
     if raw is None:
         return SECTION_WORDS_FIRST_DEFAULT
@@ -1491,7 +1489,7 @@ def normalize_params_song(job_type: str, params: Any, *, track_id: Optional[str]
         raise ParamsError("engine", f"a {job_type} job runs on {' or '.join(SONG_ENGINES[job_type])}, got {engine!r}")
     similar_yue2 = job_type == GENERATE_SIMILAR and engine == ENGINE_YUE2
     caption = params.get("caption", "" if similar_yue2 else None)
-    # Same style on yue2.cpp may leave the style to the describer (`describe.py`): an empty caption is its
+    # Same style on YuE2 may leave the style to the describer (`describe.py`): an empty caption is its
     # `caption_basis` `describer`, and the run fails with the reason when no description comes.
     if not _is_str(caption) or (not caption.strip() and not (similar_yue2 and caption == "")):
         what = "the target style" if job_type == COVER else "the style description"
@@ -1557,8 +1555,8 @@ def normalize_params_song(job_type: str, params: Any, *, track_id: Optional[str]
                                        sent_bytes + YUE2_COVER_TEMPO_RESERVE_BYTES, section_s=section_s,
                                        check_context=check_context)
     if check_context and engine == ENGINE_YUE2 and job_type != COVER:
-        # A new song on yue2.cpp shares the context too: its text, the frames its duration cap lets run and the
-        # end token (no score). The run checks it again before /synth (`similar.check_song_context`). Same style
+        # A new song on YuE2 shares the context too: its text, the frames its duration cap lets run and the
+        # end token (no score). The run checks it again before it is sent (`similar.check_song_context`). Same style
         # asks for its section and its new part together (the section is in the prompt and counts in the length);
         # its style is not known before the describer answers, so the door counts the caption as typed and the run
         # counts the merged style again before the bodies are written.

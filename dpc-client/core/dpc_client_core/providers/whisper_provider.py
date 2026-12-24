@@ -551,7 +551,7 @@ def asks_for_the_card(provider: Any) -> bool:
 
 def card_wait_words(estimate: Optional[Dict[str, Any]]) -> str:
     """A person's line for a transcription waiting for the card (ADR-052 section 4): "transcription
-    queued behind yue2.cpp (music job J), about 6 min" or "..., time unknown". From the lease's wait
+    queued behind audio.cpp (music job J), about 6 min" or "..., time unknown". From the lease's wait
     estimate (L10), which the doors' `on_wait` receives."""
     estimate = estimate or {}
     behind = ", ".join(str(name) for name in estimate.get("behind") or []) or "another job on the card"

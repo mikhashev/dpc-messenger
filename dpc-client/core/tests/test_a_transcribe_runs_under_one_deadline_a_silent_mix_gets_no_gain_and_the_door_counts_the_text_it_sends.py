@@ -104,7 +104,7 @@ def _runner(timeout_s):
 
 
 @pytest.mark.asyncio
-async def test_a_score_call_that_hangs_is_bounded_by_the_deadline_and_cancelled():
+async def test_a_score_call_hands_the_deadline_to_the_engine_and_a_cancel_reaches_it():
     engine = _AudioCppScoreEngine(hang=True)
     with pytest.raises(asyncio.TimeoutError):
         await asyncio.wait_for(

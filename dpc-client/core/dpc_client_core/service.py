@@ -2160,7 +2160,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         # The card lease's queue, written for CC and pushed to the Agent map (Mike, 2026-11-25).
         self._start_card_lease_state()
         # The music job runner (ADR-051 D30, D35): resumes queued jobs; it starts the job's
-        # engine (yue2.cpp or acestep.cpp) only when a job needs it. A failure is logged and
+        # engine (audio.cpp) only when a job needs it. A failure is logged and
         # leaves jobs queued.
         await self.start_music_jobs()
         comfy_recovery_task = asyncio.create_task(self._recover_comfyui_jobs_on_startup())

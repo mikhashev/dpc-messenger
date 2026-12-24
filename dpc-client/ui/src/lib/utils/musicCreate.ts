@@ -169,7 +169,7 @@ export interface FailureClass {
     meaning: string;
 }
 
-/** A voice or style adapter yue2.cpp can stack (capabilities `engines.yue2.adapters`). */
+/** A voice or style adapter YuE2 can run with (capabilities `engines.yue2.adapters`). */
 export interface EngineAdapter {
     name: string;
     file?: string;
@@ -188,7 +188,7 @@ export interface EngineInfo extends MusicEngine {
     licence_summary?: string;
     limits?: Record<string, any>;
     /** `audiocpp` on `stock`: audio.cpp's 3B package, which runs a stock job when it is here (core
-     *  `runner.yue2_on_audiocpp`). */
+     *  `AudioCppServer.yue2_problem`). */
     backbones?: Record<string, { present: boolean; file?: string; reason?: string | null;
                                  audiocpp?: { present: boolean; reason?: string | null; precision?: string } }>;
     backbone_default?: string;
@@ -925,14 +925,12 @@ export function backboneBlocked(caps: MusicCapabilities | null | undefined, back
     return backbonePresent(caps, backbone) ? null : 'not installed';
 }
 
-/** True when an Instrumental song gets yue2.cpp's instrumental adapter (core `choose_engine`: `engine_choice_rules`
- *  names YuE2 with an adapter), and an adapter job runs on yue2.cpp (`runner.yue2_on_audiocpp`). */
 /** Whether audio.cpp has its SheetSage2 package (the score of a cover, core `AudioCppServer.sheetsage2_problem`). */
 export function sheetsage2Present(caps: MusicCapabilities | null | undefined): boolean {
     return !!caps?.audiocpp?.packages?.some(p => p.family === 'sheetsage2' && p.present);
 }
 
-/** Whether a stock job runs on audio.cpp: its 3B package is here (core `runner.yue2_on_audiocpp`).
+/** Whether a stock job runs on audio.cpp: its 3B package is here (core `AudioCppServer.yue2_problem`).
  *  audio.cpp takes at most one AR + one NAR adapter per session (single voice or instrumental adapter).
  *  A cover (`jobType` 'cover') also needs audio.cpp's SheetSage2 package; a same-style song (`jobType` 'same_style')
  *  needs its YuE2 audio tokenizer package. */
@@ -1116,7 +1114,7 @@ export function syncDraftDefaultEngine(
     return formForEngine(form, nextEngine, caps);
 }
 
-/** The adapters the person can pick in the Voice select, voices first: what yue2.cpp offers
+/** The adapters the person can pick in the Voice select, voices first: what YuE2 offers
  *  minus the instrumental adapter, which an Instrumental job gets by itself. */
 export function yue2Adapters(caps: MusicCapabilities | null | undefined): EngineAdapter[] {
     const list = (caps?.engines?.yue2?.adapters ?? []).filter(a => a.kind !== 'instrumental');
@@ -1246,7 +1244,7 @@ export interface FromTextForm {
 }
 
 /** The values of acestep.cpp's `vocal_language` a person can name (core job_schemas.ACESTEP_VOCAL_LANGUAGES
- *  without 'unknown'); ACE Music takes the same list. yue2.cpp takes no language. */
+ *  without 'unknown'); ACE Music takes the same list. YuE2 takes no language. */
 export const VOCAL_LANGUAGES: readonly string[] = [
     'ar', 'az', 'bg', 'bn', 'ca', 'cs', 'da', 'de', 'el', 'en', 'es', 'fa', 'fi', 'fr', 'he', 'hi', 'hr', 'ht', 'hu',
     'id', 'is', 'it', 'ja', 'ko', 'la', 'lt', 'ms', 'ne', 'nl', 'no', 'pa', 'pl', 'pt', 'ro', 'ru', 'sa', 'sk', 'sr',

@@ -14,7 +14,7 @@ with the person; QC is advice for that decision).
   stage 1 as it was. Never accepts, rejects or blocks Keep / Discard.
 - `get_music_job_qc {job_id, refresh?}`: each take's `qc`, the ranking state and the display
   order (`qc.ranking_state_for`, `qc.rank_takes`). Ranking is `on` with a judge alias and
-  `[music] qc_ranking` true (default false, SPEC §12 decision 26), or, for a same-style job on yue2.cpp,
+  `[music] qc_ranking` true (default false, SPEC §12 decision 26), or, for a same-style job on YuE2,
   by the share of the lyrics' words Whisper heard in each take (`qc.lyrics_heard`). `refresh` assembles stage 1
   again for every take (it reads a stored transcription for the WER, never starts Whisper) and
   keeps each take's judge result. `judge_alias` is the configured alias or null: the UI shows a

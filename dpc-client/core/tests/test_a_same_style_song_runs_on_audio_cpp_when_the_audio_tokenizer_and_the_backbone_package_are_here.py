@@ -5,9 +5,8 @@ tokenizer in the session turns it into codes (`stop_after` `prefix`, `semantic_p
 `POST /v1/tasks/run` opens on those codes (`options.semantic_prefix`, the cot off, `guidance_scale` 2.0, the floor and
 the cap counting the section's frames), all on one start of the server under the job's one lease. The audio tokenizer is
 its own package (the head and the MERT file it reads), pinned and downloaded like the others. When audio.cpp cannot (no
-tokenizer package, no package for the backbone, the server missing) a stock same-style song stays on yue2.cpp, if yue2.cpp
-can tokenize; an RS-FTW backbone has no other engine. One rule decides at the door, in the report and in the runner
-(`MusicCapabilities._same_style_problem`, `runner.yue2_on_audiocpp`). The server is `_fake_audiocpp_server.py` (mode `yue2`).
+tokenizer package, no package for the backbone, the server missing) the song is refused with what is missing: no other
+engine sings it. One rule decides at the door and in the report (`MusicCapabilities._same_style_problem`). The server is `_fake_audiocpp_server.py` (mode `yue2`).
 """
 
 import dataclasses
@@ -30,7 +29,7 @@ from dpc_client_core.music import region_edit as re_
 from dpc_client_core.music import similar
 from dpc_client_core.music.capabilities import EngineStatus, MusicCapabilities
 from dpc_client_core.music.jobs import MusicJobStore
-from dpc_client_core.music.runner import build_yue2_audiocpp_body, variant_seed, yue2_on_audiocpp
+from dpc_client_core.music.runner import build_yue2_audiocpp_body, variant_seed
 from tests._music_job_commands_helpers import Service, without_tools
 from tests.test_a_same_style_take_on_yue2_sings_the_sections_words_first_is_cut_at_the_lyrics_first_line_and_ranked_by_the_words_heard import (  # noqa: E501
     LYRICS, _Whisper, _words,
@@ -175,29 +174,6 @@ def test_a_registration_with_the_tokenizer_names_both_files_by_absolute_path_and
 # -- where a same-style song runs ----------------------------------------------------------------
 
 
-def _ready(yue2_problem=None, tokenizer_problem=None):
-    return SimpleNamespace(yue2_problem=lambda backbone: yue2_problem if backbone == STOCK else "not this one",
-                           audio_tokenizer_problem=lambda: tokenizer_problem)
-
-
-@pytest.mark.parametrize("job_type,params,engine,expected", [
-    (js.GENERATE_SIMILAR, {"engine": "yue2", "backbone": STOCK}, _ready(), True),
-    (js.GENERATE_SIMILAR, {"engine": "yue2"}, _ready(), True),
-    (js.GENERATE_SIMILAR, {"engine": "yue2", "backbone": STOCK}, _ready(tokenizer_problem="no package"), True),
-    (js.GENERATE_SIMILAR, {"engine": "yue2", "backbone": STOCK}, _ready(yue2_problem="no package"), True),
-    (js.GENERATE_SIMILAR, {"engine": "yue2", "backbone": STOCK, "adapters": [{"name": "v"}]}, _ready(), True),
-    (js.GENERATE_SIMILAR, {"engine": "yue2", "backbone": STOCK, "adapters": [{"name": "a"}, {"name": "b"}]}, _ready(), True),
-    (js.GENERATE_SIMILAR, {"engine": "yue2", "backbone": STOCK}, SimpleNamespace(yue2_problem=lambda b: None), True),
-    (js.GENERATE_SIMILAR, {"engine": "yue2", "backbone": STOCK}, None, True),
-    (js.GENERATE_SIMILAR, {"engine": "yue2", "backbone": V2}, _ready(), True),
-    (js.GENERATE_SIMILAR, {"engine": "acestep"}, _ready(), False),
-    (js.GENERATE_FROM_LYRICS, {"engine": "yue2", "backbone": STOCK}, _ready(tokenizer_problem="no package"), True),
-], ids=["stock", "default backbone", "no tokenizer package", "no 3B package", "one adapter", "two adapters", "no report",
-        "no audio.cpp", "rs-ftw", "acestep", "from lyrics needs no tokenizer"])
-def test_a_same_style_song_goes_to_audio_cpp_always_for_yue2(job_type, params, engine, expected):
-    assert yue2_on_audiocpp(job_type, params, engine) is expected
-
-
 # -- the report, the door and the runner say the same --------------------------------------------
 
 
@@ -248,7 +224,7 @@ def _expected(backbone, cpp, tokenizer, stock, rs_ftw):
 
 @pytest.mark.parametrize("cpp,tokenizer,stock,rs_ftw", TABLE,
                          ids=[f"cpp {c}, tokenizer {int(a)}, 3b {int(b)}, rs {int(d)}" for c, a, b, d in TABLE])
-def test_one_rule_decides_a_same_style_song_at_the_door_in_the_report_and_in_the_runner(
+def test_one_rule_decides_a_same_style_song_at_the_door_and_in_the_report(
         tmp_path, monkeypatch, cpp, tokenizer, stock, rs_ftw):
     _home, engine = _engine_at(tmp_path, monkeypatch, tokenizer, stock, rs_ftw)
     caps = _caps_with(engine, cpp)
@@ -262,9 +238,6 @@ def test_one_rule_decides_a_same_style_song_at_the_door_in_the_report_and_in_the
         assert (caps.unsupported_reason(js.GENERATE_SIMILAR, params) is None) is ok       # the door
         assert by_backbone[backbone] == got                                               # the report, per backbone
         assert "C:\\" not in got["reason"] and str(tmp_path) not in got["reason"] and "<user>" not in got["reason"]
-        # the runner takes the same road: audio.cpp exactly when audio.cpp can, whatever else yue2.cpp could do
-        on_audio = yue2_on_audiocpp(js.GENERATE_SIMILAR, params, engine)
-        assert on_audio is True
         if ok:
             assert "on audio.cpp" in got["reason"] or "audio.cpp (the default" in got["reason"]
 
@@ -290,7 +263,6 @@ def test_a_tokenizer_with_no_mert_beside_it_is_no_tokenizer(tmp_path, monkeypatc
     _home, engine = _engine_at(tmp_path, monkeypatch, tokenizer=True, mert=False)
     reason = _caps_with(engine, "absent").unsupported_reason(js.GENERATE_SIMILAR, {"engine": "yue2"})
     assert reason and "YuE2 audio tokenizer" in reason
-    assert yue2_on_audiocpp(js.GENERATE_SIMILAR, {"engine": "yue2", "backbone": STOCK}, engine) is True
 
 
 def test_without_audio_cpp_same_style_is_unsupported(tmp_path):

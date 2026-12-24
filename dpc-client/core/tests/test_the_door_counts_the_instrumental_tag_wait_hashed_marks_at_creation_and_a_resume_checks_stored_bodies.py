@@ -324,3 +324,66 @@ async def test_a_resume_checks_second_variant_stored_body_too(tmp_path, monkeypa
         assert refused["state"] == js.UNSUPPORTED, case
         assert "invalid_payload" in (refused.get("state_reason") or ""), case
         assert not list(record.glob("*-tasks-run.json")) and not rig.yue2.alive()
+
+
+@pytest.mark.parametrize("job_type, extra", [
+    ("generate_from_lyrics", {"engine": "yue2"}),
+    ("cover", {"engine": "yue2", "cot": "melody"}),
+    ("cover", {"engine": "acestep"}),
+], ids=["yue2 from lyrics", "yue2 cover", "acestep cover"])
+@pytest.mark.parametrize("content", [None, b"{not valid json"], ids=["missing", "damaged"])
+@pytest.mark.asyncio
+async def test_a_resumed_song_job_with_a_bad_second_body_is_refused_before_the_card(
+        tmp_path, monkeypatch, job_type, extra, content):
+    from tests.test_a_song_from_a_library_track_is_a_cover_a_same_style_song_or_a_song_from_its_lyrics import (
+        LINES, VERSION, fake_decoder, write_base)
+
+    record = tmp_path / "posts"
+    yue2_env(monkeypatch, record=record)
+    home = tmp_path / "dpc"
+    install_both(home, sheetsage2=True)
+    async with DualRig(home, start_runner=False) as rig:
+        monkeypatch.setattr(rig.store.capabilities, "unsupported_reason", lambda *a, **k: None)
+        monkeypatch.setattr(rig.store.capabilities, "check_params", lambda *a, **k: None)
+        rig.runner._decode_control = fake_decoder
+        entry = await rig.library.register_generated(
+            str(write_base(home / "music" / "Night Drive.wav")), job_id="job_" + "1" * 16, lineage={"variant": 1})
+        source = {"kind": "local", "content_hash": entry["content_hash"], "duration_s": 6.0, "title": "Night Drive"}
+        job = rig.store.create_job(job_type, {"caption": "indie", "lyrics": LINES, "variants": 2, **extra},
+                                   track_id=entry["id"], base_version_id=VERSION, source=source)
+        for variant, seed in ((1, 42), (2, 43)):
+            body = build_yue2_audiocpp_body({"style": "indie", "lyrics": "la", "duration_s": 60,
+                                             "backbone": js.YUE2_STOCK}, seed)
+            await rig.runner._call(rig.store.write_payload, job["id"], f"run.v{variant}.request.json", body,
+                                   endpoint="/v1/tasks/run")
+        _write_corrupt_resume_payload(rig, job["id"], "run.v2.request.json", content)
+        await rig.runner.run_job(job["id"])
+        refused = rig.store.get_job(job["id"])
+        assert refused["state"] == js.UNSUPPORTED, refused
+        assert "invalid_payload" in refused["state_reason"] and "run.v2.request.json" in refused["state_reason"]
+        assert str(tmp_path) not in refused["state_reason"]
+        assert not list(record.glob("*-tasks-run.json")) and not rig.yue2.alive()
+
+
+@pytest.mark.parametrize("content", [None, b"{not valid json"], ids=["missing", "damaged"])
+@pytest.mark.asyncio
+async def test_a_resumed_ace_step_text_job_with_a_bad_second_body_is_refused_with_the_reason(
+        tmp_path, monkeypatch, content):
+    from dpc_client_core.music.runner import build_ace_step_body
+
+    record = tmp_path / "posts"
+    yue2_env(monkeypatch, record=record)
+    home = tmp_path / "dpc"
+    install_both(home)
+    async with DualRig(home, start_runner=False) as rig:
+        job = rig.store.create_job("generate_from_text", {"engine": "acestep", "lyrics": "la", "style": "indie",
+                                                          "duration_s": 30, "variants": 2})
+        for variant, seed in ((1, 42), (2, 43)):
+            await rig.runner._call(rig.store.write_payload, job["id"], f"run.v{variant}.request.json",
+                                   build_ace_step_body(job["params"], seed), endpoint="/v1/tasks/run")
+        _write_corrupt_resume_payload(rig, job["id"], "run.v2.request.json", content)
+        await rig.runner.run_job(job["id"])
+        refused = rig.store.get_job(job["id"])
+        assert refused["state"] == js.UNSUPPORTED, refused
+        assert "invalid_payload" in refused["state_reason"] and "internal error" not in refused["state_reason"].lower()
+        assert not list(record.glob("*-tasks-run.json")) and not rig.yue2.alive()

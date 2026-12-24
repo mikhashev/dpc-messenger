@@ -116,7 +116,7 @@ keeps Describe disabled (`no_describer`) with a reason instructing the person to
 `describe_music_track {track_id, refresh?}` is the form's "Describe source": it decodes the track's file, asks the
 describer once (or answers the description kept for the same audio hash, unless `refresh`), keeps it by the hash and
 answers `{description, suggestion}` (the style line and the Keep values the form fills, for the person to edit before
-Create). A same-style job on yue2.cpp asks the same function through the runner and reuses that kept description.
+Create). A same-style job on YuE2 asks the same function through the runner and reuses that kept description.
 Never a rank: it describes.
 
 **Lyrics preparation** (`prepare_music_lyrics {text, language?, choices?, engine?}`, music/lyrics_prep.py): read-only,
@@ -1118,7 +1118,7 @@ class MusicCommandsMixin:
         )
 
     async def _music_transcribe_for_same_style(self, path: Path, language: Optional[str] = None) -> Dict[str, Any]:
-        """The runner's Whisper for a same-style job on yue2.cpp (`similar.py`: the section's windows and each take
+        """The runner's Whisper for a same-style job on YuE2 (`similar.py`: the section's windows and each take
         after its section): DPC's local Whisper only, never a remote or cloud provider (the source's audio stays on
         this machine), with word times, the way Transcribe calls it (it loads, holds the card and unloads); a model
         not downloaded yet asks for the download and this call fails, which the job records. Inside the job's own

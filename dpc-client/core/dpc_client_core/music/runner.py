@@ -460,14 +460,6 @@ def build_ace_step_repaint_body(*, caption: str, lyrics: str, window: Any, seed:
     return json.dumps({"model": ac.ACE_STEP_MODEL_ID, "request": req}, ensure_ascii=False).encode("utf-8")
 
 
-def yue2_on_audiocpp(job_type: str, params: Mapping[str, Any], engine: Any) -> bool:
-    """Whether a YuE2 job runs on audio.cpp (`yue2.cpp` is retired, so every supported YuE2 job type runs there)."""
-    return (
-        js.engine_of(params) == js.ENGINE_YUE2
-        and job_type in (js.GENERATE_FROM_TEXT, js.GENERATE_FROM_LYRICS, js.COVER, js.GENERATE_SIMILAR)
-    )
-
-
 def build_yue2_audiocpp_body(params: Mapping[str, Any], seed: int, *, abc: Optional[str] = None,
                              min_tokens: Optional[int] = None, max_tokens: Optional[int] = None,
                              prefix: Optional[List[int]] = None, guidance_scale: Optional[float] = None,
@@ -1148,8 +1140,8 @@ class MusicJobRunner:
             await self._check(job_id)
         return check
 
-    async def _run_on_the_card(self, job_id: str, job: dict, key: str, engine: Any, lm_body: bytes,
-                               seed: int, *, started: bool = False, precision: Optional[Any] = None) -> None:
+    async def _run_on_the_card(self, job_id: str, job: dict, key: str, engine: Any, seed: int, *,
+                               started: bool = False, precision: Optional[Any] = None) -> None:
         """Run the job on its engine; `started` when it is already `running` (it fell back to this
         engine from another); `precision`, ACE Music's package as the job captured it. Raises `_FallBack`
         when the adapters its engine choice picked do not load."""
@@ -1243,7 +1235,7 @@ class MusicJobRunner:
                                          vram_mib=precision.vram_mib):
                     await shown.settled()
                     await self._run_on_the_card(job_id, job, js.ENGINE_ACESTEP if ace_step else js.ENGINE_ACEMUSIC,
-                                                engine, b"", seed, started=started, precision=precision)
+                                                engine, seed, started=started, precision=precision)
                     await self._align_in_the_jobs_use(job_id, engine)
             except _Cancelled:
                 await shown.settled()
@@ -1265,13 +1257,30 @@ class MusicJobRunner:
             return name
         have = {p["name"] for p in job.get("payloads") or []}
         if name in have:
-            raw = await self._call(self.store.read_payload, job["id"], name)
             try:
+                raw = await self._call(self.store.read_payload, job["id"], name)
                 if json.loads(raw.decode("utf-8")).get("model") != model_id:
                     return f"run.{model_id}.v{variant}.request.json"
-            except (ValueError, UnicodeDecodeError, AttributeError):
-                pass
+            except (OSError, ValueError, UnicodeDecodeError, AttributeError):
+                pass        # `_stored_body_seeds` reads it next and refuses the job with the reason
         return name
+
+    async def _stored_body_seeds(self, job: Mapping[str, Any], names: List[str]) -> Dict[str, int]:
+        """The seed of every body of `names` the job already has, each one read and checked before any is sent: a job
+        resumed with one missing or damaged body is refused (`invalid_payload`) before its first variant is made."""
+        have = {p["name"] for p in job.get("payloads") or []}
+        seeds: Dict[str, int] = {}
+        for name in names:
+            if name not in have:
+                continue
+            try:
+                raw = await self._call(self.store.read_payload, job["id"], name)
+            except OSError as exc:
+                raise MusicJobError(
+                    "invalid_payload", f"invalid_payload: stored payload {name!r} is unreadable ({type(exc).__name__})"
+                ) from exc
+            seeds[name] = _validate_audiocpp_request_body(name, raw)
+        return seeds
 
     async def _ace_music_payloads(self, job: dict,
                                   build: Callable[[Mapping[str, Any], int], bytes] = build_ace_music_body,
@@ -1282,19 +1291,7 @@ class MusicJobRunner:
         job_id, params = job["id"], job["params"]
         names = [await self._ace_step_request_name(job, v, model_id) for v in range(1, int(params["variants"]) + 1)]
         have = {p["name"] for p in job.get("payloads") or []}
-        first_seed: Optional[int] = None
-        for index, name in enumerate(names):
-            if name not in have:
-                continue
-            try:
-                raw = await self._call(self.store.read_payload, job_id, name)
-            except OSError as exc:
-                raise MusicJobError(
-                    "invalid_payload", f"invalid_payload: stored payload {name!r} is unreadable: {exc}"
-                ) from exc
-            body_seed = _validate_audiocpp_request_body(name, raw)
-            if index == 0:
-                first_seed = body_seed
+        first_seed = (await self._stored_body_seeds(job, names)).get(names[0])
         if first_seed is not None:
             seed = first_seed
         elif yue2_request_name(1) in have:
@@ -1378,7 +1375,7 @@ class MusicJobRunner:
                                          on_wait=shown, expected_s=js.music_expected_s(params),
                                          vram_mib=precision.vram_mib):
                     await shown.settled()
-                    await self._run_on_the_card(job_id, job, js.ENGINE_YUE2, engine, b"", seed, precision=precision)
+                    await self._run_on_the_card(job_id, job, js.ENGINE_YUE2, engine, seed, precision=precision)
                     await self._align_in_the_jobs_use(job_id, engine)
             except _Cancelled:
                 await shown.settled()
@@ -1476,7 +1473,7 @@ class MusicJobRunner:
         first = await self._get(job_id) or {}
         slug = slug_of(job_request_title(first) or (f"{first['params']['source_title']}-cover" if source is not None
                                                     else params.get("style") or ""))
-        # A safety net for a stuck server, not an estimate (as for yue2.cpp).
+        # A safety net for a stuck server, not an estimate.
         timeout_s = max(self.engine_job_timeout_s, float(params["duration_s"]) * 6 + 300)
         version = identity.get("version") or ""
         # ACE Music's licence asks for a visible credit (its section 3); ACE-Step's weights are MIT and ask for none.
@@ -1627,7 +1624,7 @@ class MusicJobRunner:
         out_dir = self.generated_root / job_id
         await asyncio.to_thread(out_dir.mkdir, parents=True, exist_ok=True)
         slug = slug_of(job_request_title(await self._get(job_id)) or params.get("style") or "")
-        # A safety net for a stuck server, not an estimate (as for yue2.cpp).
+        # A safety net for a stuck server, not an estimate.
         timeout_s = max(self.engine_job_timeout_s, float(params["duration_s"]) * 6 + 300)
         version = identity.get("version") or ""
         name_of = ac.YUE2_NAMES[backbone]
@@ -1844,7 +1841,7 @@ class MusicJobRunner:
     # -- another node's engine (ADR-054 S2): one typed call per variant --------------------------------
 
     async def _run_remote(self, job: dict) -> None:
-        """A `generate_from_text` job whose yue2.cpp step runs on the node its `compute` names: no card
+        """A `generate_from_text` job whose YuE2 step runs on the node its `compute` names: no card
         of this node is asked for; each variant is one call (`RemoteMusicEngine.yue2_synth`), and its
         WAV becomes a take here like a local one, its record carrying `computed_on` and `asserted_by`."""
         from .remote_engine import RemoteCallFailed, remote_take_facts
@@ -2986,7 +2983,7 @@ class MusicJobRunner:
         length_take: Dict[str, Any] = {}
         cut_s = dress.cut_s_for(variant) if dress is not None and hasattr(dress, "cut_s_for") else None
         if cut_s:
-            # A same-style take on yue2.cpp opens with the source's section, rendered: cut off before anything is
+            # A same-style take on YuE2 opens with the source's section, rendered: cut off before anything is
             # measured or stored (`similar.cut_head`).
             from .similar import PROMPT_CUT_FADE_MS, cut_head
             try:

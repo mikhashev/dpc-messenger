@@ -2,8 +2,8 @@
 <!--
   Opened from the Create button in the player's controls row; Listen stays the default view. Four parts:
 
-  - the engine line of the engine the form has selected (yue2.cpp, the default since Mike
-    #198, or acestep.cpp; both supervised by DPC, one on the card at a time): not installed
+  - the engine line of the engine the form has selected (YuE2, the default since Mike
+    #198, or ACE-Step; both on audio.cpp, supervised by DPC, one on the card at a time): not installed
     (with the reason), stopped, starting, running or error, live from `music_engine_status`,
     with Start / Stop for that engine;
   - the form: the engine; for YuE2 the backbone and an optional voice adapter (none by

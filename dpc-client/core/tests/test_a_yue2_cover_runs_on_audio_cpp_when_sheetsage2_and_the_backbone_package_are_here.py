@@ -2,9 +2,8 @@
 2026-12-19): the score comes from SheetSage2 on audio.cpp (`POST /v1/tasks/run`, the levelled mono source at 48 kHz),
 then YuE2 on audio.cpp sings from that score (`options.abc`, `semantic_min_tokens` at the source's own frame count,
 `semantic_max_tokens` at the cap yue2.cpp's request gives), both on one start of the server under the job's one lease.
-When audio.cpp cannot (no SheetSage2 package, no YuE2 package for the backbone, an adapter) a stock cover stays on
-yue2.cpp, if yue2.cpp can transcribe. One rule decides at the door, in `check_params` and in the runner, for the
-backbone the job names (`MusicCapabilities._cover_problem`). Same style on RS-FTW is let through since 2026-12-20.
+When audio.cpp cannot (no SheetSage2 package, no YuE2 package for the backbone, more adapters than its 1 AR + 1 NAR) the
+cover is refused with the reason. One rule decides at the door and in `check_params`, for the backbone the job names (`MusicCapabilities._cover_problem`). Same style on RS-FTW is let through since 2026-12-20.
 """
 
 import itertools
@@ -20,7 +19,7 @@ from dpc_client_core.music import provenance as mp_prov
 from dpc_client_core.music import similar
 from dpc_client_core.music.capabilities import EngineStatus, MusicCapabilities
 from dpc_client_core.music.jobs import MusicJobStore
-from dpc_client_core.music.runner import build_yue2_audiocpp_body, yue2_on_audiocpp
+from dpc_client_core.music.runner import build_yue2_audiocpp_body
 from tests._music_job_commands_helpers import Service, without_tools
 from tests.test_a_song_from_a_library_track_is_a_cover_a_same_style_song_or_a_song_from_its_lyrics import (
     fake_decoder, sidecar_of, write_base,
@@ -42,32 +41,6 @@ SCORE_FIRST_LINES = ["X:1", "T:", "M:4/4"]
 
 
 # -- where a cover runs ------------------------------------------------------------------------
-
-
-def _ready(yue2_problem=None, sheetsage2_problem=None):
-    return SimpleNamespace(yue2_problem=lambda backbone: yue2_problem if backbone == STOCK else "not this one",
-                           sheetsage2_problem=lambda: sheetsage2_problem)
-
-
-@pytest.mark.parametrize("job_type,params,engine,expected", [
-    (js.COVER, {"engine": "yue2", "backbone": STOCK}, _ready(), True),
-    (js.COVER, {"engine": "yue2"}, _ready(), True),
-    (js.COVER, {"engine": "yue2", "backbone": STOCK}, _ready(sheetsage2_problem="no package"), True),
-    (js.COVER, {"engine": "yue2", "backbone": STOCK}, _ready(yue2_problem="no package"), True),
-    (js.COVER, {"engine": "yue2", "backbone": STOCK, "adapters": [{"name": "voice", "music": 0.4, "sound": 0.3}]},
-     _ready(), True),
-    (js.COVER, {"engine": "yue2", "backbone": STOCK, "adapters": [{"name": "a"}, {"name": "b"}]},
-     _ready(), True),
-    (js.COVER, {"engine": "yue2", "backbone": STOCK}, SimpleNamespace(yue2_problem=lambda b: None), True),
-    (js.COVER, {"engine": "yue2", "backbone": STOCK}, None, True),
-    (js.COVER, {"engine": "yue2", "backbone": V2}, _ready(), True),
-    (js.COVER, {"engine": "acestep"}, _ready(), False),
-    (js.GENERATE_SIMILAR, {"engine": "yue2", "backbone": STOCK}, _ready(), True),
-    (js.GENERATE_FROM_LYRICS, {"engine": "yue2", "backbone": STOCK}, _ready(sheetsage2_problem="no package"), True),
-], ids=["stock cover", "default backbone", "no SheetSage2 package", "no 3B package", "one adapter", "two adapters",
-        "no report", "no audio.cpp", "rs-ftw cover", "acestep", "same style", "from lyrics needs no SheetSage2"])
-def test_a_cover_goes_to_audio_cpp_always_for_yue2(job_type, params, engine, expected):
-    assert yue2_on_audiocpp(job_type, params, engine) is expected
 
 
 def _cover_params(**extra):
@@ -161,7 +134,7 @@ TABLE = list(itertools.product(("absent", "no transcriber", "with transcriber"),
 
 @pytest.mark.parametrize("cpp,sheetsage2,stock,rs_ftw", TABLE,
                          ids=[f"cpp {c}, sheet {int(a)}, 3b {int(b)}, rs {int(d)}" for c, a, b, d in TABLE])
-def test_one_rule_decides_a_cover_at_the_door_in_check_params_and_in_the_runner(
+def test_one_rule_decides_a_cover_at_the_door_and_in_check_params(
         tmp_path, monkeypatch, cpp, sheetsage2, stock, rs_ftw):
     _home, engine = _engine_at(tmp_path, monkeypatch, sheetsage2, stock, rs_ftw)
     caps = _caps_with(engine, cpp)
@@ -179,7 +152,6 @@ def test_one_rule_decides_a_cover_at_the_door_in_check_params_and_in_the_runner(
             assert err.value.field == "backbone"
             for text in (err.value.message, got["reason"]):
                 assert "C:\\" not in text and str(tmp_path) not in text and tmp_path.name not in text
-        assert yue2_on_audiocpp(js.COVER, params, engine) is True
 
 
 @pytest.mark.parametrize("cpp,sheetsage2,stock,rs_ftw,backbone,words", [
@@ -211,7 +183,6 @@ def test_the_report_judges_the_cover_for_the_stock_backbone_the_form_sends(tmp_p
     _home, engine = _engine_at(tmp_path, monkeypatch, sheetsage2=True, stock=False, rs_ftw=True)
     st = _caps_with(engine, "absent").song_engine_status(js.COVER, js.ENGINE_YUE2, needs_audio=True)
     assert st["status"] == "unsupported" and "3B" in st["reason"]      # an RS-FTW package alone does not enable Create
-
 
 
 def _caps_ffmpeg(engine, cpp, ffmpeg=True):

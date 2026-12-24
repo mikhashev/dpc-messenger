@@ -90,7 +90,7 @@ def upload_timeout_s(size_bytes: int) -> float:
 
 
 def card_wait_words_for_a_start(display: str, estimate: Optional[Dict[str, Any]]) -> str:
-    """A person's line for a start by hand waiting for the card: "yue2.cpp is waiting for the card:
+    """A person's line for a start by hand waiting for the card: "audio.cpp is waiting for the card:
     Whisper (turbo) is letting go, at most about 30 s", "..., about 6 min" or "..., time unknown". From
     the lease's wait estimate (L10); an estimate that is a declared bound (`upper_bound`) says "at
     most"."""
@@ -305,8 +305,8 @@ def sha256_file(path: Path) -> str:
 class SupervisedEngine:
     """A DPC-owned engine server child. One instance per engine per backend."""
 
-    KEY = "engine"                # the job-param word: "yue2", "acestep"
-    ENGINE = "engine"             # the engine id in records: "yue2.cpp", "acestep.cpp"
+    KEY = "engine"                # the supervisor's key: "audiocpp"
+    ENGINE = "engine"             # the engine id in records: "audio.cpp"
     DISPLAY = "the engine"        # in messages
     NAME = "the engine"           # the long name in the capability report
     PROCESS_LAUNCHER = "engine"
@@ -553,7 +553,7 @@ class SupervisedEngine:
         on the terms a queued job gets, and waited for (`CardLease.acquire`), and the wait is shown:
         `card_wait` in this engine's status (`_show_card_wait`) names what is being let go and the
         estimate, until the grant or the refusal. Never under a client lock: callers run it before
-        `_the_lock` (yue2.cpp before its own start lock too)."""
+        `_the_lock`."""
         if self.card_lease.granted:
             return bool(self.card_lease._grant_unloaded_holder)
         try:
@@ -828,7 +828,7 @@ class SupervisedEngine:
         """Ask the child to stop, then kill it after `STOP_GRACE_S`. True when a running
         child was stopped. `why` is the registry's stop word (`ui_stop`, `idle_unload`,
         `swap` when another client needs the card). The card is let go with the child
-        (ADR-052 L8), unless `keep_the_card`: a restart for other boot options (yue2.cpp) is
+        (ADR-052 L8), unless `keep_the_card`: a restart for other models or options is
         one start, and the card stays with the engine across it. `only_if_idle` makes any `why`
         stand down as `idle_unload` does: checked under the lock, and again before the child is
         signalled, a job that took the engine meanwhile keeps it and the card."""
@@ -927,9 +927,8 @@ class SupervisedEngine:
         cancellation, which goes on after the release.
 
         A start that owns `_the_lock` and has no child yet keeps the card (the guard below). A start
-        outside `_the_lock` does not: yue2.cpp's `start` runs `prepare_adapters` under its own
-        `_start_lock` with `_the_lock` free, so a `shutdown` in that window releases the card, and the
-        start is stopped by the grant check in `_start_child` (`card_busy`, "lost the card before its
+        that has not taken `_the_lock` yet does not: a `shutdown` in that window releases the card, and
+        the start is stopped by the grant check in `_start_child` (`card_busy`, "lost the card before its
         start"), not by the guard."""
         task, self._idle_task = self._idle_task, None
         if task is not None:
@@ -952,9 +951,8 @@ class SupervisedEngine:
                 # (`_start_child`). Releasing it here would let that child come up with no lease, unseen by
                 # L11 (Zcode #14, follow-up 10). A child that exists is killed above and the card let go
                 # here; the start then finds it dead and releases again, which does nothing. (This guard
-                # sees only a start under `_the_lock`: yue2.cpp's `prepare_adapters` window is under its
-                # own `_start_lock`, the lock is free here, the card is released, and the grant check in
-                # `_start_child` is what stops that start.)
+                # sees only a start under `_the_lock`; before it the card is released, and the grant check
+                # in `_start_child` is what stops that start.)
                 logger.info("%s: the stop did not finish while a start owns the engine; the start keeps "
                             "the card", self.DISPLAY)
             else:

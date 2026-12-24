@@ -28,7 +28,7 @@ Windows, SIGTERM elsewhere, then a kill), the states, the idle stop, `in_use` an
   refuses an empty `models` (app/server/config.cpp), so a start with nothing to register is refused
   as `not_installed`. A model loads at its first `POST /v1/tasks/run`. A start asking for a
   registration the running server lacks (another precision, a package downloaded since) restarts
-  it, as yue2.cpp restarts for a backbone; the card stays with the engine across the restart.
+  it; the card stays with the engine across the restart.
   Official release builds, without the native model manager, are enough.
 - **Letting go of the card stops the server** (ADR-058 Consequences, "The card is shared"): the
   server holds a lazily loaded model until told to unload (`idle_unload_ms` 0, the default, is
@@ -1142,8 +1142,8 @@ class AudioCppServer(SupervisedEngine):
     async def start(self, models: Sequence[ModelRegistration] = ()) -> None:
         """Start the server with `models` registered (and every package present), and wait until it answers.
         A running server that lacks one of `models` (another path, family, task or mode under the id) is
-        stopped first (`swap`) and started again; the card stays with the engine across the two children
-        (yue2.cpp's `start` does the same for a backbone). A running server that has them is left as it is.
+        stopped first (`swap`) and started again; the card stays with the engine across the two children.
+        A running server that has them is left as it is.
         The caller checks that no other job uses it (the runner holds it for its own job)."""
         wanted: Dict[str, ModelRegistration] = {}
         for m in models:
@@ -1587,7 +1587,7 @@ class AudioCppServer(SupervisedEngine):
         return None
 
     def yue2_form_info(self) -> Dict[str, Any]:
-        """Adapter fields for the Create form when yue2.cpp is absent or unavailable. No local paths:
+        """YuE2's adapter fields for the Create form. No local paths:
         this dict feeds `capabilities.report()`."""
         from . import yue2_adapters as _yue2
         all_adapters = self.yue2_adapters()
@@ -1934,9 +1934,9 @@ class AudioCppServer(SupervisedEngine):
         return self._package_problem(lambda: YUE2_PRECISIONS[backbone][word], name)
 
     def yue2_backbones(self, which: Sequence[str] = YUE2_RS_FTW_BACKBONES) -> Dict[str, Dict[str, Any]]:
-        """YuE2 backbones audio.cpp runs, for the Create form beside yue2.cpp's: `{present, file, reason, runtime,
-        precision}`, the reason without a path (`yue2_problem`). By default the ones only audio.cpp runs; `stock`,
-        which yue2.cpp runs too, is asked for by name."""
+        """YuE2 backbones audio.cpp runs, for the Create form: `{present, file, reason, runtime,
+        precision}`, the reason without a path (`yue2_problem`). By default the RS-FTW ones; `stock`
+        is asked for by name."""
         out: Dict[str, Dict[str, Any]] = {}
         for backbone in which:
             problem = self.yue2_problem(backbone)

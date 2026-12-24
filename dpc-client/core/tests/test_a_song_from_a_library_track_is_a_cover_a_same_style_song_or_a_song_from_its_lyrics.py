@@ -437,6 +437,7 @@ async def test_a_yue2_cover_transcribes_the_source_to_a_score_and_sings_it_with_
         req = body["request"]
         opts = req["options"]
         assert opts["abc"].startswith("X:1\n") and opts["cot"] == "melody"
+        assert opts["style"] == "russian rock, male vocal, 120 BPM"   # the score's tempo is added (`agree_style`)
         assert req["lyrics"] == "\n".join(LINES) and req["seed"] == 5
         assert opts["semantic_min_tokens"] == 150 and opts["semantic_max_tokens"] == 175
         take = rig.store.list_takes(job["id"])[0]
