@@ -8,7 +8,7 @@ machine, at the address set for this node (`[comfyui] api_url`, `http://127.0.0.
 default). DPC does not install it. When the owner has set its install in Settings, DPC starts it
 on an agent's first ComfyUI call and stops it when idle
 ([ADR-057](../decisions/057-comfyui-is-driven-for-an-agent-the-way-the-music-player-is.md) D1);
-otherwise the owner runs it. The agent drives it through seven `comfyui_*` tools. Video is made the
+otherwise the owner runs it. The agent drives it through eight `comfyui_*` tools. Video is made the
 same way as an image, by a workflow that saves a video; there is no separate video tool.
 
 **Read what ComfyUI can do from `comfyui_capabilities`** (node types and their inputs, model
@@ -267,8 +267,9 @@ one job at a time behind a **card lease** named `external:comfyui-local`:
   none is left the hold ends and the idle unload above applies. `comfyui_capabilities` marks each
   job `[DPC job comfy_...]` or `[NOT queued through DPC]` and says whether DPC holds the card for
   them. Your own jobs posted this way get no wake and no `job_id`: use `comfyui_submit`.
-- A job still waiting is cancelled by the person's Stop or Kill of the turn; a running one is left
-  alone.
+- **The person's Stop or Kill of your turn** cancels the jobs that turn queued and that are not yet
+  running; a render already running is left to finish, and you get no wake for it. Jobs you queued in
+  an earlier turn stay in the lease line, and a Stop with no turn of yours running touches no job.
 - **You take your own job out** with `comfyui_cancel_job`: by its id, or `all_queued: true` for all
   your jobs of this chat still queued in DPC (a running render is left alone then). A job still
   queued in DPC is taken out at once and never reaches ComfyUI. A job already in ComfyUI (named by
@@ -288,8 +289,8 @@ one job at a time behind a **card lease** named `external:comfyui-local`:
   `comfyui job <job_id> · <workflow> · for <agent> · in <chat>` and opens to DPC's record of it: state, `prompt_id`, times, the last progress an agent read
   with `comfyui_progress`, and for an ended job its duration, failed node and error (read-only). When several jobs run under one warm lease, the holder row and its Earlier entries name
   the first job, so only the running job and that first one open their record; the others are in your
-  `comfyui_check` / `comfyui_diagnose`. A person's Stop in your chat leaves your queued jobs in the
-  lease line; only Cancel in the card queue takes them out (Mike's call, team chat 444, 2026-12-17).
+  `comfyui_check` / `comfyui_diagnose`. The person takes out a job of an
+  earlier turn that still waits with Cancel here, not with Stop (Mike's call, team chat 444, 2026-12-17).
 - **The owner's Stop ComfyUI** on the Agent map, confirmed while ComfyUI is busy with a DPC job,
   takes that job out: a prompt still pending in ComfyUI's queue is deleted from it, a running one is
   cancelled by its own `prompt_id` (only on ComfyUI 0.3.57 or newer, the minimum above; an older or

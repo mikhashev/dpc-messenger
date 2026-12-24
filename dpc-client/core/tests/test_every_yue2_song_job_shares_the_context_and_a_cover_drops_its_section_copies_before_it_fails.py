@@ -41,7 +41,7 @@ def test_a_new_yue2_song_whose_text_and_cap_overflow_the_context_is_refused_at_t
     with pytest.raises(js.SongParamsError) as err:
         _lyrics_job(too_long, duration_s=360)
     assert err.value.code == "context_exceeded" and err.value.field == "lyrics"
-    assert "360 s cap" in err.value.message and "acestep" in err.value.message
+    assert "360 s cap" in err.value.message and "acestep" not in err.value.message
     # a shorter cap leaves the room, and so does a shorter text
     assert _lyrics_job(too_long, duration_s=300)["duration_s"] == 300
     assert _lyrics_job(_bytes_for(fits) [:-400], duration_s=360)["duration_s"] == 360

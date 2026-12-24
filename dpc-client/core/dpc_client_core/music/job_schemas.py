@@ -1417,7 +1417,7 @@ def _similar_section(raw: Any, src_s: Optional[float]) -> Dict[str, float]:
                               "YuE2 (audio.cpp) opens on a section of it once the track is read")
     if src_s < SIMILAR_SECTION_MIN_S:
         raise SongParamsError("source_too_short", "track_id", f"the source is {src_s:g} s; same style on YuE2 (audio.cpp) opens "
-                              f"on a section of at least {SIMILAR_SECTION_MIN_S:g} s of it (use acestep)")
+                              f"on a section of at least {SIMILAR_SECTION_MIN_S:g} s of it")
     whole = math.floor(src_s * YUE2_FRAME_RATE) / YUE2_FRAME_RATE
     if raw is None:
         return {"start_s": 0.0, "end_s": _on_frames(min(SIMILAR_SECTION_DEFAULT_S, whole))}
@@ -1520,11 +1520,11 @@ def normalize_params_song(job_type: str, params: Any, *, track_id: Optional[str]
         raise ParamsError("reference", "a cover always uses the source's audio (reference audio)")
     if similar_yue2 and params.get("reference", "audio") != "audio":
         raise ParamsError("reference", "same style on YuE2 (audio.cpp) always opens on a section of the source's own audio "
-                                       "codes (reference audio); a description alone runs on acestep")
+                                       "codes (reference audio)")
     if reference not in REFERENCES:
         raise ParamsError("reference", f"reference must be one of {', '.join(REFERENCES)}, got {reference!r}")
     if reference == "audio" and engine == ENGINE_YUE2 and not always_audio:
-        raise ParamsError("reference", "YuE2 (audio.cpp) takes no reference audio for a new song; use acestep or "
+        raise ParamsError("reference", "YuE2 (audio.cpp) takes no reference audio for a new song; use "
                                        "reference description")
     out["reference"] = reference
     if reference == "audio" and job_type != COVER:
@@ -1566,7 +1566,7 @@ def normalize_params_song(job_type: str, params: Any, *, track_id: Optional[str]
                                   f"sent, about {room['prompt_tokens_est']} tokens; with the {room['budget_tokens']} "
                                   f"music positions a {out['duration_s']:g} s cap asks for and the end token that is "
                                   f"{-room['left']} over YuE2's {YUE2_CONTEXT}-position context (shorten the "
-                                  "lyrics or the cap, or use acestep)")
+                                  "lyrics or the cap)")
     seed = params.get("seed")
     if seed is not None and (not _is_int(seed) or not SEED_MIN <= seed <= SEED_MAX):
         raise ParamsError("seed", f"seed must be a whole number from {SEED_MIN} to {SEED_MAX}, or null to draw one")

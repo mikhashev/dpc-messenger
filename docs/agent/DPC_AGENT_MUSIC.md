@@ -107,15 +107,16 @@ required: an argument beside `params`, never inside it (a call without it, or wi
 | `generate_from_text` | A new song | `style` (required), `lyrics` (with `[verse]` / `[chorus]` tags; `null` for an instrumental), `variants` 1-4, `duration_s`, `engine`, `seed`, `vocal_language`; on `yue2` also `backbone`, `cot`, `adapters` (below); on `acemusic` the style and lyrics together are at most 4096 characters |
 | `edit` | Takes that change one region of a library track | `track_id`, `action`, `region` {`t_start`, `t_end`} in seconds, `text` (what is wrong there) |
 | `generate_similar` | A new song in the style of a library track (YuE2 only) | `track_id`, `caption`, `keep`, `lyrics_mode`; on `yue2` also `source_section`, `keep_from_source`, `section_words_first` (true by default: the words the lyrics transcriber hears in the section, Whisper unless `[music] lyrics_transcriber` is `gigaam_asr`, are sung before the lyrics; each take is cut where the lyrics' first line begins and the takes are ranked by how many of their words are heard) |
-| `cover` | Same melody, new arrangement | `track_id`, `caption` (the target style, required), `lyrics_mode` |
+| `cover` | Same melody, new arrangement | `track_id`, `caption` (the target style, required), `lyrics_mode`, `engine` (`yue2` by default, or `acestep`); on `yue2` also `backbone`, `cot`, `vocal_only`, `vocal_notes`; on `acestep` `cover_strength` (see "Cover params") |
 | `generate_from_lyrics` | A new song from a track's lyrics (YuE2 only) | `track_id`, `caption` |
-| `separate_vocals` | Vocal and accompaniment FLAC stems of a local track (Mel-Band RoFormer on audio.cpp when its package is installed, else on the Python venv; `music_capabilities` names which, `separate_vocals.engine`) | `track_id` (required, local library track id; no `variants`) |
+| `separate_vocals` | Vocal and accompaniment FLAC stems of a local track (Mel-Band RoFormer on audio.cpp; without the server, its package or ffmpeg the job is `unsupported`, and `job_types.separate_vocals` in `music_capabilities` says why) | `track_id` (required, local library track id; no `variants`) |
 
 Limits worth knowing before you ask:
 
 - **Duration.** For `yue2`, `duration_s` is a cap, not a length: the model sings until the text
-  ends or the cap comes, whichever is first. 30 to 360 s, default 180. For `acestep`, 10 to 600 s,
-  default 120 (there it is the length asked for, and there is no cap to run into).
+  ends or the cap comes, whichever is first. 30 to 360 s, default 180. For `acestep` and
+  `acemusic`, 10 to 600 s, default 120 (there it is the length asked for, and there is no cap to
+  run into).
   **A cap below what the text needs cuts the song**: the lines past it are never sung, and the
   bridge, the last chorus and the outro are the ones lost. `music_capabilities` gives
   `short_cap_estimate` (`intro_s` plus `seconds_per_line` for each sung line, tags and blank
@@ -140,8 +141,9 @@ Limits worth knowing before you ask:
   `full` (default), `melody` or `off`. `adapters` (on `stock` only) is a list of at most 2
   `{name, music, sound}` (1 AR/music + 1 NAR/sound per job, matching audio.cpp's native limit),
   names from `engines.yue2.adapters`;
-  a voice adapter is for local listening only (its note says so), and an instrumental takes
-  the instrumental adapter by rule. A backbone whose file is missing, or an adapter the folder
+  a voice adapter is for local listening only (its note says so). An instrumental on `stock` takes
+  the instrumental adapter by rule, and that adapter fills the music slot: an instrumental that also
+  names a voice adapter is refused with `invalid_params` (`adapters`), so leave the voice out. A backbone whose file is missing, or an adapter the folder
   does not hold, is refused before the person is asked. None of the three exist on `acestep`.
 - **Edit actions.** `regenerate_region` and `fix_seam` repaint the region on the GPU, on
   audio.cpp's ACE-Step 1.5 Turbo, and make
@@ -152,6 +154,13 @@ Limits worth knowing before you ask:
 - **Song jobs.** `lyrics_mode` is `none`, `new` or `reuse` (`reuse` fills the track's stored
   lyrics). A cover needs `caption`; on YuE2 it also needs lyrics, and it is as long as its
   source. `music_capabilities` has the exact limits under `song_jobs` and `song_limits`.
+- **Cover params.** On `yue2`, `cot` is `melody` (default) or `full`. `vocal_notes` says where the
+  sung line of the score comes from: `sheetsage2` (default), SheetSage2's own score, or `rosvot`,
+  ROSVOT's notes of the separated vocal, which also needs the Mel-Band RoFormer and ROSVOT packages
+  and is refused without them. `vocal_only: true` keeps only the Vocal voice of the score, and only
+  with `cot` `melody`. `lyrics_times` (when each line starts in the source) is DPC's to fill from the
+  track's synced lyrics: leave it out, a value you send is dropped. On `acestep`, `cover_strength`
+  is 0 to 1 (default 1). Each is refused on the other engine.
 - **Web tracks.** A track that exists only on a web source cannot be edited or used as audio
   yet.
 
@@ -435,8 +444,8 @@ Failures read `⚠️ <doing> failed: <code>: <message>`.
 - **Several models run on audio.cpp.** Vocal separation, `acemusic`, ACE-Step (songs from text, covers
   and repaints), YuE2 (by backbone, above), the describer (Music Flamingo) and speech to text for the
   lyrics all run there. DPC starts, watches and stops the audio.cpp server (`audiocpp_server`,
-  [ADR-058](../decisions/058-dpcs-audio-models-run-on-one-engine-audio-cpp.md))
-  like the other music engines: it shows in the engine status as `audiocpp`, holds the card as
+  [ADR-058](../decisions/058-dpcs-audio-models-run-on-one-engine-audio-cpp.md)):
+  it shows in the engine status as `audiocpp`, holds the card as
   `music:audiocpp`, keeps one model loaded, and unloads it when it lets go of the card. A
   `separate_vocals` job runs on it when the server binary and the Mel-Band RoFormer package are both
   there (on the card when a usable GPU is present, or slowly on the CPU without one); without either, it is unsupported and the capability's reason says why. A `generate_from_text` job on `acemusic` runs on
@@ -460,7 +469,7 @@ Failures read `⚠️ <doing> failed: <code>: <message>`.
   engine through `compute` (a `compute_sources` entry of `music_capabilities`,
   [ADR-054](../decisions/054-a-peer-runs-music-jobs-on-another-nodes-engines-through-a-remote-music-provider.md));
   every other job type, ACE-Step and ACE Music run on this node's engines only. A peer can run
-  YuE2 on `audio.cpp` (`stock`, `rs-ftw-4.6b-v2`, `rs-ftw-4.6b`, with up to
+  YuE2 on `audio.cpp` (`stock`, `rs-ftw-4.6b-v2`, `rs-ftw-4.6b`; on `stock` with up to
   1 AR + 1 NAR adapter; `rs-tw` is retired for new jobs).
 - **No file posting among the twelve.** `chat_post_file` is a separate tool: it can post a take
   into the chat as an audio attachment, and only when the person asks for it.

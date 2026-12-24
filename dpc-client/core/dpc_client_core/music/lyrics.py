@@ -142,7 +142,7 @@ TRANSCRIBE_SOURCE = "transcribe"
 # (docs/GLOSSARY.md, "Speech-recognition model word"): `whisper` is the voice provider, today's
 # path; `qwen3_asr` and `gigaam_asr` are audio.cpp's families, run on the track's separated vocals
 # (`MusicCommandsMixin._music_transcribe_on_audiocpp`). Mike's call, team chat 850-858, 2026-12-19:
-# the default stays `whisper` until DPC installs the audio.cpp server itself, then it becomes `qwen3_asr`.
+# `whisper` for now; moving the default to `qwen3_asr` was put off past v0.32.0 (team chat 1283, 2026-12-25).
 LYRICS_TRANSCRIBERS = ("whisper", "qwen3_asr", "gigaam_asr")
 DEFAULT_LYRICS_TRANSCRIBER = "whisper"
 # The stored source of forced-aligned lyrics (verbatim known lines aligned to Whisper word timestamps).

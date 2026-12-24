@@ -216,8 +216,8 @@ _OLD_STOP_FIELD = "stop_reason"  # read from an older file, never written
 STOP_VALUES = ("idle_unload", "ui_stop", "engine_died", "failed_start", "browser_closed", "swap", "cancelled")
 LAUNCHER_KINDS = ("tool", "subsystem")
 # A subsystem's launcher is one of these words; a tool's is the tool's name.
-# `acestep_server` and `yue2_server` are the music engines DPC supervises (ADR-051 D30, D35;
-# `music/acestep.py`, `music/yue2.py`), `audiocpp_server` the audio.cpp server (ADR-058,
+# `acestep_server` and `yue2_server` are the retired music engines, kept for older records only;
+# nothing starts under them. `audiocpp_server` is the audio.cpp server (ADR-058,
 # `music/audiocpp.py`); `comfyui_server` is the ComfyUI DPC starts itself
 # (ADR-057 D1, `managers/comfyui_server_supervisor.py`); `uv_sync` is the uv that adds an optional
 # extra to the backend's own environment at the owner's Install (`managers/optional_extra_fetcher.py`).
