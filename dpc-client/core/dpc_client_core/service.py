@@ -2467,6 +2467,24 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             except Exception as e:
                 logger.warning("Browser idle cleanup error: %s", e)
 
+    async def _stop_local_whisper(self) -> None:
+        """Stop each Whisper alias's audio.cpp server (and its CPU twin's) at the backend's shutdown."""
+        try:
+            for alias, provider in self.llm_manager.providers.items():
+                if provider.config.get('type') == 'local_whisper':
+                    twin = getattr(provider, '_cpu_twin', None)
+                    # a call still starting its server or queued for the card counts too: nothing is loaded yet
+                    if any(p is not None and (hasattr(p, 'is_model_loaded') and p.is_model_loaded()
+                                              or hasattr(p, 'has_calls') and p.has_calls())
+                           for p in (provider, twin)):
+                        logger.info(f"Unloading Whisper model during shutdown: {alias}")
+                        if hasattr(provider, 'shutdown_unload'):
+                            await provider.shutdown_unload()
+                        else:
+                            await provider.unload_model_async()
+        except Exception as e:
+            logger.error(f"Error unloading Whisper model during shutdown: {e}", exc_info=True)
+
     async def shutdown(self):
         """Performs a clean shutdown of all components."""
         self._is_running = False
@@ -2569,22 +2587,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             logger.info("Stopping Discord bot...")
             await self.discord_service.stop()
 
-        # Stop each Whisper alias's audio.cpp server (and its CPU twin's) before shutdown
-        try:
-            for alias, provider in self.llm_manager.providers.items():
-                if provider.config.get('type') == 'local_whisper':
-                    twin = getattr(provider, '_cpu_twin', None)
-                    # a call still starting its server or queued for the card counts too: nothing is loaded yet
-                    if any(p is not None and (hasattr(p, 'is_model_loaded') and p.is_model_loaded()
-                                              or hasattr(p, 'has_calls') and p.has_calls())
-                           for p in (provider, twin)):
-                        logger.info(f"Unloading Whisper model during shutdown: {alias}")
-                        if hasattr(provider, 'shutdown_unload'):
-                            await provider.shutdown_unload()
-                        else:
-                            await provider.unload_model_async()
-        except Exception as e:
-            logger.error(f"Error unloading Whisper model during shutdown: {e}", exc_info=True)
+        await self._stop_local_whisper()
 
         # Unload embedding models if loaded and cancel idle timers (free RAM/VRAM before shutdown)
         try:

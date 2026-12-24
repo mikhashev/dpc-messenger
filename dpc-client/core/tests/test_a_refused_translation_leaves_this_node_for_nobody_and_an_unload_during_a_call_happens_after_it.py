@@ -236,6 +236,22 @@ async def test_a_call_on_its_way_counts_as_the_aliass_call_before_anything_is_lo
     slot.pending = 0
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("on_twin", [False, True])
+async def test_the_shutdown_drains_an_alias_whose_call_has_loaded_nothing_yet_and_leaves_an_idle_one(monkeypatch, on_twin):
+    p, idle = gpu_whisper(monkeypatch), gpu_whisper(monkeypatch, "other")
+    for provider in (p, idle):
+        provider.shutdown_unload = AsyncMock()
+    slot = (p._the_cpu_twin() if on_twin else p)._audiocpp_slot()
+    slot.pending = 1
+    svc = CoreService.__new__(CoreService)
+    svc.llm_manager = SimpleNamespace(providers={"turbo": p, "other": idle})
+    await svc._stop_local_whisper()
+    p.shutdown_unload.assert_awaited_once_with()
+    idle.shutdown_unload.assert_not_awaited()
+    slot.pending = 0
+
+
 def test_a_reload_with_no_event_loop_keeps_a_live_server_listed_and_drops_a_dead_one(monkeypatch):
     audiocpp_stand_in(monkeypatch)
     p, q = gpu_whisper(monkeypatch), gpu_whisper(monkeypatch, "other")
