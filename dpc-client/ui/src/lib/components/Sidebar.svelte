@@ -3,7 +3,6 @@
 
 <script lang="ts">
   import { providerAccounts, getProviderBalances, sendCommand } from '$lib/coreService';
-  import { voiceMemoryNote } from '$lib/utils/voiceMemoryExtra';
   import {
     cachedPeerLines,
     cachedPeerName,
@@ -1761,9 +1760,6 @@
           />
           Enable voice message transcription
         </label>
-        {#if voiceMemoryNote(nodeStatus)}
-          <p class="dialog-hint">{voiceMemoryNote(nodeStatus)}</p>
-        {/if}
 
         <!-- Unified conversation -->
         <label class="dialog-label checkbox-label">

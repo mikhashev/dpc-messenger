@@ -26,8 +26,8 @@ export function allowedValue(text: unknown, allowed: readonly string[], fallback
     return allowed.includes(value) ? value : fallback;
 }
 
-/** Format `[background_models] whisper_idle_s` for the text input, falling back cleanly. */
-export function formatWhisperIdleSeconds(value: unknown, fallback = '30'): string {
+/** Format a seconds key (`gliner_idle_s`, `[comfyui] queue_poll_s`) for its text input, falling back cleanly. */
+export function formatIdleSeconds(value: unknown, fallback = '30'): string {
     if (typeof value === 'number' && Number.isFinite(value) && value >= 0) {
         return Number.isInteger(value) ? String(value) : String(value);
     }
@@ -43,8 +43,7 @@ export function formatWhisperIdleSeconds(value: unknown, fallback = '30'): strin
     return fallback;
 }
 
-/** Validate an idle-exit key of `[background_models]` (`whisper_idle_s`, `gliner_idle_s`,
- * `embedding_idle_s`)
+/** Validate an idle-exit key of `[background_models]` (`gliner_idle_s`, `embedding_idle_s`)
  * before sending to the backend; the error names the key. */
 export function parseIdleSeconds(
     raw: unknown,
@@ -71,13 +70,6 @@ export function parseIdleSeconds(
         }
     }
     return { ok: false, error: bad };
-}
-
-/** Validate `[background_models] whisper_idle_s` before sending to the backend. */
-export function parseWhisperIdleSeconds(
-    raw: unknown
-): { ok: true; value: number } | { ok: false; error: string } {
-    return parseIdleSeconds(raw, 'whisper_idle_s');
 }
 
 /** The documented default of `[comfyui] api_url` (the backend's seed table; Mike, DPC Project

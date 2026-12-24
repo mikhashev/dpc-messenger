@@ -29,8 +29,8 @@
     default_sample_rate: '48000', default_channels: '1', default_codec: 'opus', auto_transcribe: true,
   };
 
-  // Local Whisper aliases whose voice messages the transformers Whisper hears though audio.cpp's Whisper is here, and why.
-  let audiocppFallbacks: { alias: string; engine: string; why: string }[] = [];
+  // Local Whisper aliases whose settings say something other than what hears them (another model, a translation).
+  let localWhisperNotes: { alias: string; why: string }[] = [];
 
   let loading = false;
   let loadError = '';
@@ -52,7 +52,7 @@
         sendCommand('get_voice_messages_config', {}),
       ]);
       if (vt?.status === 'success') {
-        audiocppFallbacks = Array.isArray(vt.audiocpp_fallbacks) ? vt.audiocpp_fallbacks : [];
+        localWhisperNotes = Array.isArray(vt.local_whisper_notes) ? vt.local_whisper_notes : [];
         // The get answers the cache switch as `cache_enabled`; the save writes the
         // config.ini key `cache_transcriptions`, which is what the draft holds.
         vtDraft = {
@@ -66,7 +66,7 @@
           fallback_to_openai: vt.fallback_to_openai !== false,
         };
       } else if (vt?.status === 'error') {
-        audiocppFallbacks = [];   // a get that failed knows nothing of the notes: none are better than a stale one
+        localWhisperNotes = [];   // a get that failed knows nothing of the notes: none are better than a stale one
       }
       if (lt?.status === 'success') {
         ltDraft = {
@@ -99,7 +99,7 @@
       vtSaved = ltSaved = vmSaved = false;
       vtError = ltError = vmError = '';
     } catch (error) {
-      audiocppFallbacks = [];
+      localWhisperNotes = [];
       loadError = `Error: ${error}`;
     } finally {
       loading = false;
@@ -324,9 +324,9 @@
             Who transcribes a voice message and how the attempt is made. Read live by the running
             backend: a save takes effect without a restart.
           </p>
-          {#each audiocppFallbacks as note (note.alias)}
-            <p class="section-hint" data-testid="audiocpp-fallback">
-              <strong>Voice messages on '{note.alias}':</strong> {note.engine} Whisper — {note.why}
+          {#each localWhisperNotes as note (note.alias)}
+            <p class="section-hint" data-testid="local-whisper-note">
+              <strong>Local Whisper '{note.alias}':</strong> {note.why}
             </p>
           {/each}
           {#if vtError}
