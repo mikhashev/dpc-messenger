@@ -638,10 +638,10 @@ Requests the peer to transcribe audio using their local Whisper model.
     "request_id": "550e8400-e29b-41d4-a716-446655440000",
     "audio_base64": "SGVsbG8gV29ybGQh...",
     "mime_type": "audio/webm",
-    "model": "openai/whisper-large-v3",  // Optional
+    "model": "openai/whisper-large-v3-turbo",  // Optional
     "provider": "local_whisper",         // Optional
     "language": "auto",                   // Optional
-    "task": "transcribe"                  // Optional: "transcribe" or "translate"
+    "task": "transcribe"                  // Optional: "transcribe"; a node on local Whisper refuses "translate"
   }
 }
 ```

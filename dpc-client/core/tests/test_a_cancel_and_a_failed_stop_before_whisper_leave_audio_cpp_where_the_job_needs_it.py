@@ -275,11 +275,11 @@ async def test_beside_another_engines_job_a_warm_audio_cpp_left_by_a_failed_stop
     await nothing_left()
 
 
-# -- P3: Align reads the lyrics' language only for GigaAM -------------------------------------------------------------
+# -- P3: Align reads the lyrics' language for every transcriber (Whisper is told it) -------------------------------------------------------------
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("setting, reads", [("whisper", 0), ("qwen3_asr", 0), ("gigaam_asr", 1)])
-async def test_a_manual_align_reads_the_lyrics_language_only_when_gigaam_is_chosen(tmp_path, monkeypatch, setting, reads):
+@pytest.mark.parametrize("setting, reads", [("whisper", 1), ("qwen3_asr", 1), ("gigaam_asr", 1)])
+async def test_a_manual_align_reads_the_lyrics_language_whatever_transcriber_is_chosen(tmp_path, monkeypatch, setting, reads):
     svc, tid, record, engine, _ = await _rig(tmp_path, monkeypatch, transcriber=setting, modes=WORDS)
     calls = []
     real = svc._music_lyrics_align_will_use
@@ -297,5 +297,7 @@ async def test_a_manual_align_reads_the_lyrics_language_only_when_gigaam_is_chos
         except Exception:
             pass
         assert len(calls) == reads
+        if setting == "whisper":
+            assert [run["language"] for run in svc.whisper_runs] == ["ru"]
     finally:
         await engine.shutdown()

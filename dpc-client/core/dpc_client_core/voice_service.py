@@ -332,7 +332,7 @@ class VoiceService:
                     if missing.model_name in downloaded:   # downloaded, and still not seen: said, never fetched again
                         return {"status": "error", "error": str(missing)}
                     result = await self.model_download_service.download_model(missing.model_name, provider_alias)
-                    if result.get("status") != "success":
+                    if result.get("status") != "success" or result.get("cancelled"):
                         return result
                     downloaded.append(missing.model_name)
             return {
@@ -413,15 +413,15 @@ class VoiceService:
         Check if this node has transcription capability (provider available AND ready).
 
         Args:
-            check_model_loaded: If True, check if local_whisper model is loaded in memory.
-                               If False, only check if provider exists (allow lazy loading).
+            check_model_loaded: If True, a local_whisper alias counts when its server is up, or when the
+                               audio.cpp server and its Whisper package are on disk (it starts in seconds).
+                               If False, only check if provider exists.
                                Use False for senders, True for receivers.
 
-        For local_whisper providers, optionally checks if model is actually loaded in memory.
-        This prevents failed transcription attempts when model is not ready.
+        This keeps a receiver that would first have to download something waiting for the sender's text.
 
         Returns:
-            True if at least one transcription provider is available (and loaded if check_model_loaded=True)
+            True if at least one transcription provider is available (and ready if check_model_loaded=True)
         """
         provider_priority = self.settings.get_voice_transcription_provider_priority()
         logger.debug(f"Checking transcription capability with provider priority: {provider_priority} (check_loaded={check_model_loaded})")
@@ -436,10 +436,13 @@ class VoiceService:
                 logger.debug(f"Provider '{provider_alias}' has type '{provider_type}'")
 
                 if provider_type in ["local_whisper", "openai", "openai_compatible"]:
-                    # For local_whisper, optionally check if model is actually loaded
+                    # For local_whisper, optionally check that it could hear a call now
                     if check_model_loaded and provider_type == "local_whisper":
-                        if hasattr(provider, 'is_model_loaded') and not provider.is_model_loaded():
-                            logger.info(f"Provider '{provider_alias}' exists but model not loaded yet, skipping")
+                        from .providers.whisper_provider import audiocpp_whisper_is_here
+                        if (hasattr(provider, 'is_model_loaded') and not provider.is_model_loaded()
+                                and not await asyncio.to_thread(audiocpp_whisper_is_here)):
+                            logger.info(f"Provider '{provider_alias}' exists but audio.cpp or its Whisper package "
+                                        f"is not downloaded, skipping")
                             continue  # Try next provider
 
                     logger.info(f"Found transcription capability: {provider_alias} ({provider_type})")

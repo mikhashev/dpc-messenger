@@ -716,6 +716,12 @@ class LLMManager:
         for alias, provider in self.providers.items():
             if provider.model == model_name:
                 return alias
+        # Every local Whisper alias is heard by large-v3-turbo, whatever its `model` says or if it says nothing.
+        from .providers.whisper_provider import WHISPER_CHECKPOINT
+        if model_name == WHISPER_CHECKPOINT:
+            for alias, provider in self.providers.items():
+                if provider.config.get("type") == "local_whisper":
+                    return alias
         return None
 
     def count_tokens(self, text: str, model: str) -> int:

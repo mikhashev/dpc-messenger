@@ -380,7 +380,8 @@
           <h3>Local transcription</h3>
           <p class="section-hint">
             The local Whisper route's gates (ADR-052). Read live by the running backend: a save
-            takes effect without a restart. The Whisper model itself is chosen in AI Providers.
+            takes effect without a restart. The model is always Whisper large-v3-turbo; the device and
+            the language are set in AI Providers.
           </p>
           {#if ltError}
             <p class="section-error">{ltError}</p>

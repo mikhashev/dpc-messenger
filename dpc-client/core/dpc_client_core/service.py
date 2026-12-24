@@ -2574,7 +2574,9 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             for alias, provider in self.llm_manager.providers.items():
                 if provider.config.get('type') == 'local_whisper':
                     twin = getattr(provider, '_cpu_twin', None)
-                    if any(p is not None and hasattr(p, 'is_model_loaded') and p.is_model_loaded()
+                    # a call still starting its server or queued for the card counts too: nothing is loaded yet
+                    if any(p is not None and (hasattr(p, 'is_model_loaded') and p.is_model_loaded()
+                                              or hasattr(p, 'has_calls') and p.has_calls())
                            for p in (provider, twin)):
                         logger.info(f"Unloading Whisper model during shutdown: {alias}")
                         if hasattr(provider, 'shutdown_unload'):
@@ -5727,7 +5729,8 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
     @staticmethod
     def _is_toastable_transcription_error(error_msg: str) -> bool:
         """Whether a transcription failure message should surface a UI error toast."""
-        return "VRAM" in error_msg or "too long" in error_msg or "CUDA out of memory" in error_msg
+        return any(words in error_msg for words in
+                   ("VRAM", "too long", "CUDA out of memory", "Local Whisper does not translate"))
 
     @slow_command
     async def transcribe_audio(
@@ -5969,7 +5972,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             if transcription_method == "local_whisper":
                 # ADR-052 L4: the owner's dictation (and both Telegram paths, which come here) waits
                 # for the card at most the dictation bound.
-                from .providers.whisper_provider import card_ask
+                from .providers.whisper_provider import TranslationRefused, card_ask
                 ask_audio_s = None
                 if limit_decision and limit_decision["probed_once"]:
                     ask_audio_s = limit_decision["probed_s"] if limit_decision["probed_s"] is not None else 0.0
@@ -5992,8 +5995,8 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                     result = await transcribe_with_route(provider_obj, temp_path, **ask)
                     logger.info("Local transcription successful (%d chars)", len(result.get("text") or ""))
 
-                except _TheSendersTranscriptArrived:
-                    raise
+                except (_TheSendersTranscriptArrived, TranslationRefused):
+                    raise   # a refused translation is a setting to change: the audio goes to no cloud and no peer
                 except Exception as local_error:
                     from .managers.llama_server_supervisor import CardQueueRefusal
                     if isinstance(local_error, CardQueueRefusal):
@@ -6077,7 +6080,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                                     else "no OpenAI provider is configured"
                                 )
                                 raise ValueError(
-                                    f"Local transcription failed, {cloud}, and no peer could "
+                                    f"Local transcription failed ({local_error}), {cloud}, and no peer could "
                                     f"be asked: {self._peer_transcription_refusal()}"
                                 ) from local_error
                             result["fallback_reason"] = str(local_error)
@@ -6154,8 +6157,16 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
 
     @slow_command
     async def download_model(self, model_name: str, provider_alias: str | None = None) -> dict:
-        """Generic download-consent executor (Whisper or the embedding model)."""
-        return await self.model_download_service.download_model(model_name, provider_alias)
+        """Generic download-consent executor (Whisper or the embedding model). The audio.cpp server downloaded for a
+        local Whisper alias is followed by the question about the Whisper package, not left to the next voice message."""
+        result = await self.model_download_service.download_model(model_name, provider_alias)
+        from .managers import audiocpp_fetcher
+        if (model_name == audiocpp_fetcher.DOWNLOAD_NAME and provider_alias
+                and result.get("status") == "success" and not result.get("cancelled")):
+            provider = self.llm_manager.providers.get(provider_alias)
+            if provider is not None and provider.config.get("type") == "local_whisper":
+                await self.preload_whisper_model(provider_alias)
+        return result
 
     async def decline_model_download(self, model_name: str, remember: bool = False) -> dict:
         self.model_download_service.decline(model_name, remember)

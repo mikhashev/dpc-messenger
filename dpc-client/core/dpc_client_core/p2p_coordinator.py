@@ -2138,9 +2138,9 @@ class P2PCoordinator:
         from .music import audiocpp as ac
         from .music import job_schemas as js
         backbone = params.get("backbone") or js.YUE2_BACKBONE_DEFAULT
-        vram_mib = getattr(await asyncio.to_thread(engine.yue2_precision, backbone), "vram_mib", None)
         self._music_calls_served.add(key)
         try:
+            vram_mib = getattr(await asyncio.to_thread(engine.yue2_precision, backbone), "vram_mib", None)
             folder = await asyncio.to_thread(store.open_call, peer_id, request_id, kind)
             with serving_a_peer(peer_id):
                 started_at = datetime.now(timezone.utc)

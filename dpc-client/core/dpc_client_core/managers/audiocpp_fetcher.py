@@ -326,6 +326,11 @@ def display_name_of() -> str:
     return f"audio.cpp server {AUDIOCPP_RELEASE_TAG}"
 
 
+def purpose_of() -> str:
+    """What the dialog says it is needed for, whoever asked: the caller's own word names one use of several."""
+    return PURPOSE
+
+
 def source_of() -> str:
     """Where the archives come from, as the dialog shows it."""
     return "github.com/mikhashev/audio.cpp"

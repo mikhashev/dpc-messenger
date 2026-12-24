@@ -3187,10 +3187,9 @@ class MusicCommandsMixin:
                 else lyrics.transcriber
             )
             if use_transcriber == self._music_transcribe_for_align:
-                # the stored lyrics' language (none read: GigaAM stays), so a language it does not hear goes to Whisper
-                # (only GigaAM reads it: another transcriber needs no read of the lyrics here)
-                language = (vocal_language.of_record(await self._music_lyrics_align_will_use(lyrics, track_id))
-                            if self._music_lyrics_transcriber() == "gigaam_asr" else None)
+                # the stored lyrics' language, told to Whisper; a language GigaAM does not hear goes to Whisper (none
+                # read: GigaAM stays, and Whisper detects it)
+                language = vocal_language.of_record(await self._music_lyrics_align_will_use(lyrics, track_id))
                 use_transcriber = functools.partial(self._music_transcribe_for_align, language=language)
             answer = await lyrics.align(
                 track_id,

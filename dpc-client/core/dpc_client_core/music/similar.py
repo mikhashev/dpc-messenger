@@ -599,11 +599,15 @@ async def _prepare(runner: Any, job: dict, out_dir: Path, source_wav: Path) -> _
     # A resumed job: every body it already has is checked before the card, whichever step wrote it.
     await runner._stored_body_seeds(job, [ace_music_request_name(v + 1) for v in range(int(params["variants"]))])
     if SONG_PAYLOAD in have:
-        request = json.loads((await runner._call(runner.store.read_payload, job_id, SONG_PAYLOAD)).decode("utf-8"))
-        if (request.get("source_audio") or {}).get("sha256") != (audio or {}).get("sha256"):
+        try:
+            request = json.loads((await runner._call(runner.store.read_payload, job_id, SONG_PAYLOAD)).decode("utf-8"))
+            recorded, seed = (request.get("source_audio") or {}).get("sha256"), int(request["seed"])
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError) as exc:
+            raise MusicJobError("invalid_payload", f"invalid_payload: stored payload {SONG_PAYLOAD!r} is unreadable "
+                                                   f"({type(exc).__name__})") from exc
+        if recorded != (audio or {}).get("sha256"):
             raise _JobFailure("the source decodes to other audio than the one recorded when the job was first "
                               "prepared; propose the job again")
-        seed = int(request["seed"])
     else:
         seed = params["seed"] if params.get("seed") is not None else int(runner._draw_seed())
         request = {

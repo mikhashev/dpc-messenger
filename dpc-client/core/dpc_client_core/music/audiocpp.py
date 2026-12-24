@@ -2636,7 +2636,7 @@ class AudioCppTranscriber(AudioCppServer):
                          on_heard: Optional[Callable[[bool, float], None]] = None) -> Dict[str, Any]:
         """Hear `source`, a voice recording whole, a `song` in windows of its own (`_hear_a_song`). Whole: no voice-activity detection, audio.cpp's Whisper windows it itself, 30 s at a time with
         the previous words as context (docs/models/crisperwhisper.md; Mike's call, team chat 942). The language is
-        `auto` unless the caller gave one, which is passed on as it is; a binary that refuses `auto` is explained
+        `auto` unless the caller gave one, which is passed on as a code (`language_code`); a binary that refuses `auto` is explained
         (`AUTO_UNSUPPORTED_CODE`) and **never asked again without a language**: that would be an English translation of
         other speech. Holds the card lease for the call (`in_use`: `wait_s`, `expected_s`, `on_wait` and `check` are
         the lease line's), starts the server if it is not running, and leaves it running for the idle stop.
@@ -2647,8 +2647,8 @@ class AudioCppTranscriber(AudioCppServer):
         at the grant, before the server starts (a peer that left, ADR-052 L13 point 3). `on_heard(cold, seconds)` is told
         how long a call that was heard took once it had the server, the wait for the card left out, and whether it
         started it."""
-        lang = "auto" if language is None or not str(language).strip() else str(language).strip()
-        if lang.lower() == "auto":
+        lang = language_code(language)
+        if lang == "unknown":
             lang = "auto"
             if self._auto_refused is not None and self._auto_refused == self._binary_key():
                 raise MusicEngineError(AUTO_UNSUPPORTED_CODE, AUTO_UNSUPPORTED)
@@ -2739,8 +2739,10 @@ class AudioCppTranscriber(AudioCppServer):
 
         A song is asked for its word times: an answer with text and no word of it timed is an error (`no_word_times`)."""
         whole = self._input_wav()
-        piece = self._input_wav()
+        inputs = [whole]
         try:
+            piece = self._input_wav()
+            inputs.append(piece)
             await asyncio.to_thread(decode_to_wav, source, whole, rate=WHISPER_INPUT_RATE, channels=1, tools=None)
             samples = await asyncio.to_thread(_mono_samples, whole)
             windows = await asyncio.to_thread(song_windows, samples, WHISPER_INPUT_RATE)
@@ -2753,7 +2755,7 @@ class AudioCppTranscriber(AudioCppServer):
                                           source=piece, rate=WHISPER_INPUT_RATE, channels=1,
                                           timeout_s=self._run_timeout_s(seconds), on_sent=on_sent)
                 answered()
-                return self._answer(raw, language, seconds)
+                return self._answer(raw, language, seconds, ends_at=seconds)
 
             heard = [await hear(window, lang) for window in windows]
             if lang == "auto":
@@ -2767,7 +2769,7 @@ class AudioCppTranscriber(AudioCppServer):
                         if part["words"] and part["language"] != lang:
                             heard[i] = await hear(windows[i], lang)
         finally:
-            for path in (whole, piece):
+            for path in inputs:
                 self._inputs_in_use.discard(path)
                 try:
                     path.unlink(missing_ok=True)
@@ -2824,10 +2826,13 @@ class AudioCppTranscriber(AudioCppServer):
             logger.warning("%s: stopping it after a cancelled or timed-out call failed", self.DISPLAY, exc_info=True)
 
     @staticmethod
-    def _answer(result: Mapping[str, Any], asked: str, audio_s: Optional[float]) -> Dict[str, Any]:
+    def _answer(result: Mapping[str, Any], asked: str, audio_s: Optional[float],
+                ends_at: Optional[float] = None) -> Dict[str, Any]:
         """The provider's answer from an `asr` result: the text, the language the server reports (the detected one for
         `auto`; the one asked otherwise), the length, and segments cut from `words` (`{word, start_sample, end_sample}`
-        at the 16 kHz the file was sent at).
+        at the 16 kHz the file was sent at). A word whose time is no finite number is dropped from `words`; no time is
+        before 0, nor after `ends_at`, the exact length of a song's window (a recording heard whole has only a declared
+        length, which may be short, so nothing is cut by it).
 
         An answer with no `text` string is an error (`engine_refused`), not a transcript of nothing: the server's
         "no speech" is `"text": ""`, and that is the one empty answer that succeeds. `language` is the project's own
@@ -2849,7 +2854,10 @@ class AudioCppTranscriber(AudioCppServer):
             if (not word or isinstance(a, bool) or not isinstance(a, (int, float))
                     or isinstance(b, bool) or not isinstance(b, (int, float))):
                 continue
-            words.append((word, a / WHISPER_INPUT_RATE, max(a, b) / WHISPER_INPUT_RATE))
+            if not (math.isfinite(a) and math.isfinite(b)):
+                continue
+            a, b = (max(0.0, at / WHISPER_INPUT_RATE) for at in (a, max(a, b)))
+            words.append((word, a, b) if ends_at is None else (word, min(a, ends_at), min(b, ends_at)))
         segments: List[Dict[str, Any]] = []
         first = 0
         for i, (word, start, end) in enumerate(words):

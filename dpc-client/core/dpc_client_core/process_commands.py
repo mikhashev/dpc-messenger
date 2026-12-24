@@ -11,6 +11,8 @@ The kill goes through whoever owns the process, so the owner's own state stays t
 - a `model_child`: its `ModelChild` supervisor (`stop_by_hand`). GLiNER and the embedding model read
   `is_running` on their next call and start a new child;
 - a local engine (`strata`, `llamacpp_server`): `stop_local_engine` with the alias that runs it;
+- a local Whisper alias's own `audiocpp_server`: its engine's stop, answered `local_whisper` (the
+  call it hears fails); the next voice message starts it again;
 - a music engine (`acestep_server`, `yue2_server`, `audiocpp_server`): `stop_music_engine` with `force` (a job running
   on it fails, as the card holder's armed Stop does);
 - the ComfyUI DPC started (`comfyui_server`, ADR-057 D1): its supervisor's stop, with the music
@@ -118,6 +120,11 @@ class ProcessCommandsMixin:
                         return "comfyui_server", True, "the ComfyUI DPC started was stopped"
                     return "comfyui_server", False, "the ComfyUI DPC started did not stop"
             else:
+                whisper = self._whisper_server_running(entry)
+                if whisper is not None:
+                    if await whisper.stop("ui_stop"):
+                        return "local_whisper", True, f"{whisper.DISPLAY} was stopped"
+                    return "local_whisper", False, f"{whisper.DISPLAY} did not stop"
                 key = self._music_engine_running(entry)
                 if key is not None:
                     answer = await self.stop_music_engine(key, force=True)
@@ -129,6 +136,18 @@ class ProcessCommandsMixin:
         if after is None:
             return "process_registry", False, message
         return "process_registry", True, verdict
+
+    @staticmethod
+    def _whisper_server_running(entry: Any) -> Optional[Any]:
+        """The audio.cpp server of a local Whisper alias (or of its CPU twin) whose live child is `entry`, or None."""
+        from .providers.whisper_provider import audiocpp_transcribers
+
+        for engine in audiocpp_transcribers():
+            proc = getattr(engine, "_proc", None)
+            if (getattr(engine, "PROCESS_LAUNCHER", None) == entry.launcher and proc is not None
+                    and getattr(proc, "pid", None) == entry.pid and proc.returncode is None):
+                return engine
+        return None
 
     def _music_engine_running(self, entry: Any) -> Optional[str]:
         """The key of the music engine whose live child is `entry`, or None. Only engines already

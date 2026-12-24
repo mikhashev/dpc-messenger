@@ -4261,8 +4261,8 @@
                           <option value="auto">Auto (detect best available)</option>
                           <option value="cuda">CUDA (NVIDIA GPU)</option>
                           <option value="mps">Metal (Apple Silicon)</option>
-                          {#if editedConfig.providers[i].device === 'mlx'}
-                            <option value="mlx">MLX (runs on Metal)</option>
+                          {#if editedConfig.providers[i].device?.trim().toLowerCase() === 'mlx'}
+                            <option value={editedConfig.providers[i].device}>MLX (runs on Metal)</option>
                           {/if}
                           <option value="cpu">CPU</option>
                         </select>
@@ -4284,8 +4284,8 @@
                         <label for="task-{i}">Task</label>
                         <select id="task-{i}" value={editedConfig.providers[i].task ?? 'transcribe'} on:change={(e) => setProviderField(i, 'task', e.currentTarget.value)}>
                           <option value="transcribe">Transcribe (same language)</option>
-                          {#if editedConfig.providers[i].task === 'translate'}
-                            <option value="translate">Translate (no longer supported)</option>
+                          {#if editedConfig.providers[i].task?.trim().toLowerCase() === 'translate'}
+                            <option value={editedConfig.providers[i].task}>Translate (no longer supported)</option>
                           {/if}
                         </select>
                       </div>
@@ -4919,6 +4919,9 @@
               {:else if newProvider.type === 'local_whisper'}
                 <p>Runs on audio.cpp with Whisper large-v3-turbo, on the GPU when it can (device: auto)</p>
                 <p>DPC asks before it downloads audio.cpp and the Whisper package (about 0.9 GB)</p>
+                {#if localWhisperNote(newProvider)}
+                  <p class="warn">⚠️ {localWhisperNote(newProvider)}</p>
+                {/if}
               {:else if newProvider.type === 'gemini'}
                 <p>API key env var: GEMINI_API_KEY</p>
                 <p>Get a free key at Google AI Studio (aistudio.google.com)</p>

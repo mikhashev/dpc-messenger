@@ -40,8 +40,9 @@ _SHUTDOWN_DRAIN_FRACTION = 0.8
 #     1.6-5.1, 384 s in up to 10.9; the first call of a 30 s clip 3.4 s; songs in windows: 100 s in 2.2 s, 206 s in 6.9,
 #     317 s in 7.0, 384 s in 8.8. The pairs err long for most of them.
 #   cpu, measured 2026-12-24 on one desktop processor of 32 threads (warm): 30 s of audio in 4.4-4.7 s, 56 s in 18; a
-#     song of 56 s in windows 33-35 s; the start about 2 s. A weaker processor is slower: its own first call corrects it.
-# A backend absent here (metal, vulkan) is unknown until measured.
+#     song of 56 s in windows 33-35 s; the start about 2 s. A weaker processor is slower: its own first warm call
+#     of 10 s or more corrects it (a cold one gives only the start).
+# A backend absent here (metal, vulkan) is unknown until such a warm call: a cold one cannot be split into start and work.
 _START_FIGURES: Dict[str, Dict[str, Any]] = {
     "cuda": {"start_s": 3.1, "voice": (0.3, 75.0), "song": (0.5, 35.0)},
     "cpu": {"start_s": 2.0, "voice": (0.5, 3.0), "song": (0.5, 1.6)},
@@ -187,6 +188,11 @@ class RoutedToCpu(Exception):
         self.twin = twin
         self.decision = decision
         self.if_it_fails = if_it_fails
+
+
+class TranslationRefused(RuntimeError):
+    """The call asks for a translation, which local Whisper does not do. The settings are at fault, not the engine: no
+    door sends the audio on to a cloud or a peer because of it."""
 
 
 class TwinDidNotLoad(RuntimeError):
@@ -428,6 +434,9 @@ class _AudioCppSlot:
         # (`_audiocpp_engine`) to its end: the engine counts a call as busy only once it holds the card lease, so a call
         # that is checking the package, choosing a route or queued for the lease is seen by this count alone.
         self.pending = 0
+        # Why an unload was asked for while a call was on the server: the last call out stops it (`_leave`).
+        self.stop_asked: Optional[str] = None
+        self.stopper: Optional["asyncio.Task[None]"] = None
 
 
 def set_audiocpp_source(source: Optional[Callable[[], Any]], dpc_home: Any = None) -> None:
@@ -553,11 +562,35 @@ async def shutdown_audiocpp_transcribers() -> None:
             logger.warning("Whisper: stopping an audio.cpp server at shutdown failed", exc_info=True)
 
 
+def _leave(slot: "_AudioCppSlot") -> None:
+    """A call counted in `pending` is over. The last one out carries out an unload asked for meanwhile, in a task of the
+    slot's, so that the call's answer does not wait for the stop."""
+    slot.pending -= 1
+    if slot.pending or slot.stop_asked is None:
+        return
+    if slot.engine is None or not slot.engine.alive():
+        slot.stop_asked = None
+    elif slot.retiring is None:   # a retiring server is stopped by its own task
+        slot.stopper = asyncio.ensure_future(_stop_after_the_last_call(slot))
+
+
+async def _stop_after_the_last_call(slot: "_AudioCppSlot") -> None:
+    if slot.pending:
+        return   # a new call came first: it leaves last
+    try:
+        await slot.engine.stop("swap", only_if_idle=True)
+    except Exception:
+        logger.warning("Whisper: stopping audio.cpp after its last call (%s) failed", slot.stop_asked, exc_info=True)
+    if not slot.engine.alive():
+        slot.stop_asked = None
+
+
 def _retire_slot(key: Tuple[str, bool], slot: "_AudioCppSlot") -> None:
     """Start retiring `slot`: it stays in the slots (listed as a loaded model, stopped by the shutdown, found again by a
     call of its key) until its call has ended and the server has stopped; then `_slot_retired` drops it. A server that is
     not running, with no call on its way to it, is dropped at once. Without a running loop (a reload outside the
-    service) nothing can be stopped from here: the server's own idle stop or the shutdown does it."""
+    service) nothing can be stopped from here: the slot stays, so the live server is still listed, and the server's own
+    idle stop or the shutdown stops it."""
     if slot.retiring is not None:
         return
     engine = slot.engine
@@ -569,8 +602,6 @@ def _retire_slot(key: Tuple[str, bool], slot: "_AudioCppSlot") -> None:
     try:
         loop = asyncio.get_running_loop()
     except RuntimeError:
-        if _AUDIOCPP_SLOTS.get(key) is slot:
-            del _AUDIOCPP_SLOTS[key]
         logger.warning("Whisper '%s': its audio.cpp server stays up until its idle stop (a providers reload with no "
                        "event loop to stop it on)", key[0])
         return
@@ -819,7 +850,7 @@ class LocalWhisperProvider(AIProvider):
 
     def _audiocpp_wants(self) -> Dict[Tuple[str, bool], Tuple[Optional[str], Optional[Callable[[], float]]]]:
         """The slots this provider's calls may use now, `{(alias, cpu): (backend, idle seconds)}`: its own, and a GPU
-        alias's CPU twin (built when L12 routes there, with the alias's settings; no idle seconds until the twin is built)
+        alias's CPU twin (built when L12 routes there, with the alias's settings; no idle seconds while it has no server)
         - nothing when audio.cpp is not configured at all. What a providers reload hands to the running servers."""
         if _audiocpp_source is None or _audiocpp_home is None:
             return {}
@@ -827,8 +858,11 @@ class LocalWhisperProvider(AIProvider):
         wants: Dict[Tuple[str, bool], Tuple[Optional[str], Optional[Callable[[], float]]]] = {
             (self.alias, cpu): (backend, self._idle_unload_s)}
         if not cpu:
-            twin = getattr(self, "_cpu_twin", None)
-            wants[(f"{self.alias}{CPU_TWIN_SUFFIX}", True)] = ("cpu", None if twin is None else twin._idle_unload_s)
+            key = (f"{self.alias}{CPU_TWIN_SUFFIX}", True)
+            twin = self._cpu_twin
+            if twin is None and key in _AUDIOCPP_SLOTS:   # a twin's server is up and this object has built no twin yet
+                twin = self._new_cpu_twin()
+            wants[key] = ("cpu", None if twin is None else twin._idle_unload_s)
         return wants
 
     def _audiocpp_warm(self) -> bool:
@@ -871,7 +905,7 @@ class LocalWhisperProvider(AIProvider):
 
             slot.engine = audiocpp.AudioCppTranscriber(
                 config_now(), alias=alias, dpc_home=home, cpu=cpu, config_source=config_now,
-                on_change=self._audiocpp_state_listener(alias))
+                on_change=self._audiocpp_state_listener(alias, slot))
             _AUDIOCPP_SLOTS[(self.alias, cpu)] = slot
         return slot
 
@@ -902,8 +936,9 @@ class LocalWhisperProvider(AIProvider):
                 return   # replaced meanwhile: this object's backend is no longer the alias's (`transcribe` forwards)
 
     @staticmethod
-    def _audiocpp_state_listener(alias: str) -> Callable[[Any], None]:
-        """The engine's state changes as the provider's unload notice: the UI's "warm" state drops when the server stops."""
+    def _audiocpp_state_listener(alias: str, slot: "_AudioCppSlot") -> Callable[[Any], None]:
+        """The engine's state changes as the provider's unload notice: the UI's "warm" state drops when the server stops.
+        The reason is the engine's own word for the stop (`_last_exit`)."""
         seen = {"running": False}
 
         def on_change(status: Any) -> None:
@@ -912,7 +947,8 @@ class LocalWhisperProvider(AIProvider):
                 listener = _unloaded_listener
                 if listener is not None:
                     try:
-                        listener(alias, WHISPER_CHECKPOINT, "idle_unload")
+                        why = (getattr(slot.engine, "_last_exit", None) or {}).get("why")
+                        listener(alias, WHISPER_CHECKPOINT, why or "stopped")
                     except Exception:
                         logger.debug("whisper unload listener failed", exc_info=True)
             seen["running"] = running
@@ -937,9 +973,15 @@ class LocalWhisperProvider(AIProvider):
             if cannot is not None:
                 raise cannot
         except BaseException:
-            slot.pending -= 1
+            _leave(slot)
             raise
         return slot
+
+    def _refuse_a_translation(self, task: Optional[str]) -> None:
+        if _asks_a_translation(self.task if task is None else task):
+            raise TranslationRefused(
+                "Local Whisper does not translate: it writes speech down in the language it was spoken in. Ask for "
+                "task=transcribe" + (f" (the voice provider '{self.alias}' has task: translate)" if task is None else ""))
 
     def _say_another_model_hears(self) -> None:
         if self.is_cpu_twin or _is_the_model_audiocpp_has(self.model_name):
@@ -980,21 +1022,18 @@ class LocalWhisperProvider(AIProvider):
         if current is not self:
             return await current.transcribe(audio_path, release_if_loaded_here, language=language, task=task, **everything)
         self._refuse_if_retired()
-        if _asks_a_translation(self.task if task is None else task):
-            raise RuntimeError("Local Whisper does not translate: it writes speech down in the language it was spoken in. "
-                               "Ask for task=transcribe"
-                               + (f" (the voice provider '{self.alias}' has task: translate)" if task is None else ""))
+        self._refuse_a_translation(task)
         self._say_another_model_hears()
         slot = await self._audiocpp_engine()
         current = self._current_owner()
         if current is not self:   # replaced while it waited for a retiring server: the replacement's call
             if slot is not None:
-                slot.pending -= 1
+                _leave(slot)
             return await current.transcribe(audio_path, release_if_loaded_here, language=language, task=task, **everything)
         try:
             return await self._transcribe_on_audiocpp(slot, audio_path, release_if_loaded_here, language, **everything)
         finally:
-            slot.pending -= 1
+            _leave(slot)
 
     async def _transcribe_on_audiocpp(self, slot: "_AudioCppSlot", audio_path: str, release_if_loaded_here: bool,
                                       language: Optional[str], *, purpose: Optional[str], wait_s: Optional[float],
@@ -1082,15 +1121,16 @@ class LocalWhisperProvider(AIProvider):
                            exc_info=True)
 
     async def _stop_audiocpp(self, why: str, *, force: bool = False) -> None:
-        """An unload asked for, or the shutdown: this alias's audio.cpp servers are stopped. An unload leaves one that is
-        hearing a file to its idle stop; the shutdown (`force`) stops it anyway, the process is ending and a child left
+        """An unload asked for, or the shutdown: this alias's audio.cpp servers are stopped. An unload of one that is
+        hearing a file is done when its last call ends (`_leave`); the shutdown (`force`) stops it anyway, the process is ending and a child left
         running outlives it."""
         for (alias, _cpu), slot in list(_AUDIOCPP_SLOTS.items()):
             engine = slot.engine
             if alias != self.alias or engine is None or not engine.alive():
                 continue
             if (engine.busy or slot.pending) and not force:
-                logger.info("Whisper '%s': audio.cpp is hearing a file; its stop (%s) is left to the idle stop",
+                slot.stop_asked = why
+                logger.info("Whisper '%s': audio.cpp is hearing a file; it stops (%s) when its last call ends",
                             self.alias, why)
                 continue
             try:
@@ -1109,12 +1149,15 @@ class LocalWhisperProvider(AIProvider):
         (`cpu_idle_unload_s`, else `TWIN_IDLE_UNLOAD_S`), no lease. Not in the providers manager's list, so nothing
         reads it as a configured alias."""
         if self._cpu_twin is None:
-            config = {key: value for key, value in self.config.items()
-                      if key not in ("idle_unload_s", "let_peers_use_cpu_twin", "cpu_idle_unload_s")}
-            config.update(alias=f"{self.alias}{CPU_TWIN_SUFFIX}", device="cpu", _cpu_twin_of=self.alias,
-                          idle_unload_s=self.config.get("cpu_idle_unload_s", TWIN_IDLE_UNLOAD_S))
-            self._cpu_twin = LocalWhisperProvider(config["alias"], config)
+            self._cpu_twin = self._new_cpu_twin()
         return self._cpu_twin
+
+    def _new_cpu_twin(self) -> "LocalWhisperProvider":
+        config = {key: value for key, value in self.config.items()
+                  if key not in ("idle_unload_s", "let_peers_use_cpu_twin", "cpu_idle_unload_s")}
+        config.update(alias=f"{self.alias}{CPU_TWIN_SUFFIX}", device="cpu", _cpu_twin_of=self.alias,
+                      idle_unload_s=self.config.get("cpu_idle_unload_s", TWIN_IDLE_UNLOAD_S))
+        return LocalWhisperProvider(config["alias"], config)
 
     def _hand_the_twin_to(self, new: Optional["LocalWhisperProvider"]) -> None:
         """A providers reload: the calls of the old twin are `new`'s twin's from now on. With no `new` (retired), or one
@@ -1288,12 +1331,21 @@ class LocalWhisperProvider(AIProvider):
         if owner is not self:
             return await owner.ensure_model_loaded()
         self._refuse_if_retired()
+        self._refuse_a_translation(None)
         slot = await self._audiocpp_engine()
         if slot is not None:
-            slot.pending -= 1
+            _leave(slot)
+        elif self._current_owner() is not self:   # replaced while it waited for a retiring server
+            await self._current_owner().ensure_model_loaded()
+
+    def has_calls(self) -> bool:
+        """Whether a call of this alias runs, or is on its way to the server (checking the package, starting it, queued
+        for the card)."""
+        return self._active_transcriptions > 0 or any(
+            slot.pending for (alias, _cpu), slot in _AUDIOCPP_SLOTS.items() if alias == self.alias)
 
     async def unload_model_async(self, reason: str = "requested") -> None:
-        """Stop this alias's server, never under a call: one that hears a file is left to its idle stop."""
+        """Stop this alias's server, never under a call: one that hears a file stops when its last call ends."""
         owner = self._current_owner()
         if owner is not self:
             return await owner.unload_model_async(reason)

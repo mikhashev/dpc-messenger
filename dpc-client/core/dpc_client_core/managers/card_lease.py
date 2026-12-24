@@ -73,8 +73,8 @@ _YIELD_COSTS = ("cheap", "engine")
 _LEASE_POLL_S = 0.1
 # How soon a waiter asks a holder again after `refused` or `could_not_let_go` is the supervisors'
 # `_LEASE_ASK_AGAIN_S`, read where used; at most `_MAX_SWAP_ROUNDS` asks per holder and waiter.
-# The wait estimate's figure for a cheap holder letting go (Whisper unloads in 0.35-0.61 s, ADR-052
-# "GPU figures on speech"). A music engine's stop has no measured figure, but a bound: the client
+# The wait estimate's figure for a cheap holder letting go (a model unloaded inside its process or child,
+# measured at 0.35-0.61 s in ADR-052 "GPU figures on speech"). An audio.cpp server's stop, music or Whisper, has no measured figure, but a bound: the client
 # declares `yield_bound_s` (the longest its stop can take: two `STOP_GRACE_S`, the signal wait and the
 # wait after the kill), and the estimate counts that bound and says so (`upper_bound`). A supervisor
 # that is going counts its own `_expected_stop_s()` (`_supervisor_stop_estimate`).
