@@ -720,8 +720,11 @@ machine, with the Firewall deciding what it can and cannot see.
 
 ## Next steps
 
-Once your agent is answering, these guides go deeper on what it can
-do:
+Once your agent is answering, start here:
+
+- **[Working on a project → `docs/TEAM_WORKFLOW.md`](./docs/TEAM_WORKFLOW.md)** — run a project in DPC, alone or with a team: which chat to use, how to work in sessions, how to keep what was learned
+
+These guides go deeper on what the agent can do:
 
 - **[Agent reference → `docs/agent/DPC_AGENT_GUIDE.md`](./docs/agent/DPC_AGENT_GUIDE.md)** — tools, profiles, storage, troubleshooting
 - **[Skills → `docs/agent/DPC_AGENT_SKILLS.md`](./docs/agent/DPC_AGENT_SKILLS.md)** — teach the agent multi-step strategies
