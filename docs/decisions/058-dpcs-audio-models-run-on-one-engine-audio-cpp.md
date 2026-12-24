@@ -408,3 +408,32 @@ Fourth retirement slice of `THE-OLD-AUDIO-ENGINES-STAY-AFTER-AUDIO-CPP-REPLACES-
    - Existing takes recorded with `"yue2.cpp"` continue to load, verify, and display as `yue2.cpp` in `provenance.py`, `provenance_retag.py`, `export.py`, `lineage.py`, and `trackDetails.ts`. `remote_engine.py` and `runner._run_remote` continue accepting legacy `"yue2.cpp"` peer passports.
    - Pre-upgrade queued YuE2 jobs with `synth.v1.request.json` preserve their seed when run on `audio.cpp` and exclude `synth.v*` payloads from sidecar/provenance records. Legacy `tokenize.result.json` payloads from `yue2.cpp` remain rejected on `audio.cpp`; `transcribe.result.json` is reused.
    - `firewall.py` and `process_registry.py` remain unchanged for historical compatibility.
+
+## Amendment 2026-12-24 — A song is heard by Whisper in windows of its own; how it compares with the transformers Whisper
+
+Before the transformers Whisper goes (fifth retirement slice, team chat 1240-1246), its word times were compared with
+those of Whisper large-v3-turbo Q8_0 on `audio.cpp`, which the music player's Align, Auto-align, Transcribe and
+same-style words will use.
+
+**Protocol.** 16 songs of one library with known lyrics, 30-385 s, mostly Russian, at least six of them with 20 s or more
+before the first line. Each engine hears the full mix; `lyrics_align` aligns the known lyrics to the words it heard.
+Measured: the share of lyric words found (coverage), the songs whose alignment is `sufficient`, and the difference of
+each line's start from the one GigaAM v4 gives on the separated vocals. GigaAM is a second opinion, not the truth, and
+it hears no Latin-script song, so 13 songs count there. One RTX PRO 4500; the old engine's first call includes its load.
+
+| engine | songs aligned | mean coverage | median of line-start differences | lines within 1 s | 16 songs heard in |
+|---|---|---|---|---|---|
+| transformers | 16 of 16 | 0.776 | 0.80 s | 60% | 255 s |
+| audio.cpp, the song whole | 14 of 16 | 0.654 | 0.18 s | 82% | 46 s |
+| audio.cpp, in windows | 16 of 16 | 0.783 | 0.20 s | 89% | 100 s |
+
+1. **Whole, a song with a long opening is lost.** `audio.cpp` takes the language from the first 30 s and hands the
+   words of each window to the next one: what Whisper invents over an instrumental opening names the song's language
+   (Russian songs heard as English) and spoils what follows. Naming the language alone does not cure it.
+2. **A song is heard in windows** (`AudioCppTranscriber.transcribe(song=True)`): cut at the quietest place of each
+   20-29.5 s, one request each, no shared context. With an open language, the one most words were heard in is the
+   song's, and a window heard in another is heard again in it. Text without word times is an error (`no_word_times`).
+3. **A voice recording is still heard whole.** Separated vocals gave Whisper no better result than the mix (coverage
+   0.789 against 0.783), so the Whisper path does not separate.
+4. **Known limits.** On one song of the 16 the new engine found 36 of 41 lines where the old one found 37; on another,
+   coverage fell from 0.91 to 0.86. The comparison covers one machine and one library.

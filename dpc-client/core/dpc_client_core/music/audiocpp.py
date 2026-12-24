@@ -2449,6 +2449,77 @@ def _shares_with_music(holder: Any) -> bool:
     return getattr(holder, "kind", None) == "music"
 
 
+_WHISPER_LANGUAGE_CODES = {
+    "english": "en", "chinese": "zh", "german": "de", "spanish": "es", "russian": "ru", "korean": "ko",
+    "french": "fr", "japanese": "ja", "portuguese": "pt", "turkish": "tr", "polish": "pl", "catalan": "ca",
+    "dutch": "nl", "arabic": "ar", "swedish": "sv", "italian": "it", "indonesian": "id", "hindi": "hi",
+    "finnish": "fi", "vietnamese": "vi", "hebrew": "he", "ukrainian": "uk", "greek": "el", "malay": "ms",
+    "czech": "cs", "romanian": "ro", "danish": "da", "hungarian": "hu", "tamil": "ta", "norwegian": "no",
+    "thai": "th", "urdu": "ur", "croatian": "hr", "bulgarian": "bg", "lithuanian": "lt", "latin": "la",
+    "maori": "mi", "malayalam": "ml", "welsh": "cy", "slovak": "sk", "telugu": "te", "persian": "fa",
+    "latvian": "lv", "bengali": "bn", "serbian": "sr", "azerbaijani": "az", "slovenian": "sl", "kannada": "kn",
+    "estonian": "et", "macedonian": "mk", "breton": "br", "basque": "eu", "icelandic": "is", "armenian": "hy",
+    "nepali": "ne", "mongolian": "mn", "bosnian": "bs", "kazakh": "kk", "albanian": "sq", "swahili": "sw",
+    "galician": "gl", "marathi": "mr", "punjabi": "pa", "sinhala": "si", "khmer": "km", "shona": "sn",
+    "yoruba": "yo", "somali": "so", "afrikaans": "af", "occitan": "oc", "georgian": "ka", "belarusian": "be",
+    "tajik": "tg", "sindhi": "sd", "gujarati": "gu", "amharic": "am", "yiddish": "yi", "lao": "lo",
+    "uzbek": "uz", "faroese": "fo", "haitian creole": "ht", "pashto": "ps", "turkmen": "tk", "nynorsk": "nn",
+    "maltese": "mt", "sanskrit": "sa", "luxembourgish": "lb", "myanmar": "my", "tibetan": "bo",
+    "tagalog": "tl", "malagasy": "mg", "assamese": "as", "tatar": "tt", "hawaiian": "haw", "lingala": "ln",
+    "hausa": "ha", "bashkir": "ba", "javanese": "jw", "sundanese": "su", "cantonese": "yue", "burmese": "my",
+    "valencian": "ca", "flemish": "nl", "haitian": "ht", "letzeburgesch": "lb", "pushto": "ps",
+    "panjabi": "pa", "moldavian": "ro", "moldovan": "ro", "sinhalese": "si", "castilian": "es",
+    "mandarin": "zh",
+}
+
+
+def language_code(value: Any) -> str:
+    """The language the way DPC passes it on: Whisper's own full name ("russian") becomes its code ("ru", what
+    `music.vocal_language.code_of` reads); a code stays; nothing named is "unknown"."""
+    if not isinstance(value, str) or value.strip().lower() in ("", "unknown", "auto", "none"):
+        return "unknown"
+    name = value.strip().lower()
+    return _WHISPER_LANGUAGE_CODES.get(name, name)
+
+
+# A song's windows (`AudioCppTranscriber._hear_a_song`): Whisper hears 30 s at a time, so a window stays under it, and is
+# cut at the quietest `SONG_CUT_S` of its last third, where a word is least likely to be split.
+SONG_WINDOW_S = 29.5
+SONG_WINDOW_MIN_S = 20.0
+SONG_CUT_S = 0.4
+
+
+def song_windows(samples: Any, rate: int) -> List[Tuple[int, int]]:
+    """`(first, last)` sample positions of the windows of a mono song, in order and without a gap; [] for no audio."""
+    import numpy as np
+    out: List[Tuple[int, int]] = []
+    first, total, width = 0, len(samples), max(1, int(SONG_CUT_S * rate))
+    while total - first > int(SONG_WINDOW_S * rate):
+        low = first + int(SONG_WINDOW_MIN_S * rate)
+        power = np.asarray(samples[low:first + int(SONG_WINDOW_S * rate)], dtype=np.float64) ** 2
+        summed = np.concatenate([[0.0], np.cumsum(power)])
+        cut = low + int(np.argmin(summed[width:] - summed[:-width])) + width // 2
+        out.append((first, cut))
+        first = cut
+    if total > first:
+        out.append((first, total))
+    return out
+
+
+def _mono_samples(path: Path) -> Any:
+    import numpy as np
+    with wave.open(str(path), "rb") as wav:
+        return np.frombuffer(wav.readframes(wav.getnframes()), dtype=np.int16)
+
+
+def _write_mono_wav(path: Path, samples: Any, rate: int) -> None:
+    with wave.open(str(path), "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(rate)
+        wav.writeframes(samples.tobytes())
+
+
 class AudioCppTranscriber(AudioCppServer):
     """An `audiocpp_server` of its own that hears for one `local_whisper` alias (Mike's call, DPC Project team chat
     936-942, 2026-12-20): Whisper large-v3-turbo Q8_0, nothing else registered, so a voice message neither waits for a
@@ -2544,8 +2615,8 @@ class AudioCppTranscriber(AudioCppServer):
                          purpose: str = "transcription", wait_s: Optional[float] = None,
                          expected_s: Optional[float] = None,
                          on_wait: Optional[Callable[[Dict[str, Any]], None]] = None,
-                         check: Optional[Callable[[], Any]] = None) -> Dict[str, Any]:
-        """Hear `source` whole: no voice-activity detection, audio.cpp's Whisper windows it itself, 30 s at a time with
+                         check: Optional[Callable[[], Any]] = None, song: bool = False) -> Dict[str, Any]:
+        """Hear `source`, a voice recording whole, a `song` in windows of its own (`_hear_a_song`). Whole: no voice-activity detection, audio.cpp's Whisper windows it itself, 30 s at a time with
         the previous words as context (docs/models/crisperwhisper.md; Mike's call, team chat 942). The language is
         `auto` unless the caller gave one, which is passed on as it is; a binary that refuses `auto` is explained
         (`AUTO_UNSUPPORTED_CODE`) and **never asked again without a language**: that would be an English translation of
@@ -2553,7 +2624,8 @@ class AudioCppTranscriber(AudioCppServer):
         the lease line's), starts the server if it is not running, and leaves it running for the idle stop.
 
         The answer is the provider's: `text`, `language` (what the server detected, else the one asked), `duration`,
-        `provider`, `segments` (`start`, `end`, `text`, cut from the word times)."""
+        `provider`, `segments` (`start`, `end`, `text`, cut from the word times) and `words` (`word`, `start`, `end`
+        in seconds; [] when the server gave none), which the music player aligns lyrics by."""
         lang = "auto" if language is None or not str(language).strip() else str(language).strip()
         if lang.lower() == "auto":
             lang = "auto"
@@ -2579,6 +2651,11 @@ class AudioCppTranscriber(AudioCppServer):
                             raise TranscriberDidNotStart(exc.code, exc.message) from exc
                         request: Dict[str, Any] = {"language": lang, "return_timestamps": True}
                         try:
+                            if song:
+                                def answered() -> None:
+                                    nonlocal sent
+                                    sent = False
+                                return await self._hear_a_song(Path(source), lang, audio_s, request_goes_out, answered)
                             try:
                                 result = await self.run_task(WHISPER_MODEL_ID, request, source=Path(source),
                                                              rate=WHISPER_INPUT_RATE, channels=1, timeout_s=timeout,
@@ -2618,6 +2695,66 @@ class AudioCppTranscriber(AudioCppServer):
             self.card_lease.release_when_empty("audio.cpp Whisper: the call ended with no server running",
                                                holds=self.alive)
         return self._answer(result, lang, audio_s)
+
+    async def _hear_a_song(self, source: Path, lang: str, audio_s: Optional[float], on_sent: Callable[[], None],
+                           answered: Callable[[], None]) -> Dict[str, Any]:
+        """A song, cut at its quietest places into windows of at most `SONG_WINDOW_S`, each heard by a request of its
+        own. Heard whole, a song with a long instrumental opening is lost: the language is taken from the opening, and
+        what Whisper invents there goes into every later window as context (ADR-058, the word-time comparison of
+        2026-12-24: 14 of 16 songs aligned whole, 16 of 16 in windows). With `auto` the language is the one most words
+        were heard in, and a window heard in another is heard again in it. Under the caller's lease and run gate.
+
+        A song is asked for its word times: an answer with text and no word of it timed is an error (`no_word_times`)."""
+        whole = self._input_wav()
+        piece = self._input_wav()
+        try:
+            await asyncio.to_thread(decode_to_wav, source, whole, rate=WHISPER_INPUT_RATE, channels=1, tools=None)
+            samples = await asyncio.to_thread(_mono_samples, whole)
+            windows = await asyncio.to_thread(song_windows, samples, WHISPER_INPUT_RATE)
+
+            async def hear(window: Tuple[int, int], language: str) -> Dict[str, Any]:
+                first, last = window
+                await asyncio.to_thread(_write_mono_wav, piece, samples[first:last], WHISPER_INPUT_RATE)
+                seconds = (last - first) / WHISPER_INPUT_RATE
+                raw = await self.run_task(WHISPER_MODEL_ID, {"language": language, "return_timestamps": True},
+                                          source=piece, rate=WHISPER_INPUT_RATE, channels=1,
+                                          timeout_s=self._run_timeout_s(seconds), on_sent=on_sent)
+                answered()
+                return self._answer(raw, language, seconds)
+
+            heard = [await hear(window, lang) for window in windows]
+            if lang == "auto":
+                votes: Dict[str, int] = {}
+                for part in heard:
+                    if part["language"] != "unknown":
+                        votes[part["language"]] = votes.get(part["language"], 0) + len(part["words"])
+                lang = max(votes, key=lambda name: votes[name]) if any(votes.values()) else "unknown"
+                if lang != "unknown":
+                    for i, part in enumerate(heard):
+                        if part["words"] and part["language"] != lang:
+                            heard[i] = await hear(windows[i], lang)
+        finally:
+            for path in (whole, piece):
+                self._inputs_in_use.discard(path)
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    logger.info("%s: the input %s is still held; the next stop or start removes it", self.DISPLAY,
+                                path.name)
+        text = " ".join(part["text"] for part in heard if part["text"])
+        words: List[Dict[str, Any]] = []
+        segments: List[Dict[str, Any]] = []
+        for (first, _last), part in zip(windows, heard):
+            at = first / WHISPER_INPUT_RATE
+            words += [{**w, "start": w["start"] + at, "end": w["end"] + at} for w in part["words"]]
+            segments += [{**g, "start": g["start"] + at, "end": g["end"] + at} for g in part["segments"]]
+        if text and not words:
+            raise MusicEngineError("no_word_times", "audio.cpp's Whisper gave the text without the time of each word; "
+                                                    "DPC's own audio.cpp build gives them")
+        length = float(audio_s) if isinstance(audio_s, (int, float)) and not isinstance(audio_s, bool) and audio_s > 0 \
+            else len(samples) / WHISPER_INPUT_RATE
+        return {"text": text, "language": language_code(lang), "duration": length,
+                "provider": "local_whisper_audiocpp", "segments": segments, "words": words}
 
     def _the_run_gate(self) -> asyncio.Lock:
         if self._run_gate is None:
@@ -2667,7 +2804,6 @@ class AudioCppTranscriber(AudioCppServer):
             raise MusicEngineError("engine_refused", "audio.cpp answered a transcription with no `text` string "
                                                      f"(its fields: {', '.join(sorted(map(str, result))[:8]) or 'none'})")
         text = text.strip()
-        from ..model_child.whisper_handler import language_code
         language = language_code(result.get("language"))
         if language == "unknown" and asked != "auto":
             language = language_code(asked)
@@ -2696,7 +2832,8 @@ class AudioCppTranscriber(AudioCppServer):
                           and audio_s > 0
                           else (words[-1][2] if words else 0.0)))
         return {"text": text, "language": language, "duration": duration, "provider": "local_whisper_audiocpp",
-                "segments": segments}
+                "segments": segments,
+                "words": [{"word": w, "start": a, "end": b} for w, a, b in words]}
 
 
 async def stop_shielded_from_a_cancel(engine: Any, why: str, *, keep_the_card: bool, what: str) -> None:
