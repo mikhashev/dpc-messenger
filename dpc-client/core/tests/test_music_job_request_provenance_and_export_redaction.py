@@ -380,12 +380,14 @@ async def test_acestep_agent_job_uses_request_title_and_writes_request_into_prov
             "generate_from_text", from_text(variants=1, style="very long style prompt that should not become the title"),
             requested_by=who, request=req,
         )
-        # Baseline identical take without requested_by/request: IDs must remain identical!
+        rig.runner.wake()
+        job = await rig.wait_for(job["id"], DONE)
+        # Baseline identical take without requested_by/request: IDs must remain identical! Proposed once the first has
+        # ended: two jobs of one instant run in the order of their random ids, and the library keeps the first one's title.
         base_job = rig.store.create_job(
             "generate_from_text", from_text(variants=1, style="very long style prompt that should not become the title"),
         )
         rig.runner.wake()
-        job = await rig.wait_for(job["id"], DONE)
         base_job = await rig.wait_for(base_job["id"], DONE)
         assert job["state"] == js.REVIEW, job["state_reason"]
         assert base_job["state"] == js.REVIEW, base_job["state_reason"]

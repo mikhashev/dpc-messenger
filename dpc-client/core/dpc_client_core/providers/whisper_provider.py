@@ -1126,12 +1126,14 @@ class LocalWhisperProvider(AIProvider):
         running outlives it."""
         for (alias, _cpu), slot in list(_AUDIOCPP_SLOTS.items()):
             engine = slot.engine
-            if alias != self.alias or engine is None or not engine.alive():
+            if alias != self.alias or engine is None:
                 continue
-            if (engine.busy or slot.pending) and not force:
+            if (engine.busy or slot.pending) and not force:   # a server still starting for its call counts too
                 slot.stop_asked = why
                 logger.info("Whisper '%s': audio.cpp is hearing a file; it stops (%s) when its last call ends",
                             self.alias, why)
+                continue
+            if not engine.alive():
                 continue
             try:
                 if force:

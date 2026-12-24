@@ -11,6 +11,7 @@
 
 import asyncio
 import json
+import threading
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -154,8 +155,10 @@ def test_a_windows_word_times_are_finite_and_inside_it_and_a_whole_recording_is_
 async def test_an_unload_during_a_call_is_carried_out_when_the_last_call_ends(monkeypatch):
     gate = asyncio.Event()
     p = gpu_whisper(monkeypatch, gate=gate, idle_s=0)          # 0: no idle stop would ever do it
-    first, second = (asyncio.create_task(p.transcribe(x)) for x in "ab")
+    first = asyncio.create_task(p.transcribe("a"))
     await until(lambda: p.ran == ["a"])
+    second = asyncio.create_task(p.transcribe("b"))
+    await until(lambda: p._audiocpp_slot().pending == 2)
     await bounded(p.unload_model_async("switched_provider"))
     assert p.unloads == 0 and p.is_model_loaded()
     gate.set()
@@ -167,6 +170,26 @@ async def test_an_unload_during_a_call_is_carried_out_when_the_last_call_ends(mo
     assert p.unloads == 1 and p.loads == 2 and p.is_model_loaded()
     await bounded(p.shutdown_unload(timeout=2))
     await nothing_left()
+
+
+@pytest.mark.asyncio
+async def test_an_unload_asked_for_while_the_server_is_still_starting_is_carried_out_after_the_call(monkeypatch):
+    p = gpu_whisper(monkeypatch, idle_s=0)
+    go = threading.Event()
+    monkeypatch.setattr(wp, "_cannot_hear", lambda _engine: None if go.wait(BOUND) else RuntimeError("never let go"))
+    call = asyncio.create_task(p.transcribe("a"))
+    try:
+        await until(lambda: p._audiocpp_slot().pending == 1)
+        await bounded(p.unload_model_async("requested"))
+        assert p.loads == 0
+    finally:
+        go.set()
+    assert (await bounded(call))["text"] == "a"
+    await until(lambda: p.unloads == 1 and not lease_of(p).granted)
+    await until(lambda: p._audiocpp_slot().stop_asked is None)
+    # the neighbour: with no call on its way an unload of a server that is not up is nothing to remember
+    await bounded(p.unload_model_async("requested"))
+    assert p._audiocpp_slot().stop_asked is None
 
 
 @pytest.mark.asyncio
