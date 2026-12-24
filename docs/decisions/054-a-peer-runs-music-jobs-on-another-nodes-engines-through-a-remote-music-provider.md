@@ -15,6 +15,8 @@ session: "AI Studio group chat, 2026-11-27, #72 (card A-PEER-NODES-MUSIC-PLAYER-
 
 # ADR-054 — A peer runs music jobs on another node's engines
 
+> *2026-12-25: acestep.cpp and yue2.cpp named below are retired; the engines run on audio.cpp ([ADR-058](058-dpcs-audio-models-run-on-one-engine-audio-cpp.md)).*
+
 > **Accepted 2026-11-27 by the owner (#137: Q1 defaults, Q2, Q4); every open question is decided. Drafted by CC.** History: first draft `8166e03b` (a job-level door),
 > revised `96dee7bb` to an engine-level door on the owner's word (#86, #92), rewritten after
 > review (Zcode #96, Anti #103) with the owner's scope (#98, #99, #101, #102). Every claim

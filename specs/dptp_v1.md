@@ -653,7 +653,7 @@ Requests the peer to transcribe audio using their local Whisper model.
 - `model` (string, optional): Specific Whisper model to use
 - `provider` (string, optional): Transcription provider (e.g., `local_whisper`)
 - `language` (string, optional): Language code (`auto` for automatic detection, `en`, `es`, etc.)
-- `task` (string, optional): `transcribe` (default) or `translate` (to English)
+- `task` (string, optional): `transcribe` (default) or `translate` (to English); a node on local Whisper refuses `translate`
 
 **Response:** REMOTE_TRANSCRIPTION_RESPONSE message
 
@@ -1762,7 +1762,7 @@ when it arrives. A relaying member adds no record of its own when its relay comp
 
 **Response:** FILE_ACCEPT (if accepted) or FILE_CANCEL (if rejected)
 
-**Security:** Peer may reject based on firewall rules (`privacy_rules.json` → `file_transfer.allow_nodes/allow_groups`)
+**Security:** Peer may reject based on firewall rules (`privacy_rules.json` → `file_transfer.nodes`, `file_transfer.groups`, `file_transfer.proved_connection`)
 
 **UI Behavior:** One question per message, showing the sender, the group when there is one,
 and every file with its size; the user takes all the files, some of them or none
@@ -2291,7 +2291,7 @@ Client configuration (`~/.dpc/config.ini`):
 enabled = true
 sender_transcribes = false
 recipient_delay_seconds = 3
-provider_priority = local_whisper,openai
+provider_priority = whisper-large-v3-turbo,whisper-medium,whisper-small,openai
 show_transcriber_name = false
 cache_transcriptions = true
 fallback_to_openai = true
@@ -2301,7 +2301,7 @@ fallback_to_openai = true
 - `enabled`: Master toggle for auto-transcription
 - `sender_transcribes`: Whether sender should transcribe their own voice messages (default: false)
 - `recipient_delay_seconds`: Wait time before recipients attempt transcription (default: 3 seconds)
-- `provider_priority`: Comma-separated list of providers to try (default: local_whisper,openai)
+- `provider_priority`: Comma-separated list of provider aliases to try, in order (default: whisper-large-v3-turbo,whisper-medium,whisper-small,openai)
 - `show_transcriber_name`: Show attribution in UI (default: false for privacy)
 - `cache_transcriptions`: Store transcriptions in conversation history (default: true)
 - `fallback_to_openai`: Use OpenAI API if local Whisper unavailable (default: true)
@@ -4023,7 +4023,7 @@ machine cannot afford now (not enough free memory, the card taken) answers `busy
 ```json
 {"command": "MUSIC_CALL_RESULT",
  "payload": {"request_id": "550e8400-...",
-             "passport": {"engine": "yue2.cpp", "engine_version": "...", "models": [...],
+             "passport": {"engine": "audio.cpp", "engine_version": "...", "models": [...],
                           "adapters": [...], "device": {...}, "engine_output": {...},
                           "licence": {"key": "...", "non_commercial": true, "components": [...]},
                           "sent": {...}, "replay": {...}, "lm_seed": 123456, "backbone": "stock"},

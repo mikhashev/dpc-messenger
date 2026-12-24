@@ -15,6 +15,8 @@ session: "AI Studio group chat (group-60aff6110f02), 2026-11-19 03:17-05:33 — 
 
 # ADR-051 — The music player is a DPC window over one core music service
 
+> *2026-12-25: acestep.cpp, yue2.cpp and the transformers Whisper named below are retired; the engines run on audio.cpp ([ADR-058](058-dpcs-audio-models-run-on-one-engine-audio-cpp.md)).*
+
 > **Proposed 2026-11-19, accepted. Built and on `origin/dev` as of 2026-11-22 (checked at
 > `1fa73a26`): Phase 0 and the listener part of Phase 1, and the first creative slice (own text
 > to takes, review, hide/delete, MP3 export, provenance, comments, waveform). Not built: the

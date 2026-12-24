@@ -61,7 +61,8 @@ mv ~/.dpc/.dpc_access.json ~/.dpc/privacy_rules.json
 
 ## Default Configuration
 
-On first run the client writes **33 sections and 167 keys** into `~/.dpc/config.ini`.
+On first run the client writes every section and key the code has a default for into
+`~/.dpc/config.ini`.
 The four below are the ones most people touch; the rest are in
 [the complete reference](#complete-reference-every-key-the-code-writes), which is
 generated from the code rather than maintained by hand.
@@ -991,7 +992,7 @@ An empty default means the key is written blank and the feature stays off until 
 | `lrclib_enabled` | `true` | Allow the explicit "Find on LRCLIB" lookup (sends artist, title, album and duration to lrclib.net); false hides it. The automatic lyrics chain never goes online |
 | `default_engine` | `yue2` | Default music generation engine for new jobs (yue2 or acestep) |
 | `auto_align_lyrics` | `true` | Align generated vocal takes' known lyrics to audio, on the transcriber [music] lyrics_transcriber names: GigaAM v4 on audio.cpp when chosen and able (Russian and English lyrics), else local Whisper when its audio.cpp package is here (writes synced .lrc + library lyrics) |
-| `lyrics_transcriber` | `whisper` | What the music player's lyrics Transcribe recognises the words with: whisper (the voice provider, today's path), qwen3_asr (Qwen3-ASR on audio.cpp) or gigaam_asr (GigaAM v4 on audio.cpp, Russian and English). With qwen3_asr or gigaam_asr the track's vocals are separated first (Mel-Band RoFormer on audio.cpp), and a missing server or package is a refusal, never a Whisper run behind your back. With gigaam_asr, Align, Auto-align and same-style's section words and takes also hear on GigaAM (word times, Russian and English lyrics only; another language, a missing package, or a model that answers a text with no word times goes to Whisper as before, and a silent answer is `no_speech`); qwen3_asr never serves them (its word times need a forced aligner). Read at every call; it governs only the player's lyrics, not chat or voice transcription. Stays whisper until DPC installs the audio.cpp server itself; then the default becomes qwen3_asr |
+| `lyrics_transcriber` | `whisper` | What the music player's lyrics Transcribe recognises the words with: whisper (the voice provider; a local one is Whisper on audio.cpp), qwen3_asr (Qwen3-ASR on audio.cpp) or gigaam_asr (GigaAM v4 on audio.cpp, Russian and English). With qwen3_asr or gigaam_asr the track's vocals are separated first (Mel-Band RoFormer on audio.cpp), and a missing server or package is a refusal, never a Whisper run behind your back. With gigaam_asr, Align, Auto-align and same-style's section words and takes also hear on GigaAM (word times, Russian and English lyrics only; another language, a missing package, or a model that answers a text with no word times goes to Whisper as before, and a silent answer is `no_speech`); qwen3_asr never serves them (its word times need a forced aligner). Read at every call; it governs only the player's lyrics, not chat or voice transcription. |
 | `yue2_models_dir` | *(empty)* | Legacy YuE2 folder kept for in-place reuse of pinned audio tokenizer / MERT files, default loras/ parent, and audio.cpp adapter split cache (.split-audiocpp). Empty = <DPC home>/models/music/yue2 |
 | `yue2_adapters_dir` | *(empty)* | The LoRA adapters folder (one level: .safetensors files, or folders holding one). Empty = <yue2_models_dir>/loras/ruach-voices/voices. DPC splits each into music and sound halves under <yue2_models_dir>/loras/.split-audiocpp (audio.cpp) |
 | `yue2_instrumental_adapter` | *(empty)* | The adapter an Instrumental job on YuE2 runs with (a name in the adapters folder or <yue2_models_dir>/loras, read after it). Empty = YuE2-instrumental-cot-full-loras; none = no adapter. Without it Instrumental jobs go to ACE-Step 1.5 on audio.cpp |
@@ -1004,7 +1005,7 @@ An empty default means the key is written blank and the feature stays off until 
 | `audiocpp_ace_step_precision` | `bf16` | The ACE-Step 1.5 Turbo package audio.cpp makes songs, covers and region edits with: bf16 (10.09 GB, VRAM unmeasured) or q8_0 (6.19 GB, VRAM unmeasured; audio.cpp grades its Q8_0 planner as one whose sampling can fail). Read at every job; downloaded with its Download button in the Music Player's engine settings |
 | `audiocpp_qwen3_asr_precision` | `q8_0` | The Qwen3-ASR 1.7B package audio.cpp recognises speech with: q8_0 (2.47 GB, VRAM unmeasured) or f16 (4.09 GB, VRAM unmeasured). Downloaded with its Download button in the Music Player's engine settings; the lyrics' Transcribe runs on it when [music] lyrics_transcriber says so |
 | `audiocpp_gigaam_asr_precision` | `f16` | The GigaAM v4 package audio.cpp recognises speech with: f16 (489.3 MB, VRAM unmeasured) or q8_0 (270.9 MB, VRAM unmeasured). Downloaded with its Download button in the Music Player's engine settings; the lyrics' Transcribe runs on it when [music] lyrics_transcriber says so |
-| `audiocpp_yue2_precision` | `q8_0` | The precision of the YuE2 packages audio.cpp makes songs with (backbones rs-ftw-4.6b-v2 and rs-ftw-4.6b): q8_0 (5.60 GB, peak VRAM 6.3 GiB for 60 s with v2) or bf16 (9.54 GB, VRAM unmeasured). Read at every job; downloaded with its Download button in the Music Player's engine settings |
+| `audiocpp_yue2_precision` | `q8_0` | The precision of the YuE2 packages audio.cpp makes songs with (backbones stock, rs-ftw-4.6b-v2 and rs-ftw-4.6b): q8_0 (stock 4.53 GB, peak VRAM 4.7 GiB for 60 s; an rs-ftw one 5.60 GB, 6.3 GiB for 60 s with v2) or bf16 (stock 7.53 GB, an rs-ftw one 9.54 GB, VRAM unmeasured). Read at every job; downloaded with its Download button in the Music Player's engine settings |
 | `agent_queue_max` | `2` | An agent's music jobs queued or running at once, read at every propose |
 | `turn_jobs_max` | `1` | An agent's music jobs per turn, read at every propose |
 | `describe_alias` | `auto` | Whether to describe a same-style song's source with Music Flamingo 2601 on audio.cpp: auto (on; audiocpp is accepted as an alias for auto) or none (off; "", off, false, 0 also turn it off). The llama-server describer has been retired; any legacy provider alias leaves Describe disabled until set to auto |
@@ -1585,7 +1586,7 @@ chmod 600 ~/.dpc/config.ini
 ## Reference: Environment Variables
 
 **Every key in every section has one.** The name is built mechanically —
-`DPC_<SECTION>_<KEY>`, upper case — so all 167 keys in the reference above can be set
+`DPC_<SECTION>_<KEY>`, upper case — so every key in the reference above can be set
 from the environment without appearing in any list. That includes the secrets this page
 tells you to keep out of version control: `DPC_TELEGRAM_BOT_TOKEN`, `DPC_TURN_USERNAME`,
 `DPC_TURN_CREDENTIAL`.
@@ -1830,29 +1831,16 @@ Phase 6 introduces a 6-tier connection fallback hierarchy for near-universal P2P
 
 ### Connection Strategy Settings (`[connection]`)
 
-Configure which connection strategies are enabled and their timeouts.
+Configure UDP hole punching and the timeouts of the strategies.
 
-#### `enable_ipv6`
-- **Description:** Try IPv6 direct connections (Priority 1)
-- **Default:** `true`
-- **Values:** `true`, `false`
-- **Example:**
-  ```ini
-  enable_ipv6 = true
-  ```
+**Only hole punching has a switch here.** The other five strategies have none: each is tried
+in its order where it applies, and Hub WebRTC only while the Hub is connected
+(`[hub] auto_connect`, `false` by default). The older keys `enable_ipv6`, `enable_ipv4`,
+`enable_hub_webrtc`, `enable_relays` and `enable_gossip` are read by nothing: a file that
+still carries them loads, and they change nothing.
 
-#### `enable_ipv4`
-- **Description:** Try IPv4 direct connections (Priority 2)
-- **Default:** `true`
-- **Values:** `true`, `false`
-
-#### `enable_hub_webrtc`
-- **Description:** Try Hub WebRTC with STUN/TURN (Priority 3)
-- **Default:** `false` — shipped off since 2026-06-01
-- **Values:** `true`, `false`
-- **Note:** Requires a Hub connection. Turning it on also means WebRTC will look for a
-  TURN relay, and `[turn]` is empty by default — supply your own credentials rather
-  than relying on a public relay
+WebRTC looks for a TURN relay, and `[turn]` is empty by default: supply your own credentials
+rather than relying on a public relay.
 
 #### `enable_hole_punching`
 - **Description:** Try DHT-coordinated UDP hole punching (Priority 4)
@@ -1861,18 +1849,6 @@ Configure which connection strategies are enabled and their timeouts.
 - **Success Rate:** 60-70% for cone NAT (fails gracefully for symmetric NAT)
 - **Note:** discovery runs over the DHT, and `[dht] seed_nodes` is empty by default, so
   turning this on alone is not enough — give the DHT something to bootstrap from first
-
-#### `enable_relays`
-- **Description:** Try volunteer relay nodes (Priority 5)
-- **Default:** `true`
-- **Values:** `true`, `false`
-- **Note:** 100% NAT coverage, Hub-independent
-
-#### `enable_gossip`
-- **Description:** Use gossip store-and-forward fallback (Priority 6)
-- **Default:** `true`
-- **Values:** `true`, `false`
-- **Note:** Eventual delivery, not real-time
 
 #### Strategy Timeouts
 
@@ -1938,28 +1914,14 @@ gossip_timeout = 5         # Gossip fallback timeout
   keepalive stays its only check. Read at start-up
 
 **Example Configuration** — this is what a fresh install writes, so copying it changes
-nothing. Two strategies ship off; turn them on deliberately, not by pasting a block.
+nothing. Hole punching ships off; turn it on deliberately, not by pasting a block.
 ```ini
 [connection]
-enable_ipv6 = true
-enable_ipv4 = true
-enable_hub_webrtc = false     # off by default
 enable_hole_punching = false  # off by default, experimental
-enable_relays = true
-enable_gossip = true
 
 ipv6_timeout = 60
 webrtc_timeout = 30
 relay_timeout = 20
-```
-
-**Disable Specific Strategies:**
-```ini
-[connection]
-# Work only with direct connections and WebRTC (disable Hub-independent fallbacks)
-enable_hole_punching = false
-enable_relays = false
-enable_gossip = false
 ```
 
 ---
@@ -2265,8 +2227,17 @@ This section moved here from `CLAUDE.md` on 2026-11-15. Access control file form
   },
   "notifications": {
     "enabled": true,
-    "show_when_focused": false,
-    "allowed_events": ["message_received", "file_received", "peer_connected"]
+    "events": {
+      "new_message": true,
+      "file_offer": true,
+      "file_complete": true,
+      "file_cancelled": true,
+      "knowledge_proposal": true,
+      "knowledge_result": true,
+      "session_proposal": true,
+      "session_result": true,
+      "connection_status": false
+    }
   }
 }
 ```

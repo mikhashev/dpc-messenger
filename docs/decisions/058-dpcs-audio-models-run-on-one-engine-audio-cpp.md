@@ -369,7 +369,8 @@ through the same steps, into `<DPC home>/bin/audio.cpp/<tag>/<platform>/`. The c
    one when a second one arrives; that change brings the rest.
 
 Open: a general CUDA server for Linux in the fork's release, a run on a real Mac and of the Vulkan build, and the
-removal of the old engines (THE-OLD-AUDIO-ENGINES-STAY-AFTER-AUDIO-CPP-REPLACES-THEM).
+removal of the old engines (THE-OLD-AUDIO-ENGINES-STAY-AFTER-AUDIO-CPP-REPLACES-THEM). *2026-12-25: the removal is done,
+see the amendments of 2026-12-22, 2026-12-23 and 2026-12-24 below.*
 
 ## Amendment 2026-12-22 — The llama-server describer path is retired
 

@@ -122,7 +122,8 @@ On connect, nodes reconcile group history so all members converge.
 - Voice (WAV via Rust backend) and screenshots (Ctrl+V → `send_group_image()`) fan out as file transfers; auto-transcribe works for group voice.
 - **A member the fan-out could not offer the file to is named in the answer.** `send_group_file`, `send_group_image` and `send_group_voice_message` answer `success` with the offers made in `transfer_ids`; a *connected* member that got none is a row of `not_offered` (`node_id`, `name`, `reason`: `max_concurrent_transfers` for the upload limit, `send_error` with a `detail` for anything else), and when the limit was the cause `upload_limit` carries `limit`, `open_uploads` (to whom, `pending` or `transferring`) and `sentence`, the same sentence a one-to-one send at the limit raises. The UI shows it as a toast and a system line in the group chat. A member not connected to the sender is not listed: in a star it gets the file by relay. A relaying member past its own limit only logs (Mike's call, 2026-10-25).
 - **A group file is kept and recorded on the sender before anyone is offered it** (ADR-032 Part A, phase 3; voice and screenshots already did). `send_group_file` copies the file into the group's `files/` (a name already there gets `_N`), writes the sender's record with a `file` attachment (`filename`, `file_path`, `size_bytes`, `mime_type`) and shows it, then offers that copy to the connected members under the record's `message_id`; a member's `FILE_COMPLETE` leaves the record alone. A group whose only node is the sender (a person and its agents) therefore keeps the file, and its agents read on later turns where it is kept (`file_attachment_markers` in `dpc_agent/context.py`). The answer adds `saved_locally`, `file_path`, `message_id` and `offline_members` (the other member nodes not connected, so not offered); the UI says "Saved in the group" instead of "Sending..." when nobody was offered the file (2026-11-19).
-- **A file and the words written with it are one message.** The composer holds a picked file as it holds a pasted screenshot, one attachment at a time; Send sends the file alone or the file with the text. `send_group_file(text=...)` makes the text the sender's record and broadcast text (empty keeps "Sent file: …"), offers it on FILE_OFFER `text`, which every relay copies, and a member's record of the file carries it instead of "Received file: …"; its @mentions wake the group's agents as a screenshot's caption does. One-to-one `send_file` carries it the same way. A `file` whose `mime_type` is `audio/*` plays in the chat (ADR-051 D19). Mike's call, 2026-11-19.
+- **A file and the words written with it are one message.** The composer holds picked files and pasted screenshots, up to 10 attachments; Send sends them alone or with the text, as one message (`send_group_attachments`). `send_group_file(text=...)` makes the text the sender's record and broadcast text (empty keeps "Sent file: …"), offers it on FILE_OFFER `text`, which every relay copies, and a member's record of the file carries it instead of "Received file: …"; its @mentions wake the group's agents as a screenshot's caption does. One-to-one `send_file` carries it the same way. A `file` whose `mime_type` is `audio/*` plays in the chat (ADR-051 D19). Mike's call, 2026-11-19.
+- **Files that wait for an answer are asked about on one floating card** (`FileApprovalDialog.svelte`, over any chat): one card per message, with the sender, the group, every file with its size and the time left; the person takes all the files, some or none. A group file the rules accept raises no card, only a toast. Which files are asked about: [CONFIGURATION.md](CONFIGURATION.md#who-may-send-this-node-a-file).
 - **A sent file says what became of it.** The sender's record keeps, per file and per member, `member_status`: `waiting`, `sending`, `delivered` or `not_delivered` with a `reason` (a one-to-one record keeps the same words on the file itself, in `status`). A member that was not connected is `not_delivered` with `offline`, also when a relay brings it the file later: the author is not told of that. A file still open when the node stops is shown as `not_delivered` (`node_stopped`). The words are the sender's own: history sync does not carry them. "Send again" (`send_attachments_again`) offers the undelivered files from the kept copy, under the same message, to the members connected now. A record from before these words keeps `completed`.
 - The first member to transcribe shares the result with all via `VOICE_TRANSCRIPTION` fan-out.
 
@@ -174,7 +175,7 @@ On connect, nodes reconcile group history so all members converge.
 | `conversation_monitor.py` | Per-group monitors (lazy-loaded), disk-SSoT history read + `message_id` normalisation |
 | `consensus_manager.py` | Multi-party knowledge voting (devil's advocate for 3+ participants) — shared with 1:1 |
 | `session_manager.py` | New-session voting (`propose_new_session`) — shared with 1:1 |
-| `file_transfer_manager.py` | `group_id` on FileTransfer, group routing |
+| `managers/file_transfer_manager.py` | `group_id` on FileTransfer, group routing |
 
 ## Frontend Files
 
@@ -187,6 +188,7 @@ On connect, nodes reconcile group history so all members converge.
 | `GroupKnowledgeList.svelte` | The Group knowledge list in Group Settings, with Show in folder |
 | `Sidebar.svelte` | Group listing, member count, unread badges, agent assignment |
 | `ChatMessageList.svelte` | Sender / agent attribution |
+| `FileApprovalDialog.svelte` | The floating card that asks about incoming files, one per message |
 
 ## WebSocket Commands
 
@@ -197,6 +199,8 @@ On connect, nodes reconcile group history so all members converge.
 | `send_group_image` | group_id, image_base64, filename, text | Send screenshot |
 | `send_group_voice_message` | group_id, audio_base64, duration_seconds, mime_type | Send voice |
 | `send_group_file` | group_id, file_path | Send file |
+| `send_group_attachments` | group_id, attachments, text, describe_for_agents | Send 1 to 10 images and files as one message; each attachment has `kind` `image` (`image_base64`) or `file` (`file_path`) |
+| `send_attachments_again` | conversation_id, message_id, attachment_indexes | Offer again the files of this node's message that were not delivered; works in a group and one-to-one |
 | `send_group_agent_message` | group_id, agent_name, text | Post a message as a local agent (used by the CC bridge) |
 | `update_group_topic` | group_id, topic | Update topic (creator-only; broadcasts `GROUP_SYNC`) |
 | `add_group_member` | group_id, node_id | Add member (creator-only); `GROUP_SYNC` to members, `GROUP_CREATE` and `GROUP_HISTORY_STATUS` to the new one |
