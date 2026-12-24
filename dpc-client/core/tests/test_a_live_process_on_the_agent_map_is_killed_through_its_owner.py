@@ -3,8 +3,7 @@
 `kill_process` ends one live row of the Agent map through whoever owns it, and the entry ends
 `stopped` with `ui_stop`:
 
-- a `model_child` through its `ModelChild` supervisor, and the Whisper provider that holds it marks
-  its model unloaded, lets its card lease go and tells the UI with reason `ui_stop`;
+- a `model_child` through its `ModelChild` supervisor;
 - a local engine through `stop_local_engine`, a music engine through `stop_music_engine` (force);
 - an agent's command, a subsystem with no owner to ask, and a process its owner no longer holds,
   through the registry's own kill (`kill_by_hand`).
@@ -33,8 +32,6 @@ from dpc_client_core.model_child.supervisor import supervisor_holding
 from dpc_client_core.process_commands import ProcessCommandsMixin
 from dpc_client_core.process_registry import SpawnOrigin
 from dpc_client_core.providers import llamacpp_server_provider as llp
-from dpc_client_core.providers import whisper_provider
-from dpc_client_core.providers.whisper_provider import LocalWhisperProvider, loaded_whisper_models
 
 SLEEPER = [sys.executable, "-c", "import time; time.sleep(60)"]
 
@@ -217,45 +214,6 @@ class TestAModelChildIsKilledThroughItsSupervisor:
         answer = _kill(_Service(), entry)
         assert (answer["status"], answer["through"]) == ("success", "process_registry")
         assert answer["process"]["stop_kind"] == "ui_stop"
-
-
-def _whisper(tmp_path: Path, device: str) -> LocalWhisperProvider:
-    return LocalWhisperProvider("turbo", {
-        "type": "local_whisper", "device": device, "model": "openai/whisper-large-v3-turbo",
-        "idle_unload_s": 60.0, "model_child": True,
-        "_child_handler": "tests._fake_whisper_child_handler:handle",
-        "_child_log_dir": tmp_path / "logs", "_child_stop_grace_s": 0.5,
-    })
-
-
-class TestWhisperMarksItsModelUnloaded:
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize("device", ["cuda", "cpu"])
-    async def test_a_killed_whisper_child_leaves_the_provider_unloaded_and_says_ui_stop(self, tmp_path, monkeypatch,
-                                                                                        device):
-        events: List[tuple] = []
-        monkeypatch.setattr(whisper_provider, "_unloaded_listener", lambda *args: events.append(args))
-        provider = _whisper(tmp_path, device)
-        try:
-            await provider.transcribe(str(tmp_path / "one.wav"), audio_s=3.0)
-            pid = provider._child.pid
-            assert pid is not None and provider.is_model_loaded()
-            lease = provider._card_lease
-            if device == "cuda":
-                assert lease is not None and lease.granted
-            answer = await _Service().kill_process(pid=pid, started_at=_entry_of(pid).started_at)
-            assert answer["status"] == "success" and answer["through"] == "model_child", answer
-            assert answer["process"]["stop_kind"] == "ui_stop"
-            assert not _alive(pid)
-            assert provider.model_loaded is False and provider._child is None
-            assert not any(m.get("name") == "turbo" for m in loaded_whisper_models())
-            assert lease is None or not lease.granted
-            assert ("turbo", "openai/whisper-large-v3-turbo", "ui_stop") in events
-            # The next transcription loads it again in a new child.
-            await provider.transcribe(str(tmp_path / "two.wav"), audio_s=3.0)
-            assert provider._child.pid not in (None, pid)
-        finally:
-            await provider.shutdown_unload()
 
 
 # --- the local and music engines ----------------------------------------------------------

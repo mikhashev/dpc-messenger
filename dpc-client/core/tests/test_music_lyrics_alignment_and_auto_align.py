@@ -657,13 +657,14 @@ async def test_generated_take_auto_aligns_when_enabled_and_degrades_gracefully(t
         assert not yflac.with_suffix(".lrc").exists()
         assert any(p.endswith(".lrc") for p in deleted["deleted"])
 
-    # 3f. Uncached real LocalWhisperProvider skips fast without downloading or touching torch
+    # 3f. A real LocalWhisperProvider whose audio.cpp or package is not here skips fast without downloading
+    from dpc_client_core.providers import whisper_provider
     from dpc_client_core.providers.whisper_provider import LocalWhisperProvider
-    from dpc_client_core.providers import model_sizes
 
-    cache_checks = []
+    package_checks = []
     real_whisper = LocalWhisperProvider("w_real", {"type": "local_whisper", "model": "openai/whisper-large-v3-turbo"})
-    monkeypatch.setattr(model_sizes, "is_model_cached", lambda m: cache_checks.append(m) or False)
+    monkeypatch.setattr(whisper_provider, "audiocpp_whisper_is_here", lambda: package_checks.append(1) or False)
+    monkeypatch.setattr(real_whisper, "transcribe", None)  # not asked: it would offer the download
     cmd_svc.llm_manager.providers = {"w_real": real_whisper}
     dummy_flac = tmp_path / "dummy.flac"
     dummy_flac.write_bytes(b"fake")
@@ -672,11 +673,10 @@ async def test_generated_take_auto_aligns_when_enabled_and_degrades_gracefully(t
         return track_lib_3f
     cmd_svc._music = _lib3f
     cmd_svc._music_lyrics_instance = None
-    # Safe no-op on non-cached real provider (would raise if it tried to load/download)
     await cmd_svc._music_auto_align_take(
         track_id=track_lib_3f.entry["id"], path=dummy_flac, lyrics=vocal_lyrics, duration_s=20.0
     )
-    assert cache_checks == ["openai/whisper-large-v3-turbo"]
+    assert package_checks == [1]
     assert not dummy_flac.with_suffix(".lrc").exists()
 
 
@@ -1016,7 +1016,6 @@ async def test_cc59_manual_align_local_whisper_only_and_bypasses_25mb_limit(tmp_
 @pytest.mark.asyncio
 async def test_cc59_auto_align_nonblocking_skips_queued_and_never_evicts_warm_engine(tmp_path, monkeypatch):
     from dpc_client_core.managers import card_lease
-    from dpc_client_core.providers.whisper_provider import LocalWhisperProvider
 
     free_env(monkeypatch)
     home = tmp_path / "dpc"
@@ -1089,14 +1088,12 @@ async def test_cc59_auto_align_nonblocking_skips_queued_and_never_evicts_warm_en
         assert rig.engine.alive() and rig.engine.card_lease.granted
         assert card_lease.queue_snapshot()["free"] is False
 
-        real_gpu_whisper = LocalWhisperProvider("wg", {"type": "local_whisper", "model": "openai/whisper-large-v3-turbo", "device": "cuda"})
-        real_gpu_whisper.model_loaded = True
-        real_gpu_whisper._loaded_device = "cuda"
+        real_gpu_whisper = _make_fake_gpu_whisper(monkeypatch)
         svc.llm_manager.providers = {"wg": real_gpu_whisper}
         t1 = rig.store.list_takes(j1["id"])[0]
         p1 = rig.library.get_track_path(t1["library_track_id"])
         await svc._music_auto_align_take(track_id=t1["library_track_id"], path=p1, lyrics=vocal_lyrics, duration_s=20.0)
-        assert yield_calls == []
+        assert yield_calls == [] and real_gpu_whisper.ran == []
         assert rig.engine.alive() and rig.engine.card_lease.granted
 
         # 3. Queued job present -> auto-align skips cleanly
@@ -1218,51 +1215,19 @@ async def test_cc59_yue2_song_job_auto_aligns_and_embeds_syncedlyrics(tmp_path, 
 
 
 def _make_fake_gpu_whisper(monkeypatch, *, alias: str = "wg"):
-    from dpc_client_core.providers import model_sizes
-    from dpc_client_core.providers.whisper_provider import LocalWhisperProvider
+    from tests._whisper_lease_helpers import gpu_whisper
 
-    monkeypatch.setattr(model_sizes, "is_model_cached", lambda _model: True)
-    p = LocalWhisperProvider(
-        alias,
-        {
-            "type": "local_whisper",
-            "model": "openai/whisper-large-v3-turbo",
-            "device": "cuda",
-            "idle_unload_s": 0,
-        },
-    )
-    p.loads = 0
-    p.unloads = 0
-    p.ran = []
-
-    def load():
-        p.loads += 1
-        p.pipeline = object()
-        p.model_loaded = True
-        p._note_load("cuda", 0.05)
-
-    def unload():
-        p.unloads += 1
-        p.pipeline = None
-        p.model_loaded = False
-        return True
-
-    async def run(path, **_kw):
-        p.ran.append(Path(path).name)
-        return {
-            "text": "Hello brave morning Sing across the night",
-            "language": "en",
-            "duration": 20.0,
-            "provider": "local_whisper",
-            "words": _words_from_timed_text([
-                ("Hello", 1.5, 1.8), ("brave", 1.85, 2.2), ("morning", 2.25, 2.7),
-                ("Sing", 5.0, 5.3), ("across", 5.35, 5.7), ("the", 5.75, 5.9), ("night", 5.95, 6.5),
-            ]),
-        }
-
-    monkeypatch.setattr(p, "_load_model", load)
-    monkeypatch.setattr(p, "_unload_model", unload)
-    monkeypatch.setattr(p, "_transcribe_loaded", run)
+    p = gpu_whisper(monkeypatch, alias=alias)
+    p.hearing.song = {
+        "text": "Hello brave morning Sing across the night",
+        "language": "en",
+        "duration": 20.0,
+        "provider": "local_whisper",
+        "words": _words_from_timed_text([
+            ("Hello", 1.5, 1.8), ("brave", 1.85, 2.2), ("morning", 2.25, 2.7),
+            ("Sing", 5.0, 5.3), ("across", 5.35, 5.7), ("the", 5.75, 5.9), ("night", 5.95, 6.5),
+        ]),
+    }
     return p
 
 

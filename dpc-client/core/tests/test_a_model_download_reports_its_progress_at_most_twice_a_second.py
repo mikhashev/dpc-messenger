@@ -10,7 +10,6 @@ import asyncio
 import os
 import threading
 import time
-from types import SimpleNamespace
 
 import pytest
 
@@ -217,44 +216,6 @@ def test_the_embedding_download_reports_the_bytes_reaching_its_cache(tmp_path, h
     done = [p["bytes_done"] for p in _progress(service)]
     assert done and done == sorted(done) and done[-1] == 3000
     assert _progress(service)[-1]["progress_percent"] == 100.0
-
-
-class _WhisperProvider:
-    def __init__(self, cache, model="openai/whisper-tiny"):
-        self.alias = "my_whisper"
-        self.config = {"type": "local_whisper", "model": model}
-        self._cache = cache
-
-    async def download_model_async(self, progress_callback=None):
-        await asyncio.to_thread(_grow, self._cache, self.config["model"])
-        return {"success": True, "model_name": self.config["model"]}
-
-
-def test_the_whisper_download_reports_its_progress(tmp_path, hf_cache):
-    provider = _WhisperProvider(hf_cache)
-    service = _service(tmp_path, SimpleNamespace(providers={"my_whisper": provider}))
-
-    result = asyncio.run(service.download_model("openai/whisper-tiny", "my_whisper"))
-
-    assert result["status"] == "success"
-    assert _progress(service) and _progress(service)[-1]["bytes_done"] == 3000
-
-
-def test_the_older_whisper_command_reports_its_progress_too(tmp_path, hf_cache):
-    from dpc_client_core.voice_service import VoiceService
-
-    provider = _WhisperProvider(hf_cache)
-    llm = SimpleNamespace(providers={"my_whisper": provider})
-    service = _service(tmp_path, llm)
-    voice = VoiceService(
-        llm_manager=llm, settings=Settings(tmp_path), local_api=service.local_api,
-        model_download_service=service,
-    )
-
-    result = asyncio.run(voice.download_whisper_model("my_whisper"))
-
-    assert result["status"] == "success"
-    assert _progress(service) and _progress(service)[-1]["bytes_done"] == 3000
 
 
 def test_a_snapshot_symlink_is_not_counted_twice(tmp_path):

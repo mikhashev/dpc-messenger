@@ -24,6 +24,8 @@ import asyncio
 
 import pytest
 
+from dpc_client_core.music.audiocpp import NoCard
+
 from tests._card_lease_helpers import BOUND, fast, nothing_left, until, waiting  # noqa: F401
 from tests._voice_cascade_helpers import busy_music, cloud_provider, received, speaking, voice_service  # noqa: F401
 from tests._whisper_lease_helpers import gpu_whisper, lease_of
@@ -67,11 +69,11 @@ async def test_two_gpu_aliases_and_a_busy_card_one_waiter_no_second_load_and_the
 
     seen = await _received_with_the_line_watched(svc, audio)
 
-    assert ("whisper:w1",) in seen, "the first GPU alias waited in the line"
+    assert ("whisper:w1:audio.cpp",) in seen, "the first GPU alias waited in the line"
     assert max(len(line) for line in seen) == 1, "one call keeps one place"
-    assert not any("whisper:w2" in line for line in seen), "the second GPU alias never queued"
+    assert not any("whisper:w2:audio.cpp" in line for line in seen), "the second GPU alias never queued"
     assert w1.loads == 0 and w2.loads == 0, "no model load was attempted"
-    assert lease_of(w2) is None, "the second GPU alias was never asked for the card"
+    assert not lease_of(w2).granted, "the second GPU alias was never asked for the card"
     svc._transcribe_with_openai.assert_awaited_once()
     stored = svc._voice_transcriptions["t-1"]
     assert stored["text"] == "the cloud heard it" and stored["provider"] == "openai"
@@ -89,8 +91,8 @@ async def test_after_a_card_refusal_a_configured_cpu_alias_is_still_tried(monkey
     seen = await _received_with_the_line_watched(svc, audio)
 
     assert max(len(line) for line in seen) == 1
-    assert w2.loads == 0 and lease_of(w2) is None
-    assert on_cpu.loads == 1 and lease_of(on_cpu) is None, "the CPU alias ran, with no lease"
+    assert w2.loads == 0 and not lease_of(w2).granted
+    assert on_cpu.loads == 1 and isinstance(lease_of(on_cpu), NoCard), "the CPU alias ran, with no lease"
     assert svc._voice_transcriptions["t-1"]["text"] == "heard small_cpu"
     await nothing_left()
 

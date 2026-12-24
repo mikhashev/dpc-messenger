@@ -4,27 +4,23 @@ grant rule in test_a_peers_long_transcription_is_refused_even_on_a_free_card.py.
 
 - Johnny #30-7: after a card refusal an unloaded `device: auto` alias is read by its detection, so on
   a machine whose detection gives the CPU it is still tried; only a detection that fails counts as
-  the card's.
+  the card's (`_audiocpp_target`).
 - Zcode #29-3, Ark F4: with the OpenAI fallback on, the refused call's own chain has already asked
   the cloud provider and the peers; the cascade does not ask them a second time.
 - Zcode #29-4, Ark (4): a card refusal is logged in its own words, not as a failure.
 - Ark (6): the received-voice check is handed only to a call that asks the card.
 - Forge #31-8: an LLM turn behind a warm idle Whisper gets the card within seconds of the yield,
   not after `idle_unload_s`.
-- Johnny #30-6: one audio length by value: the band of the estimate is the band of the execution
-  (the batch); since S3 follow-up 6 (Ark #49-3) the run is recorded in the decoded length's band.
 - Johnny #30-1: the queue ahead is sequential, so `_estimate` adds a going holder's stop to the work
   of the waiters ahead, and that sum is the model the line runs, not a margin.
 
-Fake GPU, fake engines, fake inference; no torch, no model.
+Fake GPU, fake engines, a stand-in for the audio.cpp server; no model.
 """
 
 import asyncio
 import logging
 import math
-import sys
 import time
-import types
 from unittest.mock import AsyncMock
 
 import pytest
@@ -34,18 +30,12 @@ from dpc_client_core.managers import llama_server_supervisor as base_mod
 from dpc_client_core.managers.card_lease import _CHEAP_YIELD_S
 from dpc_client_core.managers.llama_server_supervisor import serving_a_peer
 from dpc_client_core.providers import whisper_provider
-from dpc_client_core.providers.whisper_provider import (
-    _BATCH_DESCENT,
-    LocalWhisperProvider,
-    asks_for_the_card,
-    card_ask,
-    length_band,
-)
+from dpc_client_core.providers.whisper_provider import LocalWhisperProvider, asks_for_the_card
 from dpc_client_core.service import _VOICE_MESSAGE_CARD_CHECK
 
 from tests._card_lease_helpers import BOUND, fast, holding, nothing_left, swap, whisper  # noqa: F401
 from tests._voice_cascade_helpers import PEER, busy_music, cloud_provider, received, speaking, voice_service  # noqa: F401
-from tests._whisper_lease_helpers import gpu_whisper, lease_of
+from tests._whisper_lease_helpers import gpu_whisper, lease_of, server_of
 from tests.test_llama_server_and_strata_wait_for_a_busy_lease_and_unload_an_idle_one import quick  # noqa: F401
 from tests.test_one_local_engine_holds_the_card import _llama, card  # noqa: F401
 
@@ -63,48 +53,39 @@ def audio(tmp_path, monkeypatch):
 
 
 def _auto(monkeypatch, detected):
-    """An unloaded `device: auto` Whisper whose detection answers `detected` (or raises it)."""
-    p = LocalWhisperProvider("auto_small", {"type": "local_whisper", "device": "auto",
-                                            "model": "openai/whisper-small"})
-
+    """A `device: auto` Whisper whose host answers `detected` (or raises it)."""
     def detect():
         if isinstance(detected, Exception):
             raise detected
         return detected
 
-    monkeypatch.setattr(p, "_detect_device", detect)
-    return p
+    monkeypatch.setattr(whisper_provider, "_audiocpp_auto_target", detect)
+    return LocalWhisperProvider("auto_small", {"type": "local_whisper", "device": "auto"})
 
 
 class TestAnAutoAliasIsReadByItsDetection:
-    def test_detected_cpu_does_not_ask_the_card(self, monkeypatch):
-        assert asks_for_the_card(_auto(monkeypatch, "cpu")) is False
+    def test_a_host_without_a_card_does_not_ask_for_it(self, monkeypatch):
+        assert asks_for_the_card(_auto(monkeypatch, (True, "cpu"))) is False
 
-    def test_detected_cuda_asks_the_card(self, monkeypatch):
-        assert asks_for_the_card(_auto(monkeypatch, "cuda")) is True
+    @pytest.mark.parametrize("backend", [None, "metal", "vulkan"])
+    def test_a_host_with_one_does(self, monkeypatch, backend):
+        assert asks_for_the_card(_auto(monkeypatch, (False, backend))) is True
 
     def test_a_detection_that_fails_counts_as_the_cards(self, monkeypatch):
         assert asks_for_the_card(_auto(monkeypatch, RuntimeError("no driver answer"))) is True
-
-    def test_the_question_keeps_no_detection(self, monkeypatch):
-        """S3d (Ark #44-2): a question writes nothing on the provider; the call keeps its own
-        detection (test_l12_settings_peers_and_a_twin_that_is_never_the_default.py)."""
-        p = _auto(monkeypatch, "cpu")
-        asks_for_the_card(p)
-        assert p._estimate_device is None and not p.model_loaded, "detected, nothing kept or loaded"
 
     @pytest.mark.asyncio
     async def test_after_a_refusal_an_unloaded_auto_alias_detected_on_the_cpu_is_tried(
             self, monkeypatch, audio, busy_music):
         w1 = speaking(gpu_whisper(monkeypatch, alias="w1"))
-        on_auto = speaking(gpu_whisper(monkeypatch, alias="auto_small", device="auto", load_on="cpu"))
-        monkeypatch.setattr(on_auto, "_detect_device", lambda: "cpu")
+        on_auto = speaking(gpu_whisper(monkeypatch, alias="auto_small", device="auto"))
+        monkeypatch.setattr(whisper_provider, "_audiocpp_auto_target", lambda: (True, "cpu"))
         svc = voice_service({"w1": w1, "auto_small": on_auto}, ["w1", "auto_small"],
                             bound=REFUSAL_BOUND, fallback=False)
 
         await asyncio.wait_for(received(svc, audio), BOUND)
 
-        assert on_auto.loads == 1 and lease_of(on_auto) is None, "it ran on the CPU, with no lease"
+        assert on_auto.loads == 1 and server_of(on_auto).cpu, "it ran on the CPU, with no lease"
         assert svc._voice_transcriptions["t-1"]["text"] == "heard auto_small"
         await nothing_left()
 
@@ -254,7 +235,7 @@ class TestAnLlmTurnGetsTheCardFromAWarmIdleWhisper:
         monkeypatch.setattr(whisper_provider, "_idle_unload_source", None)
         p = gpu_whisper(monkeypatch, idle_s=300)
         await asyncio.wait_for(p.transcribe("warm", purpose="dictation", wait_s=BOUND), BOUND)
-        assert p.model_loaded and lease_of(p).granted and not lease_of(p)._uses, "warm and idle"
+        assert p.is_model_loaded() and lease_of(p).granted and not lease_of(p)._uses, "warm and idle"
         assert p._idle_unload_s() == 300
 
         llama = _llama()
@@ -264,76 +245,8 @@ class TestAnLlmTurnGetsTheCardFromAWarmIdleWhisper:
 
         assert props == {"total_slots": 1}
         assert took < 2 * _CHEAP_YIELD_S, f"the turn had the card after {took:.2f} s"
-        assert p.unloads == 1 and not p.model_loaded and not lease_of(p).granted
+        assert p.unloads == 1 and not p.is_model_loaded() and not lease_of(p).granted
         assert holding() == ["qwen27"]
-
-
-@pytest.fixture
-def decoding(monkeypatch):
-    """librosa reads the length from the file name ("a59.6.wav" is 59.6 s); torch has no CUDA."""
-    librosa = types.ModuleType("librosa")
-    librosa.load = lambda path, sr=16000: ([0.0] * int(sr * float(path[1:-4])), sr)
-    torch = types.ModuleType("torch")
-    torch.cuda = types.SimpleNamespace(is_available=lambda: False, empty_cache=lambda: None)
-    torch.backends = types.SimpleNamespace(mps=types.SimpleNamespace(is_available=lambda: False))
-    monkeypatch.setitem(sys.modules, "librosa", librosa)
-    monkeypatch.setitem(sys.modules, "torch", torch)
-    monkeypatch.setattr(whisper_provider, "_idle_unload_source", None)
-
-
-def _warm_provider():
-    p = LocalWhisperProvider("w", {"type": "local_whisper", "device": "cuda",
-                                   "model": "openai/whisper-large-v3-turbo"})
-    p.batches = []
-
-    def pipe(audio, batch_size=None, return_timestamps=None, **kwargs):
-        time.sleep(0.03)  # a wall time the loop's clock can see on every platform
-        p.batches.append(batch_size)
-        return {"text": "t", "chunks": []}
-
-    p.pipeline = pipe
-    p.model_loaded = True
-    p._calls_since_load = 1  # not the first call: the run records a warm figure
-    return p
-
-
-def _batch_of(p, band):
-    divisor = dict(zip((">180", "<=180", "<=120"), (d for _, d in _BATCH_DESCENT))).get(band, 1)
-    return max(1, p.batch_size // divisor)
-
-
-@pytest.mark.usefixtures("decoding")
-class TestOneAudioLengthByValue:
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize("probed, decoded_file", [(60.4, "a59.6.wav"), (59.6, "a60.4.wav"),
-                                                      (120.3, "a119.8.wav"), (180.2, "a179.9.wav")])
-    async def test_the_band_of_the_estimate_is_the_band_of_the_execution(self, monkeypatch, probed, decoded_file):
-        monkeypatch.setattr(whisper_provider, "audio_seconds", lambda path: probed)
-        p = _warm_provider()
-        decoded_band = length_band(float(decoded_file[1:-4]))
-        estimated_band = length_band(probed)
-        assert decoded_band != estimated_band, "probe and decode disagree across a band boundary"
-
-        ask = card_ask(p, "dictation", decoded_file, bound_s=BOUND)
-        await asyncio.wait_for(p.transcribe(decoded_file, **ask), BOUND)
-
-        assert ask["audio_s"] == probed
-        assert p.batches == [_batch_of(p, estimated_band)], "the batch of the estimate's band"
-        # S3 follow-up 6 (Ark #49-3): the run is recorded against the decoded length, the one its
-        # time was measured on; the batch stays the estimate's.
-        assert set(p._measured["cuda"]["warm"]) == {decoded_band}, "recorded in the decoded band"
-        await nothing_left()
-
-    @pytest.mark.asyncio
-    async def test_with_no_length_read_the_decoded_one_runs_and_is_recorded(self, monkeypatch):
-        monkeypatch.setattr(whisper_provider, "audio_seconds", lambda path: None)
-        p = _warm_provider()
-        ask = card_ask(p, "dictation", "a60.4.wav", bound_s=BOUND)
-        await asyncio.wait_for(p.transcribe("a60.4.wav", **ask), BOUND)
-        assert "audio_s" not in ask
-        assert p.batches == [_batch_of(p, "<=120")]
-        assert set(p._measured["cuda"]["warm"]) == {"<=120"}
-        await nothing_left()
 
 
 class _GoingSupervisor:

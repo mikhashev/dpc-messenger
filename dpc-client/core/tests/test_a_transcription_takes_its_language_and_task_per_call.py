@@ -1,119 +1,62 @@
 """`language` and `task` are arguments of one transcription, never writes onto the
-shared Whisper provider: a warm model honours them, two concurrent calls each get
-their own, a peer's request leaves the owner's configuration alone, and a call through
-a replaced provider object forwards them.
+shared Whisper provider: concurrent calls each get their own, a peer's request leaves the
+owner's configuration alone, and a call through a replaced provider object forwards them.
+audio.cpp transcribes only, so a call for a translation is refused.
 
-The pipeline, mlx_whisper, librosa and torch are fakes; no model is loaded.
+The audio.cpp server is a stand-in; no model is loaded.
 """
 
 import asyncio
 import base64
-import sys
-import time
-import types
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
 from dpc_client_core.p2p_coordinator import P2PCoordinator
-from dpc_client_core.providers import whisper_provider
 from dpc_client_core.providers.whisper_provider import LocalWhisperProvider
+from tests._whisper_lease_helpers import gpu_whisper
 from tests.test_p2p_coordinator import ProvedConnection
 
 
-@pytest.fixture(autouse=True)
-def fakes(monkeypatch):
-    librosa = types.ModuleType("librosa")
-    # The audio's length encodes the file name ("a.wav" -> 1 s, "b.wav" -> 2 s ...).
-    librosa.load = lambda path, sr=16000: ([0.0] * (sr * (ord(path[-5]) - ord("a") + 1)), sr)
-    torch = types.ModuleType("torch")
-    torch.cuda = types.SimpleNamespace(is_available=lambda: False, empty_cache=lambda: None)
-    torch.backends = types.SimpleNamespace(mps=types.SimpleNamespace(is_available=lambda: False))
-    monkeypatch.setitem(sys.modules, "librosa", librosa)
-    monkeypatch.setitem(sys.modules, "torch", torch)
-    monkeypatch.setattr(whisper_provider, "_idle_unload_source", None)
+async def _hear(p, *calls):
+    try:
+        await asyncio.gather(*(p.transcribe(path, **kw) for path, kw in calls))
+        return dict(zip(p.ran, p.languages))
+    finally:
+        await p.shutdown_unload(timeout=2)
 
 
-def _hf_provider(**config):
-    config = {"type": "local_whisper", "device": "cpu", "language": "en", "task": "translate", **config}
-    p = LocalWhisperProvider("w", config)
-    p.calls = []
-
-    def pipe(audio, batch_size=None, return_timestamps=None, **kwargs):
-        time.sleep(0.05)  # lets two concurrent calls overlap
-        p.calls.append((len(audio) // 16000, kwargs))
-        return {"text": "t", "chunks": []}
-
-    p.pipeline = pipe
-    p.model_loaded = True
+@pytest.fixture
+def provider(monkeypatch):
+    p = gpu_whisper(monkeypatch, device="cpu")
+    p.language = "en"
     return p
 
 
 @pytest.mark.asyncio
-async def test_a_warm_model_honours_the_language_and_task_of_the_call():
-    p = _hf_provider()
-    await p.transcribe("a.wav", language="ru", task="transcribe")
-    assert p.calls == [(1, {"generate_kwargs": {"language": "ru", "task": "transcribe"}})]
-    assert (p.language, p.task) == ("en", "translate")
+async def test_concurrent_calls_each_get_their_own_language_and_the_configured_one_stays(provider):
+    heard = await _hear(provider, ("a.wav", {"language": "ru"}), ("b.wav", {"language": "German"}), ("c.wav", {}),
+                        ("d.wav", {"language": "auto"}), ("e.wav", {"language": "unknown"}))
+    assert heard == {"a.wav": "ru", "b.wav": "de", "c.wav": "en", "d.wav": "auto", "e.wav": "auto"}
+    assert provider.language == "en"
 
 
 @pytest.mark.asyncio
-async def test_auto_means_detect_for_this_call_only():
-    p = _hf_provider()
-    await p.transcribe("a.wav", language="auto")
-    assert p.calls[0][1] == {"generate_kwargs": {"language": None}, "return_language": True}
-    assert p.language == "en"
+async def test_a_translation_is_refused_for_its_call_only(provider):
+    with pytest.raises(RuntimeError, match="translat"):
+        await provider.transcribe("a.wav", language="ru", task="translate")
+    assert await _hear(provider, ("b.wav", {"task": "transcribe"})) == {"b.wav": "en"}
 
 
 @pytest.mark.asyncio
-async def test_without_arguments_the_pipeline_keeps_its_configured_values():
-    p = _hf_provider()
-    await p.transcribe("a.wav")
-    assert p.calls == [(1, {})]
-
-
-@pytest.mark.asyncio
-async def test_two_concurrent_calls_with_different_languages_each_get_their_own():
-    p = _hf_provider()
-    await asyncio.gather(p.transcribe("a.wav", language="ru"), p.transcribe("b.wav", language="de"),
-                         p.transcribe("c.wav"))
-    by_seconds = {seconds: kw for seconds, kw in p.calls}
-    assert by_seconds[1] == {"generate_kwargs": {"language": "ru"}}
-    assert by_seconds[2] == {"generate_kwargs": {"language": "de"}}
-    assert by_seconds[3] == {}
-    assert (p.language, p.task) == ("en", "translate")
-
-
-@pytest.mark.asyncio
-async def test_mlx_concurrent_calls_use_their_own_language(monkeypatch):
-    seen = {}
-    mlx = types.ModuleType("mlx_whisper")
-
-    def transcribe(audio_path, path_or_hf_repo=None, language=None, task=None):
-        time.sleep(0.05)
-        seen[audio_path] = (language, task)
-        return {"text": "t", "language": language or "xx", "segments": []}
-
-    mlx.transcribe = transcribe
-    monkeypatch.setitem(sys.modules, "mlx_whisper", mlx)
-    p = LocalWhisperProvider("w", {"type": "local_whisper", "device": "mlx", "language": "en"})
-    p.pipeline, p.model_loaded = "mlx", True
-    await asyncio.gather(p.transcribe("a.wav", language="ru"), p.transcribe("b.wav", language="auto"),
-                         p.transcribe("c.wav", task="translate"))
-    assert seen["a.wav"] == ("ru", "transcribe")
-    assert seen["b.wav"] == (None, "transcribe")
-    assert seen["c.wav"] == ("en", "translate")
-    assert p.language == "en" and p.task == "transcribe"
-
-
-@pytest.mark.asyncio
-async def test_a_call_through_a_replaced_object_forwards_language_and_task():
-    old = _hf_provider()
-    new = _hf_provider()
-    old.hand_over_to(new)
-    await old.transcribe("a.wav", language="fr", task="transcribe")
-    assert new.calls == [(1, {"generate_kwargs": {"language": "fr", "task": "transcribe"}})]
-    assert old.calls == []
+async def test_a_call_through_a_replaced_object_forwards_its_language_and_task(provider):
+    old = LocalWhisperProvider("turbo", {"type": "local_whisper", "device": "cpu", "language": "de"})
+    old.hand_over_to(provider)
+    await asyncio.gather(old.transcribe("a.wav", language="fr", task="transcribe"), old.transcribe("b.wav"))
+    assert dict(zip(provider.ran, provider.languages)) == {"a.wav": "fr", "b.wav": "en"}
+    with pytest.raises(RuntimeError, match="translat"):
+        await old.transcribe("a.wav", task="translate")
+    await provider.shutdown_unload(timeout=2)
 
 
 class _FakeWhisper:

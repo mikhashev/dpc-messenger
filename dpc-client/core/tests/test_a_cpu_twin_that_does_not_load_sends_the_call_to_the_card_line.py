@@ -20,6 +20,7 @@ import types
 import pytest
 
 from dpc_client_core.managers.card_lease import LeaseWaitedTooLong
+from dpc_client_core.music.engine_base import MusicEngineError
 from dpc_client_core.providers import whisper_provider as wp
 from dpc_client_core.providers.whisper_provider import RoutedToCpu, TwinDidNotLoad, transcribe_with_route
 
@@ -52,14 +53,14 @@ async def test_a_twin_whose_load_fails_sends_the_call_to_the_line(monkeypatch, c
     m, over, task = await busy_music()  # a running job's ETA is unknown: L12 sends 60 s to the twin
     with caplog.at_level(logging.INFO, logger=wp.logger.name):
         call = asyncio.create_task(transcribe_with_route(p, "f", **ask(p, 60.0)))
-        await until(lambda: waiting() == ["whisper:turbo"])
+        await until(lambda: waiting() == ["whisper:turbo:audio.cpp"])
     assert twin.loads == 1 and p.last_route["route"] == "cpu"
     assert any("the CPU twin did not load" in r.getMessage() and "goes to the line for the card"
                in r.getMessage() for r in caplog.records)
     over.set()
     await asyncio.wait_for(task, BOUND)
     m.lease.release("test")
-    assert await asyncio.wait_for(call, BOUND) == {"text": "f"}, "the GPU took it after the job"
+    assert (await asyncio.wait_for(call, BOUND))["text"] == "f", "the GPU took it after the job"
     assert p.loads == 1 and twin.ran == []
     lease_of(p).release("test")
     await nothing_left()
@@ -87,9 +88,9 @@ async def test_the_twins_own_ram_check_is_a_load_failure_too(monkeypatch):
     p = gpu_whisper(monkeypatch)
     twin = p._the_cpu_twin()
     host_ram(monkeypatch, 1000)
-    with pytest.raises(TwinDidNotLoad, match="1000 MiB of host RAM available, 5120 MiB needed"):
+    with pytest.raises(TwinDidNotLoad, match="1000 MiB of host RAM available, 2424 MiB needed"):
         await asyncio.wait_for(twin.transcribe("f", audio_s=30.0), BOUND)
-    assert not twin.model_loaded
+    assert not twin.is_model_loaded()
 
 
 @pytest.mark.asyncio
@@ -97,11 +98,7 @@ async def test_a_twin_that_fails_while_transcribing_is_the_calls_failure(monkeyp
     host_ram(monkeypatch, PLENTY)
     p = gpu_whisper(monkeypatch)
     twin = cpu_twin(monkeypatch, p)
-
-    async def broken(path, language=None, task=None, audio_s=None):
-        raise RuntimeError("decode failed halfway")
-
-    monkeypatch.setattr(twin, "_transcribe_loaded", broken)
+    twin.hearing.error = MusicEngineError("run_failed", "decode failed halfway")
     m, over, task = await busy_music()
     with pytest.raises(RuntimeError, match="decode failed halfway"):
         await asyncio.wait_for(transcribe_with_route(p, "f", **ask(p, 60.0)), BOUND)
@@ -149,7 +146,7 @@ async def test_the_line_gets_what_is_left_of_the_doors_bound_after_the_twins_loa
     clock = [1000.0]
     monkeypatch.setattr(wp, "time", types.SimpleNamespace(**{**vars(time), "monotonic": lambda: clock[0]}))
     p = _RoutedOnce(_SlowTwin(0.3, clock))
-    assert await asyncio.wait_for(transcribe_with_route(p, "f", purpose="dictation", wait_s=10.0), BOUND) == {"text": "f"}
+    assert (await asyncio.wait_for(transcribe_with_route(p, "f", purpose="dictation", wait_s=10.0), BOUND))["text"] == "f"
     [ask] = p.asks
     assert ask["wait_s"] == pytest.approx(10.0 - 0.3), "the twin's load time is taken from the bound, not added to it"
     assert ask["wait_s"] > 10.0 - BOUND

@@ -12,7 +12,7 @@ alias may come back before it has stopped. What is asserted (review of 1b7f473a,
 - a retired provider object is not warm; a Metal server is `unified` memory; the route L12 records for an audio.cpp call
   carries the peak the lease declares.
 
-The server is `_fake_audiocpp_server.py`, a real child process; the transformers side, torch and the card are fakes.
+The server is `_fake_audiocpp_server.py`, a real child process; the card is a fake.
 """
 
 import asyncio
@@ -24,7 +24,7 @@ from dpc_client_core.providers import whisper_provider as wp
 from tests.test_a_transcription_server_of_its_own_runs_whisper_on_audio_cpp_beside_the_music_server import (
     a_voice, runs, until,
 )
-from tests.test_a_voice_message_is_heard_by_whisper_on_audio_cpp_when_it_is_here_and_by_transformers_otherwise import (
+from tests._audiocpp_whisper_helpers import (
     audiocpp_here, provider, stop_all,
 )
 from tests.test_the_audio_cpp_server_is_started_by_dpc_and_unloads_its_model_when_it_lets_go_of_the_card import starts
@@ -154,7 +154,7 @@ async def test_a_reload_that_brings_the_alias_back_takes_the_server_back_before_
 @pytest.mark.asyncio
 async def test_an_alias_back_on_another_backend_waits_for_the_old_server_to_stop_and_then_starts_its_own(
         tmp_path, monkeypatch):
-    audiocpp_here(tmp_path, monkeypatch, modes="slow_run")
+    audiocpp_here(tmp_path, monkeypatch, own_binary=True, modes="slow_run")
     llm = manager(tmp_path, "turbo", "other")
     first = None
     try:
@@ -203,7 +203,7 @@ async def test_a_reload_that_changes_only_the_idle_seconds_reaches_the_running_s
 
 @pytest.mark.asyncio
 async def test_a_backend_that_changes_between_two_non_cpu_values_retires_the_warm_server(tmp_path, monkeypatch):
-    audiocpp_here(tmp_path, monkeypatch)
+    audiocpp_here(tmp_path, monkeypatch, own_binary=True)
     llm = manager(tmp_path, "turbo")
     try:
         await llm.providers["turbo"].transcribe(str(a_voice(tmp_path)))
@@ -248,7 +248,7 @@ async def test_a_retired_provider_object_is_not_warm_and_a_server_being_retired_
 @pytest.mark.parametrize("config,card_backend,location,device", [
     ({"device": "cuda"}, None, "vram", "cuda"),
     ({"device": "cuda"}, "vulkan", "vram", "vulkan"),                       # DPC's Linux build has no CUDA backend
-    ({"device": "mps"}, None, "unified", "metal"),                          # Metal memory is the machine's, as the transformers path says
+    ({"device": "mps"}, "metal", "unified", "metal"),                       # Metal memory is the machine's
     ({"device": "cpu"}, None, "ram", "cpu"),
 ])
 async def test_the_loaded_models_list_labels_a_servers_memory_by_the_backend_it_runs_on(

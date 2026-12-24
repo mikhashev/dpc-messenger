@@ -52,7 +52,8 @@ def test_startup_warns_once_with_the_command_when_torch_is_missing(monkeypatch, 
     warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
     assert len(warnings) == 1
     assert COMMAND in warnings[0]
-    assert "voice transcription" in warnings[0] and "memory search" in warnings[0]
+    assert "memory search" in warnings[0]
+    assert "voice transcription" not in warnings[0], "local Whisper runs on audio.cpp and needs none of the extra"
 
 
 def test_startup_is_silent_when_the_extra_is_installed(monkeypatch, caplog):

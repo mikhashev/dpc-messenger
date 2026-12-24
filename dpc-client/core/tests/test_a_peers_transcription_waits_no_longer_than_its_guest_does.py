@@ -57,12 +57,12 @@ async def test_with_the_card_free_a_peer_is_served_at_once_as_a_peer(monkeypatch
     p = gpu_whisper(monkeypatch)
     seen = []
 
-    async def run(path, **kw):
-        seen.append(peer_being_served())
-        return {"text": path}
+    class Gate:
+        async def wait(self):
+            seen.append(peer_being_served())
 
-    monkeypatch.setattr(p, "_transcribe_loaded", run)
-    assert (await asyncio.wait_for(_peer(p, 3.0), BOUND)) == {"text": "peer"}
+    p.hearing.gate = Gate()
+    assert (await asyncio.wait_for(_peer(p, 3.0), BOUND))["text"] == "peer"
     assert seen == ["node-guest"] and lease_of(p).granted
 
 
@@ -72,10 +72,10 @@ async def test_behind_a_busy_whisper_whose_trip_fits_it_waits_and_is_served(monk
     over, task = await _busy(other)
     p = gpu_whisper(monkeypatch)
     call = asyncio.create_task(_peer(p, 2.0))
-    await until(lambda: waiting() == ["whisper:turbo"])
+    await until(lambda: waiting() == ["whisper:turbo:audio.cpp"])
     over.set()
     await asyncio.wait_for(task, BOUND)
-    assert (await asyncio.wait_for(call, BOUND)) == {"text": "peer"}
+    assert (await asyncio.wait_for(call, BOUND))["text"] == "peer"
     await nothing_left()
 
 
@@ -134,7 +134,7 @@ async def test_a_guest_that_left_before_the_grant_is_dropped_and_nothing_loads(m
 
 @pytest.mark.asyncio
 async def test_a_guest_that_leaves_during_the_wait_leaves_the_line(monkeypatch):
-    # 10 s of audio: its own trip is known (load + 10 s at the warm ratio + the first call's penalty).
+    # 10 s of audio: its own trip is known (the server's start + 10 s of voice).
     monkeypatch.setattr(whisper_provider, "audio_seconds", lambda path: 10.0)
     other = whisper("other", eta=3.0)
     over, task = await _busy(other)
@@ -143,7 +143,7 @@ async def test_a_guest_that_leaves_during_the_wait_leaves_the_line(monkeypatch):
     coordinator, service = _coordinator(p, peers)
     handling = asyncio.create_task(
         coordinator.handle_transcription_request("node-guest", "req-1", _AUDIO, "audio/wav", provider="w"))
-    await until(lambda: waiting() == ["whisper:turbo"])
+    await until(lambda: waiting() == ["whisper:turbo:audio.cpp"])
     peers.clear()
     await asyncio.wait_for(handling, BOUND)
     assert waiting() == [] and p.loads == 0

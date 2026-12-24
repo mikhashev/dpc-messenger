@@ -193,7 +193,7 @@ async def test_an_output_the_peer_did_not_take_is_held_and_sent_again_without_th
     await asyncio.wait_for(first, 10)
     record = door.record()
     assert record["state"] == "done" and record["output"] == "output.wav"
-    assert record["media"]["sha256"] == WAV_SHA and record["passport"] == {"engine": "yue2.cpp", "backbone": "stock"}
+    assert record["media"]["sha256"] == WAV_SHA and record["passport"] == {"engine": "audio.cpp", "backbone": "stock"}
     assert 23.9 < _hours_from_now(record) <= 24
     assert sorted(p.name for p in door.folder.for_call(PEER, "call-1").iterdir()) == ["call.json", "output.wav"]
 

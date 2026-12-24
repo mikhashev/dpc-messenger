@@ -8,8 +8,6 @@ failed on 8b2e1963 before the fix.
 import json
 import random
 import subprocess
-import sys
-import types
 import zlib
 
 import httpx
@@ -20,8 +18,6 @@ from dpc_client_core.music import schemas
 from dpc_client_core.music.identity import MediaTools
 from dpc_client_core.music.library import MusicLibraryError
 from dpc_client_core.music.lyrics import MusicLyrics, transcript_lyrics
-from dpc_client_core.providers import whisper_provider
-from dpc_client_core.providers.whisper_provider import LocalWhisperProvider
 
 TRACK_ID = "trk_0123456789abcdef"
 
@@ -46,116 +42,6 @@ def no_network(monkeypatch):
     async def refuse(self, request):
         raise AssertionError(f"a test tried to reach the network: {request.url}")
     monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", refuse)
-
-
-# -- [P1] the last line of a song: the last word gets a word's length, not the rest of the file ------
-
-SONG_LINES = ("первая строка песни", "вторая строка пошла", "третья строка уже здесь", "и четвёртая строка пошла")
-
-
-def song_chunks(open_end=True):
-    """HF word chunks: four sung lines, a 1.2 s breath between lines; the last word's end is None, as the
-    pipeline leaves it (the docstring of `_words_from_chunks`; no live run has shown it)."""
-    chunks, t = [], 2.0
-    for line in SONG_LINES:
-        for word in line.split():
-            chunks.append({"text": " " + word, "timestamp": (round(t, 3), round(t + 0.4, 3))})
-            t += 0.5
-        t += 1.2
-    if open_end:
-        chunks[-1]["timestamp"] = (chunks[-1]["timestamp"][0], None)
-    return chunks
-
-
-@pytest.fixture
-def song_fakes(monkeypatch):
-    """A 40 s file: the sung part ends near 17 s, the rest is an instrumental outro."""
-    librosa = types.ModuleType("librosa")
-    librosa.load = lambda path, sr=16000: ([0.0] * (sr * 40), sr)
-    torch = types.ModuleType("torch")
-    torch.cuda = types.SimpleNamespace(is_available=lambda: False, empty_cache=lambda: None)
-    torch.backends = types.SimpleNamespace(mps=types.SimpleNamespace(is_available=lambda: False))
-    monkeypatch.setitem(sys.modules, "librosa", librosa)
-    monkeypatch.setitem(sys.modules, "torch", torch)
-    monkeypatch.setattr(whisper_provider, "_idle_unload_source", None)
-
-
-def hf_provider(pipe):
-    p = LocalWhisperProvider("w", {"type": "local_whisper", "device": "cpu", "language": "en"})
-    p.pipeline, p.model_loaded = pipe, True
-    return p
-
-
-@pytest.mark.asyncio
-async def test_a_song_with_a_long_outro_keeps_its_last_line_whole(song_fakes):
-    def pipe(audio, batch_size=None, return_timestamps=None, **kw):
-        return {"text": "t", "chunks": song_chunks()}
-
-    answer = await hf_provider(pipe).transcribe("song.wav", with_detail=True)
-    assert answer["duration"] == 40.0
-    record, info = transcript_lyrics("h", answer)
-    assert [line["text"] for line in record["lines"]] == list(SONG_LINES)
-    last = record["lines"][-1]
-    assert last["t_end"] - last["t_start"] < lf.MAX_LINE_S
-    assert info["filter"]["split_by_words"] == 0
-
-
-@pytest.mark.asyncio
-async def test_the_last_line_stays_whole_through_the_library_path_too(song_fakes, tmp_path):
-    def pipe(audio, batch_size=None, return_timestamps=None, **kw):
-        return {"text": "t", "chunks": song_chunks()}
-
-    answer = await hf_provider(pipe).transcribe("song.wav", with_detail=True)
-    svc = make_library(tmp_path, answer)
-    stored = await svc.transcribe(TRACK_ID)
-    assert [line["text"] for line in stored["lyrics"]["lines"]] == list(SONG_LINES)
-
-
-def test_an_open_word_gets_the_median_length_of_the_words_that_have_an_end():
-    chunks = [{"text": "a", "timestamp": (0.0, 0.3)}, {"text": "b", "timestamp": (1.0, 1.5)},
-              {"text": "c", "timestamp": (2.0, 2.4)}, {"text": "d", "timestamp": (3.0, None)}]
-    words = LocalWhisperProvider._words_from_chunks(chunks, 100.0)
-    assert words[-1] == {"word": "d", "start": 3.0, "end": pytest.approx(3.4)}  # the median of 0.3, 0.5, 0.4
-
-
-@pytest.mark.parametrize("known, expected", [
-    ([], whisper_provider.OPEN_WORD_DEFAULT_S),
-    ([0.05, 0.05], whisper_provider.OPEN_WORD_MIN_S),
-    ([4.0, 5.0], whisper_provider.OPEN_WORD_MAX_S),
-])
-def test_an_open_word_length_is_held_to_its_bounds(known, expected):
-    chunks = [{"text": f"w{i}", "timestamp": (float(i * 10), i * 10 + length)} for i, length in enumerate(known)]
-    chunks.append({"text": "last", "timestamp": (500.0, None)})
-    assert LocalWhisperProvider._words_from_chunks(chunks, 1000.0)[-1]["end"] == pytest.approx(500.0 + expected)
-
-
-def test_an_open_word_never_runs_past_the_end_of_the_audio():
-    chunks = [{"text": "a", "timestamp": (0.0, 1.0)}, {"text": "last", "timestamp": (9.8, None)}]
-    assert LocalWhisperProvider._words_from_chunks(chunks, 10.0)[-1]["end"] == 10.0
-
-
-@pytest.mark.asyncio
-async def test_the_segment_fallback_does_not_stretch_the_last_line_over_the_outro_either(song_fakes):
-    def pipe(audio, batch_size=None, return_timestamps=None, **kw):
-        if return_timestamps == "word":
-            raise ValueError("model has no alignment_heads")
-        return {"text": "t", "chunks": [{"text": " first line of the song", "timestamp": (2.0, 6.0)},
-                                        {"text": " and the very last line", "timestamp": (7.0, None)}]}
-
-    answer = await hf_provider(pipe).transcribe("song.wav", with_detail=True)
-    assert answer["words_unavailable"] is True
-    assert answer["segments"][-1]["end"] == pytest.approx(7.0 + 5 * whisper_provider.OPEN_SEGMENT_PER_WORD_S)
-    record, _ = transcript_lyrics("h", answer)
-    assert [line["text"] for line in record["lines"]] == ["first line of the song", "and the very last line"]
-
-
-@pytest.mark.asyncio
-async def test_dictation_still_gives_an_open_last_segment_the_end_of_the_audio(song_fakes):
-    def pipe(audio, batch_size=None, return_timestamps=None, **kw):
-        return {"text": "t", "chunks": [{"text": " the tail", "timestamp": (12.0, None)}]}
-
-    answer = await hf_provider(pipe).transcribe("voice.wav")
-    assert answer["segments"] == [{"start": 12.0, "end": 40.0, "text": "the tail"}] and "words" not in answer
 
 
 # -- [P1] a repeat is a hallucination only where the times say so ------------------------------------

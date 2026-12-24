@@ -76,7 +76,6 @@ SENTINELS: Dict[str, Tuple[bool, str]] = {
     "AIProvider.get_balance": (True, "a provider's balance API"),
     "OllamaProvider.get_model_info": (True, "the Ollama daemon's HTTP API"),
     "fetch_model_ids": (False, "a provider's model-list API"),
-    "LocalWhisperProvider.download_model_async": (True, "a model download"),
     "DpcAgentManager._start_telegram_bridge": (True, "logs a Telegram bot in and starts polling"),
     "TelegramService._stop_agent_telegram_bridge": (False, "stops a Telegram bot's polling"),
     "AgentTelegramBridge.send_markdown": (True, "a Telegram Bot API send"),

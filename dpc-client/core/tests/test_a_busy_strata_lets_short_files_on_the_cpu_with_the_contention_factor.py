@@ -156,7 +156,7 @@ async def test_an_idle_strata_and_a_long_file_swap_it_out_with_the_swap_on(tmp_p
     strata, events = await running_strata(tmp_path)
     p = gpu_whisper(monkeypatch)
     twin = cpu_twin(monkeypatch, p)
-    assert await asyncio.wait_for(transcribe_with_route(p, "d", **ask(p, 400.0)), BOUND) == {"text": "d"}
-    assert events == ["parked read", "live saved", "stopped"] and holding() == ["whisper:turbo"]
+    assert (await asyncio.wait_for(transcribe_with_route(p, "d", **ask(p, 400.0)), BOUND))["text"] == "d"
+    assert events == ["parked read", "live saved", "stopped"] and holding() == ["whisper:turbo:audio.cpp"]
     assert twin.ran == [] and p.loads == 1
     await nothing_left()

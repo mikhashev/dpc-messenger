@@ -58,11 +58,11 @@ async def test_an_unknown_eta_waits_as_time_unknown_and_is_not_refused_early(mon
     call = asyncio.create_task(p.transcribe("d", purpose="dictation", wait_s=BOUND, on_wait=told.append))
     await until(lambda: told)
     await asyncio.sleep(0.2)
-    assert not call.done() and waiting() == ["whisper:turbo"]
+    assert not call.done() and waiting() == ["whisper:turbo:audio.cpp"]
     assert told[0]["known"] is False and told[0]["wait_s"] is None and told[0]["where"] == "busy_holder"
     assert card_wait_words(told[0]) == "transcription queued behind yue2.cpp (music job J), time unknown"
     over.set()
-    assert (await asyncio.wait_for(call, BOUND)) == {"text": "d"}
+    assert (await asyncio.wait_for(call, BOUND))["text"] == "d"
     await asyncio.wait_for(job, BOUND)
     await nothing_left()
 
@@ -72,7 +72,7 @@ async def test_a_persons_cancel_takes_the_waiter_out_of_the_line(monkeypatch):
     over, job = await _busy_music()
     p = gpu_whisper(monkeypatch)
     call = asyncio.create_task(p.transcribe("d", purpose="music Transcribe", wait_s=None))
-    await until(lambda: waiting() == ["whisper:turbo"])
+    await until(lambda: waiting() == ["whisper:turbo:audio.cpp"])
     call.cancel()
     with pytest.raises(asyncio.CancelledError):
         await call
@@ -100,8 +100,7 @@ def test_the_ui_waits_for_the_dictation_bound_plus_the_margin(tmp_path):
     margin = int(re.search(r"TRANSCRIBE_WORK_MARGIN_MS\s*=\s*([\d_]+)", source).group(1).replace("_", ""))
     assert bound == Settings(tmp_path).get_local_transcription_queue_wait_s() * 1000 == 600_000
     # The margin covers the transcription itself: at least L4's 10 s, and a 300 s dictation (the
-    # recorder's cap) loaded cold on the GPU at the start figures (load + 300 s at the >180 s band's
-    # warm ratio + the first call's penalty, about 32.7 s; S3 follow-up 2).
+    # recorder's cap) loaded cold on the GPU at the start figures (the server's start + 300 s of voice).
     cold_300 = LocalWhisperProvider("w", {"type": "local_whisper", "device": "cuda"}).expected_seconds(300)
     assert margin >= max(10_000, cold_300 * 1000)
     assert re.search(r"command === 'transcribe_audio'\)\s*\{[^}]*timeout = TRANSCRIBE_QUEUE_WAIT_MS \+ "

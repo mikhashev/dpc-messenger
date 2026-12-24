@@ -28,7 +28,7 @@ from tests.test_strata_supervisor import _FakeProc
 pytestmark = pytest.mark.usefixtures("fast")
 
 TOTAL = 32623  # this machine's card
-PEAK = 4447  # Whisper turbo's worst band: 1547 weights + 2900 (derived, not measured)
+PEAK = 4447  # what this file's fake Whisper declares; the real one declares `audiocpp.WHISPER_VRAM_MIB`
 
 
 def card(monkeypatch, free, total=TOTAL):

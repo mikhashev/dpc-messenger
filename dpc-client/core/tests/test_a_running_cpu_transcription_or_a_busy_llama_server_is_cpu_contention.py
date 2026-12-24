@@ -23,11 +23,12 @@ import pytest
 
 from dpc_client_core.managers import card_lease
 from dpc_client_core.managers import llama_server_supervisor as base_mod
+from dpc_client_core.music.engine_base import MusicEngineError
 from dpc_client_core.providers import whisper_provider
 from dpc_client_core.providers.whisper_provider import transcribe_with_route
 
 from tests._card_lease_helpers import BOUND, fast, nothing_left, until  # noqa: F401
-from tests._whisper_lease_helpers import cpu_twin, gpu_whisper, host_ram, l12_settings
+from tests._whisper_lease_helpers import cpu_twin, gpu_whisper, host_ram, l12_settings, server_of
 from tests.test_music_swaps_out_an_idle_supervisor_when_nothing_waits import quick, running_strata  # noqa: F401
 from tests.test_one_local_engine_holds_the_card import _llama, card  # noqa: F401
 
@@ -121,7 +122,7 @@ async def test_a_twin_already_transcribing_is_contention_for_the_next_call(tmp_p
     assert whisper_provider.cpu_transcriptions_running() == ["turbo@cpu"]
     plain = twin.expected_seconds(60.0)
     second = asyncio.create_task(transcribe_with_route(p, "second", **ask(p, 60.0)))
-    await until(lambda: len(twin.ran) == 2)
+    await until(lambda: twin._active_transcriptions == 2)  # one server: the second call waits its turn
     route = p.last_route
     assert route["route"] == "cpu" and route["factor"] == 2.0
     assert route["cpu_s"] == pytest.approx(2.0 * plain)
@@ -143,7 +144,7 @@ async def test_a_loaded_idle_twin_is_no_contention(tmp_path, monkeypatch):
     p = gpu_whisper(monkeypatch)
     twin = cpu_twin(monkeypatch, p)
     await asyncio.wait_for(transcribe_with_route(p, "first", **ask(p, 30.0)), BOUND)
-    assert twin.model_loaded and whisper_provider.cpu_transcriptions_running() == []
+    assert twin.is_model_loaded() and whisper_provider.cpu_transcriptions_running() == []
     await asyncio.wait_for(transcribe_with_route(p, "second", **ask(p, 30.0)), BOUND)
     assert p.last_route["contention"] == [] and p.last_route["factor"] == 1.0
     await nothing_left()
@@ -152,12 +153,7 @@ async def test_a_loaded_idle_twin_is_no_contention(tmp_path, monkeypatch):
 @pytest.mark.asyncio
 async def test_a_failed_cpu_transcription_leaves_no_contention_behind(monkeypatch):
     p = gpu_whisper(monkeypatch, device="cpu")
-
-    async def fails(path, **kw):
-        assert whisper_provider.cpu_transcriptions_running() == ["turbo"]
-        raise RuntimeError("decode failed")
-
-    monkeypatch.setattr(p, "_transcribe_loaded", fails)
+    p.hearing.error = MusicEngineError("run_failed", "boom")
     with pytest.raises(RuntimeError):
         await asyncio.wait_for(p.transcribe("f"), BOUND)
     assert whisper_provider.cpu_transcriptions_running() == []
@@ -175,7 +171,7 @@ async def test_a_busy_strata_and_a_running_twin_are_both_named_at_factor_1(tmp_p
     strata._in_flight = 1
     try:
         second = asyncio.create_task(transcribe_with_route(p, "second", **ask(p, 60.0)))
-        await until(lambda: len(twin.ran) == 2)
+        await until(lambda: twin._active_transcriptions == 2)  # one server: the second call waits its turn
     finally:
         strata._in_flight = 0
     why = p.last_route["why"]
@@ -203,7 +199,7 @@ async def test_the_factor_is_applied_once_for_two_contenders_not_once_per_conten
     strata._in_flight = 1
     try:
         second = asyncio.create_task(transcribe_with_route(p, "second", **ask(p, 60.0)))
-        await until(lambda: len(twin.ran) == 2)
+        await until(lambda: twin._active_transcriptions == 2)  # one server: the second call waits its turn
     finally:
         strata._in_flight = 0
     route = p.last_route
@@ -216,36 +212,38 @@ async def test_the_factor_is_applied_once_for_two_contenders_not_once_per_conten
 
 
 @pytest.mark.asyncio
-async def test_a_model_load_on_the_cpu_counts_from_before_the_load_and_a_failed_one_leaves_nothing(monkeypatch):
+async def test_a_server_start_on_the_cpu_counts_from_before_it_and_a_failed_one_leaves_nothing(monkeypatch):
     p = gpu_whisper(monkeypatch, device="cpu")
     seen = []
-    load = p._load_model
+    server = server_of(p)
+    start = server.start
 
-    def loading():
+    async def starting(*args, **kw):
         seen.append(whisper_provider.cpu_transcriptions_running())
-        return load()
+        return await start(*args, **kw)
 
-    monkeypatch.setattr(p, "_load_model", loading)
+    monkeypatch.setattr(server, "start", starting)
     await asyncio.wait_for(p.transcribe("f"), BOUND)
-    assert seen == [["turbo"]], "counted while the model loaded, before the transcription began"
+    assert seen == [["turbo"]], "counted while the server started, before the transcription began"
     assert whisper_provider.cpu_transcriptions_running() == []
 
     failing = gpu_whisper(monkeypatch, "broken", device="cpu", load_fails=True)
     with pytest.raises(Exception):
         await asyncio.wait_for(failing.transcribe("f"), BOUND)
-    assert whisper_provider.cpu_transcriptions_running() == [], "a load that failed counts no more"
+    assert whisper_provider.cpu_transcriptions_running() == [], "a start that failed counts no more"
 
 
 @pytest.mark.asyncio
-async def test_a_model_load_on_the_gpu_is_no_cpu_contention(monkeypatch):
+async def test_a_server_start_on_the_gpu_is_no_cpu_contention(monkeypatch):
     p = gpu_whisper(monkeypatch, device="cuda")
     seen = []
-    load = p._load_model
+    server = server_of(p)
+    start = server.start
 
-    def loading():
+    async def starting(*args, **kw):
         seen.append(whisper_provider.cpu_transcriptions_running())
-        return load()
+        return await start(*args, **kw)
 
-    monkeypatch.setattr(p, "_load_model", loading)
+    monkeypatch.setattr(server, "start", starting)
     await asyncio.wait_for(p.transcribe("f"), BOUND)
     assert seen == [[]] and whisper_provider.cpu_transcriptions_running() == []

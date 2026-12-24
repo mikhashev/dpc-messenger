@@ -21,7 +21,7 @@ from dpc_client_core.managers.llama_server_supervisor import serving_a_peer
 from dpc_client_core.providers.whisper_provider import RoutedToCpu, transcribe_with_route
 
 from tests._card_lease_helpers import BOUND, fast, hold_open, music, nothing_left, until, waiting, whisper  # noqa: F401
-from tests._whisper_lease_helpers import cpu_twin, gpu_whisper, host_ram, l12_settings
+from tests._whisper_lease_helpers import cpu_twin, gpu_whisper, host_ram, l12_settings, lease_of, warm
 
 pytestmark = pytest.mark.usefixtures("fast")
 
@@ -46,7 +46,7 @@ def ask(p, audio_s, **kw):
 async def test_a_free_card_takes_the_gpu_and_builds_no_twin(monkeypatch):
     host_ram(monkeypatch, PLENTY)
     p = gpu_whisper(monkeypatch)
-    assert await asyncio.wait_for(transcribe_with_route(p, "a", **ask(p, 120.0)), BOUND) == {"text": "a"}
+    assert (await asyncio.wait_for(transcribe_with_route(p, "a", **ask(p, 120.0)), BOUND))["text"] == "a"
     assert p.loads == 1 and p._cpu_twin is None
     assert p.last_route["route"] == "gpu" and p.last_route["free"] is True
     await nothing_left()
@@ -59,17 +59,17 @@ async def test_a_long_gpu_wait_sends_a_short_file_to_the_cpu(monkeypatch, caplog
     p = gpu_whisper(monkeypatch)
     twin = cpu_twin(monkeypatch, p)
     cold_cpu_s = twin.expected_seconds(130.0)
-    assert cold_cpu_s == pytest.approx(twin.speed_figures("cpu")["load_first_s"] + 130.0 / (300.0 / 306.0))
+    assert cold_cpu_s == pytest.approx(3.0 + 0.5 + 130.0 / 1.0)
     over, task = await busy(whisper("other", eta=600.0), "a long transcription")
     with caplog.at_level(logging.INFO):
         result = await asyncio.wait_for(transcribe_with_route(p, "f", **ask(p, 130.0)), BOUND)
-    assert result == {"text": "cpu f", "device": "cpu"}
+    assert (result["text"], result["device"]) == ("cpu f", "cpu")
     assert twin.loads == 1 and p.loads == 0 and waiting() == []
     route = p.last_route
     assert route["route"] == "cpu" and route["cpu_s"] < route["gpu_s"] and route["cold"] is True
     assert route["cpu_s"] == pytest.approx(cold_cpu_s)
     assert any("L12 sends dictation to the CPU twin" in r.getMessage() for r in caplog.records)
-    assert twin._card_lease is None and p._card_lease is not None and not p._card_lease.granted
+    assert not lease_of(p).granted
     over.set()
     await asyncio.wait_for(task, BOUND)
     await nothing_left()
@@ -83,10 +83,10 @@ async def test_a_card_freeing_soon_keeps_the_file_on_the_gpu(monkeypatch):
     twin = cpu_twin(monkeypatch, p)
     over, task = await busy(whisper("other", eta=10.0))
     call = asyncio.create_task(transcribe_with_route(p, "f", **ask(p, 90.0)))
-    await until(lambda: waiting() == ["whisper:turbo"])
+    await until(lambda: waiting() == ["whisper:turbo:audio.cpp"])
     assert p.last_route["route"] == "line" and "the GPU is sooner" in p.last_route["why"]
     over.set()
-    assert await asyncio.wait_for(call, BOUND) == {"text": "f"}
+    assert (await asyncio.wait_for(call, BOUND))["text"] == "f"
     assert p.loads == 1 and twin.loads == 0 and twin.ran == []
     await asyncio.wait_for(task, BOUND)
     await nothing_left()
@@ -105,7 +105,7 @@ async def test_an_unknown_gpu_wait_takes_the_cpu_only_within_cpu_max_s(monkeypat
     with pytest.raises(LeaseWaitedTooLong):
         await asyncio.wait_for(transcribe_with_route(p, "again", **ask(p, 120.0, wait_s=0.1)), BOUND)
     assert p.last_route["route"] == "line" and "over cpu_max_s 50 s" in p.last_route["why"]
-    assert [path for path, *_ in twin.ran] == ["short"]
+    assert twin.ran == ["short"]
     over.set()
     await asyncio.wait_for(task, BOUND)
     await nothing_left()
@@ -133,15 +133,14 @@ async def test_a_file_over_cpu_max_audio_s_or_of_unknown_length_takes_the_line(m
 
 @pytest.mark.asyncio
 async def test_a_twin_that_never_ran_goes_by_the_start_figures_which_its_runs_replace(monkeypatch):
-    """The start figures open the route; a measured run of 120 s in 700 s closes it for that band
+    """The start figures open the route; a measured run of 120 s in 700 s closes it
     (Mike #11: the timings are learned in operation)."""
     host_ram(monkeypatch, PLENTY)
     p = gpu_whisper(monkeypatch)
     twin = cpu_twin(monkeypatch, p, run_s=700.0)
     over, task = await busy(music(), "music job J")
-    for _ in range(2):  # the first run measures the penalty, the second the warm figure
-        assert (await asyncio.wait_for(transcribe_with_route(p, "f", **ask(p, 120.0)), BOUND))["device"] == "cpu"
-    assert twin.speed_figures("cpu")["warm"]["<=120"] == pytest.approx(120.0 / 700.0)
+    assert (await asyncio.wait_for(transcribe_with_route(p, "f", **ask(p, 120.0)), BOUND))["device"] == "cpu"
+    assert twin.expected_seconds(120.0) == pytest.approx(700.0)
     with pytest.raises(LeaseWaitedTooLong):
         await asyncio.wait_for(transcribe_with_route(p, "f", **ask(p, 120.0, wait_s=0.1)), BOUND)
     assert p.last_route["route"] == "line" and p.last_route["cpu_s"] == pytest.approx(700.0)
@@ -152,16 +151,16 @@ async def test_a_twin_that_never_ran_goes_by_the_start_figures_which_its_runs_re
 
 @pytest.mark.asyncio
 async def test_too_little_ram_for_a_cold_twin_takes_the_line_and_a_warm_twin_needs_no_check(monkeypatch):
-    host_ram(monkeypatch, 3000.0)
+    host_ram(monkeypatch, 2000.0)
     p = gpu_whisper(monkeypatch)
     twin = cpu_twin(monkeypatch, p)
     over, task = await busy(music(), "music job J")
     with pytest.raises(LeaseWaitedTooLong):
         await asyncio.wait_for(transcribe_with_route(p, "f", **ask(p, 60.0, wait_s=0.1)), BOUND)
-    assert p.last_route["route"] == "line" and "3000 MiB of host RAM available, 5120 MiB needed" in p.last_route["why"]
+    assert p.last_route["route"] == "line" and "2000 MiB of host RAM available, 2424 MiB needed" in p.last_route["why"]
     assert twin.loads == 0
 
-    twin.pipeline, twin.model_loaded, twin._loaded_device = object(), True, "cpu"  # warm: already in RAM
+    warm(twin)  # already in RAM
     assert (await asyncio.wait_for(transcribe_with_route(p, "f", **ask(p, 60.0)), BOUND))["device"] == "cpu"
     assert p.last_route["cold"] is False and twin.loads == 0
     over.set()

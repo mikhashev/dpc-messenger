@@ -222,19 +222,18 @@ def _no_card_claims_cross_tests():
 
 @pytest.fixture(autouse=True)
 def _no_whisper_load_has_run_in_this_process():
-    """The (device, model) pairs a Whisper load has run on in this process are module state (ADR-052
-    S3 follow-ups 4, 6, 7: they pick the reload figure over the first load's); so are the CPU
-    transcriptions running now (L12 point 3's contention, S3/S4 follow-up 8).
-    Each test starts as a fresh backend would, with no load run; the module is not imported here for
-    a test that never imports it."""
+    """The speeds and starts measured in this process are module state (ADR-052 L10: they replace the
+    start figures); so are the CPU transcriptions running now (L12 point 3's contention, S3/S4 follow-up
+    8), the aliases already told that another model hears them, and the audio.cpp servers.
+    Each test starts as a fresh backend would; the module is not imported here for a test that never
+    imports it."""
     import sys
 
     def clear():
         module = sys.modules.get("dpc_client_core.providers.whisper_provider")
-        if module is not None and hasattr(module, "_LOADED_WEIGHTS"):
-            module._LOADED_WEIGHTS.clear()
-        if module is not None and hasattr(module, "_CPU_RUNS"):
-            module._CPU_RUNS.clear()
+        if module is not None:
+            for state in (module._MEASURED, module._CPU_RUNS, module._SAID_ANOTHER_MODEL, module._AUDIOCPP_SLOTS):
+                state.clear()
 
     clear()
     yield
@@ -265,14 +264,13 @@ def _the_hosts_ram_is_unknown_unless_a_test_says(monkeypatch):
     cannot be read does not. A runner's real RAM would decide a test's route, as a GPU would, so each
     test starts with it unreadable (the CPU route closed, every GPU call to the line as before S3d) and
     a test of the CPU route says how much there is. L12's settings source a `CoreService` registered
-    in another test is dropped too: the code defaults apply."""
+    in another test is dropped too: the code defaults apply. So are its audio.cpp settings and home."""
     from dpc_client_core.providers import whisper_provider
 
     monkeypatch.setattr(whisper_provider, "available_ram_mib", lambda: None)
     monkeypatch.setattr(whisper_provider, "_cpu_route_source", None)
-    monkeypatch.setattr(whisper_provider, "_model_child_source", None)
-    monkeypatch.setattr(whisper_provider, "_whisper_child_idle_source", None)
-    monkeypatch.setattr(whisper_provider, "_circuit_open_listener", None)
+    monkeypatch.setattr(whisper_provider, "_audiocpp_source", None)
+    monkeypatch.setattr(whisper_provider, "_audiocpp_home", None)
 
 
 @pytest.fixture(autouse=True)

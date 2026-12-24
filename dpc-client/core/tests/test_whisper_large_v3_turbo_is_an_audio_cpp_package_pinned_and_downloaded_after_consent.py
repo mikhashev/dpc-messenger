@@ -67,7 +67,7 @@ def test_its_name_is_one_the_front_end_picks_up_and_the_dialog_says_what_it_is()
     assert SET.display_name_of({"precision": "f16"}) == "Whisper large-v3-turbo for audio.cpp"   # one precision only
     assert "voice messages" in SET.purpose_of().lower() and "1.37 GiB" in SET.purpose_of()
     assert "measured at 1364 MiB" in SET.purpose_of()                  # the dialog says what the figure is, not a guess
-    assert "transformers" in SET.CONSEQUENCE_IF_DECLINED
+    assert "transformers" not in SET.CONSEQUENCE_IF_DECLINED + SET.purpose_of()
 
 
 def test_its_licence_is_mit_and_the_page_is_the_licence_at_the_pinned_revision():
