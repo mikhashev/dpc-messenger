@@ -913,7 +913,6 @@ class _Broadcasts:
 @pytest.mark.parametrize("model_name, title, says", [
     ("gliner:cuda", "Entity Extraction Off the Card", "goes on on the CPU"),
     ("gliner:cpu", "Entity Extraction Paused", "is paused for 600s"),
-    ("whisper:turbo", "Voice Transcription Paused", "is paused for 600s"),
 ])
 def test_the_pause_notice_names_what_is_paused(model_name, title, says):
     """Finding 6: a paused card child stopped no extraction, yet the notice said it did."""

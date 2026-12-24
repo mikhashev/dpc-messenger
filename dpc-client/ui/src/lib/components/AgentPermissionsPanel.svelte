@@ -186,7 +186,7 @@
     {
       name: 'Audio Tools (local Whisper)',
       tools: [
-        { key: 'transcribe_audio_file', label: 'Transcribe Audio', desc: 'Transcribe an audio file to a .txt via local Whisper (GPU, offline)' },
+        { key: 'transcribe_audio_file', label: 'Transcribe Audio', desc: 'Transcribe an audio file to a .txt via local Whisper (offline)' },
       ]
     },
     {

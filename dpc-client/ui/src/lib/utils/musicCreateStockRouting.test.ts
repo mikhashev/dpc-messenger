@@ -1,6 +1,5 @@
-// Where a stock song runs, as the Create panel says it, agrees with the core's routing (`runner.yue2_on_audiocpp`,
-// `capabilities.choose_engine`): a voice, or the instrumental adapter an Instrumental song is given, sends it to
-// yue2.cpp; a missing audio.cpp server is named as such. And the engine settings' precision choice and columns.
+// Where a stock song runs, as the Create panel says it, agrees with the core's report
+// (`capabilities.yue2_runs_on`): always audio.cpp, with a voice or the instrumental adapter too; a missing audio.cpp server is named as such. And the engine settings' precision choice and columns.
 import { describe, it, expect } from 'vitest';
 import { liveEngineKeyOf, precisionShown, runsOnText, stockOnAudioCpp, type AudioCppPackage, type MusicCapabilities } from './musicCreate';
 

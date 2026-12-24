@@ -21,7 +21,6 @@ from dpc_client_core.music import job_schemas as js
 from dpc_client_core.music import region_edit as re_
 from dpc_client_core.music import rosvot_score as rs
 from dpc_client_core.music import similar
-from dpc_client_core.music.runner import yue2_on_audiocpp
 from tests._fake_audiocpp_server import ROSVOT_NOTES, SHEETSAGE2_ABC
 from tests.test_a_yue2_cover_runs_on_audio_cpp_when_sheetsage2_and_the_backbone_package_are_here import (
     STOCK, _caps_with, _cover_params, _cover_run, _engine_at,
@@ -374,9 +373,6 @@ def test_without_a_package_the_cover_is_refused_naming_it_and_yue2_cpp_does_not_
         caps.check_params(js.COVER, ROSVOT_COVER)
     # the backbone alone could sing it, so the refusal names ROSVOT's side (Anti, team chat 919)
     assert err.value.field == VOCAL_NOTES and all(w in err.value.message for w in words)
-    assert yue2_on_audiocpp(js.COVER, ROSVOT_COVER, engine) is True      # audio.cpp refuses it; yue2.cpp never sings it
-    # the default word is the cover it was before
-    assert yue2_on_audiocpp(js.COVER, {"engine": "yue2", "backbone": STOCK, VOCAL_NOTES: "sheetsage2"}, engine) is True
 
 
 def test_with_both_packages_the_door_check_params_and_the_runner_agree_it_runs_on_audio_cpp(tmp_path, monkeypatch):
@@ -385,7 +381,6 @@ def test_with_both_packages_the_door_check_params_and_the_runner_agree_it_runs_o
         caps = _caps_with(engine, cpp)
         assert caps.unsupported_reason(js.COVER, ROSVOT_COVER) is None
         caps.check_params(js.COVER, ROSVOT_COVER)
-    assert yue2_on_audiocpp(js.COVER, ROSVOT_COVER, engine) is True
 
 
 def test_the_lease_names_a_size_only_when_every_model_of_the_cover_is_measured():
@@ -551,22 +546,6 @@ def test_a_cover_stored_before_the_param_still_loads_and_the_two_words_written_o
     # a stored record with a bad word is still refused, and a record without it that differs elsewhere too
     assert js.check_params_song(js.COVER, {**old, VOCAL_NOTES: "both"})
     assert js.check_params_song(js.COVER, {k: v for k, v in old.items() if k != "cot"})
-
-
-@pytest.mark.parametrize("separator,rosvot", [(True, True), (True, False), (False, True), (False, False)])
-def test_a_stock_cover_with_rosvot_always_routes_to_audio_cpp_so_a_missing_package_is_refused_not_sung_without_it(
-        tmp_path, monkeypatch, separator, rosvot):
-    _home, engine = _with_packages(tmp_path, monkeypatch, separator, rosvot)
-    assert yue2_on_audiocpp(js.COVER, ROSVOT_COVER, engine) is True
-    # the neighbour: the default word is routed by SheetSage2 and the YuE2 package alone, as before
-    assert yue2_on_audiocpp(js.COVER, {"engine": "yue2", "backbone": STOCK, VOCAL_NOTES: "sheetsage2"}, engine) is True
-
-
-def test_an_audio_cpp_backbone_with_rosvot_routes_to_audio_cpp_whatever_the_packages(tmp_path, monkeypatch):
-    for separator, rosvot in ((True, True), (True, False), (False, True), (False, False)):
-        _home, engine = _with_packages(tmp_path / f"{int(separator)}{int(rosvot)}", monkeypatch, separator, rosvot)
-        for backbone in sorted(js.YUE2_AUDIOCPP_BACKBONES):
-            assert yue2_on_audiocpp(js.COVER, {"engine": "yue2", "backbone": backbone, VOCAL_NOTES: ROSVOT}, engine) is True
 
 
 @pytest.mark.asyncio

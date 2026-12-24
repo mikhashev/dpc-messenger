@@ -19,14 +19,8 @@ PEER = "dpc-node-" + "b" * 32
 
 
 def speaking(p):
-    """`gpu_whisper`'s fake inference answers `{"text": path}`; `transcribe_audio` also reads the
-    provider's name. The same fake, with the fields a real transcription has."""
-    async def run(path, **kw):
-        p.ran.append(path)
-        return {"text": f"heard {p.alias}", "provider": "local_whisper", "language": "en",
-                "duration": 3.0, "segments": []}
-
-    p._transcribe_loaded = run
+    """`gpu_whisper`'s fake server answers with the path; this one says which alias heard it."""
+    p.hearing.answer = "heard {alias}"
     return p
 
 

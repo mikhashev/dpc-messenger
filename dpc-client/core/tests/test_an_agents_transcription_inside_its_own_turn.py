@@ -23,7 +23,7 @@ from dpc_client_core.managers.llama_server_supervisor import card_held_for
 from dpc_client_core.providers.whisper_provider import transcribe_with_route
 
 from tests._card_lease_helpers import BOUND, fast, nothing_left, waiting  # noqa: F401
-from tests._whisper_lease_helpers import cpu_twin, gpu_whisper, host_ram, l12_settings
+from tests._whisper_lease_helpers import cpu_twin, gpu_whisper, host_ram, l12_settings, lease_of
 from tests.test_music_swaps_out_an_idle_supervisor_when_nothing_waits import quick, running_strata  # noqa: F401
 from tests.test_one_local_engine_holds_the_card import card  # noqa: F401
 
@@ -51,10 +51,10 @@ async def test_a_300_s_file_goes_to_the_twin_whatever_the_factor_and_cpu_max_s(t
     p = gpu_whisper(monkeypatch)
     twin = cpu_twin(monkeypatch, p)
     result = await in_its_own_turn(lambda: transcribe_with_route(p, "f", **ask(p, 300.0)))
-    assert result == {"text": "cpu f", "device": "cpu"}
+    assert (result["text"], result["device"]) == ("cpu f", "cpu")
     assert twin.loads == 1 and p.loads == 0 and events == [] and waiting() == []
     assert p.last_route["route"] == "cpu" and "inside its own turn on 'flash'" in p.last_route["why"]
-    assert p._card_lease is not None and not p._card_lease.granted, "no lease asked"
+    assert not lease_of(p).granted, "no lease asked"
     await nothing_left()
 
 
@@ -88,7 +88,7 @@ async def test_too_little_ram_for_the_twin_is_refused_with_the_reason(tmp_path, 
     with pytest.raises(LeaseWouldWaitOnItself) as refused:
         await in_its_own_turn(lambda: transcribe_with_route(p, "f", **ask(p, 120.0)))
     assert str(refused.value) == (
-        "Not transcribed: the CPU could not take it (2000 MiB of host RAM available, 5120 MiB needed), "
+        "Not transcribed: the CPU could not take it (2000 MiB of host RAM available, 3224 MiB needed), "
         "and this turn holds the card (the local model 'flash'), so nothing was queued.")
     assert twin.loads == 0 and waiting() == []
     await nothing_left()
@@ -103,7 +103,7 @@ async def test_a_twin_whose_load_fails_is_refused_with_the_reason(tmp_path, monk
     with pytest.raises(LeaseWouldWaitOnItself) as refused:
         await in_its_own_turn(lambda: transcribe_with_route(p, "f", **ask(p, 120.0)))
     assert str(refused.value).startswith("Not transcribed: the CPU could not take it (")
-    assert "Failed to load local Whisper model: fake" in str(refused.value)
+    assert "fake" in str(refused.value)
     assert twin.loads == 1 and p.loads == 0 and waiting() == []
     await nothing_left()
 
@@ -154,5 +154,5 @@ async def test_a_turn_on_a_cloud_alias_stands_on_nothing_and_takes_l12(tmp_path,
     p = gpu_whisper(monkeypatch)
     async with card_held_for(None, "accepted_request", agent_id="agent", conversation_id="chat"):
         result = await asyncio.wait_for(transcribe_with_route(p, "f", **ask(p, 400.0, wait_s=BOUND)), BOUND)
-    assert result == {"text": "f"} and events == ["parked read", "live saved", "stopped"]
+    assert result["text"] == "f" and events == ["parked read", "live saved", "stopped"]
     await nothing_left()

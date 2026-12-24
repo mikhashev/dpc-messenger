@@ -113,7 +113,7 @@ Paths below are relative to `dpc-client/core/dpc_client_core/` unless they say o
   - MessageRouter integration for command dispatch
 
 **Extracted domain services (refactor/grand, v0.21.0, [ADR-001](decisions/001-service-split.md)):**
-- `voice_service.py` - Whisper model lifecycle and voice message handling
+- `voice_service.py` - voice message handling, the transcription cascade and local Whisper's readiness and download
 - `knowledge_service.py` - Knowledge commit flows (wired to ConversationMonitor via callbacks)
 - `telegram_service.py` - Telegram bot initialization glue (managers in `managers/`)
 - `agent_service.py` - Agent lifecycle wiring (LLMManager, AgentManager, KnowledgeService)
@@ -364,29 +364,18 @@ Configuration: `[voice_messages]` in [CONFIGURATION.md](CONFIGURATION.md).
   - macOS: Requires Info.plist permissions
 
 **Transcription:**
-- **Local Whisper**: `LocalWhisperProvider` in `providers/whisper_provider.py`. When audio.cpp's binary, the pinned
-  Whisper large-v3-turbo package and ffmpeg are here, the alias asks for that model, the device is not `mlx` and the
-  call is not the music player's word-timestamp call, the file goes whole (no VAD) to a second `audiocpp_server` of the
-  alias's own (`AudioCppTranscriber` in `music/audiocpp.py`: its own lease `whisper:<alias>:audio.cpp`, files and port,
-  stopped when idle or yielding; the CPU twin runs it with `--backend cpu`), apart from the music server; every other
-  call takes the transformers path below ([CONFIGURATION.md](CONFIGURATION.md), "Voice transcription on audio.cpp")
-- **GPU acceleration**:
-  - MLX (Apple Silicon M1/M2/M3/M4) - Optional via `uv sync --extra mlx --inexact`
-  - CUDA (NVIDIA GPUs) - Auto-detected
-  - MPS (macOS Metal) - Fallback
-  - CPU - Universal fallback
-- **Features**:
-  - Lazy loading (model loads on first use)
-  - Adaptive batch_size (reduces VRAM for long messages)
-  - VRAM management with `unload_model_async()`
-  - Retroactive transcription (v0.13.1+)
-  - Offline mode with interactive download (v0.13.1+)
-
-**VRAM management (v0.15.0):**
-- Models unload when auto-transcribe disabled
-- `torch.cuda.empty_cache()` called after unloading
-- Unload-before-load enforced in `providers/whisper_provider.py` — VRAM conflict fixed in Sprint 1
-- See `providers/whisper_provider.py` (`_unload_model`, `unload_model_async`) for implementation
+- **Local Whisper**: `LocalWhisperProvider` in `providers/whisper_provider.py`: every call, on every platform, is heard
+  by Whisper large-v3-turbo on an `audiocpp_server` of the alias's own (`AudioCppTranscriber` in `music/audiocpp.py`:
+  its own lease `whisper:<alias>:audio.cpp`, files and port, apart from the music server, stopped when idle or
+  yielding). A voice recording goes whole, with no VAD; a song (the music player's word-timestamp call) is heard in
+  windows. The transformers and mlx Whisper are retired ([ADR-058](decisions/058-dpcs-audio-models-run-on-one-engine-audio-cpp.md);
+  [CONFIGURATION.md](CONFIGURATION.md), "Voice transcription on audio.cpp")
+- **Where it runs**: CUDA on Windows, Vulkan on Linux, Metal on Apple Silicon (not yet run on a real Mac), else the CPU;
+  a GPU alias has a CPU twin (`--backend cpu`, no lease) for a short recording while the card is busy (ADR-052 L12)
+- **Needs**: the audio.cpp server, its Whisper package and ffmpeg. A missing server or package opens the download
+  consent dialog; nothing is fetched before the person agrees
+- **Memory**: the server is a process of its own and is stopped after `[local_transcription] idle_unload_s`, so its VRAM
+  goes back whole
 
 **Frontend components:**
 - `VoiceRecorder.svelte` - Recording UI with MediaRecorder/Tauri backend integration
@@ -576,7 +565,7 @@ its current API docs → give examples from them. Platform notes: [MACOS_BUILD.m
 - SQLAlchemy + asyncpg + Alembic (Hub database)
 - cryptography library (PKI)
 - ollama, openai, anthropic (AI SDKs; Z.AI goes through the openai SDK, and `zai-sdk` is no longer a dependency)
-- transformers, torch, librosa, soundfile (Whisper transcription; the optional `voice-memory` extra)
+- sentence-transformers, transformers, torch, faiss (agent memory search; the optional `voice-memory` extra); audio.cpp (Whisper transcription and the music models)
 - python-telegram-bot 21.x (Telegram integration)
 
 **Frontend**

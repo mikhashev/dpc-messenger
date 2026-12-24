@@ -3,12 +3,12 @@
 
 Whisper holds the card beside a busy YuE2 job (L11's one shared cell, the reading faked to "fits"),
 then a llama-server start comes: it meets two holders. It asks only holders in its way, the idle cheap
-one first: the warm Whisper is asked to let go (an unload) at once, the busy music job is waited for
+one first: the warm model is asked to let go (an unload) at once, the busy music job is waited for
 and never asked while busy, and once the job ends the idle engine is asked in turn, and the start goes
 on with one resident. A holder that is not in the contender's way (a measured share for that
 contender, faked through the supervisor's `_excludes`) is never asked.
 
-Real supervisors faked at their seams (`test_one_local_engine_holds_the_card.py`), the real yue2.cpp
+Real supervisors faked at their seams (`test_one_local_engine_holds_the_card.py`), the real audio.cpp music
 supervisor's lease (no child: its job's use is held open by hand), the real Whisper provider.
 """
 
@@ -33,7 +33,7 @@ def fits(monkeypatch):
 
 
 async def busy_music(tmp_path):
-    """The yue2.cpp lease granted and busy with a job, as the runner holds it; asks are recorded."""
+    """The audio.cpp music lease granted and busy with a job, as the runner holds it; asks are recorded."""
     engine = make_yue2(tmp_path / "dpc")
     asked = []
     real = engine._yield_card
@@ -58,18 +58,21 @@ async def busy_music(tmp_path):
 
 async def whisper_beside(monkeypatch):
     p = gpu_whisper(monkeypatch)
-    assert await asyncio.wait_for(p.transcribe("d", purpose="dictation", wait_s=BOUND), BOUND) == {"text": "d"}
+    assert (await asyncio.wait_for(p.transcribe("d", purpose="dictation", wait_s=BOUND), BOUND))["text"] == "d"
     assert lease_of(p).beside == "music:audiocpp" and lease_of(p).state == "running", "warm, idle, beside"
     return p
 
 
 @pytest.mark.asyncio
-async def test_the_idle_whisper_is_asked_first_and_the_busy_job_is_waited_for(tmp_path, monkeypatch):
+async def test_an_idle_cheap_holder_is_asked_first_and_the_busy_job_is_waited_for(tmp_path, monkeypatch):
     fits(monkeypatch)
     swap(True, 30)
     engine, asked, over, job = await busy_music(tmp_path)
     p = await whisper_beside(monkeypatch)
-    assert set(holding()) == {"music:audiocpp", "whisper:turbo"}
+    # Local Whisper's lease costs an engine's stop since it runs on audio.cpp; the cheap holders left are the
+    # background models (GLiNER, bge-m3). This one stands in for them.
+    lease_of(p).yield_cost = "cheap"
+    assert set(holding()) == {"music:audiocpp", "whisper:turbo:audio.cpp"}
 
     llama = _llama()
     start = asyncio.create_task(llama.ensure_running())
@@ -88,6 +91,27 @@ async def test_the_idle_whisper_is_asked_first_and_the_busy_job_is_waited_for(tm
 
 
 @pytest.mark.asyncio
+async def test_an_idle_whisper_server_is_stopped_only_once_the_busy_job_ended(tmp_path, monkeypatch):
+    """The neighbour: a server's stop buys the start nothing while the busy job is still in its way."""
+    fits(monkeypatch)
+    swap(True, 30)
+    engine, asked, over, job = await busy_music(tmp_path)
+    p = await whisper_beside(monkeypatch)
+    assert lease_of(p).yield_cost == "engine"
+
+    start = asyncio.create_task(_llama().ensure_running())
+    await asyncio.sleep(0.2)
+    assert p.unloads == 0 and lease_of(p).granted and asked == [] and not start.done()
+
+    over.set()
+    await asyncio.wait_for(job, BOUND)
+    await asyncio.wait_for(start, BOUND)
+    assert p.unloads == 1 and asked == [("yield for qwen27", False)]
+    assert holding() == ["qwen27"]
+    await nothing_left()
+
+
+@pytest.mark.asyncio
 async def test_a_holder_not_in_the_contenders_way_is_never_asked(tmp_path, monkeypatch):
     fits(monkeypatch)
     swap(True, 30)
@@ -97,7 +121,7 @@ async def test_a_holder_not_in_the_contenders_way_is_never_asked(tmp_path, monke
     llama = _llama()
     real_excludes = llama._excludes
     # A measured share for this contender, faked: Whisper is not in its way.
-    llama._excludes = lambda other: False if getattr(other, "alias", "") == "whisper:turbo" else real_excludes(other)
+    llama._excludes = lambda other: False if getattr(other, "alias", "") == "whisper:turbo:audio.cpp" else real_excludes(other)
     start = asyncio.create_task(llama.ensure_running())
     await asyncio.sleep(0.2)
     assert p.unloads == 0 and lease_of(p).granted, "never asked"
@@ -107,6 +131,6 @@ async def test_a_holder_not_in_the_contenders_way_is_never_asked(tmp_path, monke
     await asyncio.wait_for(job, BOUND)
     await asyncio.wait_for(start, BOUND)
     assert asked == [("yield for qwen27", False)] and p.unloads == 0
-    assert set(holding()) == {"qwen27", "whisper:turbo"}
+    assert set(holding()) == {"qwen27", "whisper:turbo:audio.cpp"}
     lease_of(p).release("test")
     await nothing_left()

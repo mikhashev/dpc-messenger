@@ -1076,6 +1076,9 @@ class _HeldEngine:
             yield
         return use()
 
+    def yue2_precision(self, _backbone):
+        return SimpleNamespace(vram_mib=4852)
+
     def alive(self):
         return False
 

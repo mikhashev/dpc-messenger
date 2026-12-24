@@ -41,7 +41,7 @@ describe('the notice a missing extra opens', () => {
         const n = noticeForMissingExtra({ model_name: 'BAAI/bge-m3', error: 'x', extra: 'voice-memory', command: VM });
         expect(n).toEqual({
             extra: 'voice-memory', command: VM, installable: true, reason: null,
-            text: 'Agent memory search and local voice transcription are off: the voice-memory extra is not installed.',
+            text: 'Agent memory search is off: the voice-memory extra is not installed.',
         });
     });
 

@@ -40,7 +40,7 @@ not parse is a failed description with the reason, never a guess.
 **The answer is data.** It is the model's text about a recording anyone could have made, so it is treated like the
 person's own caption: every string is cleaned before it is stored or sent (`clean_text`: no control characters, no
 line breaks, no brackets of any kind, no marker brackets, white space made single, cut to its bound). It reaches
-yue2.cpp only as the `style` line (a tag list, never an instruction), and a judge that later reads the job's style
+YuE2 only as the `style` line (a tag list, never an instruction), and a judge that later reads the job's style
 fences it as data (`qc._quoted`).
 
 **How much audio fits.** Music Flamingo costs about 25 prompt tokens per audio second (measured 2026-11-26: 1915
@@ -511,7 +511,7 @@ def _already_mentioned(caption_text: str, parts: Sequence[str], key: str, value:
 
 
 def merged_style(params: Mapping[str, Any], answer: Optional[Mapping[str, Any]]) -> Tuple[str, Dict[str, Any]]:
-    """The style a same-style song on yue2.cpp sends, and what was done: the person's caption when typed, else
+    """The style a same-style song on YuE2 sends, and what was done: the person's caption when typed, else
     the description's style line; then typed `params.keep` values (winning over the describer and
     `keep_from_source`, updating conflicting tags and avoiding duplicates); then each remaining
     `keep_from_source` value the description gives, as the form's Keep words, unless the style already names it.

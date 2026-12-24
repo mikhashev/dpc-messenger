@@ -408,3 +408,60 @@ Fourth retirement slice of `THE-OLD-AUDIO-ENGINES-STAY-AFTER-AUDIO-CPP-REPLACES-
    - Existing takes recorded with `"yue2.cpp"` continue to load, verify, and display as `yue2.cpp` in `provenance.py`, `provenance_retag.py`, `export.py`, `lineage.py`, and `trackDetails.ts`. `remote_engine.py` and `runner._run_remote` continue accepting legacy `"yue2.cpp"` peer passports.
    - Pre-upgrade queued YuE2 jobs with `synth.v1.request.json` preserve their seed when run on `audio.cpp` and exclude `synth.v*` payloads from sidecar/provenance records. Legacy `tokenize.result.json` payloads from `yue2.cpp` remain rejected on `audio.cpp`; `transcribe.result.json` is reused.
    - `firewall.py` and `process_registry.py` remain unchanged for historical compatibility.
+
+## Amendment 2026-12-24 — A song is heard by Whisper in windows of its own; how it compares with the transformers Whisper
+
+Before the transformers Whisper goes (fifth retirement slice, team chat 1240-1246), its word times were compared with
+those of Whisper large-v3-turbo Q8_0 on `audio.cpp`, which the music player's Align, Auto-align, Transcribe and
+same-style words will use.
+
+**Protocol.** 16 songs of one library with known lyrics, 30-385 s, mostly Russian, at least six of them with 20 s or more
+before the first line. Each engine hears the full mix; `lyrics_align` aligns the known lyrics to the words it heard.
+Measured: the share of lyric words found (coverage), the songs whose alignment is `sufficient`, and the difference of
+each line's start from the one GigaAM v4 gives on the separated vocals. GigaAM is a second opinion, not the truth, and
+it hears no Latin-script song, so 13 songs count there. One RTX PRO 4500; the old engine's first call includes its load.
+
+| engine | songs aligned | mean coverage | median of line-start differences | lines within 1 s | 16 songs heard in |
+|---|---|---|---|---|---|
+| transformers | 16 of 16 | 0.776 | 0.80 s | 60% | 255 s |
+| audio.cpp, the song whole | 14 of 16 | 0.654 | 0.18 s | 82% | 46 s |
+| audio.cpp, in windows | 16 of 16 | 0.783 | 0.20 s | 89% | 100 s |
+
+1. **Whole, a song with a long opening is lost.** `audio.cpp` takes the language from the first 30 s and hands the
+   words of each window to the next one: what Whisper invents over an instrumental opening names the song's language
+   (Russian songs heard as English) and spoils what follows. Naming the language alone does not cure it.
+2. **A song is heard in windows** (`AudioCppTranscriber.transcribe(song=True)`): cut at the quietest place of each
+   20-29.5 s, one request each, no shared context. With an open language, the one most words were heard in is the
+   song's, and a window heard in another is heard again in it. Text without word times is an error (`no_word_times`).
+3. **A voice recording is still heard whole.** Separated vocals gave Whisper no better result than the mix (coverage
+   0.789 against 0.783), so the Whisper path does not separate.
+4. **Known limits.** On one song of the 16 the new engine found 36 of 41 lines where the old one found 37; on another,
+   coverage fell from 0.91 to 0.86. The comparison covers one machine and one library.
+
+## Amendment 2026-12-24 — The transformers and mlx Whisper are retired
+
+Fifth and last retirement slice of `THE-OLD-AUDIO-ENGINES-STAY-AFTER-AUDIO-CPP-REPLACES-THEM` (Mike's call, team chat
+1190; the plan and its review, team chat 1240-1246). It replaces points 2, 6 and 7 of the amendment of 2026-12-20: the
+transformers Whisper is no longer where a call goes when audio.cpp cannot take it.
+
+1. **`audio.cpp` only.** Every call of a `local_whisper` alias, on every platform, is heard by Whisper large-v3-turbo Q8_0
+   on the alias's own `audiocpp_server`, the music player's word-timestamp calls included. The transformers and mlx
+   paths, the Whisper model child (ADR-055 S2), `torch.compile`, the Hugging Face download and the `mlx` extra are
+   removed. The card queue, the CPU twin (ADR-052 L12), the idle stop and the handover in a providers reload stay. A
+   lease is always `whisper:<alias>:audio.cpp`; the plain `whisper:<alias>` is gone.
+2. **`providers.json` is not touched.** The type stays `local_whisper`. Another `model` is heard by large-v3-turbo with
+   one WARNING, and the voice settings and the provider form say so (`local_whisper_notes`, in place of
+   `audiocpp_fallbacks`). `device: mlx` or `mps`, and `auto` on Apple Silicon, are Metal. Settings audio.cpp has no key for
+   are ignored. `task: translate` is refused with its reason, because audio.cpp's Whisper only transcribes here.
+3. **A failure is the call's.** What is missing is said: the server or the package opens the download consent dialog; no
+   DPC build for the machine names the route of an own build (`[music] audiocpp_binary`); no ffmpeg, an undecodable file
+   and a build that refuses `auto` are readable errors without a dialog. A failed server is stopped, as before.
+4. **Estimates are audio.cpp's own.** CUDA's start figures were measured on one RTX PRO 4500 on 2026-12-24. The CPU's
+   were measured the same day on one desktop processor of 32 threads: 30 s of speech in 4.4 to 4.7 s, 56 s in 18 s, a song
+   of 56 s in 33 to 35 s, a peak working set of 2168 MiB. A weaker processor is slower. Metal and Vulkan have no figure until a call has run.
+5. **Settings.** `[background_models] whisper_idle_s` is removed (ignored when still in `config.ini`);
+   `[local_transcription] idle_unload_s` is the one idle setting.
+6. **Files and records.** A Whisper copy in the Hugging Face cache is no longer used and is not deleted; the download
+   dialog says so. Records that name `local_whisper` or `local_whisper_mlx` stay readable.
+7. **Unverified.** No call has been heard on a real Mac: the Metal build is cross-compiled. Vulkan on Linux has
+   not been timed.

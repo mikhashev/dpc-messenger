@@ -1,14 +1,14 @@
 """ADR-052, Confirmation test 33 (Ark #64 §4; slice S3d), with section 3.1 condition 2 and S3c.
 
 The CPU twin is a separate `local_whisper` object with `device: "cpu"`, alias `<alias>@cpu`, no
-lease, its own `model_loaded`, load lock and idle timer. A providers reload carries the GPU alias's
-model state to the new GPU object and the twin's to the new twin, never one into the other.
+lease, its own audio.cpp server and idle stop. A providers reload hands the GPU alias's calls and server to
+the new GPU object and the twin's to the new twin, never one into the other.
 `RoutedToCpu` sends the call to the twin with the same `language`, `task` and length. In the
 received-voice cascade the twin is reached through its GPU alias when L12 routes there, and a card
 refusal (the call went to the line) is not followed by the twin: no switch in mid-flight, so it is
 never tried twice; a configured `device: cpu` alias later in the list still is.
 
-A real Whisper provider on a fake GPU and its real twin with a faked model; fake lease clients; the
+A real Whisper provider and its real twin over stand-ins for their servers; fake lease clients; the
 real received-voice cascade over a service double.
 """
 
@@ -29,7 +29,7 @@ from dpc_client_core.providers.whisper_provider import (
 
 from tests._card_lease_helpers import BOUND, fast, hold_open, music, nothing_left, until  # noqa: F401
 from tests._voice_cascade_helpers import busy_music, received, speaking, voice_service  # noqa: F401
-from tests._whisper_lease_helpers import cpu_twin, gpu_whisper, host_ram, lease_of
+from tests._whisper_lease_helpers import audiocpp_stand_in, cpu_twin, gpu_whisper, host_ram, lease_of, server_of, warm
 
 pytestmark = pytest.mark.usefixtures("fast")
 
@@ -49,20 +49,20 @@ def test_the_twin_is_a_separate_cpu_provider_with_no_lease(monkeypatch):
     assert (twin.language, twin.task) == ("ru", "translate")
     assert is_cpu_twin(twin) and not is_cpu_twin(p)
     assert "let_peers_use_cpu_twin" not in twin.config
-    assert twin._load_lock is not p._load_lock and twin._card_lease is None
+    assert server_of(twin) is not server_of(p) and server_of(twin).cpu and not server_of(p).cpu
     assert asks_for_the_card(twin) is False and asks_for_the_card(p) is True
 
 
 @pytest.mark.asyncio
-async def test_routed_to_cpu_carries_language_task_and_length_and_the_states_stay_apart(monkeypatch, busy_music):
+async def test_routed_to_cpu_carries_the_language_and_the_states_stay_apart(monkeypatch, busy_music):
     host_ram(monkeypatch, 64_000)
     p = gpu_whisper(monkeypatch)
     twin = cpu_twin(monkeypatch, p)
     result = await asyncio.wait_for(
-        transcribe_with_route(p, "f", language="de", task="translate", **ask(p, 45.0)), BOUND)
-    assert result == {"text": "cpu f", "device": "cpu"}
-    assert twin.ran == [("f", "de", "translate", 45.0)]
-    assert twin.model_loaded and not p.model_loaded and lease_of(p) is not None and not lease_of(p).granted
+        transcribe_with_route(p, "f", language="de", task="transcribe", **ask(p, 45.0)), BOUND)
+    assert (result["text"], result["device"]) == ("cpu f", "cpu")
+    assert (twin.ran, twin.languages) == (["f"], ["de"])
+    assert twin.is_model_loaded() and not p.is_model_loaded() and not lease_of(p).granted
     busy_music.set()
     await nothing_left()
 
@@ -74,23 +74,20 @@ async def test_a_providers_reload_carries_each_state_to_its_own_successor(tmp_pa
                              "device": "cuda", "idle_unload_s": 0, "cpu_idle_unload_s": 0}],
               "voice_provider": "w"}
     path.write_text(json.dumps(config), encoding="utf-8")
-    monkeypatch.setattr(whisper_provider, "_idle_unload_source", None)
+    audiocpp_stand_in(monkeypatch)
     manager = LLMManager(path)
     old = manager.providers["w"]
     old_twin = old._the_cpu_twin()
-    pipeline = object()
-    old_twin.pipeline, old_twin.model_loaded, old_twin._loaded_device = pipeline, True, "cpu"
-    old_twin._measured["cpu"] = {"warm": {"<=60": 0.5}}
+    warm(old_twin)
+    server = server_of(old_twin)
 
     manager.save_config(config)
     new = manager.providers["w"]
     assert new is not old and old._successor is new
-    assert not new.model_loaded, "the GPU object gets no CPU pipeline"
+    assert not new.is_model_loaded(), "the GPU object is not warm by the CPU's server"
     new_twin = new._cpu_twin
     assert new_twin is not None and new_twin is not old_twin and old_twin._successor is new_twin
-    assert new_twin.model_loaded and new_twin.pipeline is pipeline and not old_twin.model_loaded
-    assert new_twin._load_lock is old_twin._load_lock
-    assert new_twin.speed_figures("cpu")["warm"]["<=60"] == 0.5, "its measured figures follow it"
+    assert new_twin.is_model_loaded() and server_of(new_twin) is server, "the same server, still warm"
     assert "w@cpu" not in manager.providers, "never in the providers manager's list"
 
 

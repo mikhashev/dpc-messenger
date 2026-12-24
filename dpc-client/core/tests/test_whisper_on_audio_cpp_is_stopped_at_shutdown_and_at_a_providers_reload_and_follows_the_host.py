@@ -1,18 +1,17 @@
 """Whisper on audio.cpp keeps a server of its own per alias (`_AUDIOCPP_SLOTS`), and the provider objects that route to it come
 and go: a providers reload replaces them, the backend's shutdown retires them. The server is a child process, so neither
 may leave it behind: the shutdown stops it even while it hears a call, and a reload stops the one whose alias is gone or
-whose provider no longer sends its calls there (another model, another device word), and keeps the one that is still
+whose provider no longer sends its calls there (another device word), and keeps the one that is still
 wanted. A warm server counts as a loaded model (`is_model_loaded`, the estimates, L12's cold twin), `device: auto` is
 resolved from the host (the server's own default backend, cuda, does not start on a Mac or a host with no card), and the
 slot is filled before the server object is built.
 
-The server is `_fake_audiocpp_server.py`, a real child process; the transformers side, torch and the card are fakes.
+The server is `_fake_audiocpp_server.py`, a real child process; torch and the card are fakes.
 """
 
 import asyncio
 import json
 import sys
-import weakref
 
 import pytest
 
@@ -21,12 +20,9 @@ from dpc_client_core.music import audiocpp as ac
 from dpc_client_core.music import engine_base
 from dpc_client_core.music.identity import MediaTools
 from dpc_client_core.providers import whisper_provider as wp
-from dpc_client_core.providers.whisper_provider import audiocpp_unsupported_key
+from tests._audiocpp_whisper_helpers import TURBO, audiocpp_here, provider, stop_all
 from tests.test_a_transcription_server_of_its_own_runs_whisper_on_audio_cpp_beside_the_music_server import (
     FakeTranscriber, a_voice, runs, until,
-)
-from tests.test_a_voice_message_is_heard_by_whisper_on_audio_cpp_when_it_is_here_and_by_transformers_otherwise import (
-    TURBO, audiocpp_here, provider, stop_all,
 )
 from tests.test_the_audio_cpp_server_is_started_by_dpc_and_unloads_its_model_when_it_lets_go_of_the_card import (
     RecordedFfmpeg, starts,
@@ -37,12 +33,12 @@ from tests.test_the_audio_cpp_server_is_started_by_dpc_and_unloads_its_model_whe
 def world(monkeypatch):
     monkeypatch.setattr(MediaTools, "discover", classmethod(
         lambda cls, runner=None: MediaTools(ffmpeg="ffmpeg", ffprobe=None, runner=RecordedFfmpeg())))
-    monkeypatch.setattr(wp, "_LIVE_PROVIDERS", weakref.WeakSet())
     monkeypatch.setattr(wp, "_AUDIOCPP_SLOTS", {})
     monkeypatch.setattr(wp, "_audiocpp_source", None)
     monkeypatch.setattr(wp, "_audiocpp_home", None)
     monkeypatch.setattr(wp, "_idle_unload_source", None)
     monkeypatch.setattr(ac, "AudioCppTranscriber", FakeTranscriber)
+    monkeypatch.setattr(wp, "available_ram_mib", lambda: 64_000.0)   # conftest starts it unreadable: no CPU twin would start
     monkeypatch.setattr(engine_base, "STOP_GRACE_S", 1.0)   # the fake finishes a slow run before it stops: the kill ends it
 
 
@@ -121,23 +117,23 @@ async def test_a_warm_server_is_a_loaded_model_and_the_estimates_and_the_cold_tw
     monkeypatch.setattr(wp.shutil, "which", lambda name: "nvidia-smi" if name == "nvidia-smi" else None)
     monkeypatch.delitem(sys.modules, "torch", raising=False)
     try:
-        assert not p.is_model_loaded() and not p._is_warm()
-        cold = p.expected_seconds(10.0, device="cuda")
+        assert not p.is_model_loaded()
+        cold = p.expected_seconds(10.0)
         await p.transcribe(str(a_voice(tmp_path)))
-        assert p.model_loaded is False and p.is_model_loaded() and p._is_warm()
-        warm = p.expected_seconds(10.0, device="cuda")
+        assert p.is_model_loaded()
+        warm = p.expected_seconds(10.0)
         assert warm is not None and cold is not None and warm < cold    # no model load ahead of a warm server's call
-        # the CPU twin: cold until its own server is up, though no transformers model ever loads there
+        # the CPU twin: cold until its own server is up
         twin = p._the_cpu_twin()
-        assert not twin._is_warm()
+        assert not twin.is_model_loaded()
         await twin.transcribe(str(a_voice(tmp_path)))
-        assert twin.model_loaded is False and twin._is_warm() and twin.is_model_loaded()
-        # the neighbour: stopped, it is not loaded; and a provider that sends its calls elsewhere does not read the slot
+        assert twin.is_model_loaded()
+        # the neighbour: stopped, it is not loaded; and an alias turned to the CPU does not read the GPU's slot
         await p.unload_model_async("requested")
         assert not p.is_model_loaded()
         await p.transcribe(str(a_voice(tmp_path)))
         assert p.is_model_loaded()
-        p.model_name = "openai/whisper-small"
+        p.device = "cpu"
         assert not p.is_model_loaded()
     finally:
         await stop_all()
@@ -168,15 +164,20 @@ async def test_a_reload_stops_the_server_of_a_provider_removed_and_keeps_the_one
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", [{"model": "openai/whisper-small"}, {"device": "cpu"}, {"device": "mlx"}])
+@pytest.mark.parametrize("change", [{"device": "cpu"}, {"device": "mlx"}])
 async def test_a_reload_that_sends_the_calls_elsewhere_stops_the_server_it_leaves(tmp_path, monkeypatch, change):
-    audiocpp_here(tmp_path, monkeypatch)
+    audiocpp_here(tmp_path, monkeypatch, own_binary=True)
     llm = manager(tmp_path, "turbo")
     try:
         await llm.providers["turbo"].transcribe(str(a_voice(tmp_path)))
         engine = wp._AUDIOCPP_SLOTS[("turbo", False)].engine
         assert engine.alive()
         body = dict(llm.test_body)
+        # the neighbour first: another model name is heard by the same server, which stays
+        body["providers"] = [{**body["providers"][0], "model": "openai/whisper-small"}]
+        llm.save_config(body)
+        await asyncio.sleep(0.3)
+        assert engine.alive() and wp._AUDIOCPP_SLOTS[("turbo", False)].retiring is None
         body["providers"] = [{**body["providers"][0], **change}]
         llm.save_config(body)
         await until(lambda: not engine.alive() and ("turbo", False) not in wp._AUDIOCPP_SLOTS,
@@ -186,15 +187,14 @@ async def test_a_reload_that_sends_the_calls_elsewhere_stops_the_server_it_leave
 
 
 @pytest.mark.asyncio
-async def test_a_reload_does_not_carry_a_warm_audio_cpp_server_as_a_transformers_pipeline(tmp_path, monkeypatch):
+async def test_a_reload_finds_the_warm_server_loaded(tmp_path, monkeypatch):
     audiocpp_here(tmp_path, monkeypatch)
     llm = manager(tmp_path, "turbo")
     try:
         await llm.providers["turbo"].transcribe(str(a_voice(tmp_path)))
         save(llm, "turbo", idle_unload_s=60)
         new = llm.providers["turbo"]
-        assert new.model_loaded is False and new.pipeline is None      # nothing of the server is a pipeline
-        assert new.is_model_loaded()                                   # and the server is still the model it finds
+        assert new.is_model_loaded() and len(starts(tmp_path / "record")) == 1
     finally:
         await stop_all()
 
@@ -206,6 +206,8 @@ async def test_a_reload_does_not_carry_a_warm_audio_cpp_server_as_a_transformers
     ("cuda", False, False, None),         # the person said cuda: the server's own default, whatever the host looks like
     ("cpu", True, True, "cpu"),
     ("mps", True, False, "metal"),
+    ("mlx", False, False, "metal"),       # the word of the retired mlx Whisper
+    (" CUDA ", False, False, None),
     ("auto", True, False, None),          # a card may be here
     ("auto", False, True, "cpu"),         # none: the server's default, cuda, would not start
 ])
@@ -221,18 +223,35 @@ def audiocpp_here_source(monkeypatch):
     monkeypatch.setattr(wp, "_audiocpp_source", lambda: None)
 
 
-def test_auto_on_a_mac_is_metal_and_on_apple_silicon_with_mlx_it_is_mlx_whispers(monkeypatch):
+@pytest.mark.parametrize("machine", ["arm64", "x86_64"])
+def test_auto_on_a_mac_is_metal_on_a_binary_of_the_persons_own(monkeypatch, machine):
     audiocpp_here_source(monkeypatch)
     monkeypatch.setattr("platform.system", lambda: "Darwin")
-    monkeypatch.setattr("platform.machine", lambda: "x86_64")
-    p = provider(monkeypatch, device="auto")
-    assert p._audiocpp_target() == (False, "metal") and p._audiocpp_declines(None, False) is None
-    monkeypatch.setattr("platform.machine", lambda: "arm64")
-    monkeypatch.setattr("importlib.util.find_spec", lambda name, *a: object() if name == "mlx" else None)
-    assert "mlx-whisper" in p._audiocpp_declines(None, False)[0]
-    # the neighbour: Apple Silicon with no mlx installed runs the model on Metal
-    monkeypatch.setattr("importlib.util.find_spec", lambda name, *a: None)
-    assert p._audiocpp_declines(None, False) is None and p._audiocpp_target() == (False, "metal")
+    monkeypatch.setattr("platform.machine", lambda: machine)
+    assert provider(monkeypatch, device="auto")._audiocpp_target() == (False, "metal")
+
+
+@pytest.mark.parametrize("build,device,target", [
+    ("metal", "auto", (False, "metal")),                                   # Apple Silicon
+    ("metal", "mlx", (False, "metal")),
+    ("metal", "cuda", (False, "metal")),                                   # the machine's GPU, whatever it is called
+    ("metal", "cpu", (True, "cpu")),
+    ("vulkan", "cuda", (False, "vulkan")),                                 # Linux
+    ("vulkan", "mps", (False, "vulkan")),
+    (None, "mps", (False, None)),                                          # Windows with a card: cuda, the default
+    ("cpu", "cuda", (True, "cpu")),                                        # a card this build cannot use, an Intel Mac
+    ("cpu", "mlx", (True, "cpu")),
+    ("cpu", "auto", (True, "cpu")),
+])
+def test_on_dpcs_own_build_a_gpu_word_is_the_builds_backend_or_the_cpu(monkeypatch, build, device, target):
+    from types import SimpleNamespace
+    monkeypatch.setattr(wp, "_audiocpp_home", "home")
+    monkeypatch.setattr(wp, "_audiocpp_source", lambda: SimpleNamespace(default_binary=None))
+    monkeypatch.setattr(wp, "_card_seen", lambda: True)
+    monkeypatch.setattr("dpc_client_core.managers.audiocpp_fetcher.server_backend", lambda card: build)
+    p = provider(monkeypatch, device=device)
+    assert p._audiocpp_target() == target
+    assert wp.asks_for_the_card(p) is (not target[0])
 
 
 @pytest.mark.parametrize("hidden,torch_says,which,seen", [
@@ -306,7 +325,7 @@ async def test_an_auto_alias_on_a_host_with_no_card_runs_the_server_backend_cpu_
 
 @pytest.mark.asyncio
 async def test_the_slot_is_filled_before_the_server_object_is_built(tmp_path, monkeypatch):
-    audiocpp_here(tmp_path, monkeypatch)
+    audiocpp_here(tmp_path, monkeypatch, own_binary=True)
     for config, idle, backend in (({"device": "cpu", "idle_unload_s": 7}, 7.0, "cpu"),
                                   ({"device": "mps", "idle_unload_s": 0}, wp._NEVER_IDLE_S, "metal"),
                                   ({"device": "cuda", "idle_unload_s": 3}, 3.0, None)):
@@ -314,21 +333,3 @@ async def test_the_slot_is_filled_before_the_server_object_is_built(tmp_path, mo
         engine = provider(monkeypatch, alias=f"d{config['device']}", **config)._audiocpp_slot().engine
         assert (engine.config.idle_stop_s, engine.config.backend) == (idle, backend)   # at construction, before any start
 
-
-# -- a temperature the person did not set -------------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize("temperature,key", [
-    (None, None),            # a null in providers.json is "not set", as the base class's 0.7 is
-    (0.7, None),
-    (0, None),
-    ("0", None),
-    (0.4, "temperature"),
-    ("0.4", "temperature"),
-    (1.0, "temperature"),
-])
-def test_a_null_temperature_is_not_one_the_person_set(monkeypatch, temperature, key):
-    audiocpp_here_source(monkeypatch)
-    p = provider(monkeypatch)
-    p.temperature = temperature
-    assert audiocpp_unsupported_key(p, None) == key

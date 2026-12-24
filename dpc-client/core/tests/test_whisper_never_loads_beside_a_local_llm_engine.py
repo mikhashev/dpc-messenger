@@ -42,11 +42,11 @@ async def test_an_idle_strata_is_swapped_out_for_a_dictation_with_the_swap_on(tm
     p = gpu_whisper(monkeypatch)
     with caplog.at_level(logging.INFO):
         result = await asyncio.wait_for(p.transcribe("d", purpose="dictation", wait_s=BOUND), BOUND)
-    assert result == {"text": "d"}
+    assert result["text"] == "d"
     assert events == ["parked read", "live saved", "stopped"], "the owner-start rule, as for music"
-    assert strata._proc is None and holding() == ["whisper:turbo"]
+    assert strata._proc is None and holding() == ["whisper:turbo:audio.cpp"]
     last = base_mod.last_swap()
-    assert (last["from"], last["to"], last["to_engine"]) == ("flash", "whisper:turbo", "whisper")
+    assert (last["from"], last["to"], last["to_engine"]) == ("flash", "whisper:turbo:audio.cpp", "audio.cpp")
     _no_beside_line(caplog)
     await nothing_left()
 
@@ -65,13 +65,13 @@ async def test_a_busy_strata_is_waited_for_and_never_shared(tmp_path, monkeypatc
     await until(lambda: base_mod._CARD_HOLDS.get("flash"))
     with caplog.at_level(logging.INFO):
         dictation = asyncio.create_task(p.transcribe("d", purpose="dictation", wait_s=BOUND))
-        await until(lambda: waiting() == ["whisper:turbo"])
+        await until(lambda: waiting() == ["whisper:turbo:audio.cpp"])
         await asyncio.sleep(0.05)
         assert p.loads == 0 and events == [] and holding() == ["flash"]
         turn_over.set()
-        assert (await asyncio.wait_for(dictation, BOUND)) == {"text": "d"}
+        assert (await asyncio.wait_for(dictation, BOUND))["text"] == "d"
     await asyncio.wait_for(on_strata, BOUND)
-    assert events == ["parked read", "live saved", "stopped"] and holding() == ["whisper:turbo"]
+    assert events == ["parked read", "live saved", "stopped"] and holding() == ["whisper:turbo:audio.cpp"]
     _no_beside_line(caplog)
     await nothing_left()
 

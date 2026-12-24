@@ -116,11 +116,11 @@
   },
 
   "transcription": {
-    "_comment": "Remote Transcription Permissions - Controls who can use your local Whisper model for voice transcription. Useful for GPU sharing (Apple Silicon MLX, NVIDIA CUDA).",
+    "_comment": "Remote Transcription Permissions - Controls who can use your local Whisper model for voice transcription. Useful for sharing a graphics card.",
     "enabled": false,
     "allow_nodes": ["dpc-node-alice-123"],
     "allow_groups": ["friends", "trusted_developers"],
-    "allowed_models": ["openai/whisper-large-v3", "openai/whisper-medium", "openai/whisper-small"]
+    "allowed_models": ["openai/whisper-large-v3-turbo"]
   },
 
   "music": {

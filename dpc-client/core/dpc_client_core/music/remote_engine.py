@@ -212,7 +212,7 @@ class RemoteMusicEngine:
     async def yue2_synth(self, params: Mapping[str, Any], *, seed: int, variant: int, dest: Path,
                          check: Optional[Callable[[], Awaitable[None]]] = None,
                          requested_by: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
-        """One variant on the node's yue2.cpp; `{passport, path, bytes}` or `RemoteCallFailed`."""
+        """One variant on the node's YuE2 (audio.cpp, or yue2.cpp on an older DPC); `{passport, path, bytes}` or `RemoteCallFailed`."""
         answer = await self.coordinator.request_music_call(
             self.node_id, kind=YUE2_SYNTH, params=call_params_of(params), seed=seed, variant=variant, dest=dest,
             timeout_s=self.wait_s, check=check, requested_by=dict(requested_by) if requested_by else None)

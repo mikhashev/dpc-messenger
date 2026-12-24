@@ -11,7 +11,7 @@ export interface ModelDownloadFailedToast {
 }
 
 export const OFF_BY_EXTRA: Record<string, string> = {
-    'voice-memory': 'Agent memory search and local voice transcription are off',
+    'voice-memory': 'Agent memory search is off',
     'graph-ner': 'Graph entity extraction (GLiNER) is off',
 };
 

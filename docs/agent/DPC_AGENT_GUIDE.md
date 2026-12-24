@@ -552,8 +552,11 @@ How to make and review a song with these, step by step: **[DPC_AGENT_MUSIC.md](.
 
 ### Audio Tools
 
-Local Whisper transcription, offline and free. Requires a provider of type
-`local_whisper` in `~/.dpc/providers.json`.
+Local Whisper transcription (large-v3-turbo on audio.cpp), offline and free. Requires a
+provider of type `local_whisper` in `~/.dpc/providers.json`, the audio.cpp server, its
+Whisper package and ffmpeg. When the server or the package is missing, the call is refused
+naming it and the app offers the owner the download. It transcribes in the language
+spoken; local Whisper does not translate.
 
 | Tool | Description | Default |
 |------|-------------|---------|

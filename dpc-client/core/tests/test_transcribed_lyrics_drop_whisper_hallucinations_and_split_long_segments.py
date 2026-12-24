@@ -1,15 +1,13 @@
 """Music Transcribe cleans the Whisper result before it becomes lyrics (music-player item 2,
 backlog card TRANSCRIBED-LYRICS-CARRY-WHISPER-HALLUCINATIONS-AND-MERGE-LONG-SEGMENTS-INTO-ONE-LINE).
 
-Fixed segment fixtures; the pipeline, mlx_whisper, librosa and torch are fakes. No model, no GPU.
+Fixed segment fixtures. No model, no GPU.
 Covers the filter (`music/lyrics_filter.py`), the split, the stored record and raw sidecar, and
 that only the music call site asks the provider for the detail (dictation does not).
 """
 
 import json
 import subprocess
-import sys
-import types
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -22,8 +20,6 @@ from dpc_client_core.music import schemas
 from dpc_client_core.music.identity import MediaTools
 from dpc_client_core.music.library import MusicLibraryError
 from dpc_client_core.music.lyrics import MusicLyrics, transcript_lyrics
-from dpc_client_core.providers import whisper_provider
-from dpc_client_core.providers.whisper_provider import LocalWhisperProvider
 
 TRACK_ID = "trk_0123456789abcdef"
 
@@ -294,96 +290,6 @@ def test_an_older_record_without_the_filter_still_validates_and_a_malformed_one_
 
 
 # -- the provider: detail only when the music path asks ----------------------------------
-
-@pytest.fixture
-def fakes(monkeypatch):
-    librosa = types.ModuleType("librosa")
-    librosa.load = lambda path, sr=16000: ([0.0] * (sr * 10), sr)
-    torch = types.ModuleType("torch")
-    torch.cuda = types.SimpleNamespace(is_available=lambda: False, empty_cache=lambda: None)
-    torch.backends = types.SimpleNamespace(mps=types.SimpleNamespace(is_available=lambda: False))
-    monkeypatch.setitem(sys.modules, "librosa", librosa)
-    monkeypatch.setitem(sys.modules, "torch", torch)
-    monkeypatch.setattr(whisper_provider, "_idle_unload_source", None)
-
-
-def hf_provider(pipe):
-    p = LocalWhisperProvider("w", {"type": "local_whisper", "device": "cpu", "language": "en"})
-    p.pipeline, p.model_loaded = pipe, True
-    return p
-
-
-WORD_CHUNKS = [{"text": " Hello", "timestamp": (1.0, 1.4)}, {"text": " world", "timestamp": (1.5, None)}]
-
-
-@pytest.mark.asyncio
-async def test_dictation_keeps_segment_timestamps_and_gets_no_words(fakes):
-    seen = []
-
-    def pipe(audio, batch_size=None, return_timestamps=None, **kw):
-        seen.append(return_timestamps)
-        return {"text": "t", "chunks": [{"text": " Hello", "timestamp": (0.0, 2.0)}]}
-
-    answer = await hf_provider(pipe).transcribe("a.wav")
-    assert seen == [True] and "words" not in answer and answer["segments"][0]["text"] == "Hello"
-
-
-@pytest.mark.asyncio
-async def test_with_detail_asks_the_pipeline_for_word_timestamps(fakes):
-    seen = []
-
-    def pipe(audio, batch_size=None, return_timestamps=None, **kw):
-        seen.append(return_timestamps)
-        return {"text": "Hello world", "chunks": WORD_CHUNKS}
-
-    answer = await hf_provider(pipe).transcribe("a.wav", with_detail=True)
-    assert seen == ["word"] and answer["segments"] == []
-    # The open last word gets the median of the known word lengths (0.4 s), not the end of the 10 s file.
-    assert answer["words"] == [{"word": "Hello", "start": 1.0, "end": 1.4}, {"word": "world", "start": 1.5, "end": 1.9}]
-    assert "words_unavailable" not in answer
-
-
-@pytest.mark.asyncio
-async def test_a_model_that_refuses_word_timestamps_falls_back_to_segments_and_says_so(fakes):
-    seen = []
-
-    def pipe(audio, batch_size=None, return_timestamps=None, **kw):
-        seen.append(return_timestamps)
-        if return_timestamps == "word":
-            raise ValueError("model has no alignment_heads")
-        return {"text": "t", "chunks": [{"text": " Hello", "timestamp": (0.0, 2.0)}]}
-
-    answer = await hf_provider(pipe).transcribe("a.wav", with_detail=True)
-    assert seen == ["word", True] and answer["words_unavailable"] is True
-    assert answer["segments"] == [{"start": 0.0, "end": 2.0, "text": "Hello"}] and "words" not in answer
-
-
-@pytest.mark.asyncio
-async def test_mlx_with_detail_uses_the_backends_hallucination_options_and_keeps_its_figures(fakes, monkeypatch):
-    calls = []
-    mlx = types.ModuleType("mlx_whisper")
-
-    def transcribe(audio_path, path_or_hf_repo=None, language=None, task=None, **options):
-        calls.append(options)
-        return {"text": "t", "language": "en", "segments": [
-            {"start": 0.0, "end": 2.0, "text": " Hi there", "no_speech_prob": 0.1, "avg_logprob": -0.3,
-             "compression_ratio": 1.2, "words": [{"word": " Hi", "start": 0.0, "end": 0.5, "probability": 0.9},
-                                                  {"word": " there", "start": 0.6, "end": 1.0}]}]}
-
-    mlx.transcribe = transcribe
-    monkeypatch.setitem(sys.modules, "mlx_whisper", mlx)
-    p = LocalWhisperProvider("w", {"type": "local_whisper", "device": "mlx", "language": "en"})
-    p.pipeline, p.model_loaded = "mlx", True
-    plain = await p.transcribe("a.wav")
-    detailed = await p.transcribe("a.wav", with_detail=True)
-    assert calls[0] == {}
-    assert calls[1] == {"word_timestamps": True, "condition_on_previous_text": False,
-                        "hallucination_silence_threshold": whisper_provider.MUSIC_HALLUCINATION_SILENCE_S}
-    assert plain["segments"] == [{"start": 0.0, "end": 2.0, "text": "Hi there"}]
-    first = detailed["segments"][0]
-    assert first["no_speech_prob"] == 0.1 and first["avg_logprob"] == -0.3 and first["compression_ratio"] == 1.2
-    assert first["words"] == [{"word": "Hi", "start": 0.0, "end": 0.5}, {"word": "there", "start": 0.6, "end": 1.0}]
-
 
 class SpyWhisper:
     def __init__(self):

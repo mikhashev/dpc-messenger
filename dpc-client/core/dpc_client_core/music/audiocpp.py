@@ -28,7 +28,7 @@ Windows, SIGTERM elsewhere, then a kill), the states, the idle stop, `in_use` an
   refuses an empty `models` (app/server/config.cpp), so a start with nothing to register is refused
   as `not_installed`. A model loads at its first `POST /v1/tasks/run`. A start asking for a
   registration the running server lacks (another precision, a package downloaded since) restarts
-  it, as yue2.cpp restarts for a backbone; the card stays with the engine across the restart.
+  it; the card stays with the engine across the restart.
   Official release builds, without the native model manager, are enough.
 - **Letting go of the card stops the server** (ADR-058 Consequences, "The card is shared"): the
   server holds a lazily loaded model until told to unload (`idle_unload_ms` 0, the default, is
@@ -1142,8 +1142,8 @@ class AudioCppServer(SupervisedEngine):
     async def start(self, models: Sequence[ModelRegistration] = ()) -> None:
         """Start the server with `models` registered (and every package present), and wait until it answers.
         A running server that lacks one of `models` (another path, family, task or mode under the id) is
-        stopped first (`swap`) and started again; the card stays with the engine across the two children
-        (yue2.cpp's `start` does the same for a backbone). A running server that has them is left as it is.
+        stopped first (`swap`) and started again; the card stays with the engine across the two children.
+        A running server that has them is left as it is.
         The caller checks that no other job uses it (the runner holds it for its own job)."""
         wanted: Dict[str, ModelRegistration] = {}
         for m in models:
@@ -1587,7 +1587,7 @@ class AudioCppServer(SupervisedEngine):
         return None
 
     def yue2_form_info(self) -> Dict[str, Any]:
-        """Adapter fields for the Create form when yue2.cpp is absent or unavailable. No local paths:
+        """YuE2's adapter fields for the Create form. No local paths:
         this dict feeds `capabilities.report()`."""
         from . import yue2_adapters as _yue2
         all_adapters = self.yue2_adapters()
@@ -1934,9 +1934,9 @@ class AudioCppServer(SupervisedEngine):
         return self._package_problem(lambda: YUE2_PRECISIONS[backbone][word], name)
 
     def yue2_backbones(self, which: Sequence[str] = YUE2_RS_FTW_BACKBONES) -> Dict[str, Dict[str, Any]]:
-        """YuE2 backbones audio.cpp runs, for the Create form beside yue2.cpp's: `{present, file, reason, runtime,
-        precision}`, the reason without a path (`yue2_problem`). By default the ones only audio.cpp runs; `stock`,
-        which yue2.cpp runs too, is asked for by name."""
+        """YuE2 backbones audio.cpp runs, for the Create form: `{present, file, reason, runtime,
+        precision}`, the reason without a path (`yue2_problem`). By default the RS-FTW ones; `stock`
+        is asked for by name."""
         out: Dict[str, Dict[str, Any]] = {}
         for backbone in which:
             problem = self.yue2_problem(backbone)
@@ -2379,7 +2379,8 @@ AUTO_LANGUAGE_MARK = "<|auto|>"
 AUTO_UNSUPPORTED_CODE = "language_auto_unsupported"
 AUTO_UNSUPPORTED = ("this audio.cpp build cannot detect the language of speech (it has no language=auto): without a "
                     "language audio.cpp's Whisper hears English and turns other speech into an English translation, so "
-                    "DPC does not ask it for one. Use DPC's own audio.cpp build, or set a language on the voice provider "
+                    "DPC does not ask it for one. Use DPC's own audio.cpp build (clear [music] audiocpp_binary in the "
+                    "Music Player's engine settings and press Download there), or set a language on the voice provider "
                     "(its `language`, for example ru)")
 # The words of a sentence's end; a segment of the answer closes after one, or at the longest span below.
 _SENTENCE_END = (".", "?", "!", "\u2026", "\u3002", "\uff1f", "\uff01")
@@ -2443,10 +2444,86 @@ def transcriber_slug(alias: str, cpu: bool = False) -> str:
     return slug + ("-cpu" if cpu else "")
 
 
+def transcriber_lease_name(alias: str) -> str:
+    """The holder an alias's transcription server stands in the card queue under."""
+    return f"whisper:{alias}:audio.cpp"
+
+
 def _shares_with_music(holder: Any) -> bool:
-    """L11's one cell (as `providers/whisper_provider.py`): a Whisper lease may be granted beside a busy music lease,
+    """L11's one cell (decision 6, Mike #68): a Whisper lease may be granted beside a busy music lease,
     never beside another Whisper, an embedder or a supervisor."""
     return getattr(holder, "kind", None) == "music"
+
+
+_WHISPER_LANGUAGE_CODES = {
+    "english": "en", "chinese": "zh", "german": "de", "spanish": "es", "russian": "ru", "korean": "ko",
+    "french": "fr", "japanese": "ja", "portuguese": "pt", "turkish": "tr", "polish": "pl", "catalan": "ca",
+    "dutch": "nl", "arabic": "ar", "swedish": "sv", "italian": "it", "indonesian": "id", "hindi": "hi",
+    "finnish": "fi", "vietnamese": "vi", "hebrew": "he", "ukrainian": "uk", "greek": "el", "malay": "ms",
+    "czech": "cs", "romanian": "ro", "danish": "da", "hungarian": "hu", "tamil": "ta", "norwegian": "no",
+    "thai": "th", "urdu": "ur", "croatian": "hr", "bulgarian": "bg", "lithuanian": "lt", "latin": "la",
+    "maori": "mi", "malayalam": "ml", "welsh": "cy", "slovak": "sk", "telugu": "te", "persian": "fa",
+    "latvian": "lv", "bengali": "bn", "serbian": "sr", "azerbaijani": "az", "slovenian": "sl", "kannada": "kn",
+    "estonian": "et", "macedonian": "mk", "breton": "br", "basque": "eu", "icelandic": "is", "armenian": "hy",
+    "nepali": "ne", "mongolian": "mn", "bosnian": "bs", "kazakh": "kk", "albanian": "sq", "swahili": "sw",
+    "galician": "gl", "marathi": "mr", "punjabi": "pa", "sinhala": "si", "khmer": "km", "shona": "sn",
+    "yoruba": "yo", "somali": "so", "afrikaans": "af", "occitan": "oc", "georgian": "ka", "belarusian": "be",
+    "tajik": "tg", "sindhi": "sd", "gujarati": "gu", "amharic": "am", "yiddish": "yi", "lao": "lo",
+    "uzbek": "uz", "faroese": "fo", "haitian creole": "ht", "pashto": "ps", "turkmen": "tk", "nynorsk": "nn",
+    "maltese": "mt", "sanskrit": "sa", "luxembourgish": "lb", "myanmar": "my", "tibetan": "bo",
+    "tagalog": "tl", "malagasy": "mg", "assamese": "as", "tatar": "tt", "hawaiian": "haw", "lingala": "ln",
+    "hausa": "ha", "bashkir": "ba", "javanese": "jw", "sundanese": "su", "cantonese": "yue", "burmese": "my",
+    "valencian": "ca", "flemish": "nl", "haitian": "ht", "letzeburgesch": "lb", "pushto": "ps",
+    "panjabi": "pa", "moldavian": "ro", "moldovan": "ro", "sinhalese": "si", "castilian": "es",
+    "mandarin": "zh",
+}
+
+
+def language_code(value: Any) -> str:
+    """The language the way DPC passes it on: Whisper's own full name ("russian") becomes its code ("ru", what
+    `music.vocal_language.code_of` reads); a code stays; nothing named is "unknown"."""
+    if not isinstance(value, str) or value.strip().lower() in ("", "unknown", "auto", "none"):
+        return "unknown"
+    name = value.strip().lower()
+    return _WHISPER_LANGUAGE_CODES.get(name, name)
+
+
+# A song's windows (`AudioCppTranscriber._hear_a_song`): Whisper hears 30 s at a time, so a window stays under it, and is
+# cut at the quietest `SONG_CUT_S` of its last third, where a word is least likely to be split.
+SONG_WINDOW_S = 29.5
+SONG_WINDOW_MIN_S = 20.0
+SONG_CUT_S = 0.4
+
+
+def song_windows(samples: Any, rate: int) -> List[Tuple[int, int]]:
+    """`(first, last)` sample positions of the windows of a mono song, in order and without a gap; [] for no audio."""
+    import numpy as np
+    out: List[Tuple[int, int]] = []
+    first, total, width = 0, len(samples), max(1, int(SONG_CUT_S * rate))
+    while total - first > int(SONG_WINDOW_S * rate):
+        low = first + int(SONG_WINDOW_MIN_S * rate)
+        power = np.asarray(samples[low:first + int(SONG_WINDOW_S * rate)], dtype=np.float64) ** 2
+        summed = np.concatenate([[0.0], np.cumsum(power)])
+        cut = low + int(np.argmin(summed[width:] - summed[:-width])) + width // 2
+        out.append((first, cut))
+        first = cut
+    if total > first:
+        out.append((first, total))
+    return out
+
+
+def _mono_samples(path: Path) -> Any:
+    import numpy as np
+    with wave.open(str(path), "rb") as wav:
+        return np.frombuffer(wav.readframes(wav.getnframes()), dtype=np.int16)
+
+
+def _write_mono_wav(path: Path, samples: Any, rate: int) -> None:
+    with wave.open(str(path), "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(rate)
+        wav.writeframes(samples.tobytes())
 
 
 class AudioCppTranscriber(AudioCppServer):
@@ -2455,10 +2532,8 @@ class AudioCppTranscriber(AudioCppServer):
     song generation on the music server nor unloads its model. What is its own, so that no sweep, lease or file of the
     music server is touched:
 
-    - **its card lease** `whisper:<alias>:audio.cpp`, kind `transcription`, the `shares_with` rule Whisper's own lease has
-      (beside a busy music lease when the arithmetic fits: it declares `WHISPER_VRAM_MIB`, so L11 has a figure to fit);
-      the transformers Whisper keeps `whisper:<alias>`, and the two
-      exclude each other in the card queue like any two holders. A CPU twin (`cpu=True`, `--backend cpu`) holds no lease
+    - **its card lease** `whisper:<alias>:audio.cpp`, kind `transcription`, beside a busy music lease when the
+      arithmetic fits (`_shares_with_music`: it declares `WHISPER_VRAM_MIB`, so L11 has a figure to fit). A CPU twin (`cpu=True`, `--backend cpu`) holds no lease
       (`NoCard`);
     - its config (`temp/audiocpp_whisper_<alias>.json`), log (`logs/audiocpp-whisper-<alias>.log`), identity cache and
       input folder (`temp/audio-cpp-whisper-<alias>/`), so `sweep_inputs` at its start and stop removes only its own
@@ -2492,6 +2567,19 @@ class AudioCppTranscriber(AudioCppServer):
         # second request up to its busy timeout), and the stop a cancelled run left under way: the next call waits for it.
         self._run_gate: Optional[asyncio.Lock] = None
         self._cancel_stop: Optional["asyncio.Future[None]"] = None
+        # The calls holding the card now: `[expected seconds or None, when its run began or None]` (`_card_eta`).
+        self._holding: List[List[Optional[float]]] = []
+
+    def _card_eta(self) -> Optional[float]:
+        """The lease's `eta_s` (ADR-052 L10): the seconds of work left of the calls holding the card, one after another as
+        the gate runs them. None, unknown, when one has no estimate or has outrun it."""
+        left = 0.0
+        for expected, began in self._holding:
+            rest = None if expected is None else expected - (0.0 if began is None else time.monotonic() - began)
+            if rest is None or rest <= 0:
+                return None
+            left += rest
+        return left or None
 
     # -- what is its own ---------------------------------------------------------
 
@@ -2500,9 +2588,9 @@ class AudioCppTranscriber(AudioCppServer):
             return NoCard()
         from ..managers.card_lease import CardLease
         return CardLease(
-            f"whisper:{self.alias}:audio.cpp", kind="transcription", engine=ENGINE_ID, display=self.DISPLAY,
+            transcriber_lease_name(self.alias), kind="transcription", engine=ENGINE_ID, display=self.DISPLAY,
             vram_mib=WHISPER_VRAM_MIB, yield_cost="engine", on_yield=self._yield_card, waits_for_engines=True,
-            shares_with=_shares_with_music, stop_hint="It lets go when idle; Stop stops it now.",
+            shares_with=_shares_with_music, eta_s=self._card_eta, stop_hint="It lets go when idle; Stop stops it now.",
             yield_bound_s=2 * _stop_grace_s())
 
     @property
@@ -2525,8 +2613,8 @@ class AudioCppTranscriber(AudioCppServer):
     def problem(self) -> Optional[str]:
         """Why this server cannot hear a call now, without paths, or None when it can: the binary and the package are
         here and the package is the one DPC pins, and ffmpeg is on PATH (audio.cpp takes WAV only at the model's rate,
-        and DPC converts with ffmpeg; the transformers Whisper decodes without it). A reason sends the call to the
-        transformers path. Blocking (a few `stat`s; the package's hash once per size and mtime): call it in a thread."""
+        and DPC converts with ffmpeg). The provider turns a reason into the call's error or a download the person is
+        asked about (`providers/whisper_provider.py` `_cannot_hear`). Blocking (a few `stat`s; the package's hash once per size and mtime): call it in a thread."""
         why = self.whisper_problem()
         if why:
             return why
@@ -2535,7 +2623,7 @@ class AudioCppTranscriber(AudioCppServer):
             return why
         if not MediaTools.discover().ffmpeg:
             return ("ffmpeg is not on PATH; audio.cpp takes WAV only at the model's own rate, and DPC converts its "
-                    "input with ffmpeg")
+                    "input with ffmpeg (install ffmpeg)")
         return None
 
     # -- one call ------------------------------------------------------------------
@@ -2544,24 +2632,30 @@ class AudioCppTranscriber(AudioCppServer):
                          purpose: str = "transcription", wait_s: Optional[float] = None,
                          expected_s: Optional[float] = None,
                          on_wait: Optional[Callable[[Dict[str, Any]], None]] = None,
-                         check: Optional[Callable[[], Any]] = None) -> Dict[str, Any]:
-        """Hear `source` whole: no voice-activity detection, audio.cpp's Whisper windows it itself, 30 s at a time with
+                         check: Optional[Callable[[], Any]] = None, song: bool = False,
+                         on_heard: Optional[Callable[[bool, float], None]] = None) -> Dict[str, Any]:
+        """Hear `source`, a voice recording whole, a `song` in windows of its own (`_hear_a_song`). Whole: no voice-activity detection, audio.cpp's Whisper windows it itself, 30 s at a time with
         the previous words as context (docs/models/crisperwhisper.md; Mike's call, team chat 942). The language is
-        `auto` unless the caller gave one, which is passed on as it is; a binary that refuses `auto` is explained
+        `auto` unless the caller gave one, which is passed on as a code (`language_code`); a binary that refuses `auto` is explained
         (`AUTO_UNSUPPORTED_CODE`) and **never asked again without a language**: that would be an English translation of
         other speech. Holds the card lease for the call (`in_use`: `wait_s`, `expected_s`, `on_wait` and `check` are
         the lease line's), starts the server if it is not running, and leaves it running for the idle stop.
 
         The answer is the provider's: `text`, `language` (what the server detected, else the one asked), `duration`,
-        `provider`, `segments` (`start`, `end`, `text`, cut from the word times)."""
-        lang = "auto" if language is None or not str(language).strip() else str(language).strip()
-        if lang.lower() == "auto":
+        `provider`, `segments` (`start`, `end`, `text`, cut from the word times) and `words` (`word`, `start`, `end`
+        in seconds; [] when the server gave none), which the music player aligns lyrics by. `check` is asked once more
+        at the grant, before the server starts (a peer that left, ADR-052 L13 point 3). `on_heard(cold, seconds)` is told
+        how long a call that was heard took once it had the server, the wait for the card left out, and whether it
+        started it."""
+        lang = language_code(language)
+        if lang == "unknown":
             lang = "auto"
             if self._auto_refused is not None and self._auto_refused == self._binary_key():
                 raise MusicEngineError(AUTO_UNSUPPORTED_CODE, AUTO_UNSUPPORTED)
         registration = self.whisper_registration()
         timeout = self._run_timeout_s(audio_s)
         sent = False
+        held: List[Optional[float]] = [expected_s, None]
 
         def request_goes_out() -> None:
             nonlocal sent
@@ -2570,15 +2664,28 @@ class AudioCppTranscriber(AudioCppServer):
         try:
             async with self.in_use(purpose, wait_s=wait_s, expected_s=expected_s, on_wait=on_wait, check=check,
                                    vram_mib=WHISPER_VRAM_MIB):
+                self._holding.append(held)
                 async with self._the_run_gate():
+                    held[1] = time.monotonic()
                     try:
                         await self._finish_cancel_stop()
+                        if check is not None:
+                            await check()
+                        cold, began = not self.alive(), time.monotonic()
                         try:
                             await self.start(models=[registration])
                         except MusicEngineError as exc:
                             raise TranscriberDidNotStart(exc.code, exc.message) from exc
                         request: Dict[str, Any] = {"language": lang, "return_timestamps": True}
                         try:
+                            if song:
+                                def answered() -> None:
+                                    nonlocal sent
+                                    sent = False
+                                answer = await self._hear_a_song(Path(source), lang, audio_s, request_goes_out, answered)
+                                if on_heard is not None:
+                                    on_heard(cold, time.monotonic() - began)
+                                return answer
                             try:
                                 result = await self.run_task(WHISPER_MODEL_ID, request, source=Path(source),
                                                              rate=WHISPER_INPUT_RATE, channels=1, timeout_s=timeout,
@@ -2603,6 +2710,8 @@ class AudioCppTranscriber(AudioCppServer):
                                 # request went out (the conversion) left nothing there.
                                 await self._stop_for_an_abandoned_run()
                             raise
+                        if on_heard is not None:
+                            on_heard(cold, time.monotonic() - began)
                     except asyncio.CancelledError:
                         # audio.cpp has no cancel for a run: stop the server (as a music job's cancel does) so the card is
                         # free at once, but only when this call's own request reached it; a call cancelled in the lease's
@@ -2615,9 +2724,72 @@ class AudioCppTranscriber(AudioCppServer):
                                 pass   # cancelled again: the stop goes on, and the next call waits for it
                         raise
         finally:
+            self._holding = [call for call in self._holding if call is not held]
             self.card_lease.release_when_empty("audio.cpp Whisper: the call ended with no server running",
                                                holds=self.alive)
         return self._answer(result, lang, audio_s)
+
+    async def _hear_a_song(self, source: Path, lang: str, audio_s: Optional[float], on_sent: Callable[[], None],
+                           answered: Callable[[], None]) -> Dict[str, Any]:
+        """A song, cut at its quietest places into windows of at most `SONG_WINDOW_S`, each heard by a request of its
+        own. Heard whole, a song with a long instrumental opening is lost: the language is taken from the opening, and
+        what Whisper invents there goes into every later window as context (ADR-058, the word-time comparison of
+        2026-12-24: 14 of 16 songs aligned whole, 16 of 16 in windows). With `auto` the language is the one most words
+        were heard in, and a window heard in another is heard again in it. Under the caller's lease and run gate.
+
+        A song is asked for its word times: an answer with text and no word of it timed is an error (`no_word_times`)."""
+        whole = self._input_wav()
+        inputs = [whole]
+        try:
+            piece = self._input_wav()
+            inputs.append(piece)
+            await asyncio.to_thread(decode_to_wav, source, whole, rate=WHISPER_INPUT_RATE, channels=1, tools=None)
+            samples = await asyncio.to_thread(_mono_samples, whole)
+            windows = await asyncio.to_thread(song_windows, samples, WHISPER_INPUT_RATE)
+
+            async def hear(window: Tuple[int, int], language: str) -> Dict[str, Any]:
+                first, last = window
+                await asyncio.to_thread(_write_mono_wav, piece, samples[first:last], WHISPER_INPUT_RATE)
+                seconds = (last - first) / WHISPER_INPUT_RATE
+                raw = await self.run_task(WHISPER_MODEL_ID, {"language": language, "return_timestamps": True},
+                                          source=piece, rate=WHISPER_INPUT_RATE, channels=1,
+                                          timeout_s=self._run_timeout_s(seconds), on_sent=on_sent)
+                answered()
+                return self._answer(raw, language, seconds, ends_at=seconds)
+
+            heard = [await hear(window, lang) for window in windows]
+            if lang == "auto":
+                votes: Dict[str, int] = {}
+                for part in heard:
+                    if part["language"] != "unknown":
+                        votes[part["language"]] = votes.get(part["language"], 0) + len(part["words"])
+                lang = max(votes, key=lambda name: votes[name]) if any(votes.values()) else "unknown"
+                if lang != "unknown":
+                    for i, part in enumerate(heard):
+                        if part["words"] and part["language"] != lang:
+                            heard[i] = await hear(windows[i], lang)
+        finally:
+            for path in inputs:
+                self._inputs_in_use.discard(path)
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    logger.info("%s: the input %s is still held; the next stop or start removes it", self.DISPLAY,
+                                path.name)
+        text = " ".join(part["text"] for part in heard if part["text"])
+        words: List[Dict[str, Any]] = []
+        segments: List[Dict[str, Any]] = []
+        for (first, _last), part in zip(windows, heard):
+            at = first / WHISPER_INPUT_RATE
+            words += [{**w, "start": w["start"] + at, "end": w["end"] + at} for w in part["words"]]
+            segments += [{**g, "start": g["start"] + at, "end": g["end"] + at} for g in part["segments"]]
+        if text and not words:
+            raise MusicEngineError("no_word_times", "audio.cpp's Whisper gave the text without the time of each word; "
+                                                    "DPC's own audio.cpp build gives them")
+        length = float(audio_s) if isinstance(audio_s, (int, float)) and not isinstance(audio_s, bool) and audio_s > 0 \
+            else len(samples) / WHISPER_INPUT_RATE
+        return {"text": text, "language": language_code(lang), "duration": length,
+                "provider": "local_whisper_audiocpp", "segments": segments, "words": words}
 
     def _the_run_gate(self) -> asyncio.Lock:
         if self._run_gate is None:
@@ -2640,9 +2812,9 @@ class AudioCppTranscriber(AudioCppServer):
 
     def _run_timeout_s(self, audio_s: Optional[float]) -> Optional[float]:
         """The most one request may take, from the audio's length; None (the upload's own bound) when it is not known.
-        A GPU server hears at 10x real time or better; DPC's measured CPU figures for Whisper are about real time
-        (`providers/whisper_provider.py` `_START_FIGURES`, from 0.9x) and audio.cpp's CPU speed is unmeasured, so a
-        CPU server gets the bound the transformers child has (6 times the audio plus 300 s) rather than twice it."""
+        A GPU server hears at 30x real time or better (measured on an RTX PRO 4500); on a CPU it was
+        measured at 1.6x to 6x on one desktop processor and a weaker one is slower, so a CPU server gets 6 times the audio
+        plus 300 s rather than twice the audio."""
         if not isinstance(audio_s, (int, float)) or isinstance(audio_s, bool) or audio_s <= 0:
             return None
         return 300.0 + 6.0 * float(audio_s) if self.cpu else 120.0 + 2.0 * float(audio_s)
@@ -2654,10 +2826,13 @@ class AudioCppTranscriber(AudioCppServer):
             logger.warning("%s: stopping it after a cancelled or timed-out call failed", self.DISPLAY, exc_info=True)
 
     @staticmethod
-    def _answer(result: Mapping[str, Any], asked: str, audio_s: Optional[float]) -> Dict[str, Any]:
+    def _answer(result: Mapping[str, Any], asked: str, audio_s: Optional[float],
+                ends_at: Optional[float] = None) -> Dict[str, Any]:
         """The provider's answer from an `asr` result: the text, the language the server reports (the detected one for
         `auto`; the one asked otherwise), the length, and segments cut from `words` (`{word, start_sample, end_sample}`
-        at the 16 kHz the file was sent at).
+        at the 16 kHz the file was sent at). A word whose time is no finite number is dropped from `words`; no time is
+        before 0, nor after `ends_at`, the exact length of a song's window (a recording heard whole has only a declared
+        length, which may be short, so nothing is cut by it).
 
         An answer with no `text` string is an error (`engine_refused`), not a transcript of nothing: the server's
         "no speech" is `"text": ""`, and that is the one empty answer that succeeds. `language` is the project's own
@@ -2667,7 +2842,6 @@ class AudioCppTranscriber(AudioCppServer):
             raise MusicEngineError("engine_refused", "audio.cpp answered a transcription with no `text` string "
                                                      f"(its fields: {', '.join(sorted(map(str, result))[:8]) or 'none'})")
         text = text.strip()
-        from ..model_child.whisper_handler import language_code
         language = language_code(result.get("language"))
         if language == "unknown" and asked != "auto":
             language = language_code(asked)
@@ -2680,7 +2854,10 @@ class AudioCppTranscriber(AudioCppServer):
             if (not word or isinstance(a, bool) or not isinstance(a, (int, float))
                     or isinstance(b, bool) or not isinstance(b, (int, float))):
                 continue
-            words.append((word, a / WHISPER_INPUT_RATE, max(a, b) / WHISPER_INPUT_RATE))
+            if not (math.isfinite(a) and math.isfinite(b)):
+                continue
+            a, b = (max(0.0, at / WHISPER_INPUT_RATE) for at in (a, max(a, b)))
+            words.append((word, a, b) if ends_at is None else (word, min(a, ends_at), min(b, ends_at)))
         segments: List[Dict[str, Any]] = []
         first = 0
         for i, (word, start, end) in enumerate(words):
@@ -2696,7 +2873,8 @@ class AudioCppTranscriber(AudioCppServer):
                           and audio_s > 0
                           else (words[-1][2] if words else 0.0)))
         return {"text": text, "language": language, "duration": duration, "provider": "local_whisper_audiocpp",
-                "segments": segments}
+                "segments": segments,
+                "words": [{"word": w, "start": a, "end": b} for w, a, b in words]}
 
 
 async def stop_shielded_from_a_cancel(engine: Any, why: str, *, keep_the_card: bool, what: str) -> None:

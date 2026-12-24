@@ -11,6 +11,7 @@
     REMOTE_PEER_TYPE_LABEL, type PeerModelChoice,
   } from '$lib/utils/remotePeerProvider';
   import { voiceMemoryNote } from '$lib/utils/voiceMemoryExtra';
+  import { localWhisperNote } from '$lib/utils/localWhisper';
   import {
     blockedModelLine, formatQuotaLine, formatQuotaLineTitle, quotaHasWarning,
     accountLevel, balanceErrorText, providerTypeLabel, type AccountRow,
@@ -183,14 +184,9 @@
     vision_elastic?: boolean;    // the vision block's `elastic`: true = reader starts with the first picture; unset = auto
     model_params?: Record<string, unknown>; // Strata /config keys (runconfig.py EDITABLE)
     // Local Whisper specific (v0.13.1+)
-    device?: string;         // 'cuda', 'cpu', or 'auto'
-    compile_model?: boolean; // torch.compile optimization
-    use_flash_attention?: boolean; // Flash Attention 2 (optional)
-    chunk_length_s?: number; // Chunked transcription
-    batch_size?: number;     // Batch size for processing
+    device?: string;         // 'auto', 'cuda', 'mps' ('mlx' in an older config) or 'cpu'
     language?: string;       // 'auto' or specific language code
-    task?: string;           // 'transcribe' or 'translate'
-    lazy_loading?: boolean;  // Load model on first use
+    task?: string;           // 'transcribe' ('translate' in an older config: refused)
     // Remote Peer specific (v0.18.0+)
     peer_id?: string;        // Remote peer's node ID (also used by dpc_agent for remote inference)
     provider?: string;       // Remote provider alias (optional)
@@ -1754,13 +1750,8 @@
       if (newProvider.resident_budget_gib != null) provider.resident_budget_gib = newProvider.resident_budget_gib;
     } else if (newProvider.type === 'local_whisper') {
       provider.device = 'auto';
-      provider.compile_model = true;
-      provider.use_flash_attention = false;
-      provider.chunk_length_s = 30;
-      provider.batch_size = 16;
       provider.language = 'auto';
       provider.task = 'transcribe';
-      provider.lazy_loading = true;
     } else if (newProvider.type === 'dpc_agent') {
       // dpc_agent doesn't require model - it uses the default AI provider
       // Optionally can have peer_id for remote inference
@@ -4268,62 +4259,14 @@
                         <label for="device-{i}">Device</label>
                         <select id="device-{i}" value={editedConfig.providers[i].device ?? 'auto'} on:change={(e) => setProviderField(i, 'device', e.currentTarget.value)}>
                           <option value="auto">Auto (detect best available)</option>
-                          <option value="mlx">MLX (Apple Silicon - M1/M2/M3/M4)</option>
                           <option value="cuda">CUDA (NVIDIA GPU)</option>
-                          <option value="mps">MPS (macOS Metal)</option>
+                          <option value="mps">Metal (Apple Silicon)</option>
+                          {#if editedConfig.providers[i].device?.trim().toLowerCase() === 'mlx'}
+                            <option value={editedConfig.providers[i].device}>MLX (runs on Metal)</option>
+                          {/if}
                           <option value="cpu">CPU</option>
                         </select>
-                        <p class="help-text">GPU recommended for fast transcription (~10-15x real-time)</p>
-                      </div>
-
-                      <div class="form-group">
-                        <label for="compile-model-{i}">
-                          <input
-                            id="compile-model-{i}"
-                            type="checkbox"
-                            bind:checked={editedConfig.providers[i].compile_model}
-                          />
-                          Enable torch.compile (4.5x speedup)
-                        </label>
-                        <p class="help-text">First transcription will be slower (model compilation)</p>
-                      </div>
-
-                      <div class="form-group">
-                        <label for="use-flash-attention-{i}">
-                          <input
-                            id="use-flash-attention-{i}"
-                            type="checkbox"
-                            bind:checked={editedConfig.providers[i].use_flash_attention}
-                          />
-                          Use Flash Attention 2 (20% speedup)
-                        </label>
-                        <p class="help-text warn">⚠️ Requires flash-attn package (difficult to install on Windows)</p>
-                      </div>
-
-                      <div class="form-group">
-                        <label for="chunk-length-{i}">Chunk Length (seconds)</label>
-                        <input
-                          id="chunk-length-{i}"
-                          type="number"
-                          bind:value={editedConfig.providers[i].chunk_length_s}
-                          placeholder="30"
-                          min="10"
-                          max="60"
-                        />
-                        <p class="help-text">Smaller = faster but less accurate for long audio</p>
-                      </div>
-
-                      <div class="form-group">
-                        <label for="batch-size-{i}">Batch Size</label>
-                        <input
-                          id="batch-size-{i}"
-                          type="number"
-                          bind:value={editedConfig.providers[i].batch_size}
-                          placeholder="16"
-                          min="1"
-                          max="32"
-                        />
-                        <p class="help-text">Higher = faster processing (more VRAM required)</p>
+                        <p class="help-text">Runs on audio.cpp with Whisper large-v3-turbo. A GPU is recommended; the processor is much slower.</p>
                       </div>
 
                       <div class="form-group">
@@ -4341,21 +4284,15 @@
                         <label for="task-{i}">Task</label>
                         <select id="task-{i}" value={editedConfig.providers[i].task ?? 'transcribe'} on:change={(e) => setProviderField(i, 'task', e.currentTarget.value)}>
                           <option value="transcribe">Transcribe (same language)</option>
-                          <option value="translate">Translate (to English)</option>
+                          {#if editedConfig.providers[i].task?.trim().toLowerCase() === 'translate'}
+                            <option value={editedConfig.providers[i].task}>Translate (no longer supported)</option>
+                          {/if}
                         </select>
                       </div>
 
-                      <div class="form-group">
-                        <label for="lazy-loading-{i}">
-                          <input
-                            id="lazy-loading-{i}"
-                            type="checkbox"
-                            bind:checked={editedConfig.providers[i].lazy_loading}
-                          />
-                          Lazy Loading (load on first use)
-                        </label>
-                        <p class="help-text">Model loads on first transcription (~3GB download)</p>
-                      </div>
+                      {#if localWhisperNote(editedConfig.providers[i])}
+                        <p class="help-text warn" data-testid="local-whisper-note">⚠️ {localWhisperNote(editedConfig.providers[i])}</p>
+                      {/if}
                     {/if}
 
                     {#if editedConfig.providers[i].type === 'gigachat'}
@@ -4602,17 +4539,11 @@
 
                     {#if provider.type === 'local_whisper'}
                       <p><strong>Device:</strong> {provider.device || 'auto'}</p>
-                      <p><strong>Torch Compile:</strong> {provider.compile_model ? 'Enabled' : 'Disabled'}</p>
-                      <p><strong>Flash Attention:</strong> {provider.use_flash_attention ? 'Enabled' : 'Disabled'}</p>
-                      {#if provider.chunk_length_s}
-                        <p><strong>Chunk Length:</strong> {provider.chunk_length_s}s</p>
-                      {/if}
-                      {#if provider.batch_size}
-                        <p><strong>Batch Size:</strong> {provider.batch_size}</p>
-                      {/if}
                       <p><strong>Language:</strong> {provider.language || 'auto'}</p>
                       <p><strong>Task:</strong> {provider.task || 'transcribe'}</p>
-                      <p><strong>Lazy Loading:</strong> {provider.lazy_loading !== false ? 'Enabled' : 'Disabled'}</p>
+                      {#if localWhisperNote(provider)}
+                        <p class="warn">⚠️ {localWhisperNote(provider)}</p>
+                      {/if}
                     {/if}
 
                     {#if provider.type === 'strata'}
@@ -4744,7 +4675,7 @@
                     newProvider.type === 'llamacpp_server' ? 'Absolute path to the .gguf model file' :
                     newProvider.type === 'strata' ? 'qwen3.8-flash-next-iq3_xxs' :
                     newProvider.type === 'openai_compatible' ? 'gpt-4o' :
-                    newProvider.type === 'local_whisper' ? 'openai/whisper-large-v3' :
+                    newProvider.type === 'local_whisper' ? 'openai/whisper-large-v3-turbo' :
                     newProvider.type === 'zai' ? 'glm-4.7' :
                     newProvider.type === 'deepseek' ? 'deepseek-v4-flash' :
                     newProvider.type === 'neuraldeep' ? 'qwen3.8-27b' :
@@ -4986,9 +4917,11 @@
               {:else if newProvider.type === 'anthropic'}
                 <p>API key will use environment variable: ANTHROPIC_API_KEY</p>
               {:else if newProvider.type === 'local_whisper'}
-                <p>Device: Auto-detect (CUDA if available)</p>
-                <p>Model will download on first use (~3GB)</p>
-                <p>GPU acceleration recommended for fast transcription</p>
+                <p>Runs on audio.cpp with Whisper large-v3-turbo, on the GPU when it can (device: auto)</p>
+                <p>DPC asks before it downloads audio.cpp and the Whisper package (about 0.9 GB)</p>
+                {#if localWhisperNote(newProvider)}
+                  <p class="warn">⚠️ {localWhisperNote(newProvider)}</p>
+                {/if}
               {:else if newProvider.type === 'gemini'}
                 <p>API key env var: GEMINI_API_KEY</p>
                 <p>Get a free key at Google AI Studio (aistudio.google.com)</p>

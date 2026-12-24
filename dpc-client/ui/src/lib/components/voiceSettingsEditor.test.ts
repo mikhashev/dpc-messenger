@@ -137,22 +137,22 @@ describe('the form loads its three sections and opens from the sidebar', () => {
   });
 });
 
-describe('the voice section says why a voice message is heard by the transformers Whisper', () => {
+describe('the voice section says when an alias is not heard as its settings say', () => {
   it('reads the notes from the voice transcription get and lists each one with its alias and reason', () => {
-    expect(editor).toContain('audiocppFallbacks = Array.isArray(vt.audiocpp_fallbacks) ? vt.audiocpp_fallbacks : [];');
-    expect(editor).toContain('{#each audiocppFallbacks as note (note.alias)}');
-    expect(editor).toContain("<strong>Voice messages on '{note.alias}':</strong> {note.engine} Whisper — {note.why}");
+    expect(editor).toContain('localWhisperNotes = Array.isArray(vt.local_whisper_notes) ? vt.local_whisper_notes : [];');
+    expect(editor).toContain('{#each localWhisperNotes as note (note.alias)}');
+    expect(editor).toContain("<strong>Local Whisper '{note.alias}':</strong> {note.why}");
   });
 
   it('shows the notes above the form, in the voice transcription section, not in a save payload', () => {
     const section = editor.indexOf('<h3>Voice transcription</h3>');
-    const notes = editor.indexOf('{#each audiocppFallbacks');
+    const notes = editor.indexOf('{#each localWhisperNotes');
     const next = editor.indexOf('<h3>Local transcription</h3>');
     expect(section).toBeGreaterThan(-1);
     expect(notes).toBeGreaterThan(section);
     expect(notes).toBeLessThan(next);
     const save = editor.match(/save_voice_transcription_config', \{\s*config: \{([\s\S]*?)\},\s*\}\)/);
-    expect(save![1]).not.toContain('audiocpp');
+    expect(save![1]).not.toContain('local_whisper_notes');
   });
 
   it('a get without the field leaves the list empty (an older backend)', () => {
@@ -165,11 +165,11 @@ describe('the voice section says why a voice message is heard by the transformer
     const failed = load.indexOf("} else if (vt?.status === 'error') {");
     expect(failed).toBeGreaterThan(load.indexOf("if (vt?.status === 'success')"));
     expect(failed).toBeLessThan(load.indexOf("if (lt?.status === 'success')"));
-    expect(load.slice(failed, load.indexOf("if (lt?.status === 'success')"))).toContain('audiocppFallbacks = [];');
+    expect(load.slice(failed, load.indexOf("if (lt?.status === 'success')"))).toContain('localWhisperNotes = [];');
     // the neighbour: a thrown reload
     const caught = load.indexOf('} catch (error) {');
-    expect(load.slice(caught, load.indexOf('} finally {'))).toContain('audiocppFallbacks = [];');
+    expect(load.slice(caught, load.indexOf('} finally {'))).toContain('localWhisperNotes = [];');
     // and the success branch still sets them from the answer
-    expect(load.slice(0, failed)).toContain('audiocppFallbacks = Array.isArray(vt.audiocpp_fallbacks)');
+    expect(load.slice(0, failed)).toContain('localWhisperNotes = Array.isArray(vt.local_whisper_notes)');
   });
 });

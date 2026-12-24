@@ -20,14 +20,13 @@
     allowedValue,
     COMFYUI_DEFAULT_API_URL,
     EMBEDDING_DEVICES,
-    formatWhisperIdleSeconds,
+    formatIdleSeconds,
     GLINER_DEVICES,
     KG_BACKENDS,
     parseComfyuiApiUrl,
     parseComfyuiExtraArgs,
     parseComfyuiInstall,
     parseIdleSeconds,
-    parseWhisperIdleSeconds,
   } from '$lib/utils/backgroundModels';
   import { hfStateOf } from '$lib/utils/featureKeys';
 
@@ -43,7 +42,6 @@
     gliner_device: 'auto',
     backend: 'sqlite',
     model_child: false,
-    whisper_idle_s: '30',
     gliner_idle_s: '30',
     embedding_idle_s: '30',
   };
@@ -97,9 +95,8 @@
           gliner_device: allowedValue(bm.gliner_device, GLINER_DEVICES, 'auto'),
           backend: allowedValue(bm.backend, KG_BACKENDS, 'sqlite'),
           model_child: Boolean(bm.model_child),
-          whisper_idle_s: formatWhisperIdleSeconds(bm.whisper_idle_s, '30'),
-          gliner_idle_s: formatWhisperIdleSeconds(bm.gliner_idle_s, '30'),
-          embedding_idle_s: formatWhisperIdleSeconds(bm.embedding_idle_s, '30'),
+          gliner_idle_s: formatIdleSeconds(bm.gliner_idle_s, '30'),
+          embedding_idle_s: formatIdleSeconds(bm.embedding_idle_s, '30'),
         };
         embeddingDeviceInUse = typeof bm.embedding_device_in_use === 'string'
           ? bm.embedding_device_in_use
@@ -117,8 +114,8 @@
       if (comfy?.status === 'success') {
         comfyDraft = {
           api_url: typeof comfy.api_url === 'string' && comfy.api_url ? comfy.api_url : COMFYUI_DEFAULT_API_URL,
-          queue_poll_s: formatWhisperIdleSeconds(comfy.queue_poll_s, '5'),
-          idle_unload_s: formatWhisperIdleSeconds(comfy.idle_unload_s, '300'),
+          queue_poll_s: formatIdleSeconds(comfy.queue_poll_s, '5'),
+          idle_unload_s: formatIdleSeconds(comfy.idle_unload_s, '300'),
           install_dir: textOf(comfy.install_dir),
           python: textOf(comfy.python),
           extra_args: textOf(comfy.extra_args),
@@ -152,12 +149,6 @@
   }
 
   async function saveBackgroundModels() {
-    const parsedIdle = parseWhisperIdleSeconds(bmDraft.whisper_idle_s);
-    if (!parsedIdle.ok) {
-      bmError = parsedIdle.error;
-      bmSaved = false;
-      return;
-    }
     const parsedGlinerIdle = parseIdleSeconds(bmDraft.gliner_idle_s, 'gliner_idle_s');
     if (!parsedGlinerIdle.ok) {
       bmError = parsedGlinerIdle.error;
@@ -179,7 +170,6 @@
           gliner_device: bmDraft.gliner_device,
           backend: bmDraft.backend,
           model_child: bmDraft.model_child,
-          whisper_idle_s: parsedIdle.value,
           gliner_idle_s: parsedGlinerIdle.value,
           embedding_idle_s: parsedEmbeddingIdle.value,
         },
@@ -358,27 +348,10 @@
               disabled={bmBusy}
             />
             <span class="field-hint">
-              Runs local Whisper, GLiNER (entity extraction) and bge-m3 (the embedding model of
-              memory search and Active Recall) in isolated child processes that exit when idle to
-              return memory (ADR-055; off by default). Whisper takes it on its next model load — an
-              already-loaded model keeps its current mode until it unloads or the backend restarts;
-              GLiNER on its next extraction pass; bge-m3 on its next embedding call.
-            </span>
-          </div>
-          <div class="form-row">
-            <label for="bm-whisper-idle-s">Whisper: exit after N s idle (0 = never)</label>
-            <input
-              id="bm-whisper-idle-s"
-              type="text"
-              inputmode="decimal"
-              bind:value={bmDraft.whisper_idle_s}
-              disabled={bmBusy}
-              placeholder="30"
-            />
-            <span class="field-hint">
-              Seconds after a transcription before an idle Whisper model child (and its CPU twin,
-              unless cpu_idle_unload_s is set) exits; 0 = never. Takes effect immediately for the
-              next idle timer scheduled after a transcription finishes — no restart needed.
+              Runs GLiNER (entity extraction) and bge-m3 (the embedding model of memory search and
+              Active Recall) in isolated child processes that exit when idle to return memory
+              (ADR-055; off by default). GLiNER takes it on its next extraction pass, bge-m3 on its
+              next embedding call. Local Whisper always runs in audio.cpp's own process.
             </span>
           </div>
           <div class="form-row">

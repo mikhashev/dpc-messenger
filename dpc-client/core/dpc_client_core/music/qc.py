@@ -48,7 +48,7 @@ path (CC's choice, recorded in ADR-051's QC row).
 `on` only when a judge alias is configured (`[music] qc_judge_alias`) and the setting enables it
 (`[music] qc_ranking`, default false); then `rank_takes` orders judged takes by `scores.overall`
 and leaves unjudged ones after them in variant order. Off, the order is the variant order. A same-style job on
-yue2.cpp is ranked by its takes' `lyrics_heard`, the share of the lyric's words Whisper heard in each, whatever the
+YuE2 is ranked by its takes' `lyrics_heard`, the share of the lyric's words Whisper heard in each, whatever the
 judge setting (`ranking_state_for`; Mike's call, DPC Project team chat 410, 2026-12-17).
 
 **Flows.** A job type maps to its rubric's flow (`FLOW_OF_JOB_TYPE`). `generate_from_text` has no
@@ -679,7 +679,7 @@ def lyrics_heard_of(take: Mapping[str, Any]) -> Optional[float]:
 def ranking_state_for(takes: Iterable[Mapping[str, Any]], judge_alias: Optional[str],
                       enabled: bool) -> Dict[str, Any]:
     """The ranking state of one job's takes: by the share of the lyric's words heard when a take of it carries one
-    (a same-style job on yue2.cpp; Mike's call, DPC Project team chat 410, 2026-12-17: such takes are ranked by it,
+    (a same-style job on YuE2; Mike's call, DPC Project team chat 410, 2026-12-17: such takes are ranked by it,
     whatever the judge setting), else `ranking_state`."""
     if any(lyrics_heard_of(t) is not None for t in takes):
         return {"status": RANKING_ON, "by": RANKED_BY_LYRICS_HEARD,

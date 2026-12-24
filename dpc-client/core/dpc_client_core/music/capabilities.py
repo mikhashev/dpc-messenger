@@ -180,7 +180,7 @@ SONG_WORDS = {
                        "in the target style agreed with the score's tempo and key, as long as the source (Ruach "
                        "Studio's cover chain)",
 }
-# Where a same-style song runs when audio.cpp can (the report's words; `SONG_WORDS` has yue2.cpp's): the section is cut
+# Where a same-style song runs when audio.cpp can (the report's words): the section is cut
 # into its own WAV, the audio tokenizer turns it into codes, and YuE2 opens on them.
 SAME_STYLE_AUDIOCPP_WORDS = ("audio.cpp (the default same-style engine, YuE2 on audio.cpp): the describer writes the "
                              "source's style tags when asked, the audio tokenizer turns a section of the source (cut "
@@ -878,7 +878,7 @@ class MusicCapabilities:
         `unsupported`, with the withdrawal's reason, `job_schemas.ACESTEP_WITHDRAWN_WORDS`), `features.cover`, per
         engine for the cover (`cover_engines`, the default and the fallback engine with why; `cover_by_backbone`: the
         yue2 verdict per backbone), `features.same_style` in the same shape (`same_style_engines`: yue2 needs the audio
-        tokenizer, on audio.cpp or yue2.cpp, and says whether a describer is set up; `same_style_by_backbone`: the yue2
+        tokenizer on audio.cpp, and says whether a describer is set up; `same_style_by_backbone`: the yue2
         verdict per backbone), `features.describe` (the describer, `describe.py`)
         and `features.web_source_audio` (planned: the streaming integration)."""
         configured = default_engine or self.configured_default_engine
@@ -1086,7 +1086,7 @@ class MusicCapabilities:
         if job_type == js.GENERATE_SIMILAR and js.engine_of(params) == js.ENGINE_YUE2:
             # A same-style song names the backbone it continues on, as a cover does; the same rule as the door.
             if not self._engines:
-                return          # a single test probe reports nothing of audio.cpp or yue2.cpp's tokenizer
+                return          # a single test probe reports nothing of audio.cpp's tokenizer
             backbone = params.get("backbone") or js.YUE2_STOCK
             problem = self._same_style_problem(backbone)
             if problem:

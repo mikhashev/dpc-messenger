@@ -648,7 +648,7 @@ async def test_a_same_style_section_is_heard_with_the_source_tracks_language(tmp
     from dpc_client_core.music import similar
     monkeypatch.setattr(similar, "_write_mono", lambda *a, **k: [1.0])
     runner = _SectionRunner(tmp_path, {"lines": [{"text": line} for line in text.splitlines()]})
-    prepared = similar._Prepared(seed=1, dress=None, files=[], source_wav=tmp_path / "s.wav")
+    prepared = similar._Prepared(seed=1, dress=None, source_wav=tmp_path / "s.wav")
     params = {"source_section": {"start_s": 0.0, "end_s": 10.0}}
     await similar._hear_section(runner, "j1", params, prepared, None)
     assert runner.languages == [expected]
@@ -659,6 +659,6 @@ async def test_a_same_style_section_of_a_track_with_no_stored_lyrics_is_heard_wi
     from dpc_client_core.music import similar
     monkeypatch.setattr(similar, "_write_mono", lambda *a, **k: [1.0])
     runner = _SectionRunner(tmp_path, None)
-    prepared = similar._Prepared(seed=1, dress=None, files=[], source_wav=tmp_path / "s.wav")
+    prepared = similar._Prepared(seed=1, dress=None, source_wav=tmp_path / "s.wav")
     await similar._hear_section(runner, "j1", {"source_section": {"start_s": 0.0, "end_s": 10.0}}, prepared, None)
     assert runner.languages == [None]

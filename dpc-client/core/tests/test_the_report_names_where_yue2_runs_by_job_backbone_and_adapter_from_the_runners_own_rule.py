@@ -1,13 +1,11 @@
-"""The report says where YuE2 runs, in ACE-Step's shape and words (`engines.acestep.runs_on_by_job`), so the UI's YuE2
-label and detail line tell the truth instead of always saying yue2.cpp:
+"""The report says where YuE2 runs, in ACE-Step's shape and words (`engines.acestep.runs_on_by_job`):
 
 - `engines.yue2.runs_on_by_job[job_type]` is `{engine, reason}` for that job type with the stock backbone and no adapter;
 - `engines.yue2.runs_on_by_backbone[backbone]` for a song from text on that backbone, no adapter;
 - `engines.yue2.runs_on_with_adapter` for a song from text on the stock backbone with an adapter.
 
-`engine` is the runner's own answer (`runner.yue2_on_audiocpp`), asked once per case; here the expectation is worked out
-by hand from which packages are on disk, so a drift between the two shows. The reason carries no path (the report reaches
-peers).
+`engine` is always audio.cpp (yue2.cpp is retired, ADR-058); the reason says what is missing for it, and carries no path
+(the report reaches peers).
 """
 
 import itertools
@@ -17,7 +15,6 @@ import pytest
 from dpc_client_core.music import audiocpp as ac
 from dpc_client_core.music import job_schemas as js
 from dpc_client_core.music.capabilities import EngineStatus, MusicCapabilities
-from dpc_client_core.music.runner import yue2_on_audiocpp
 from tests.test_a_same_style_song_runs_on_audio_cpp_when_the_audio_tokenizer_and_the_backbone_package_are_here import (
     _tokenizer_package,
 )
@@ -73,7 +70,6 @@ def test_each_job_type_names_audio_cpp_always(tmp_path, monkeypatch, stock, shee
         answer = by_job[job_type]
         assert answer["engine"] == AUDIO, (job_type, answer)
         assert answer["engine"] in js.RUNS_ON_ENGINES and answer["reason"].strip()
-        assert yue2_on_audiocpp(job_type, {"engine": "yue2", "backbone": "stock"}, engine) is True
         assert "C:\\" not in answer["reason"] and tmp_path.name not in answer["reason"] and "<user>" not in answer["reason"]
 
 
@@ -86,10 +82,6 @@ def test_the_answer_is_always_audio_cpp_across_backbones_and_adapters(tmp_path, 
     assert {b: v["engine"] for b, v in by_backbone.items()} == {b: AUDIO for b in js.YUE2_BACKBONES}
     assert entry["runs_on_with_adapter"]["engine"] == AUDIO
     assert ("adapter" if stock else "YuE2 3B") in entry["runs_on_with_adapter"]["reason"]
-    assert yue2_on_audiocpp(js.GENERATE_FROM_TEXT, {"engine": "yue2", "backbone": "stock", "adapters": [{"name": "a"}]},
-                            engine) is True
-    assert yue2_on_audiocpp(js.GENERATE_FROM_TEXT, {"engine": "yue2", "backbone": "stock",
-                                                    "adapters": [{"name": "a"}, {"name": "b"}]}, engine) is True
 
 
 def test_without_the_audio_cpp_server_every_case_is_still_audio_cpp_with_reason(tmp_path, monkeypatch):

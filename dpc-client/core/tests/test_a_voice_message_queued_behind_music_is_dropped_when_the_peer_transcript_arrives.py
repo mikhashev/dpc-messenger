@@ -30,7 +30,7 @@ async def test_the_peers_transcript_ends_the_wait_and_nothing_loads(monkeypatch,
     svc = voice_service({"w": w, "openai": cloud_provider()}, ["w"], bound=BOUND, fallback=True)
 
     message = asyncio.create_task(received(svc, audio))
-    await until(lambda: waiting() == ["whisper:w"])
+    await until(lambda: waiting() == ["whisper:w:audio.cpp"])
 
     the_senders = {"text": "the sender's own text", "success": True, "provider": "whisper"}
     svc._voice_transcriptions["t-1"] = the_senders
@@ -55,10 +55,10 @@ async def test_without_the_peers_transcript_the_wait_goes_on_and_the_message_is_
     svc = voice_service({"w": w}, ["w"], bound=BOUND)
 
     message = asyncio.create_task(received(svc, audio))
-    await until(lambda: waiting() == ["whisper:w"])
+    await until(lambda: waiting() == ["whisper:w:audio.cpp"])
     svc._voice_transcriptions["another-transfer"] = {"text": "unrelated", "success": True}
     await asyncio.sleep(0.05)
-    assert waiting() == ["whisper:w"]
+    assert waiting() == ["whisper:w:audio.cpp"]
 
     busy_music.set()
     await asyncio.wait_for(message, BOUND)

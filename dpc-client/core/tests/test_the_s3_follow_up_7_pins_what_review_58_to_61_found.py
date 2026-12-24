@@ -1,11 +1,6 @@
 """ADR-052 S3 follow-up 7: what the group-chat reviews #58 and #61 (Ark), #59 (Johnny) and #60 (Forge)
 found in S3d (`c4590d19`) and the commits after it.
 
-**A load figure per device and model** (Ark #61-1). Follow-up 6 made "a load has run" per device; a
-second model on a device that has loaded another one read the reload figure (0.8 s on cuda) for a load
-that reads weights no load has read. The key is now (device, model): the twin and a configured
-`device: cpu` alias of the same model share it, another model does not.
-
 **The twin checks the RAM in its own load** (Ark #61-3, the S3d note's "[unverified] ... not guarded"):
 a twin seen warm at L12's seam and unloaded by its idle timer before the call loads cold; the check now
 runs where the load runs, so the snapshot at the seam is no longer the only one.
@@ -19,8 +14,8 @@ rather than reading as a measurement; a contention factor of 1 says it applied n
 **The agent tool's `queue_wait_s` default is the seed table's** (Johnny #59): one value in two
 carriers, held by a comment until now.
 
-Real supervisors faked at their seams, a real Whisper provider on a fake GPU and its real twin with a
-faked model, as in tests 30-33; no torch, no model.
+Real supervisors faked at their seams, a real Whisper provider and its real twin over stand-ins for their
+audio.cpp servers, as in tests 30-33; no model.
 """
 
 import asyncio
@@ -31,82 +26,56 @@ import pytest
 from dpc_client_core.dpc_agent.tools import transcribe as transcribe_tool
 from dpc_client_core.providers import whisper_provider as wp
 from dpc_client_core.providers.whisper_provider import (
-    _START_FIGURES, LocalWhisperProvider, RoutedToCpu, transcribe_with_route)
+    LocalWhisperProvider, RoutedToCpu, TwinDidNotLoad, transcribe_with_route)
 from dpc_client_core.settings import _SEEDED_KEYS
 
-from tests._card_lease_helpers import BOUND, fast, holding, nothing_left, until  # noqa: F401
+from tests._card_lease_helpers import BOUND, fast, nothing_left, until  # noqa: F401
 from tests._whisper_lease_helpers import cpu_twin, gpu_whisper, host_ram, l12_settings
 from tests.test_a_busy_strata_lets_short_files_on_the_cpu_with_the_contention_factor import a_turn_on, ask
 from tests.test_music_swaps_out_an_idle_supervisor_when_nothing_waits import quick, running_strata  # noqa: F401
 from tests.test_one_local_engine_holds_the_card import card  # noqa: F401
 
-CUDA, CPU = _START_FIGURES["cuda"], _START_FIGURES["cpu"]
-TURBO, SMALL = "openai/whisper-large-v3-turbo", "openai/whisper-small"
-
-
-def _provider(device="cuda", model=TURBO, alias="w"):
-    return LocalWhisperProvider(alias, {"type": "local_whisper", "device": device, "model": model})
-
-
-# --- Ark #61-1: a load figure per device and model ---------------------------------------------------
-
-
-class TestALoadFigurePerDeviceAndModel:
-    def test_another_model_on_a_loaded_device_reads_its_first_load(self):
-        turbo, small = _provider(model=TURBO), _provider(model=SMALL, alias="s")
-        turbo._note_load("cuda", 12.0)
-        assert turbo.speed_figures("cuda")["load_s"] == CUDA["load_reload_s"]
-        assert small.speed_figures("cuda")["load_s"] == CUDA["load_first_s"], \
-            "no load has read the small model's weights in this process"
-        small._note_load("cuda", 3.0)
-        assert small._measured["cuda"]["load_first_s"] == 3.0, "recorded as its own first load"
-
-    def test_the_same_model_on_the_same_device_is_a_reload_for_any_object(self):
-        first, again = _provider(), _provider(alias="again")  # a providers reload builds a new object
-        first._note_load("cuda", 12.0)
-        assert again.speed_figures("cuda")["load_s"] == CUDA["load_reload_s"]
-
-    def test_the_twin_and_a_configured_cpu_alias_of_one_model_share_the_key(self):
-        twin = _provider("cuda")._the_cpu_twin()
-        configured = _provider("cpu", alias="on-cpu")
-        twin._note_load("cpu", 9.0)
-        assert configured.speed_figures("cpu")["load_s"] == CPU["load_reload_s"]
-        assert _provider("cpu", model=SMALL, alias="small-cpu").speed_figures("cpu")["load_s"] == \
-            CPU["load_first_s"]
+NEEDED = wp._TWIN_RAM_MIB + wp._RAM_MARGIN_MIB
 
 
 # --- Ark #61-3: the twin checks the RAM where it loads -----------------------------------------------
 
 
-def test_a_twin_that_loads_cold_checks_the_ram_in_its_load(monkeypatch):
-    twin = _provider("cuda")._the_cpu_twin()
-    host_ram(monkeypatch, 3000)
-    with pytest.raises(RuntimeError, match="3000 MiB of host RAM available, 5120 MiB needed"):
-        twin._load_model()  # raises before any import: no torch in this test
-    assert not twin.model_loaded
+@pytest.mark.asyncio
+@pytest.mark.parametrize("available, words", [(NEEDED - 1, f"{NEEDED} MiB needed"), (None, "could not be read")])
+async def test_a_twin_that_starts_cold_checks_the_ram_there(monkeypatch, available, words):
+    twin = cpu_twin(monkeypatch, gpu_whisper(monkeypatch))
+    host_ram(monkeypatch, available)
+    with pytest.raises(TwinDidNotLoad, match=words):
+        await asyncio.wait_for(twin.transcribe("f.wav", audio_s=30.0), BOUND)
+    assert twin.loads == 0 and not twin.is_model_loaded()
 
 
-def test_unreadable_ram_stops_a_twins_load(monkeypatch):
-    twin = _provider("cuda")._the_cpu_twin()
-    host_ram(monkeypatch, None)
-    with pytest.raises(RuntimeError, match="could not be read"):
-        twin._load_model()
+@pytest.mark.asyncio
+async def test_with_the_ram_it_needs_or_warm_the_twin_runs(monkeypatch):
+    twin = cpu_twin(monkeypatch, gpu_whisper(monkeypatch))
+    host_ram(monkeypatch, NEEDED)
+    await asyncio.wait_for(twin.transcribe("f.wav", audio_s=30.0), BOUND)
+    host_ram(monkeypatch, 100)   # its own memory is taken already
+    assert (await asyncio.wait_for(twin.transcribe("g.wav", audio_s=30.0), BOUND))["text"] == "cpu g.wav"
+    assert twin.loads == 1
+    await twin.shutdown_unload(timeout=2)
 
 
 @pytest.mark.asyncio
 async def test_a_twin_unloaded_after_the_seam_is_refused_inside_its_own_turn(monkeypatch):
-    """L12 saw the twin warm (no RAM check at the seam); its idle timer unloaded it before the call;
-    the load's own check refuses, and section 3.5 turns the twin's failure into the refusal."""
-    twin = _provider("cuda")._the_cpu_twin()
+    """L12 saw the twin warm (no RAM check at the seam); its idle stop came before the call; the start's
+    own check refuses, and section 3.5 turns the twin's failure into the refusal."""
+    twin = cpu_twin(monkeypatch, gpu_whisper(monkeypatch))
     host_ram(monkeypatch, 1000)
 
     class Seam:
         async def transcribe(self, audio_path, **kw):
             raise RoutedToCpu(twin, {"route": "cpu"}, if_it_fails=lambda reason: PermissionError(reason))
 
-    with pytest.raises(PermissionError, match="1000 MiB of host RAM available, 5120 MiB needed"):
+    with pytest.raises(PermissionError, match=f"1000 MiB of host RAM available, {NEEDED} MiB needed"):
         await asyncio.wait_for(transcribe_with_route(Seam(), "f.wav", audio_s=30.0), BOUND)
-    assert not twin.model_loaded
+    assert not twin.is_model_loaded()
 
 
 # --- Ark #58-2, #58-3, Johnny #59-1, #59-2: the INFO line says what was compared ---------------------
@@ -156,7 +125,7 @@ class TestTheLineSaysWhatL12Compared:
 @pytest.mark.parametrize("value, on", [(True, True), (1, True), ("1", True), ("true", True),
                                        (False, False), (0, False), (2, False), (1.0, False), (None, False)])
 def test_let_peers_use_cpu_twin_reads_a_json_one(value, on):
-    p = _provider()
+    p = LocalWhisperProvider("w", {"type": "local_whisper"})
     p.config["let_peers_use_cpu_twin"] = value
     assert p._lets_peers_use_the_twin() is on
 

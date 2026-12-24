@@ -811,10 +811,12 @@ class AudioCppPackageSet(MusicModelSet):
 
     def __init__(self, *, engine: str, family: str, setting: str, default_precision: str,
                  precisions: Dict[str, PinnedFile], backbone: Optional[str] = None,
-                 companions: Sequence[PinnedFile] = (), **kw: Any):
+                 companions: Sequence[PinnedFile] = (), note: str = "", **kw: Any):
         super().__init__(engine=engine, files=tuple(precisions.values()) + tuple(companions), models_subdir=(), **kw)
         # Files every precision needs beside its own (`music/audiocpp.py` PackagePrecision.companions), by target.
         self.COMPANIONS: Dict[str, PinnedFile] = {f.target: f for f in companions}
+        # What else the dialog says of this package, after its purpose (`purpose_of`).
+        self.NOTE = note
         self.FAMILY = family
         # The YuE2 backbone a `yue2` package is (`music/audiocpp.py` YUE2_PRECISIONS); None for the others.
         self.BACKBONE = backbone
@@ -875,8 +877,10 @@ class AudioCppPackageSet(MusicModelSet):
         vram = (f"expected peak VRAM {offered.vram_mib / 1024:.2f} GiB ({offered.vram_note})" if offered.vram_mib
                 else "expected peak VRAM unmeasured")
         if len(self.PRECISIONS) == 1:   # nothing else to choose in the engine settings
-            return f"{self.PURPOSE} ({vram})"
-        return f"{self.PURPOSE} ({vram}; another precision in the engine settings)"
+            said = f"{self.PURPOSE} ({vram})"
+        else:
+            said = f"{self.PURPOSE} ({vram}; another precision in the engine settings)"
+        return f"{said}. {self.NOTE}" if self.NOTE else said
 
 
 AUDIOCPP_MEL_BAND_ROFORMER_MODELS = AudioCppPackageSet(
@@ -1013,8 +1017,10 @@ AUDIOCPP_WHISPER_LARGE_V3_TURBO_MODELS = AudioCppPackageSet(
     precisions=WHISPER_LARGE_V3_TURBO_FILES,
     download_name="audiocpp-whisper-large-v3-turbo-models",
     purpose="Hearing voice messages and transcribing audio with Whisper large-v3-turbo on audio.cpp",
-    consequence=("Voice messages and transcription stay on the transformers Whisper until its package is "
-                 "downloaded."),
+    consequence=("Voice messages and audio are not transcribed on this computer until its package is downloaded; "
+                 "a cloud or a peer's voice provider still works."),
+    note=("A copy of Whisper that DPC downloaded from Hugging Face earlier (openai/whisper-large-v3-turbo) is no longer "
+          "used by DPC and is not deleted"),
     licence={"key": "mit",
              "url": f"https://huggingface.co/{WHISPER_REPO}/blob/{WHISPER_REVISION}/LICENSE",
              "note": "MIT (the original weights, openai/whisper-large-v3-turbo): commercial use allowed"},

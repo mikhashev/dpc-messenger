@@ -451,56 +451,26 @@ def test_take_resource_snapshot_never_imports_unloaded_ml_modules():
 
 
 def test_loaded_whisper_models_inspector(monkeypatch):
+    """One row per audio.cpp server that is up; an alias whose server is not is no row, and nothing is asked of the
+    card to say so."""
     from dpc_client_core.providers import whisper_provider as wp
+    from tests._whisper_lease_helpers import gpu_whisper, server_of, warm
 
-    monkeypatch.setattr(wp, "_LIVE_PROVIDERS", wp.weakref.WeakSet())
+    monkeypatch.setattr(wp, "_AUDIOCPP_SLOTS", {})
     assert wp.loaded_whisper_models() == []
-
-    # Build providers with minimal setup
-    gpu_p = wp.LocalWhisperProvider("w_gpu", {"model": "openai/whisper-small", "device": "auto"})
-    gpu_p.model_loaded = True
-    gpu_p._loaded_device = "cuda"
-    gpu_p.pipeline = SimpleNamespace(
-        model=_FakeTorchModule(params=[_FakeTensor(1024 * 1024, 2)])  # 2.0 MB
-    )
-
-    cpu_twin = wp.LocalWhisperProvider(
-        "w_gpu_cpu", {"model": "openai/whisper-small", "device": "cpu", "_cpu_twin_of": "w_gpu"}
-    )
-    cpu_twin.model_loaded = True
-    cpu_twin._loaded_device = "cpu"
-    cpu_twin.pipeline = SimpleNamespace(
-        model=_FakeTorchModule(params=[_FakeTensor(1024 * 1024, 4)])  # 4.0 MB
-    )
-
-    retired_p = wp.LocalWhisperProvider("w_old", {"model": "openai/whisper-tiny", "device": "cpu"})
-    retired_p.model_loaded = True
-    retired_p._loaded_device = "cpu"
-    retired_p._successor = cpu_twin
-
-    unloaded_p = wp.LocalWhisperProvider("w_idle", {"model": "openai/whisper-tiny", "device": "auto"})
-
-    # Ensure _route_device / asks_for_the_card / torch.cuda.is_available are never called
-    monkeypatch.setattr(
-        wp, "asks_for_the_card", lambda *a, **kw: pytest.fail("asks_for_the_card must not be called")
-    )
-    for p in (gpu_p, cpu_twin, retired_p, unloaded_p):
-        monkeypatch.setattr(
-            p, "_route_device", lambda *a, **kw: pytest.fail("_route_device must not be called")
-        )
-
+    gpu_p, idle_p = gpu_whisper(monkeypatch, alias="w_gpu"), gpu_whisper(monkeypatch, alias="w_idle")
+    twin = gpu_p._the_cpu_twin()
+    for pid, p in ((101, gpu_p), (102, twin)):
+        warm(p)
+        server_of(p)._proc.pid = pid
+    server_of(idle_p)
+    monkeypatch.setattr(wp, "asks_for_the_card", lambda *a, **kw: pytest.fail("asks_for_the_card must not be called"))
     items = {item["name"]: item for item in wp.loaded_whisper_models()}
-    assert set(items.keys()) == {"w_gpu", "w_gpu_cpu"}
-    assert items["w_gpu"]["location"] == "vram"
-    assert items["w_gpu"]["device"] == "cuda"
-    assert items["w_gpu"]["vram_mib"] == 2.0
-    assert items["w_gpu"]["ram_mb"] is None
-    assert items["w_gpu"]["in_process"] is True
-
-    assert items["w_gpu_cpu"]["location"] == "ram"
-    assert items["w_gpu_cpu"]["device"] == "cpu"
-    assert items["w_gpu_cpu"]["ram_mb"] == 4.0
-    assert items["w_gpu_cpu"]["vram_mib"] is None
+    assert set(items) == {"w_gpu", twin.alias}
+    assert (items["w_gpu"]["location"], items["w_gpu"]["device"], items["w_gpu"]["pid"]) == ("vram", "cuda", 101)
+    assert (items[twin.alias]["location"], items[twin.alias]["device"], items[twin.alias]["pid"]) == ("ram", "cpu", 102)
+    assert all(item["in_process"] is False and item["vram_mib"] is None and item["ram_mb"] is None
+               for item in items.values()), "a server of its own: its process's memory is read from its pid"
 
 
 def test_loaded_embedding_models_inspector_never_touches_device_or_torch(monkeypatch):
@@ -980,18 +950,20 @@ def test_wiring_gliner_pass_and_empty_noop(monkeypatch, caplog, tmp_path):
 
 
 def test_wiring_transcription(monkeypatch, caplog):
-    from dpc_client_core.providers.whisper_provider import LocalWhisperProvider
+    from tests._whisper_lease_helpers import gpu_whisper
 
     _stub_snapshot(monkeypatch)
-    provider = LocalWhisperProvider("w_local", {"model": "openai/whisper-small", "device": "cpu"})
-    provider.model_loaded = True
-    provider._loaded_device = "cpu"
-    monkeypatch.setattr(provider, "_route_for_the_card", AsyncMock(return_value=("cpu", None)))
-    monkeypatch.setattr(provider, "_transcribe_loaded", AsyncMock(return_value={"text": "hello"}))
+    provider = gpu_whisper(monkeypatch, alias="w_local", device="cpu")
+
+    async def hear():
+        try:
+            return await provider.transcribe("dummy.wav", purpose="voice_note")
+        finally:
+            await provider.shutdown_unload(timeout=2)
 
     with caplog.at_level(logging.INFO, logger=rs.logger.name):
-        res = asyncio.run(provider.transcribe("dummy.wav", purpose="voice_note"))
-    assert res == {"text": "hello"}
+        res = asyncio.run(hear())
+    assert res["text"] == "dummy.wav"
     recs = _resource_records(caplog, "transcription")
     assert len(recs) == 2
     assert "target=w_local:voice_note" in recs[0].getMessage()

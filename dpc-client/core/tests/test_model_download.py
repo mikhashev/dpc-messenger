@@ -472,16 +472,6 @@ def test_download_model_accepts_a_measured_table_name(tmp_path, monkeypatch):
     assert calls == ["BAAI/bge-m3"]
 
 
-def test_download_model_accepts_a_configured_local_whisper_model(tmp_path):
-    provider = _FakeProviderObj("my_whisper", {"type": "local_whisper", "model": "openai/whisper-tiny"})
-    svc = ModelDownloadService(
-        llm_manager=_FakeLlmManagerForDownload({"my_whisper": provider}),
-        settings=Settings(tmp_path),
-        local_api=_FakeLocalApi(),
-    )
-    assert "openai/whisper-tiny" in svc._allowed_model_names()
-
-
 def test_download_model_accepts_a_model_already_announced_this_session(tmp_path):
     svc = _service(tmp_path)
     asyncio.run(svc.maybe_emit_required("some/one-off-model", purpose="p", consequence_if_declined="c"))

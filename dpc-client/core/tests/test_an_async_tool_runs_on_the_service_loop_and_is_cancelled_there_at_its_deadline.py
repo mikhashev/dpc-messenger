@@ -274,26 +274,8 @@ def test_a_timeout_error_raised_by_the_handler_itself_is_a_tool_error_not_the_ca
 # --- Whisper twice from a tool (the 2026-12-12 defect) ------------------------------------------
 
 def _whisper(monkeypatch, idle_s):
-    from dpc_client_core.providers.whisper_provider import LocalWhisperProvider
-    p = LocalWhisperProvider("w", {"type": "local_whisper", "device": "cpu", "idle_unload_s": idle_s})
-    p.unloads = 0
-
-    def load():
-        p.pipeline = object()
-        p.model_loaded = True
-
-    def unload():
-        p.unloads += 1
-        p.pipeline = None
-        p.model_loaded = False
-
-    async def run(path, **_kw):
-        return {"text": path}
-
-    monkeypatch.setattr(p, "_load_model", load)
-    monkeypatch.setattr(p, "_unload_model", unload)
-    monkeypatch.setattr(p, "_transcribe_loaded", run)
-    return p
+    from tests._whisper_lease_helpers import gpu_whisper
+    return gpu_whisper(monkeypatch, alias="w", device="cpu", idle_s=idle_s)
 
 
 def _whisper_tool(registry, p):
@@ -324,10 +306,10 @@ def test_whisper_twice_from_a_tool_both_answer_and_the_idle_model_unloads_on_the
     p = _whisper(monkeypatch, idle_s=0.1)
     _whisper_tool(registry, p)
     ctx = _ctx(tmp_path, service_loop)
-    assert json.loads(registry.execute("transcribe_like", {"path": "one"}, ctx=ctx)) == {"text": "one"}
-    assert json.loads(registry.execute("transcribe_like", {"path": "two"}, ctx=ctx)) == {"text": "two"}
+    assert json.loads(registry.execute("transcribe_like", {"path": "one"}, ctx=ctx))["text"] == "one"
+    assert json.loads(registry.execute("transcribe_like", {"path": "two"}, ctx=ctx))["text"] == "two"
     assert p._active_transcriptions == 0
-    assert _eventually(lambda: p.unloads == 1 and not p.model_loaded, BOUND)
+    assert _eventually(lambda: p.unloads == 1 and not p.is_model_loaded(), BOUND)
 
 
 def test_on_the_old_path_the_same_two_calls_leave_a_model_that_never_unloads(
@@ -339,10 +321,10 @@ def test_on_the_old_path_the_same_two_calls_leave_a_model_that_never_unloads(
     p = _whisper(monkeypatch, idle_s=0.1)
     _whisper_tool(registry, p)
     ctx = _ctx(tmp_path, service_loop)
-    assert json.loads(registry.execute("transcribe_like", {"path": "one"}, ctx=ctx)) == {"text": "one"}
-    assert json.loads(registry.execute("transcribe_like", {"path": "two"}, ctx=ctx)) == {"text": "two"}
+    assert json.loads(registry.execute("transcribe_like", {"path": "one"}, ctx=ctx))["text"] == "one"
+    assert json.loads(registry.execute("transcribe_like", {"path": "two"}, ctx=ctx))["text"] == "two"
     time.sleep(0.5)  # five idle periods
-    assert p.unloads == 0 and p.model_loaded
+    assert p.unloads == 0 and p.is_model_loaded()
 
 
 # --- a peer's answer, set from the service loop -------------------------------------------------

@@ -81,7 +81,7 @@ def test_agent_embedding_override_is_collected(monkeypatch, tmp_path):
     assert "some-org/other-embed" in run_service._hf_required_models()
 
 
-def test_whisper_model_is_read_from_providers_config(monkeypatch, tmp_path):
+def test_no_model_of_a_provider_is_wanted_from_the_hf_cache(monkeypatch, tmp_path):
     from dpc_client_core.dpc_agent.tools.transcribe import _WHISPER_PROVIDER_TYPE
 
     dpc = tmp_path / ".dpc"
@@ -97,7 +97,7 @@ def test_whisper_model_is_read_from_providers_config(monkeypatch, tmp_path):
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
 
     required = run_service._hf_required_models()
-    assert "org/whisper-x" in required
+    assert "org/whisper-x" not in required, "Whisper runs on audio.cpp and reads no Hugging Face copy"
     assert "org/served-elsewhere" not in required, (
         "a model served by a remote endpoint is not in our HF cache and must "
         "not be able to keep the process online"

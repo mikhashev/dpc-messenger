@@ -13,8 +13,8 @@ WebSocket API for the UI, and the embedded autonomous agent.
 ```bash
 uv sync
 
-# Optional: GPU-accelerated Whisper transcription (Apple Silicon only)
-uv sync --extra mlx --inexact
+# Optional: agent memory search (torch, sentence-transformers, faiss)
+uv sync --extra voice-memory --inexact
 ```
 
 Python 3.12+.

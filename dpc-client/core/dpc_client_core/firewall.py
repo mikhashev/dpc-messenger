@@ -2036,7 +2036,7 @@ class ContextFirewall:
                     "enabled": False,
                     "allow_groups": [],
                     "allow_nodes": [],
-                    "allowed_models": ["openai/whisper-large-v3", "openai/whisper-medium"],
+                    "allowed_models": ["openai/whisper-large-v3-turbo"],
                     "_send_to": "The other direction: peers this node may send its OWN audio to when local transcription fails. Empty = never, and an automatic fallback is the only thing that reads these — a peer chosen by hand as 'remote:node:alias' is consent in itself and bypasses them.",
                     "send_to_nodes": [],
                     "send_to_groups": []

@@ -423,11 +423,8 @@ class LLMManager:
                         "type": "local_whisper",
                         "model": "openai/whisper-large-v3-turbo",
                         "device": "auto",
-                        "compile_model": True,
                         "language": "auto",
-                        "task": "transcribe",
-                        "lazy_loading": True,
-                        "_note": "Local Whisper transcription via PyTorch (CUDA/MPS/CPU auto-detect)"
+                        "_note": "Local Whisper transcription on audio.cpp (device: auto, cuda, mps or cpu)"
                     },
                     {
                         "alias": "dpc_agent",
@@ -619,25 +616,10 @@ class LLMManager:
 
     def reload_providers(self):
         """Rebuild `self.providers` from the config file, keeping agent managers and each
-        local Whisper alias's model state, load lock, running transcriptions and pending
-        unload. The one reload path (config save, voice-provider switch). It awaits
-        nothing; an unload's thread is flagged `_unloading` first, so its model is carried
-        as not loaded, and the shared load lock makes the new object's load wait for it."""
+        local Whisper alias's running transcriptions, CPU twin and audio.cpp server. The one
+        reload path (config save, voice-provider switch). It awaits nothing."""
         old_whisper = {alias: provider for alias, provider in self.providers.items()
                        if provider.config.get('type') == 'local_whisper'}
-        whisper_state = {}
-        for alias, provider in old_whisper.items():
-            if getattr(provider, '_child', None) is not None:
-                continue
-            # `model_loaded` too: a warm audio.cpp server makes `is_model_loaded` true with no pipeline to carry.
-            if (hasattr(provider, 'is_model_loaded') and provider.is_model_loaded()
-                    and getattr(provider, 'model_loaded', True)
-                    and not getattr(provider, '_unloading', False)):
-                whisper_state[alias] = {
-                    'pipeline': provider.pipeline,
-                    'device': getattr(provider, '_detected_device', provider.device),
-                }
-                logger.debug(f"Preserving loaded Whisper model state for '{alias}'")
 
         preserved_managers = {
             alias: provider._managers
@@ -659,23 +641,10 @@ class LLMManager:
 
         for alias, old in old_whisper.items():
             new = self.providers.get(alias)
-            if (new is None or not hasattr(new, 'hand_over_to') or not hasattr(old, 'hand_over_to')
-                    or not hasattr(new, 'model_loaded')):
-                if hasattr(old, 'retire'):
-                    old.retire()
-                continue
-            if getattr(old, '_load_lock', None) is not None:
-                new._load_lock = old._load_lock
-            state = whisper_state.get(alias)
-            if state:
-                new.pipeline = state['pipeline']
-                new.model_loaded = True
-                if hasattr(new, '_detected_device'):
-                    new._detected_device = state['device']
-                logger.info(f"Restored loaded Whisper model state for '{alias}' (model stays in memory)")
-            old.hand_over_to(new)
-            if hasattr(new, 'schedule_idle_unload'):
-                new.schedule_idle_unload()
+            if isinstance(new, LocalWhisperProvider) and hasattr(old, 'hand_over_to'):
+                old.hand_over_to(new)
+            elif hasattr(old, 'retire'):
+                old.retire()
 
         # An audio.cpp Whisper server of an alias that is gone, or whose provider no longer sends its calls there.
         try:
@@ -747,6 +716,12 @@ class LLMManager:
         for alias, provider in self.providers.items():
             if provider.model == model_name:
                 return alias
+        # Every local Whisper alias is heard by large-v3-turbo, whatever its `model` says or if it says nothing.
+        from .providers.whisper_provider import WHISPER_CHECKPOINT
+        if model_name == WHISPER_CHECKPOINT:
+            for alias, provider in self.providers.items():
+                if provider.config.get("type") == "local_whisper":
+                    return alias
         return None
 
     def count_tokens(self, text: str, model: str) -> int:

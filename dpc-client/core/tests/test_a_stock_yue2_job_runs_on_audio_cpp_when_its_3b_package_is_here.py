@@ -1,10 +1,8 @@
 """YUE2-RUNS-ON-YUE2-CPP-WHERE-AUDIO-CPP-COULD-RUN-ALL-BUT-SAME-STYLE, second slice (Mike's call, 2026-12-18, team chat
-728): the YuE2 3B package (`stock`) runs on audio.cpp when it is here, and yue2.cpp keeps everything else.
+728): the YuE2 3B package (`stock`) runs on audio.cpp.
 
 The package is a folder: the main GGUF at the chosen precision, the F16 VAE and four sidecars. The server registers
-the folder, and the session loads `yue2.model_gguf` and `yue2.vae_gguf` from it. A `stock` job goes to audio.cpp
-when it is from text or from lyrics, names no adapter and the whole package is here. The choice is made once at the
-start of its run. Anything else stays on yue2.cpp. The pins cover every file of the package, and the record names
+the folder, and the session loads `yue2.model_gguf` and `yue2.vae_gguf` from it. The pins cover every file of the package, and the record names
 the main GGUF and the VAE with the 3B licence (CC BY-NC 4.0).
 """
 
@@ -12,14 +10,12 @@ import dataclasses
 import hashlib
 import json
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
 from dpc_client_core.managers import music_model_fetcher as mmf
 from dpc_client_core.music import audiocpp as ac
 from dpc_client_core.music import job_schemas as js
-from dpc_client_core.music.runner import yue2_on_audiocpp
 from dpc_client_core.music import provenance as mp_prov
 from dpc_client_core.music.jobs import MusicJobStore
 from tests._music_job_commands_helpers import Service, without_tools
@@ -123,31 +119,6 @@ def test_the_download_brings_the_main_gguf_with_its_companions_at_the_pinned_rev
 
 
 # -- where a stock job runs --------------------------------------------------------------------
-
-
-def _ready_engine(problem=None):
-    return SimpleNamespace(yue2_problem=lambda backbone: problem if backbone == STOCK else "not this one")
-
-
-@pytest.mark.parametrize("job_type,params,engine,expected", [
-    (js.GENERATE_FROM_TEXT, {"engine": "yue2", "backbone": STOCK, "adapters": []}, _ready_engine(), True),
-    (js.GENERATE_FROM_TEXT, {"engine": "yue2"}, _ready_engine(), True),
-    (js.GENERATE_FROM_LYRICS, {"engine": "yue2", "backbone": STOCK}, _ready_engine(), True),
-    (js.GENERATE_FROM_TEXT, {"engine": "yue2", "backbone": STOCK,
-                             "adapters": [{"name": "voice", "music": 0.4, "sound": 0.3}]}, _ready_engine(), True),
-    (js.GENERATE_FROM_TEXT, {"engine": "yue2", "backbone": STOCK,
-                             "adapters": [{"name": "a"}, {"name": "b"}]}, _ready_engine(), True),
-    (js.GENERATE_FROM_TEXT, {"engine": "yue2", "backbone": STOCK}, _ready_engine("no package"), True),
-    (js.GENERATE_FROM_TEXT, {"engine": "yue2", "backbone": STOCK}, None, True),
-    (js.COVER, {"engine": "yue2", "backbone": STOCK}, _ready_engine(), True),
-    (js.GENERATE_SIMILAR, {"engine": "yue2", "backbone": STOCK}, _ready_engine(), True),
-    (js.GENERATE_FROM_TEXT, {"engine": "yue2", "backbone": "rs-tw"}, _ready_engine(), True),
-    (js.GENERATE_FROM_TEXT, {"engine": "yue2", "backbone": "rs-ftw-4.6b-v2"}, None, True),
-    (js.GENERATE_FROM_TEXT, {"engine": "acestep"}, _ready_engine(), False),
-], ids=["stock from text", "default backbone", "stock from lyrics", "one adapter", "two adapters", "package missing",
-        "no audio.cpp", "cover", "same style", "rs-tw", "rs-ftw", "another engine"])
-def test_a_stock_job_goes_to_audio_cpp_only_when_it_can_run_there(job_type, params, engine, expected):
-    assert yue2_on_audiocpp(job_type, params, engine) is expected
 
 
 def _rig(tmp_path, monkeypatch, yue2_state="stopped"):

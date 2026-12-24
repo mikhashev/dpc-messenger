@@ -463,10 +463,10 @@ def test_the_voice_transcriber_finds_the_pin_and_runs_it_on_its_backend(monkeypa
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(b"GGUF")
     voice = AudioCppTranscriber(config_of(home), alias="turbo", dpc_home=home, config_source=lambda: config_of(home))
-    assert "Download button" in voice.whisper_problem() and not wp._audiocpp_whisper_is_here()
+    assert "Download button" in voice.whisper_problem() and not wp.audiocpp_whisper_is_here()
 
     binary = install_marker(fetcher.install_root(home))   # downloaded while DPC runs
-    assert voice.whisper_problem() is None and voice.config.binary == binary and wp._audiocpp_whisper_is_here()
+    assert voice.whisper_problem() is None and voice.config.binary == binary and wp.audiocpp_whisper_is_here()
 
     for seen, target in ((True, (False, "vulkan")), (False, (True, "cpu"))):
         monkeypatch.setattr(wp, "_card_seen", lambda seen=seen: seen)

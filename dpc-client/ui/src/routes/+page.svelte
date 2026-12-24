@@ -7,7 +7,6 @@
   import { DEFAULT_AI_CHAT_NAME, DEFAULT_CHAT_INSTRUCTION_SET } from '$lib/utils/aiChatStore';
   import { voteStatusAppliesTo } from '$lib/utils/voteStatusIdentity';
   import { writable, get } from "svelte/store";
-  import { voiceMemoryNote } from "$lib/utils/voiceMemoryExtra";
   import { chatKindHeading, chatKindLabel, chatKindNote } from '$lib/utils/chatKind';
   import GroupAudienceSelect from '$lib/components/GroupAudienceSelect.svelte';
   import { connectionStatus, nodeStatus, sendCommand, resetReconnection, connectToCoreService, knowledgeCommitProposal, knowledgeVoteStatus, personalContext, tokenWarning, extractionFailure, extractionFallback, availableProviders, peerProviders, unreadMessageCounts, resetUnreadCount, setActiveChat, newSessionProposal, proposeNewSession, voteNewSession, defaultProviders, providersList, groupChats, listAgents, agentsList, sleepStateChanged, sleepProgress, sleepAgentStates, tokenUsageUpdated, setGroupReasoningEffort, setGroupAudience, updateAgentConfig, blockedNodeIds, loadGroups, noticeToast } from "$lib/coreService";
@@ -1403,15 +1402,12 @@
                   />
                   <span>Auto Transcribe</span>
                   {#if whisperModelLoading}
-                    <span class="whisper-loading-indicator" title="Loading Whisper model...">⏳</span>
+                    <span class="whisper-loading-indicator" title="Checking local Whisper...">⏳</span>
                   {/if}
                   {#if whisperModelLoadError}
                     <span class="whisper-error-indicator" title={whisperModelLoadError}>⚠️</span>
                   {/if}
                 </label>
-                {#if voiceMemoryNote($nodeStatus)}
-                  <p class="voice-memory-note">{voiceMemoryNote($nodeStatus)}</p>
-                {/if}
               {/if}
             {/snippet}
           </SessionControls>
@@ -2260,18 +2256,6 @@
   .whisper-error-indicator {
     font-size: 14px;
     color: #ff9800;
-  }
-
-  /* The voice-memory extra is missing: a line of its own under the control row
-     (full width and ordered last inside the wrapping .chat-actions), right-aligned
-     like the controls above it. */
-  .voice-memory-note {
-    flex: 0 0 100%;
-    order: 1;
-    margin: 0;
-    text-align: right;
-    font-size: 12px;
-    color: #856404;
   }
 
 </style>

@@ -17,7 +17,7 @@ from dpc_client_core.managers import llama_server_supervisor as base_mod
 from dpc_client_core.managers.card_lease import _fit_now, _LeaseWaiter, l11_arithmetic
 from dpc_client_core.managers.llama_server_supervisor import LlamaServerSupervisor
 from dpc_client_core.managers.strata_supervisor import StrataSupervisor
-from dpc_client_core.providers.whisper_provider import whisper_vram_mib
+from dpc_client_core.music.audiocpp import WHISPER_VRAM_MIB
 
 from tests._card_lease_helpers import _YUE2_VRAM_ESTIMATE_MIB as YUE2_PEAK, music, whisper
 from tests.test_strata_supervisor import _FakeProc
@@ -26,14 +26,11 @@ TOTAL = 32623
 READING = {"free": 30000, "total": TOTAL, "reserve": 2048, "reserve_source": "the desktop reserve"}
 
 
-def test_whisper_alone_needs_6495_mib_in_mib_not_bytes():
-    """A fake revision-less turbo row of 1 622 443 339 B: `whisper_peak` 1547 + 2900 = 4447 at its worst
-    band (61-120 s) and `need` 4447 + 2048 = 6495 MiB (derived, not measured)."""
-    peak = whisper_vram_mib("openai/whisper-large-v3-turbo", 90.0)
-    assert peak == 1547 + 2900 == 4447
-    fit = l11_arithmetic(peak, [], reserve_mib=2048, free_mib=30000, total_mib=TOTAL)
-    assert fit["need"] == 6495 and fit["outcome"] == "fits"
-    assert fit["need"] < 10**6, "a need left in bytes (about 1.6e9) would fail here"
+def test_whisper_alone_needs_3448_mib_in_mib_not_bytes():
+    """Whisper on audio.cpp declares 1400 MiB (`WHISPER_VRAM_MIB`), and `need` is 1400 + 2048 = 3448 MiB."""
+    fit = l11_arithmetic(WHISPER_VRAM_MIB, [], reserve_mib=2048, free_mib=30000, total_mib=TOTAL)
+    assert fit["need"] == 3448 and fit["outcome"] == "fits"
+    assert fit["need"] < 10**6, "a need left in bytes would fail here"
 
 
 def test_three_residents_are_all_summed_and_the_yield_list_would_have_said_fits():
