@@ -11,7 +11,7 @@ Responsibilities:
   `memory.embedding_device` copies were migrated into it once and retired
   (THE-AGENT-PROFILE-COPIES-OF-EMBEDDING-DEVICE-STILL-DECIDE-WHILE-THE-FORM-SAYS-AUTO)
 - get/save of [knowledge_graph] gliner_device and backend
-- get/save of [background_models] model_child, whisper_idle_s, gliner_idle_s and embedding_idle_s (ADR-055)
+- get/save of [background_models] model_child, gliner_idle_s and embedding_idle_s (ADR-055)
 - the one-startup migration of those profile copies (migrate_profile_embedding_devices)
 
 NOT in scope (stays where it is):
@@ -168,8 +168,7 @@ class BackgroundModelsService:
         Returns:
             Dict with status and message
         """
-        known = {"embedding_device", "gliner_device", "backend", "model_child", "whisper_idle_s",
-                 "gliner_idle_s", "embedding_idle_s"}
+        known = {"embedding_device", "gliner_device", "backend", "model_child", "gliner_idle_s", "embedding_idle_s"}
         try:
             unknown = set(config) - known - {"status"}
             if unknown:

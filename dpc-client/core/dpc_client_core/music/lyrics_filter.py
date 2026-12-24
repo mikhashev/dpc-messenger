@@ -11,8 +11,8 @@ watching", note symbols), loops a phrase, and returns one segment for several su
 
 The rules are CC's proposal (backlog card TRANSCRIBED-LYRICS-CARRY-WHISPER-HALLUCINATIONS-
 AND-MERGE-LONG-SEGMENTS-INTO-ONE-LINE; no ADR or SPEC text fixes the numbers). They are
-text and timing rules plus whatever confidence figures the backend reported: the HF
-pipeline reports none, mlx-whisper reports `no_speech_prob`, `avg_logprob` and
+text and timing rules plus whatever confidence figures the backend reported:
+audio.cpp's Whisper reports none, and another may give `no_speech_prob`, `avg_logprob` and
 `compression_ratio` per segment. Nothing here loads a model or does I/O.
 
 **Never silently empty a song.** If every segment would be dropped, the raw segments are

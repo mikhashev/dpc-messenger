@@ -146,18 +146,11 @@ __all__ = ["ModelDownloadService", "hf_cache_path", "is_model_cached"]
 # the caller that first asked (agent.py, service.py's transcribe_audio) is not
 # around to ask a second time — reset_decline below builds the re-ask payload
 # from here rather than from `_last_required_payload`, which is process memory
-# and is empty on a fresh process (owner-accepted finding B, 2026-09-24). The
-# Whisper row carries no provider_alias: it is filled in per lookup, because the
-# alias is a fact about the configured provider, not about the model name.
+# and is empty on a fresh process (owner-accepted finding B, 2026-09-24).
 _KNOWN_CONSENT_MODELS: Dict[str, Dict[str, str]] = {
     "BAAI/bge-m3": {
         "purpose": "Agent memory search (Active Recall, memory_search)",
         "consequence_if_declined": "Memory search stays unavailable until downloaded.",
-        "on_decline": "degrade",
-    },
-    "openai/whisper-large-v3-turbo": {
-        "purpose": "Voice transcription",
-        "consequence_if_declined": "Voice messages will not be transcribed.",
         "on_decline": "degrade",
     },
     "urchade/gliner_multi-v2.1": {
@@ -181,7 +174,8 @@ _KNOWN_CONSENT_MODELS: Dict[str, Dict[str, str]] = {
         "consequence_if_declined": strata_fetcher.CONSEQUENCE_IF_DECLINED,
         "on_decline": "block",
     },
-    # The audio.cpp server: asked for by the engine settings' Download, never by a job or a voice message.
+    # The audio.cpp server: asked for by the engine settings' Download, and by whatever hears audio with
+    # local Whisper, which runs on it alone; never by a song being made.
     audiocpp_fetcher.DOWNLOAD_NAME: {
         "purpose": audiocpp_fetcher.PURPOSE,
         "consequence_if_declined": audiocpp_fetcher.CONSEQUENCE_IF_DECLINED,
@@ -212,7 +206,7 @@ _KNOWN_CONSENT_MODELS: Dict[str, Dict[str, str]] = {
 # Downloads that are not Hugging Face repositories, by the name the events
 # carry. Each answers is_present(), size_bytes(), location() and download()
 # (blocking; run in a thread) in place of is_model_cached / model_size_bytes /
-# hf_cache_path and the Whisper or embedding executor. One whose size is not
+# hf_cache_path and the embedding executor. One whose size is not
 # exact states how in SIZE_SOURCE, sent as the payload's size_source.
 _OTHER_DOWNLOADS: Dict[str, Any] = {
     camoufox_binary.DOWNLOAD_NAME: camoufox_binary,
@@ -229,7 +223,6 @@ _OTHER_DOWNLOADS: Dict[str, Any] = {
 # `voice-memory` extra. A model not listed is not checked.
 _VOICE_MEMORY_PACKAGE: Dict[str, str] = {
     "BAAI/bge-m3": "sentence_transformers",
-    "openai/whisper-large-v3-turbo": "transformers",
 }
 
 _HF_EMBEDDING_IGNORE_PATTERNS = (
@@ -331,8 +324,7 @@ class ModelDownloadService:
 
     def _allowed_model_names(self) -> set:
         """Every model name `download_model` may fetch: the measured-size
-        table, the Whisper model of every configured `local_whisper` provider,
-        the default embedding model, every agent profile's configured
+        table, the default embedding model, every agent profile's configured
         embedding model, and — the backstop for a name this session already
         asked the user about by some other path — everything `required` has
         already been broadcast for. Anything else is refused before any
@@ -348,13 +340,6 @@ class ModelDownloadService:
         allowed.add(GLINER_MODEL_NAME)
         allowed |= set(_OTHER_DOWNLOADS)
         allowed |= self._emitted_this_session
-
-        if self.llm_manager is not None:
-            for p in self.llm_manager.providers.values():
-                if p.config.get("type") == "local_whisper":
-                    model = p.config.get("model")
-                    if model:
-                        allowed.add(model)
 
         if self.firewall is not None:
             try:
@@ -434,11 +419,9 @@ class ModelDownloadService:
         package = _GRAPH_NER_PACKAGE.get(model_name)
         owner = optional_extra_fetcher.GRAPH_NER
         if package is None:
-            # `transformers` is owned by voice-memory, which graph-ner includes: a cut graph-ner
-            # leaves it whole (a plan only adds), so only voice-memory's marker holds it back here.
+            # voice-memory's packages are its own though graph-ner includes it: a cut graph-ner
+            # leaves them whole (a plan only adds), so only voice-memory's marker holds it back here.
             package, owner = _VOICE_MEMORY_PACKAGE.get(model_name), optional_extra_fetcher.VOICE_MEMORY
-        if package is None and self._provider_alias_for(model_name) is not None:
-            package = "transformers"
         if package is None:
             return None
         if owner.unfinished_install() or optional_extra_fetcher.package_missing(package):
@@ -587,16 +570,6 @@ class ModelDownloadService:
             self.settings.set_model_download_declined(model_name)
         self._set_status(model_name, "declined")
 
-    def _provider_alias_for(self, model_name: str) -> Optional[str]:
-        """The alias of the configured `local_whisper` provider serving
-        `model_name`, or None — mirrors the lookup `download_model` does."""
-        if self.llm_manager is None:
-            return None
-        for alias, p in self.llm_manager.providers.items():
-            if p.config.get("type") == "local_whisper" and p.config.get("model") == model_name:
-                return alias
-        return None
-
     async def _refuse_alias(self, model_name: str, reason: str) -> None:
         logger.warning("Not offering the %s download: %s", model_name, reason)
         await self.emit_failed(model_name, reason)
@@ -640,7 +613,7 @@ class ModelDownloadService:
             "purpose": entry["purpose"],
             "consequence_if_declined": entry["consequence_if_declined"],
             "on_decline": entry.get("on_decline", "degrade"),
-            "provider_alias": self._provider_alias_for(model_name),
+            "provider_alias": None,
         }
 
     async def reset_decline(self, model_name: str) -> bool:
@@ -891,7 +864,7 @@ class ModelDownloadService:
             logger.debug("broadcast_event(model_download_failed) failed", exc_info=True)
 
     async def download_embedding_model(self, model_name: Optional[str] = None) -> Dict[str, Any]:
-        """Mirrors voice_service.download_whisper_model: download in a thread.
+        """Download in a thread.
         The live provider keeps its instance and loads on its next call — a
         reset would leave agents holding the old one and load the model twice."""
         from .dpc_agent.memory import DEFAULT_EMBEDDING_MODEL
@@ -988,8 +961,8 @@ class ModelDownloadService:
         return {"status": "success", "model_name": model_name}
 
     async def download_model(self, model_name: str, provider_alias: Optional[str] = None) -> Dict[str, Any]:
-        """Dispatch: a named Whisper provider downloads through itself,
-        anything else goes through the embedding executor.
+        """Dispatch: a download module by its name, GLiNER, and anything else through the
+        embedding executor.
 
         Refuses first, before any network call, for a name that is not on the
         allow-list (finding A, 2026-09-24): this method used to fall through to
@@ -1009,10 +982,8 @@ class ModelDownloadService:
             self.release(model_name)
 
     def claim(self, model_name: str) -> bool:
-        """Mark `model_name` as downloading; False when it already is. Every
-        door that downloads — `download_model` and the older
-        `download_whisper_model` — goes through here, so one name is fetched
-        once at a time whichever command the UI sent."""
+        """Mark `model_name` as downloading; False when it already is: one name is
+        fetched once at a time whichever command the UI sent."""
         if model_name in self._in_flight:
             logger.info("Download of %s is already running, not starting a second", model_name)
             return False
@@ -1033,26 +1004,5 @@ class ModelDownloadService:
         from .dpc_agent.knowledge_graph import GLINER_MODEL_NAME
         if model_name == GLINER_MODEL_NAME or model_name in _GRAPH_NER_PACKAGE:
             return await self.download_gliner_model(model_name)
-
-        target_provider = None
-        if provider_alias and self.llm_manager and provider_alias in self.llm_manager.providers:
-            target_provider = self.llm_manager.providers[provider_alias]
-        elif self.llm_manager:
-            for p in self.llm_manager.providers.values():
-                if p.config.get("type") == "local_whisper" and p.config.get("model") == model_name:
-                    target_provider = p
-                    break
-
-        if target_provider is not None and target_provider.config.get("type") == "local_whisper":
-            if not hasattr(target_provider, "download_model_async"):
-                return {"status": "error", "error": f"Provider '{target_provider.alias}' doesn't support model download"}
-            await self.emit_started(model_name)
-            async with self.hf_progress(model_name):
-                result = await target_provider.download_model_async()
-            if result.get("success"):
-                await self.emit_completed(model_name)
-                return {"status": "success", "model_name": model_name}
-            await self.emit_failed(model_name, result.get("message", "download failed"))
-            return {"status": "error", "error": result.get("message")}
 
         return await self.download_embedding_model(model_name)

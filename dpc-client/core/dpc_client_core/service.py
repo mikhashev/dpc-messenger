@@ -1302,22 +1302,16 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         self.llm_manager = LLMManager(home / PROVIDERS_CONFIG)
         from .providers.whisper_provider import (
             set_audiocpp_source,
-            set_circuit_open_listener,
             set_cpu_route_source,
             set_idle_unload_source,
-            set_model_child_source,
             set_unloaded_listener,
-            set_whisper_child_idle_source,
         )
         set_idle_unload_source(self.settings.get_local_transcription_idle_unload_s)
-        set_model_child_source(self.settings.get_background_models_model_child)
-        set_whisper_child_idle_source(self.settings.get_background_models_whisper_idle_s)
         set_cpu_route_source(self.settings.get_local_transcription_cpu_route)
-        # Whisper on audio.cpp when its binary and package are here (`[music] audiocpp_binary`, `audiocpp_models_dir`).
+        # Local Whisper runs on audio.cpp (`[music] audiocpp_binary`, `audiocpp_models_dir`).
         from .music import audiocpp as _audiocpp
         set_audiocpp_source(lambda: _audiocpp.read_config(self.settings.get, home), home)
         set_unloaded_listener(self._on_whisper_unloaded)
-        set_circuit_open_listener(self._on_model_child_circuit_open)
         from .managers.comfyui_card import (
             set_comfyui_api_url_source,
             set_comfyui_idle_unload_source,
@@ -2575,23 +2569,13 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             logger.info("Stopping Discord bot...")
             await self.discord_service.stop()
 
-        # Unload Whisper model (and any child / CPU twin child) before shutdown
+        # Stop each Whisper alias's audio.cpp server (and its CPU twin's) before shutdown
         try:
             for alias, provider in self.llm_manager.providers.items():
                 if provider.config.get('type') == 'local_whisper':
                     twin = getattr(provider, '_cpu_twin', None)
-                    twin_loaded = bool(
-                        twin is not None
-                        and (
-                            (hasattr(twin, 'is_model_loaded') and twin.is_model_loaded())
-                            or getattr(twin, '_child', None) is not None
-                        )
-                    )
-                    if (
-                        (hasattr(provider, 'is_model_loaded') and provider.is_model_loaded())
-                        or getattr(provider, '_child', None) is not None
-                        or twin_loaded
-                    ):
+                    if any(p is not None and hasattr(p, 'is_model_loaded') and p.is_model_loaded()
+                           for p in (provider, twin)):
                         logger.info(f"Unloading Whisper model during shutdown: {alias}")
                         if hasattr(provider, 'shutdown_unload'):
                             await provider.shutdown_unload()
@@ -4341,7 +4325,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
     def _on_model_child_circuit_open(
         self, model_name: str, death_count: int, cooldown_s: float, _log_tail: str
     ) -> None:
-        """Notify connected UI clients when a model child (Whisper, GLiNER, the embedding model)
+        """Notify connected UI clients when a model child (GLiNER, the embedding model)
         crashes repeatedly (ADR-055 D4)."""
         from .dpc_agent.gliner_model_child import CARD_CHILD_NAME
 
@@ -4365,7 +4349,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                        f"memory search answers from text only meanwhile. Check the model child "
                        f"log for details.")
         else:
-            title = "Entity Extraction Paused" if name.startswith("gliner") else "Voice Transcription Paused"
+            title = "Entity Extraction Paused"
             message = (f"{name} restarted {death_count} times and is paused for {cooldown}s. "
                        f"Check the model child log for details.")
         self._schedule_ui_broadcast(
@@ -6034,7 +6018,8 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                         # download. No mention of "the dialog": this text also reaches
                         # Telegram, which has none (telegram_coordinator.py).
                         raise ValueError(
-                            f"Model '{error_details.model_name}' is not downloaded yet. "
+                            f"{getattr(error_details, 'display_name', None) or error_details.model_name} "
+                            f"is not downloaded yet. "
                             f"Confirm the download in the D-PC Messenger app to proceed."
                         ) from local_error
 

@@ -203,11 +203,8 @@ def _check_model_files_dir(raw: str) -> Path:
 # ADR-052, item 7's carrier (Mike, 2026-11-23). {(section, key): (default, comment)}
 _SEEDED_KEYS: Dict[tuple, tuple] = {
     ('background_models', 'model_child'): (
-        'false', 'Run background models (Whisper, GLiNER and bge-m3) in an isolated child process '
+        'false', 'Run background models (GLiNER and bge-m3) in an isolated child process '
                  'that exits when idle to return memory (ADR-055); false keeps the in-process path'),
-    ('background_models', 'whisper_idle_s'): (
-        '30', 'Exit an idle Whisper model child (and its CPU twin unless cpu_idle_unload_s is set) '
-              'after this many seconds without calls (ADR-055 D2); 0 = never'),
     ('background_models', 'gliner_idle_s'): (
         '30', 'Exit an idle GLiNER model child after this many seconds without calls (ADR-055 D2); '
               'the card child exits when its stint ends; 0 = never'),
@@ -219,7 +216,7 @@ _SEEDED_KEYS: Dict[tuple, tuple] = {
     ('knowledge_graph', 'gliner_idle_unload_s'): (
         '300', 'Unload the GLiNER entity model (frees RAM/VRAM) after this many idle seconds; 0 = never'),
     ('local_transcription', 'idle_unload_s'): (
-        '300', 'Unload the model (frees VRAM) after this many idle seconds; 0 = never'),
+        '300', 'Stop the audio.cpp server of local Whisper (frees VRAM) after this many idle seconds; 0 = never'),
     ('local_transcription', 'queue_wait_s'): (
         '600', "How long a person's transcription may wait in line for the GPU; 0 = do not wait"),
     # ADR-052 L12 (S3d): item 9 (cpu_max_s, cpu_contention_factor) and Mike #71 (cpu_max_audio_s).
@@ -703,8 +700,7 @@ class Settings:
         }
 
         self._config['background_models'] = {
-            'model_child': _SEEDED_KEYS[('background_models', 'model_child')][0],  # Run background models (Whisper, GLiNER and bge-m3) in an isolated child process that exits when idle to return memory (ADR-055); false keeps the in-process path
-            'whisper_idle_s': _SEEDED_KEYS[('background_models', 'whisper_idle_s')][0],  # Exit an idle Whisper model child (and its CPU twin unless cpu_idle_unload_s is set) after this many seconds without calls (ADR-055 D2); 0 = never
+            'model_child': _SEEDED_KEYS[('background_models', 'model_child')][0],  # Run background models (GLiNER and bge-m3) in an isolated child process that exits when idle to return memory (ADR-055); false keeps the in-process path
             'gliner_idle_s': _SEEDED_KEYS[('background_models', 'gliner_idle_s')][0],  # Exit an idle GLiNER model child after this many seconds without calls (ADR-055 D2); the card child exits when its stint ends; 0 = never
             'embedding_idle_s': _SEEDED_KEYS[('background_models', 'embedding_idle_s')][0]  # Exit an idle embedding model (bge-m3) child after this many seconds without calls (ADR-055 D2); the card child exits when its stint ends; 0 = never
         }
@@ -745,7 +741,7 @@ class Settings:
             'peer_result_hold_h': '24',  # Hours a peer's music call stays held on this node once it is no longer running (ADR-054 D5, D7): an output the peer did not take, or a failure, so the same request is answered again and never run twice. A positive number; a bad value falls back to 24 with a warning
             'lrclib_enabled': 'true',  # Allow the explicit "Find on LRCLIB" lookup (sends artist, title, album and duration to lrclib.net); false hides it. The automatic lyrics chain never goes online
             'default_engine': _SEEDED_KEYS[('music', 'default_engine')][0],  # Default music generation engine for new jobs (yue2 or acestep)
-            'auto_align_lyrics': _SEEDED_KEYS[('music', 'auto_align_lyrics')][0],  # Align generated vocal takes' known lyrics to audio, on the transcriber [music] lyrics_transcriber names: GigaAM v4 on audio.cpp when chosen and able (Russian and English lyrics), else local Whisper when available (writes synced .lrc + library lyrics)
+            'auto_align_lyrics': _SEEDED_KEYS[('music', 'auto_align_lyrics')][0],  # Align generated vocal takes' known lyrics to audio, on the transcriber [music] lyrics_transcriber names: GigaAM v4 on audio.cpp when chosen and able (Russian and English lyrics), else local Whisper when its audio.cpp package is here (writes synced .lrc + library lyrics)
             'lyrics_transcriber': 'whisper',  # What the music player's lyrics Transcribe recognises the words with: whisper (the voice provider, today's path), qwen3_asr (Qwen3-ASR on audio.cpp) or gigaam_asr (GigaAM v4 on audio.cpp, Russian and English). With qwen3_asr or gigaam_asr the track's vocals are separated first (Mel-Band RoFormer on audio.cpp), and a missing server or package is a refusal, never a Whisper run behind your back. With gigaam_asr, Align, Auto-align and same-style's section words and takes also hear on GigaAM (word times, Russian and English lyrics only; another language, a missing package, or a model that answers a text with no word times goes to Whisper as before, and a silent answer is `no_speech`); qwen3_asr never serves them (its word times need a forced aligner). Read at every call; it governs only the player's lyrics, not chat or voice transcription. Stays whisper until DPC installs the audio.cpp server itself; then the default becomes qwen3_asr
             'yue2_models_dir': '',  # Legacy YuE2 folder kept for in-place reuse of pinned audio tokenizer / MERT files, default loras/ parent, and audio.cpp adapter split cache (.split-audiocpp). Empty = <DPC home>/models/music/yue2
             'yue2_adapters_dir': '',  # The LoRA adapters folder (one level: .safetensors files, or folders holding one). Empty = <yue2_models_dir>/loras/ruach-voices/voices. DPC splits each into music and sound halves under <yue2_models_dir>/loras/.split-audiocpp (audio.cpp)
@@ -800,7 +796,7 @@ class Settings:
             'fallback_to_openai': 'true',  # Fallback to OpenAI API if local fails
             'max_file_size_mb': '25',  # Deprecated fallback when max_duration_seconds is empty: max audio file size in MB for local transcription
             'max_duration_seconds': _SEEDED_KEYS[('local_transcription', 'max_duration_seconds')][0],  # Max audio duration in seconds for local Whisper; 0 = unlimited, empty = legacy max_file_size_mb
-            'idle_unload_s': _SEEDED_KEYS[('local_transcription', 'idle_unload_s')][0],  # Unload the model (frees VRAM) after this many idle seconds; 0 = never
+            'idle_unload_s': _SEEDED_KEYS[('local_transcription', 'idle_unload_s')][0],  # Stop the audio.cpp server of local Whisper (frees VRAM) after this many idle seconds; 0 = never
             'queue_wait_s': _SEEDED_KEYS[('local_transcription', 'queue_wait_s')][0],  # How long a person's transcription may wait in line for the GPU; 0 = do not wait
             'cpu_max_s': _SEEDED_KEYS[('local_transcription', 'cpu_max_s')][0],  # The CPU takes a transcription only when its estimate is within this many seconds; 0 = never use the CPU
             'cpu_max_audio_s': _SEEDED_KEYS[('local_transcription', 'cpu_max_audio_s')][0],  # Audio longer than this never goes to the CPU; 0 = never use the CPU
@@ -1165,21 +1161,19 @@ class Settings:
         shows them (A-NODE-HAS-NO-ONE-SWITCH-THAT-KEEPS-ITS-BACKGROUND-MODELS-OFF-THE-GPU):
         where the embedding model runs, where the GLiNER entity model runs, which
         store the agent graphs use, plus ADR-055 `[background_models]` `model_child`,
-        `whisper_idle_s`, `gliner_idle_s` and `embedding_idle_s`. `embedding_device` is handed to the
+        `gliner_idle_s` and `embedding_idle_s`. `embedding_device` is handed to the
         memory module once
         at service start, so a written value is in force at the next start; the two
         `[knowledge_graph]` keys are read at each graph open, and the GLiNER model, once
         loaded, stays where it is for the process (`_get_gliner_model` warns and ignores
-        a later device); `model_child` takes effect on the next Whisper load, the next
-        GLiNER pass and the next embedding call, `whisper_idle_s` on the next idle schedule,
-        `gliner_idle_s` on the next GLiNER pass and `embedding_idle_s` on the next embedding
+        a later device); `model_child` takes effect on the next
+        GLiNER pass and the next embedding call, `gliner_idle_s` on the next GLiNER pass and `embedding_idle_s` on the next embedding
         call — the form says so per key."""
         return {
             "embedding_device": self.get_embedding_device(),
             "gliner_device": self.get_gliner_device(),
             "backend": self.get_kg_backend(),
             "model_child": self.get_background_models_model_child(),
-            "whisper_idle_s": self.get_background_models_whisper_idle_s(),
             "gliner_idle_s": self.get_background_models_gliner_idle_s(),
             "embedding_idle_s": self.get_background_models_embedding_idle_s(),
         }
@@ -1210,15 +1204,14 @@ class Settings:
     def set_background_model_settings(
         self, embedding_device: Optional[str] = None, gliner_device: Optional[str] = None,
         backend: Optional[str] = None, model_child: Any = _UNSET,
-        whisper_idle_s: Any = _UNSET, gliner_idle_s: Any = _UNSET,
-        embedding_idle_s: Any = _UNSET,
+        gliner_idle_s: Any = _UNSET, embedding_idle_s: Any = _UNSET,
     ) -> None:
         """Write the node-level background-model keys; a left-out key keeps its stored value.
 
         ValueError, one sentence, and nothing written, unless each given value is one its
         reader knows: `embedding_device` auto, cpu, cuda or mps; `gliner_device` auto, cpu
         or cuda (no mps — the reader's set, not a guess); `backend` sqlite or grafeo;
-        `model_child` bool; `whisper_idle_s`, `gliner_idle_s` and `embedding_idle_s` finite
+        `model_child` bool; `gliner_idle_s` and `embedding_idle_s` finite
         numbers >= 0 (0 = never).
         The readers fall back silently on an unknown stored value, so the writer is where a typo
         is stopped."""
@@ -1241,9 +1234,6 @@ class Settings:
             if not isinstance(model_child, bool):
                 raise ValueError("model_child must be true or false.")
             writes.append(('background_models', 'model_child', 'true' if model_child else 'false'))
-        if whisper_idle_s is not _UNSET:
-            writes.append(('background_models', 'whisper_idle_s',
-                           self._idle_seconds_text('whisper_idle_s', whisper_idle_s)))
         if gliner_idle_s is not _UNSET:
             writes.append(('background_models', 'gliner_idle_s',
                            self._idle_seconds_text('gliner_idle_s', gliner_idle_s)))
@@ -2371,20 +2361,6 @@ class Settings:
             return False
         logger.warning("[background_models] model_child is unreadable (%r); using %s", raw, default)
         return default.lower() in ('true', '1', 'yes', 'on')
-
-    def get_background_models_whisper_idle_s(self) -> float:
-        """`[background_models] whisper_idle_s`: seconds after the last transcription before an
-        idle Whisper model child exits (`30` by default, 0 = never; ADR-055 D2)."""
-        default = _SEEDED_KEYS[('background_models', 'whisper_idle_s')][0]
-        raw = self.get('background_models', 'whisper_idle_s', default)
-        try:
-            value = float(str(raw).strip())
-            if not math.isfinite(value):
-                raise ValueError(raw)
-        except (TypeError, ValueError):
-            logger.warning("[background_models] whisper_idle_s is unreadable (%r); using %s", raw, default)
-            return float(default)
-        return value if value > 0 else 0.0
 
     def get_background_models_gliner_idle_s(self) -> float:
         """`[background_models] gliner_idle_s`: seconds after the last GLiNER call before an idle

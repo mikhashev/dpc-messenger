@@ -592,18 +592,18 @@ class OptionalExtra:
             _INSTALL_LOCK.release()
 
 
-# What the voice and memory paths import: Whisper (providers/whisper_provider.py) takes torch,
-# transformers, soundfile and librosa; memory search (dpc_agent/memory.py, faiss_index.py) takes
-# sentence_transformers, torch and faiss. accelerate and sentencepiece ride along in the extra
-# but nothing here imports them by name.
-VOICE_MEMORY_IMPORTS = ("torch", "transformers", "sentence_transformers", "faiss", "librosa", "soundfile")
+# What the extra's readers import: memory search (dpc_agent/memory.py, faiss_index.py) takes sentence_transformers,
+# transformers, torch and faiss; local Whisper (providers/whisper_provider.py) runs on audio.cpp and takes only
+# soundfile, for an audio's length where ffprobe does not read it. sentencepiece rides along in the extra but nothing
+# here imports it by name.
+VOICE_MEMORY_IMPORTS = ("torch", "transformers", "sentence_transformers", "faiss", "soundfile")
 
 VOICE_MEMORY = OptionalExtra(
     name="voice-memory",
-    purpose=("Agent memory search (bge-m3) and local Whisper voice transcription: the voice-memory extra, "
-             "torch with CUDA where it has it, transformers, sentence-transformers and faiss, installed into "
-             "DPC's own Python environment with uv"),
-    consequence="Memory search and local voice transcription stay off; DPC keeps working without them.",
+    purpose=("Agent memory search (bge-m3): the voice-memory extra, torch with CUDA where it has it, transformers, "
+             "sentence-transformers and faiss, installed into DPC's own Python environment with uv. Voice messages "
+             "do not need it: local Whisper runs on audio.cpp"),
+    consequence="Memory search by meaning stays off; DPC keeps working without it.",
     imports=VOICE_MEMORY_IMPORTS,
 )
 

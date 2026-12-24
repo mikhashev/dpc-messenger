@@ -310,8 +310,8 @@ PURPOSE = ("making songs, separating vocals from music, writing down lyrics, des
            + (f". It is fast on an NVIDIA RTX 20 series card or newer with driver {CUDA_DRIVER} or newer; "
               "without one it runs on the processor, which is much slower" if sys.platform == "win32" else ""))
 CONSEQUENCE_IF_DECLINED = (
-    "Without it the music models that run on audio.cpp stay unavailable; voice messages are transcribed by the "
-    "transformers Whisper, if it is installed."
+    "Without it the music models that run on audio.cpp stay unavailable, and this computer does not turn voice "
+    "messages into text itself; a cloud or a peer's voice provider still works."
 )
 LICENCE = {
     "key": "apache-2.0",

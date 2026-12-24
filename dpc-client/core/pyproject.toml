@@ -67,13 +67,13 @@ pdf = [
     "pypdfium2>=5.0,<5.12; sys_platform == 'darwin' and platform_machine == 'x86_64'",
 ]
 # The machine-learning stack, off the default install (Mike's call, 2026-10-31).
-# Local Whisper voice transcription (torch, transformers, accelerate, librosa,
-# soundfile, sentencepiece) and agent memory search (sentence-transformers with
-# bge-m3, faiss-cpu). Without it the client starts, chats, and everything else
-# works; those two features say what is missing instead of failing in silence.
-# The CUDA build of torch is the bulk of the default install on Windows and
-# Linux, which is why a machine that never transcribes or searches memory should
-# not carry it.
+# Agent memory search (sentence-transformers with bge-m3 on torch and
+# transformers, faiss-cpu). Without it the client starts, chats, and everything
+# else works; memory search says what is missing instead of failing in silence.
+# Local Whisper runs on audio.cpp and needs none of this; it reads an audio's
+# length with soundfile where ffprobe does not. The CUDA build of torch is the
+# bulk of the install on Windows and Linux, which is why a machine that never
+# searches memory should not carry it.
 #
 # `uv sync --all-extras` installs this on every OS and stays safe because each
 # line carries its own platform marker: torch and what needs it keep the
@@ -85,15 +85,9 @@ voice-memory = [
     "huggingface-hub>=0.23.0,<1.0.0",
     "sentencepiece>=0.2.0,<0.3.0",
     "torch>=2.7.0,<3.0.0; sys_platform != 'darwin' or platform_machine != 'x86_64'",
-    "accelerate>=0.34.0,<1.0.0; sys_platform != 'darwin' or platform_machine != 'x86_64'",
-    "librosa>=0.10.0,<1.0.0; sys_platform != 'darwin' or platform_machine != 'x86_64'",
     "soundfile>=0.12.0,<1.0.0",
     "sentence-transformers>=5.4.1; sys_platform != 'darwin' or platform_machine != 'x86_64'",
     "faiss-cpu>=1.8; sys_platform != 'darwin' or platform_machine != 'x86_64'",
-]
-mlx = [
-    "mlx>=0.4.0; sys_platform == 'darwin' and platform_machine == 'arm64'",
-    "mlx-whisper>=0.2.0; sys_platform == 'darwin' and platform_machine == 'arm64'",
 ]
 browser = [
     # <0.5: camoufox_binary.py subclasses the 0.4 fetcher and reads its Version;

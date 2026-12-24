@@ -6,7 +6,7 @@ between Telegram and DPC Messenger formats.
 
 Key Features:
 - Bidirectional message translation (Telegram ↔ DPC)
-- Voice message transcription using LocalWhisperProvider
+- Voice message transcription using local Whisper
 - Conversation mapping (telegram_chat_id ↔ dpc_conversation_id)
 - Message routing to conversation monitors
 - Two-way bridge support (forward to P2P peers)
@@ -674,7 +674,7 @@ class TelegramBridge:
         Flow:
         1. Download voice file from Telegram
         2. Save to ~/.dpc/conversations/telegram-{chat_id}/files/
-        3. Transcribe using LocalWhisperProvider
+        3. Transcribe using local Whisper
         4. Send transcription back to Telegram
         5. Create voice attachment in DPC
 

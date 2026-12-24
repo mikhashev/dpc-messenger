@@ -2379,7 +2379,8 @@ AUTO_LANGUAGE_MARK = "<|auto|>"
 AUTO_UNSUPPORTED_CODE = "language_auto_unsupported"
 AUTO_UNSUPPORTED = ("this audio.cpp build cannot detect the language of speech (it has no language=auto): without a "
                     "language audio.cpp's Whisper hears English and turns other speech into an English translation, so "
-                    "DPC does not ask it for one. Use DPC's own audio.cpp build, or set a language on the voice provider "
+                    "DPC does not ask it for one. Use DPC's own audio.cpp build (clear [music] audiocpp_binary in the "
+                    "Music Player's engine settings and press Download there), or set a language on the voice provider "
                     "(its `language`, for example ru)")
 # The words of a sentence's end; a segment of the answer closes after one, or at the longest span below.
 _SENTENCE_END = (".", "?", "!", "\u2026", "\u3002", "\uff1f", "\uff01")
@@ -2443,8 +2444,13 @@ def transcriber_slug(alias: str, cpu: bool = False) -> str:
     return slug + ("-cpu" if cpu else "")
 
 
+def transcriber_lease_name(alias: str) -> str:
+    """The holder an alias's transcription server stands in the card queue under."""
+    return f"whisper:{alias}:audio.cpp"
+
+
 def _shares_with_music(holder: Any) -> bool:
-    """L11's one cell (as `providers/whisper_provider.py`): a Whisper lease may be granted beside a busy music lease,
+    """L11's one cell (decision 6, Mike #68): a Whisper lease may be granted beside a busy music lease,
     never beside another Whisper, an embedder or a supervisor."""
     return getattr(holder, "kind", None) == "music"
 
@@ -2526,10 +2532,8 @@ class AudioCppTranscriber(AudioCppServer):
     song generation on the music server nor unloads its model. What is its own, so that no sweep, lease or file of the
     music server is touched:
 
-    - **its card lease** `whisper:<alias>:audio.cpp`, kind `transcription`, the `shares_with` rule Whisper's own lease has
-      (beside a busy music lease when the arithmetic fits: it declares `WHISPER_VRAM_MIB`, so L11 has a figure to fit);
-      the transformers Whisper keeps `whisper:<alias>`, and the two
-      exclude each other in the card queue like any two holders. A CPU twin (`cpu=True`, `--backend cpu`) holds no lease
+    - **its card lease** `whisper:<alias>:audio.cpp`, kind `transcription`, beside a busy music lease when the
+      arithmetic fits (`_shares_with_music`: it declares `WHISPER_VRAM_MIB`, so L11 has a figure to fit). A CPU twin (`cpu=True`, `--backend cpu`) holds no lease
       (`NoCard`);
     - its config (`temp/audiocpp_whisper_<alias>.json`), log (`logs/audiocpp-whisper-<alias>.log`), identity cache and
       input folder (`temp/audio-cpp-whisper-<alias>/`), so `sweep_inputs` at its start and stop removes only its own
@@ -2563,6 +2567,19 @@ class AudioCppTranscriber(AudioCppServer):
         # second request up to its busy timeout), and the stop a cancelled run left under way: the next call waits for it.
         self._run_gate: Optional[asyncio.Lock] = None
         self._cancel_stop: Optional["asyncio.Future[None]"] = None
+        # The calls holding the card now: `[expected seconds or None, when its run began or None]` (`_card_eta`).
+        self._holding: List[List[Optional[float]]] = []
+
+    def _card_eta(self) -> Optional[float]:
+        """The lease's `eta_s` (ADR-052 L10): the seconds of work left of the calls holding the card, one after another as
+        the gate runs them. None, unknown, when one has no estimate or has outrun it."""
+        left = 0.0
+        for expected, began in self._holding:
+            rest = None if expected is None else expected - (0.0 if began is None else time.monotonic() - began)
+            if rest is None or rest <= 0:
+                return None
+            left += rest
+        return left or None
 
     # -- what is its own ---------------------------------------------------------
 
@@ -2571,9 +2588,9 @@ class AudioCppTranscriber(AudioCppServer):
             return NoCard()
         from ..managers.card_lease import CardLease
         return CardLease(
-            f"whisper:{self.alias}:audio.cpp", kind="transcription", engine=ENGINE_ID, display=self.DISPLAY,
+            transcriber_lease_name(self.alias), kind="transcription", engine=ENGINE_ID, display=self.DISPLAY,
             vram_mib=WHISPER_VRAM_MIB, yield_cost="engine", on_yield=self._yield_card, waits_for_engines=True,
-            shares_with=_shares_with_music, stop_hint="It lets go when idle; Stop stops it now.",
+            shares_with=_shares_with_music, eta_s=self._card_eta, stop_hint="It lets go when idle; Stop stops it now.",
             yield_bound_s=2 * _stop_grace_s())
 
     @property
@@ -2596,8 +2613,8 @@ class AudioCppTranscriber(AudioCppServer):
     def problem(self) -> Optional[str]:
         """Why this server cannot hear a call now, without paths, or None when it can: the binary and the package are
         here and the package is the one DPC pins, and ffmpeg is on PATH (audio.cpp takes WAV only at the model's rate,
-        and DPC converts with ffmpeg; the transformers Whisper decodes without it). A reason sends the call to the
-        transformers path. Blocking (a few `stat`s; the package's hash once per size and mtime): call it in a thread."""
+        and DPC converts with ffmpeg). The provider turns a reason into the call's error or a download the person is
+        asked about (`providers/whisper_provider.py` `_cannot_hear`). Blocking (a few `stat`s; the package's hash once per size and mtime): call it in a thread."""
         why = self.whisper_problem()
         if why:
             return why
@@ -2606,7 +2623,7 @@ class AudioCppTranscriber(AudioCppServer):
             return why
         if not MediaTools.discover().ffmpeg:
             return ("ffmpeg is not on PATH; audio.cpp takes WAV only at the model's own rate, and DPC converts its "
-                    "input with ffmpeg")
+                    "input with ffmpeg (install ffmpeg)")
         return None
 
     # -- one call ------------------------------------------------------------------
@@ -2615,7 +2632,8 @@ class AudioCppTranscriber(AudioCppServer):
                          purpose: str = "transcription", wait_s: Optional[float] = None,
                          expected_s: Optional[float] = None,
                          on_wait: Optional[Callable[[Dict[str, Any]], None]] = None,
-                         check: Optional[Callable[[], Any]] = None, song: bool = False) -> Dict[str, Any]:
+                         check: Optional[Callable[[], Any]] = None, song: bool = False,
+                         on_heard: Optional[Callable[[bool, float], None]] = None) -> Dict[str, Any]:
         """Hear `source`, a voice recording whole, a `song` in windows of its own (`_hear_a_song`). Whole: no voice-activity detection, audio.cpp's Whisper windows it itself, 30 s at a time with
         the previous words as context (docs/models/crisperwhisper.md; Mike's call, team chat 942). The language is
         `auto` unless the caller gave one, which is passed on as it is; a binary that refuses `auto` is explained
@@ -2625,7 +2643,10 @@ class AudioCppTranscriber(AudioCppServer):
 
         The answer is the provider's: `text`, `language` (what the server detected, else the one asked), `duration`,
         `provider`, `segments` (`start`, `end`, `text`, cut from the word times) and `words` (`word`, `start`, `end`
-        in seconds; [] when the server gave none), which the music player aligns lyrics by."""
+        in seconds; [] when the server gave none), which the music player aligns lyrics by. `check` is asked once more
+        at the grant, before the server starts (a peer that left, ADR-052 L13 point 3). `on_heard(cold, seconds)` is told
+        how long a call that was heard took once it had the server, the wait for the card left out, and whether it
+        started it."""
         lang = "auto" if language is None or not str(language).strip() else str(language).strip()
         if lang.lower() == "auto":
             lang = "auto"
@@ -2634,6 +2655,7 @@ class AudioCppTranscriber(AudioCppServer):
         registration = self.whisper_registration()
         timeout = self._run_timeout_s(audio_s)
         sent = False
+        held: List[Optional[float]] = [expected_s, None]
 
         def request_goes_out() -> None:
             nonlocal sent
@@ -2642,9 +2664,14 @@ class AudioCppTranscriber(AudioCppServer):
         try:
             async with self.in_use(purpose, wait_s=wait_s, expected_s=expected_s, on_wait=on_wait, check=check,
                                    vram_mib=WHISPER_VRAM_MIB):
+                self._holding.append(held)
                 async with self._the_run_gate():
+                    held[1] = time.monotonic()
                     try:
                         await self._finish_cancel_stop()
+                        if check is not None:
+                            await check()
+                        cold, began = not self.alive(), time.monotonic()
                         try:
                             await self.start(models=[registration])
                         except MusicEngineError as exc:
@@ -2655,7 +2682,10 @@ class AudioCppTranscriber(AudioCppServer):
                                 def answered() -> None:
                                     nonlocal sent
                                     sent = False
-                                return await self._hear_a_song(Path(source), lang, audio_s, request_goes_out, answered)
+                                answer = await self._hear_a_song(Path(source), lang, audio_s, request_goes_out, answered)
+                                if on_heard is not None:
+                                    on_heard(cold, time.monotonic() - began)
+                                return answer
                             try:
                                 result = await self.run_task(WHISPER_MODEL_ID, request, source=Path(source),
                                                              rate=WHISPER_INPUT_RATE, channels=1, timeout_s=timeout,
@@ -2680,6 +2710,8 @@ class AudioCppTranscriber(AudioCppServer):
                                 # request went out (the conversion) left nothing there.
                                 await self._stop_for_an_abandoned_run()
                             raise
+                        if on_heard is not None:
+                            on_heard(cold, time.monotonic() - began)
                     except asyncio.CancelledError:
                         # audio.cpp has no cancel for a run: stop the server (as a music job's cancel does) so the card is
                         # free at once, but only when this call's own request reached it; a call cancelled in the lease's
@@ -2692,6 +2724,7 @@ class AudioCppTranscriber(AudioCppServer):
                                 pass   # cancelled again: the stop goes on, and the next call waits for it
                         raise
         finally:
+            self._holding = [call for call in self._holding if call is not held]
             self.card_lease.release_when_empty("audio.cpp Whisper: the call ended with no server running",
                                                holds=self.alive)
         return self._answer(result, lang, audio_s)
@@ -2777,9 +2810,8 @@ class AudioCppTranscriber(AudioCppServer):
 
     def _run_timeout_s(self, audio_s: Optional[float]) -> Optional[float]:
         """The most one request may take, from the audio's length; None (the upload's own bound) when it is not known.
-        A GPU server hears at 10x real time or better; DPC's measured CPU figures for Whisper are about real time
-        (`providers/whisper_provider.py` `_START_FIGURES`, from 0.9x) and audio.cpp's CPU speed is unmeasured, so a
-        CPU server gets the bound the transformers child has (6 times the audio plus 300 s) rather than twice it."""
+        A GPU server hears at 30x real time or better (measured on an RTX PRO 4500); audio.cpp's CPU speed is
+        unmeasured, so a CPU server gets 6 times the audio plus 300 s rather than twice the audio."""
         if not isinstance(audio_s, (int, float)) or isinstance(audio_s, bool) or audio_s <= 0:
             return None
         return 300.0 + 6.0 * float(audio_s) if self.cpu else 120.0 + 2.0 * float(audio_s)

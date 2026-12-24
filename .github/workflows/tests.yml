@@ -42,7 +42,7 @@ jobs:
       # Extras rather than skip-if-missing: 31 of the 35 failures on 2026-08-27
       # were these packages missing, and a skip would hide 31 tests that run
       # here perfectly well. camoufox's Firefox build is not fetched: no test
-      # here launches it. mlx stays out — Apple Silicon only.
+      # here launches it.
       #
       # This stays a hand-written list where the release form is `--all-extras`,
       # and the difference is the point: the release describes a whole

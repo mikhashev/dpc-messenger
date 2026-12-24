@@ -219,8 +219,8 @@ def _positive(value: Any) -> Optional[float]:
 def seconds_from_ratio(audio_s: Any, audio_s_per_wall_s: Any) -> Optional[float]:
     """Wall-clock seconds a piece of audio takes at a measured real-time ratio, or None for unknown.
 
-    The ratio's orientation (ADR-052 L10) is **audio seconds per wall second**, the number
-    `whisper_provider._realtime_ratio` prints (`duration / elapsed`): 20 means 20 s of audio per
+    The ratio's orientation (ADR-052 L10) is **audio seconds per wall second**
+    (`duration / elapsed`): 20 means 20 s of audio per
     second of work. So the time is a DIVISION, `audio_s / ratio`: 30 s of audio at 20x is 1.5 s (a
     multiplication would say 600 s). A missing, zero, negative or NaN figure on either side is
     unknown, never 0 (L10): the estimate then stays unknown and a peer is refused. The provider

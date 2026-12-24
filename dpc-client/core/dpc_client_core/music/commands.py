@@ -23,11 +23,11 @@ existing transcription the way a voice message does, with the same provider choi
   `[local_transcription] enabled` (default on);
 - a `local_whisper` provider is called as `provider.transcribe(path, release_if_loaded_here=True)`, the call
   `service.transcribe_audio` and the agent's `transcribe_audio_file` make: the provider
-  loads its own model under its own lock, and its result carries Whisper's segment
-  timestamps (`return_timestamps=True`, a9e2c8c3). When `[local_transcription] max_duration_seconds`
+  asks its own audio.cpp server (`audiocpp.AudioCppTranscriber`), and its result carries the time of each
+  line and word. When `[local_transcription] max_duration_seconds`
   is set (> 0), tracks are checked by probed duration instead of file size (0 = unlimited);
   when empty/unset, the legacy `[local_transcription] max_file_size_mb` (default 25) cap
-  applies. A model
+  applies. An audio.cpp server or Whisper package
   that is not downloaded yet raises the same download-consent dialog
   (`model_download_service.maybe_emit_required`) and the click answers
   `model_not_downloaded`. A local failure is reported, not retried elsewhere: the
@@ -38,19 +38,14 @@ existing transcription the way a voice message does, with the same provider choi
   limits (`[voice_messages] max_size_mb`, default 10) and fallbacks. That path answers
   text only, so the lyrics come back unsynced (`synced: false`).
 
-Whisper is an in-process model, not a local engine, so the ADR-044 card queue does not
-gate it; the provider's lock and its CUDA out-of-memory message are the gates it has.
+Whisper's server stands in the card queue as `whisper:<alias>:audio.cpp`, apart from the music engine
+(`music:audiocpp`), so the two may share the card (ADR-052 L11).
 
 **Unload after the run** (Mike, 2026-11-20): the person picks CPU or GPU in the provider's
-`device`; whichever it is, a Transcribe run that loaded the model unloads it when the run
-ends, with success or an error (`provider.transcribe(..., release_if_loaded_here=True)`,
-which decides "loaded here" under its own lock and then calls `unload_if_idle()`: on CUDA the weights go to the
-CPU, are dropped and `torch.cuda.empty_cache()` frees the ~3 GB; on CPU the pipeline is
-dropped; on MLX mlx_whisper's cached model is dropped). A model that was already loaded
-when the run started (voice auto-transcribe keeps it warm; `[local_transcription]
-idle_unload_s` frees it later) stays loaded, and so does one
-another transcription is using at that moment: the provider counts its running
-transcriptions under its load lock and refuses the unload while any is running.
+`device`; whichever it is, a Transcribe run that started the server stops it when the run
+ends, with success or an error (`provider.transcribe(..., release_if_loaded_here=True)`). A server that was already
+running when the run started (voice auto-transcribe keeps it warm; `[local_transcription]
+idle_unload_s` stops it later) stays, and so does one another transcription is using at that moment.
 
 **The lyrics transcriber** (`[music] lyrics_transcriber`, `whisper` by default; Mike's call, team chat 850-858,
 2026-12-19): `whisper` is the path above. `qwen3_asr` and `gigaam_asr` run on audio.cpp
@@ -970,24 +965,21 @@ class MusicCommandsMixin:
         from ..providers.whisper_provider import (
             LocalWhisperProvider,
             asks_for_the_card,
+            audiocpp_whisper_is_here,
             card_ask,
             card_wait_words,
             transcribe_with_route,
         )
+        from .audiocpp import transcriber_lease_name
         from .lyrics import show_card_wait
 
         if (
             not trigger_download
             and isinstance(provider, LocalWhisperProvider)
-            and not getattr(provider, "model_loaded", False)
+            and not await asyncio.to_thread(audiocpp_whisper_is_here)
         ):
-            from ..providers.model_sizes import is_model_cached
-
-            if not await asyncio.to_thread(is_model_cached, getattr(provider, "model_name", "")):
-                raise MusicLibraryError(
-                    "model_not_downloaded",
-                    f"Model '{provider.model_name}' is not downloaded yet.",
-                )
+            raise MusicLibraryError(
+                "model_not_downloaded", "audio.cpp or its Whisper package is not downloaded yet.")
 
         if non_evicting:
             from ..managers import card_lease
@@ -996,7 +988,7 @@ class MusicCommandsMixin:
             if (card_lease.asked_beside() is None and isinstance(provider, LocalWhisperProvider)
                     and await asyncio.to_thread(asks_for_the_card, provider)):
                 snap = card_lease.queue_snapshot()
-                self_client = f"whisper:{alias}"
+                self_client = transcriber_lease_name(alias)
                 holders = snap.get("holders") or []
                 other_or_busy = any(
                     h.get("client") != self_client or h.get("busy")
@@ -1012,17 +1004,17 @@ class MusicCommandsMixin:
 
         # ADR-052 L4: explicit click (`bound_s=None`) waits until cancelled; background auto-align uses zero wait.
         ask = await asyncio.to_thread(
-            card_ask, provider, purpose, str(path), bound_s=bound_s, audio_s=ask_audio_s, declared_s=declared_s
+            card_ask, provider, purpose, str(path), bound_s=bound_s, audio_s=ask_audio_s, declared_s=declared_s,
+            song=True,
         )
         ask["on_wait"] = lambda estimate: show_card_wait({
             "text": card_wait_words(estimate), "behind": list(estimate.get("behind") or []),
             "wait_s": estimate.get("wait_s"), "known": bool(estimate.get("known"))})
-        ask["with_detail"] = True  # word timestamps and the backend's hallucination options; see lyrics_filter
+        ask["with_detail"] = True  # a song: heard in windows, with the time of each word; see lyrics_filter
         if language:
             ask["language"] = language   # this call only (`transcribe`); None keeps the provider's own
         try:
-            # A model this run loads is released when the run ends (decided under the
-            # provider's lock); a warm one stays, and the idle timer frees it in time.
+            # A server this run starts is stopped when the run ends; a warm one stays until its idle time.
             result = await transcribe_with_route(provider, str(path), release_if_loaded_here=True, **ask)
         except Exception as exc:
             from ..providers.base import ModelNotCachedError
@@ -1040,13 +1032,13 @@ class MusicCommandsMixin:
                             logger.exception("music: asking for the Whisper download failed")
                 raise MusicLibraryError(
                     "model_not_downloaded",
-                    f"Model '{missing.model_name}' is not downloaded yet. Confirm the download in the "
-                    f"D-PC Messenger app, then press Transcribe again.") from exc
+                    f"{getattr(missing, 'display_name', None) or missing.model_name} is not downloaded yet. Confirm "
+                    f"the download in the D-PC Messenger app, then press Transcribe again.") from exc
             raise MusicLibraryError("transcription_failed", f"local Whisper ({alias}): {exc}") from exc
         if not isinstance(result, dict):
             raise MusicLibraryError("transcription_failed", f"local Whisper ({alias}) gave no result")
         return {**result, "provider": result.get("provider") or LOCAL_WHISPER_TYPE,
-                "model": getattr(provider, "model_name", None) or result.get("model")}
+                "model": result.get("model") or getattr(provider, "model_name", None)}
 
     async def _music_transcribe_with_whisper(self, provider: Any, path: Path) -> Dict[str, Any]:
         return await self._music_run_local_whisper(provider, path)
@@ -1095,7 +1087,7 @@ class MusicCommandsMixin:
         local-Whisper-only, as before: never uploads to a
         remote or cloud provider, and bypasses the 25 MB cloud-API file size gate while still
         enforcing an explicit positive `[local_transcription] max_duration_seconds`. `language` is the stored
-        lyrics' (`align_music_lyrics`), only to keep GigaAM off a language it does not hear."""
+        lyrics' (`align_music_lyrics`): it keeps GigaAM off a language it does not hear, and Whisper is told it."""
         whisper = self._music_pick_local_whisper()
         checked = await asyncio.to_thread(self._music_audiocpp_words_check, language)
         heard = await self._music_words_on_audiocpp(path, purpose="music Align", language=language,
@@ -1115,12 +1107,13 @@ class MusicCommandsMixin:
             bound_s=None,
             trigger_download=True,
             respect_size_limit=False,
+            language=language,
         )
 
     async def _music_transcribe_for_same_style(self, path: Path, language: Optional[str] = None) -> Dict[str, Any]:
         """The runner's Whisper for a same-style job on YuE2 (`similar.py`: the section's windows and each take
         after its section): DPC's local Whisper only, never a remote or cloud provider (the source's audio stays on
-        this machine), with word times, the way Transcribe calls it (it loads, holds the card and unloads); a model
+        this machine), with word times, the way Transcribe calls it (it starts, holds the card and stops); a model
         not downloaded yet asks for the download and this call fails, which the job records. Inside the job's own
         use of the card (`runner._transcribe_in_the_jobs_use`). With `[music] lyrics_transcriber` on audio.cpp and
         runnable, the words come from there instead, vocals separated first (`_music_words_on_audiocpp`); a
@@ -1172,15 +1165,12 @@ class MusicCommandsMixin:
         whisper = self._music_pick_local_whisper()
         if whisper is None:
             return False
-        from ..providers.whisper_provider import LocalWhisperProvider, asks_for_the_card
+        from ..providers.whisper_provider import LocalWhisperProvider, asks_for_the_card, audiocpp_whisper_is_here
 
         if not isinstance(whisper, LocalWhisperProvider):
             return False
-        if not getattr(whisper, "model_loaded", False):
-            from ..providers.model_sizes import is_model_cached
-
-            if not is_model_cached(getattr(whisper, "model_name", "")):
-                return False  # auto-align downloads nothing, so it will not run
+        if not audiocpp_whisper_is_here():
+            return False  # auto-align downloads nothing, so it will not run
         return asks_for_the_card(whisper)
 
     async def _music_auto_align_take(
@@ -1237,6 +1227,7 @@ class MusicCommandsMixin:
                     respect_size_limit=False,
                     non_evicting=True,
                     declared_s=duration_s,
+                    language=language,
                 )
 
             lyr = await self._music_lyrics()
