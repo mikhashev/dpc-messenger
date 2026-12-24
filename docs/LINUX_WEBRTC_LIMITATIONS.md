@@ -1,177 +1,96 @@
-# Linux WebRTC Limitations in Tauri
+# Linux: microphone and audio in the desktop window
 
-## Summary
+The file name is historical. The desktop app does not use the web engine's WebRTC, for the
+microphone or for peers.
 
-**Issue**: Microphone access (`navigator.mediaDevices.getUserMedia()`) may fail on Linux with `NotAllowedError` in Tauri apps using WebKitGTK, even though it works fine in system browsers like Firefox or Chromium.
+## What records and what plays
 
-**Root Cause**: WebKitGTK (the WebView engine Tauri uses on Linux) has more limited WebRTC support compared to Chromium. It requires additional system packages and proper configuration.
+| What | How on Linux |
+|---|---|
+| Recording a voice message in the desktop app | Rust, through `cpal` (ALSA): [`audio_recorder.rs`](../dpc-client/ui/src-tauri/src/audio_recorder.rs), called by [`VoiceRecorder.svelte`](../dpc-client/ui/src/lib/components/VoiceRecorder.svelte). It writes a WAV file to `~/.dpc/temp` |
+| Playing voice messages and music | WebKitGTK, the web engine of the Tauri window, through GStreamer |
+| WebRTC connections to peers | the Python backend (`aiortc`), not the window |
 
-## Current Status (v0.13.1)
+`navigator.mediaDevices.getUserMedia()` is only the recorder's path outside Tauri, when the
+page is opened in a browser. The desktop app never calls it, so WebKitGTK's limited support for
+it does not matter, and recording shows no browser permission dialog. The browser is not a way
+to use DPC: a page outside Tauri cannot read the local API token, so it does not connect to the
+backend.
 
-- ✅ **Web Browser**: Microphone works perfectly in Firefox/Chromium
-- ✅ **Windows**: Tauri app works (uses Edge WebView2)
-- ✅ **macOS**: Tauri app works (uses WKWebView)
-- ❌ **Linux**: Tauri app may fail with WebKitGTK without proper system setup
+## Packages (Ubuntu/Debian)
 
-## Required System Packages (Ubuntu/Debian)
-
-Run the debug script first to check what's missing:
-
-```bash
-cd dpc-messenger
-chmod +x check_webrtc_support.sh
-./check_webrtc_support.sh
-```
-
-Then install required packages:
+The full list for building the app is in [QUICK_START.md](../QUICK_START.md#linux). The ones that
+matter for audio:
 
 ```bash
-sudo apt install -y \
-  webkit2gtk-4.1 \
-  gstreamer1.0-plugins-good \
-  gstreamer1.0-plugins-bad \
-  gstreamer1.0-pulseaudio \
-  xdg-desktop-portal \
-  xdg-desktop-portal-gtk
+# Recording: needed to build the Rust recorder
+sudo apt install libasound2-dev pkg-config
+
+# Playback in the window
+sudo apt install gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-pulseaudio
 ```
 
-**Why these packages:**
-- `webkit2gtk-4.1` - The WebView engine with WebRTC support
-- `gstreamer1.0-*` - Media pipelines for audio/video capture
-- `xdg-desktop-portal-gtk` - Sandboxed access to system resources (required for modern Linux desktop permissions)
+Restart the app after installing the playback plugins.
 
-**After installing, restart the Tauri app.**
+## The microphone does not record
 
-## Troubleshooting Steps
+The recorder takes the system's default input device. A failed start is shown in the window as
+`Failed to start recording: …`; an error during recording is printed in the terminal of
+`npm run tauri dev` as `Audio input error: …`.
 
-### 1. Check WebKitGTK Version
-```bash
-pkg-config --modversion webkit2gtk-4.1
-```
-Should be version 2.40+ for better WebRTC support.
+1. See whether the sound server runs and which input is the default:
+   ```bash
+   pactl info        # "Default Source" is the microphone
+   ```
+2. Record through ALSA, the same way the app does (`alsa-utils` package):
+   ```bash
+   arecord -l                        # capture devices ALSA sees
+   arecord -d 3 -f cd test.wav && aplay test.wav
+   ```
+   If this fails, the problem is in the system and not in DPC.
+3. `No audio input device found` means ALSA has no default input. On a PulseAudio or PipeWire
+   desktop, the ALSA default is routed to the sound server by `libasound2-plugins` (PulseAudio)
+   or `pipewire-alsa` (PipeWire).
+4. `Unsupported sample format` means the input's default format is neither 16-bit integer nor
+   32-bit float; choose another input device.
 
-### 2. Check GStreamer Plugins
-```bash
-gst-inspect-1.0 pulsesrc  # Microphone input plugin
-gst-inspect-1.0 webrtcdsp  # Echo cancellation (optional)
-```
+## Sound does not play in the window
 
-### 3. Check Audio System
-```bash
-pactl info  # Should show PulseAudio or PipeWire running
-```
-
-### 4. Check Portal Status
-```bash
-systemctl --user status xdg-desktop-portal
-```
-
-### 5. Test in System Browser First
-Before testing in Tauri app, verify microphone works in your system browser:
-
-**Firefox:**
-1. Go to https://mdn.github.io/dom-examples/media/getusermedia/
-2. Click "Take photo"
-3. Allow microphone permission
-4. Verify audio visualizer works
-
-**Chromium:**
-1. Same test URL
-2. Check chrome://settings/content/microphone shows your device
-
-If microphone doesn't work in system browser, it's a system-level issue.
-
-## Known Limitations
-
-### 1. WebKitGTK WebRTC Support
-- **getUserMedia**: Works with proper packages installed
-- **Permissions**: Requires xdg-desktop-portal for sandboxed access
-- **Audio Constraints**: Limited compared to Chromium (may ignore some MediaStreamConstraints)
-
-### 2. CSP Configuration
-Our `tauri.conf.json` CSP is correctly configured:
-
-```json
-{
-  "csp": "media-src 'self' mediastream: blob: https://asset.localhost asset:;"
-}
-```
-
-- `mediastream:` - For getUserMedia (microphone/camera)
-- `blob:` - For MediaRecorder blob URLs
-- `asset:` - For Tauri asset protocol (playback)
-
-### 3. Flatpak/Snap Sandboxing
-If using Flatpak or Snap packages, additional permissions may be required:
+Check that GStreamer has its plugins:
 
 ```bash
-# Flatpak
-flatpak permission-show
-
-# Snap
-snap connections dpc-messenger
+gst-inspect-1.0 autoaudiosink
+gst-inspect-1.0 pulsesink
 ```
 
-## Alternative Solutions
+"GStreamer element fakevideosink not found" or "WebKit wasn't able to find a WebVTT encoder" in
+the terminal means the playback packages above are missing.
 
-If WebKitGTK microphone access continues to fail, consider these alternatives:
-
-### Option 1: Native Audio Capture Plugin
-Create a custom Tauri plugin using Rust's `cpal` library for native audio capture:
-
-```toml
-[dependencies]
-cpal = "0.15"
-```
-
-This bypasses WebRTC entirely and uses native OS audio APIs.
-
-### Option 2: Electron Build
-As a last resort, consider an Electron build for Linux users where WebKitGTK is problematic. Electron uses Chromium with full WebRTC support.
-
-### Option 3: Browser Extension
-For Linux users who can't get Tauri working, provide a web version accessed via Firefox/Chromium.
-
-## Testing Checklist
-
-After installing packages and restarting:
-
-- [ ] Run `check_webrtc_support.sh` - all checks pass
-- [ ] Test microphone in Firefox - works
-- [ ] Restart Tauri app with `npm run tauri dev`
-- [ ] Click microphone button in D-PC Messenger
-- [ ] Browser permission dialog appears
-- [ ] Click "Allow"
-- [ ] Recording starts (duration counter increments)
-- [ ] Voice message sends successfully
-- [ ] Playback works
-
-## Environment Variables for Debug
-
-Enable GStreamer debug logging:
+Debug output of the web engine and its media pipelines:
 
 ```bash
 export GST_DEBUG=3
-export WEBKIT_DEBUG=all
+export WEBKIT_DEBUG=all     # prints only in a WebKitGTK build with logging compiled in
 npm run tauri dev
 ```
 
-This will show detailed GStreamer pipeline errors if audio capture fails.
+These variables say nothing about recording, which does not go through GStreamer.
 
-## Reporting Issues
+A window that aborts or stays blank is a different matter: see "When the window renders on the
+CPU" in [QUICK_START.md](../QUICK_START.md#linux).
 
-If microphone still doesn't work after following this guide, please provide:
+## Reporting an issue
 
-1. Output of `check_webrtc_support.sh`
-2. Ubuntu/Debian version: `lsb_release -a`
-3. Desktop environment: `echo $XDG_CURRENT_DESKTOP`
-4. Tauri dev console output when clicking microphone button
-5. Browser console errors (Right-click → Inspect → Console)
-6. Whether microphone works in system Firefox/Chromium
+Please include:
+
+1. The distribution and version: `lsb_release -a`
+2. The desktop environment: `echo $XDG_CURRENT_DESKTOP`
+3. For recording: the output of `pactl info` and `arecord -l`, and whether `arecord` records
+4. For playback: `pkg-config --modversion webkit2gtk-4.1` and the terminal output with `GST_DEBUG=3`
+5. The text of the error in the window, and the terminal output of `npm run tauri dev`
 
 ## References
 
-- [WebKitGTK WebRTC Support](https://webkitgtk.org/reference/webkit2gtk/stable/index.html)
-- [GStreamer Plugin Documentation](https://gstreamer.freedesktop.org/documentation/plugins_doc.html)
-- [xdg-desktop-portal Documentation](https://flatpak.github.io/xdg-desktop-portal/)
-- [Tauri v2 Security Configuration](https://v2.tauri.app/reference/config/)
+- [cpal](https://github.com/RustAudio/cpal)
+- [GStreamer plugins](https://gstreamer.freedesktop.org/documentation/plugins_doc.html)
+- [Tauri 2 prerequisites](https://v2.tauri.app/start/prerequisites/)

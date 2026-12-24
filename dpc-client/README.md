@@ -13,6 +13,12 @@ end-user setup lives in [`../QUICK_START.md`](../QUICK_START.md).
 - Python 3.12+ (see [`core/pyproject.toml`](core/pyproject.toml) for the exact constraint)
 - Node.js 20+ with npm
 - Rust — install via [rustup.rs](https://rustup.rs/)
+- Linux: the system libraries the desktop window is built against (WebKitGTK,
+  `libdbus-1-dev`, `libasound2-dev` and others)
+- [ffmpeg](https://ffmpeg.org/) on `PATH` — for local voice transcription and music
+
+The install commands for each platform are Step 1 of
+[`../QUICK_START.md`](../QUICK_START.md).
 
 AI provider is configured at runtime in `~/.dpc/providers.json`, not at
 install time — see [`../docs/CONFIGURATION.md`](../docs/CONFIGURATION.md).
@@ -38,8 +44,8 @@ uv run python run_service.py
 ```
 
 On first run the backend creates identity + config files under `~/.dpc/`
-(see [`docs/QUICK_START.md`](../QUICK_START.md) for the file list and
-[`docs/CONFIGURATION.md`](../docs/CONFIGURATION.md) for the full
+(see [`../QUICK_START.md`](../QUICK_START.md) for the file list and
+[`../docs/CONFIGURATION.md`](../docs/CONFIGURATION.md) for the full
 reference).
 
 **Frontend**

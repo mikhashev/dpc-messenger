@@ -309,7 +309,7 @@ vote status from all participants, real-time vote tracking, approval/rejection a
 
 ### Client frontend (`dpc-client/ui`)
 
-- Built with SvelteKit 5.0 + Tauri 2.x
+- Built with SvelteKit 2 (Svelte 5) + Tauri 2
 - Entry point: `src/routes/+page.svelte` (layout shell; domain logic in `src/lib/panels/`);
   Tauri entry point `src-tauri/src/main.rs`
 - Backend communication: `src/lib/coreService.ts` (WebSocket client, thin bootstrapper)
@@ -569,12 +569,12 @@ its current API docs → give examples from them. Platform notes: [MACOS_BUILD.m
 - python-telegram-bot 21.x (Telegram integration)
 
 **Frontend**
-- SvelteKit 5.0 (Svelte 5 with runes)
-- Tauri 2.x (Rust)
-- TypeScript 5.6
-- Vite 6.0
+- SvelteKit 2 with Svelte 5 (runes)
+- Tauri 2 (Rust)
+- TypeScript 5
+- Vite 6
 - adapter-static (SPA mode)
-- **Testing**: Vitest (unit tests), Playwright (E2E tests - in development)
+- **Testing**: Vitest (unit tests)
 - **Audio**: cpal (Rust) for cross-platform recording
 
 **Infrastructure**

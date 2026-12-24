@@ -14,7 +14,7 @@
     "test:ui": "vitest --ui",
     "tauri": "tauri"
   },
-  "license": "MIT",
+  "license": "GPL-3.0-or-later",
   "dependencies": {
     "@humanspeak/svelte-markdown": "^0.8.13",
     "@tauri-apps/plugin-dialog": "^2.4.2",

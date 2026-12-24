@@ -27,7 +27,11 @@ Node, Rust and `npm install`. Then go to
 winget install Python.Python.3.12
 pip install uv
 winget install OpenJS.NodeJS.LTS
+# Needed for local voice transcription and music (edits, export, waveform):
+winget install Gyan.FFmpeg
 ```
+
+Open a new terminal afterwards, so that `ffmpeg` is on its `PATH`.
 
 Install Rust from [rustup.rs](https://rustup.rs/) (download and run the installer).
 
@@ -90,6 +94,8 @@ brew install python@3.12
 pip3 install uv
 brew install node
 brew install rustup && rustup-init
+# Needed for local voice transcription and music (edits, export, waveform):
+brew install ffmpeg
 ```
 
 ### Step 2: Clone and install
@@ -146,7 +152,14 @@ sudo apt install libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev
 # them the terminal prints "WebKit wasn't able to find a WebVTT encoder" and "GStreamer element
 # fakevideosink not found". A backend-only node needs none of them.
 sudo apt install gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-pulseaudio
+# Needed for local voice transcription and music (edits, export, waveform): ffmpeg, and the
+# libraries of the audio.cpp server (libvulkan1 only to run it on an NVIDIA card):
+sudo apt install ffmpeg libgomp1 libvulkan1
 ```
+
+DPC's audio.cpp server, which runs local voice transcription and the music models, needs
+glibc 2.38 or newer: Ubuntu 24.04, Debian 13, Fedora 39 (`ldd --version` prints yours). On an
+older system those features need another way: see [First run](#first-run-model-downloads).
 
 The UI needs Node 20 or newer (`node --version`). Ubuntu 24.04's own `nodejs` package is
 18, which `npm install` warns about (`EBADENGINE`) and the UI tests do not run on; the
@@ -167,7 +180,7 @@ git clone https://github.com/mikhashev/dpc-messenger.git
 cd dpc-messenger
 
 cd dpc-client/core
-uv sync          # the base install; voice and memory search: uv sync --extra voice-memory --inexact
+uv sync          # the base install; agent memory search: uv sync --extra voice-memory --inexact
 
 cd ../ui
 npm install
@@ -412,9 +425,12 @@ is fetched behind your back. After the download the model is kept (`bge-m3` in
 **once**; downloading needs an internet connection. A Whisper model an earlier DPC put in
 `~/.cache/huggingface/` is no longer used, and DPC does not delete it.
 
-audio.cpp has no DPC build for some machines (Windows on ARM, Linux on ARM): build it yourself
-and name it in `[music] audiocpp_binary`, or choose a cloud or a peer's voice provider
-([CONFIGURATION.md](docs/CONFIGURATION.md)).
+audio.cpp has no DPC build for some machines: Windows on ARM, Linux on ARM, and Linux with a
+glibc older than 2.38 (before Ubuntu 24.04, Debian 13 or Fedora 39). There the app gives the
+reason instead of a download. You can upgrade the system (older Linux), build audio.cpp yourself
+and name it in `[music] audiocpp_binary`, or, for voice messages, choose a cloud or a peer's
+voice provider. The builds and what each needs are in the table under "DPC's own audio.cpp
+server" in [CONFIGURATION.md](./docs/CONFIGURATION.md#notes-that-do-not-belong-to-a-single-key).
 
 ---
 
@@ -427,6 +443,13 @@ No NVIDIA GPU? The app still runs — PyTorch falls back to CPU, just slower.
 Without the extra there is no PyTorch and memory search is off; the
 backend says so once in its log at start. Local Whisper runs on audio.cpp, which
 brings its own CUDA, Vulkan or Metal and uses no PyTorch.
+
+**audio.cpp on an NVIDIA card (local voice transcription, music):** on Windows its CUDA build
+needs an RTX 20 series card or newer **and** NVIDIA driver 580 or newer. With an older card or
+driver it runs on the CPU, which is much slower, and the log says `audio.cpp runs on the CPU`
+with the reason; if only the driver is old, update it and restart DPC. On Linux it uses the
+card through Vulkan (`libvulkan1`). The table for every platform is under "DPC's own
+audio.cpp server" in [CONFIGURATION.md](./docs/CONFIGURATION.md#notes-that-do-not-belong-to-a-single-key).
 
 **Troubleshooting — `NVIDIA ... with CUDA capability sm_120 is not
 compatible` or `no kernel image is available for execution on the
