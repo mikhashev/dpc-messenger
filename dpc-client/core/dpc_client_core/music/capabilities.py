@@ -21,25 +21,19 @@ starts it when a job runs. The states:
 free is not part of availability: a job on an available engine is queued and waits for
 the card (SPEC decision 32).
 
-**Song engines** (SPEC §12 decision 40, Mike #198): yue2.cpp, the default, and acestep.cpp; and
-for a new song from text also ACE Music V1 Flash on the audio.cpp server (`acemusic`, ADR-058 decision
-4), which has no supervisor of its own: its status is audio.cpp's, `not_installed` while the server or
-the ACE Music package is missing (`AudioCppServer.ace_music_problem`, the runner's own check).
-The report keeps `engine` (the default engine's status, for an older reader) and adds
-`engines` (each by its job-param word, `yue2`, `acestep` and `acemusic`, with what its form needs:
-backbones, adapters found, limits) and `default_engine`. `generate_from_text` is
-`supported` when at least one engine is available; a proposal is checked against the
-engine it names (`unsupported_reason(type, params)`), and its YuE2 backbone and adapters
-against the files present (`check_params`). A single probe (`MusicCapabilities(probe)`)
-answers for every engine: a stand-in for tests and start-up, never what the service builds.
+**Song engines** (ADR-058): all music jobs run on `audio.cpp` (`yue2.cpp` and `acestep.cpp` are
+retired), serving YuE2 (default), ACE-Step 1.5 Turbo (`acestep`), and ACE Music V1 Flash
+(`acemusic`). Each engine's status is probed from `audio.cpp` (`AudioCppServer.yue2_problem`,
+`ace_step_problem`, `ace_music_problem`). The report keeps `engine` (the default engine's status)
+and `engines` (each by its job-param word: `yue2`, `acestep`, `acemusic`). `generate_from_text` is
+`supported` when at least one engine is available; a proposal is checked against the engine it
+names (`unsupported_reason(type, params)`), and its YuE2 backbone and adapters against the files
+present (`check_params`). A single probe (`MusicCapabilities(probe)`) answers for tests and start-up.
 
-**Engine choice** (Mike, 2026-11-24, group #75/#76: option (c), built general). Before a
-proposal is checked, `choose_engine` lets a rule pick the engine and adapters from what the
-job is, and the store records why on the job (`engine_choice`, `job_schemas`). One rule
-today, `instrumental`: an Instrumental job (lyrics null) on YuE2 gets the instrumental adapter
-(`Yue2Server.purpose_adapters`) with acestep.cpp as its fallback, or goes to acestep.cpp when
-that adapter is not offered. The report's `engine_choice_rules` says what each rule would
-choose now, so the form shows it before the job is sent.
+**Engine choice.** Before a proposal is checked, `choose_engine` lets a rule pick the engine and
+adapters from what the job is (`engine_choice`, `job_schemas`). One rule today, `instrumental`:
+an Instrumental job (lyrics null) on YuE2 gets the instrumental adapter with `acestep` (on
+`audio.cpp`) as its fallback, or goes to `acestep` when that adapter is not offered.
 
 **Statuses** are SPEC §7's `supported | planned | unsupported`. `planned` means on the
 roadmap and not built in DPC; `propose_job` answers `unsupported` for it, as SPEC §7 says a
@@ -532,7 +526,7 @@ class MusicCapabilities:
 
     def _text_on_audiocpp_problem(self, backbone: str) -> Optional[str]:
         """Why a YuE2 song from text (or from lyrics) with `backbone` cannot run on audio.cpp: the server, or that
-        backbone's package (`AudioCppServer.yue2_problem`), as `runner.yue2_on_audiocpp` asks it. None when it can."""
+        backbone's package (`AudioCppServer.yue2_problem`). None when it can."""
         engine = self._engines.get(AUDIOCPP_KEY)
         if engine is None:
             return "audio.cpp is not set up in this DPC"
@@ -727,7 +721,7 @@ class MusicCapabilities:
 
     def _cover_on_audiocpp_problem(self, backbone: str, adapters: Any = False,
                                    vocal_notes: str = js.VOCAL_NOTES_DEFAULT) -> Optional[str]:
-        """Why a YuE2 cover with `backbone` cannot run on audio.cpp (`runner.yue2_on_audiocpp`: the server, SheetSage2's
+        """Why a YuE2 cover with `backbone` cannot run on audio.cpp (the server, SheetSage2's
         package for the score, that backbone's package, and adapters fitting audio.cpp's 1 AR + 1 NAR limit; with
         `vocal_notes` ROSVOT also the Mel-Band RoFormer package that separates the vocal and ROSVOT's own), or None.
         No path: the report reaches peers."""
@@ -775,7 +769,7 @@ class MusicCapabilities:
         return self._cover_on_audiocpp_problem(backbone, adapters, vocal_notes)
 
     def _same_style_on_audiocpp_problem(self, backbone: str) -> Optional[str]:
-        """Why a same-style song with `backbone` cannot run on audio.cpp (`runner.yue2_on_audiocpp`: the server, the
+        """Why a same-style song with `backbone` cannot run on audio.cpp (the server, the
         audio tokenizer's package for the section's codes and that backbone's package), or None. No path: the report
         reaches peers."""
         engine = self._engines.get(AUDIOCPP_KEY)
@@ -1006,8 +1000,8 @@ class MusicCapabilities:
         is (module docstring, "engine choice"), or the params unchanged and None when no rule
         applies. Nothing is chosen while YuE2 is not available (the job is `unsupported` with its
         reason) or without a supervisor that reports its purpose adapters (a test stand-in).
-        `ParamsError` when the instrumental adapter would be a fifth adapter. `yue2_status` is
-        YuE2's status when the caller has read it already (the report reads each probe once)."""
+        `ParamsError` when the adapters exceed audio.cpp's 1 music (AR) + 1 sound (NAR) limit.
+        `yue2_status` is YuE2's status when the caller has read it already (the report reads each probe once)."""
         out = copy.deepcopy(dict(params))
         if job_type != js.GENERATE_FROM_TEXT or js.engine_of(out) != js.ENGINE_YUE2 or out.get("lyrics") is not None:
             return out, None

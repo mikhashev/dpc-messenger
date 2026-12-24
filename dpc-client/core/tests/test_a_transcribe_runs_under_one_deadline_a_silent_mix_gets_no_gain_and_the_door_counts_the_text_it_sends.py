@@ -71,35 +71,25 @@ def test_the_gain_rule_with_a_mix_peak_in_cover_score():
 # -- finding 2: one deadline over the whole call ------------------------------------------------------
 
 
-class _Engine:
-    DISPLAY = "yue2.cpp"
+class _AudioCppScoreEngine:
+    def __init__(self, *, payload=None, hang=False):
+        self.payload = payload
+        self.hang = hang
+        self.calls = []
 
-    def __init__(self, *, hang_submit=False, hang_fetch=False):
-        self.hang_submit, self.hang_fetch = hang_submit, hang_fetch
-        self.cancelled = []
-
-    async def submit_form(self, *a, **k):
-        if self.hang_submit:
+    async def run_task(self, model, request, *, source=None, rate=None, channels=None, timeout_s=None):
+        self.calls.append((model, request, source, rate, channels, timeout_s))
+        if self.hang:
             await asyncio.sleep(3600)
-        return "e1"
-
-    async def job_status(self, eid):
-        return "done"
-
-    async def fetch_result(self, eid, _dest):
-        if self.hang_fetch:
-            await asyncio.sleep(3600)
-        return "application/json", b'{"abc": "X"}'
-
-    async def cancel(self, eid):
-        self.cancelled.append(eid)
-
-    def with_log_tail(self, s):
-        return s
+        return self.payload
 
 
 async def _noop(job_id):
     return None
+
+
+async def _engine_call(job_id, engine, coro):
+    return await coro
 
 
 @pytest.fixture(autouse=True)
@@ -110,36 +100,41 @@ def _no_slack(monkeypatch):
 
 
 def _runner(timeout_s):
-    return types.SimpleNamespace(engine_job_timeout_s=timeout_s, engine_poll_s=0.01, _check=_noop)
+    return types.SimpleNamespace(engine_job_timeout_s=timeout_s, engine_poll_s=0.01, _check=_noop, _engine_call=_engine_call)
 
 
 @pytest.mark.asyncio
-async def test_a_fetch_that_hangs_runs_out_of_the_deadline_and_cancels_the_engine_job():
+async def test_a_score_call_that_hangs_is_bounded_by_the_deadline_and_cancelled():
+    engine = _AudioCppScoreEngine(hang=True)
+    with pytest.raises(asyncio.TimeoutError):
+        await asyncio.wait_for(
+            similar._score_on_audiocpp(_runner(0.2), "j", engine, Path("x.wav"), 0.0),
+            timeout=0.05,
+        )
+    assert len(engine.calls) == 1 and engine.calls[0][5] == 0.2
+
+
+@pytest.mark.asyncio
+async def test_a_score_call_without_score_artifact_fails_cleanly():
     from dpc_client_core.music.runner import _JobFailure
-    engine, job = _Engine(hang_fetch=True), [None]
-    loop = asyncio.get_running_loop()
-    started = loop.time()
-    with pytest.raises(_JobFailure) as err:
-        await similar._transcribe(_runner(0.2), "j", engine, Path("x.wav"), True, job, 0.0)
-    assert loop.time() - started < 5.0
-    assert "did not finish within 0.2 s" in str(err.value) and "e1" in str(err.value)
-    assert engine.cancelled == ["e1"]
+    engine = _AudioCppScoreEngine(payload={"artifacts": []})
+    with pytest.raises(_JobFailure, match="answered no score"):
+        await similar._score_on_audiocpp(_runner(0.2), "j", engine, Path("x.wav"), 0.0)
 
 
 @pytest.mark.asyncio
-async def test_an_upload_that_hangs_runs_out_of_the_deadline_with_no_job_to_cancel():
-    from dpc_client_core.music.runner import _JobFailure
-    engine, job = _Engine(hang_submit=True), [None]
-    with pytest.raises(_JobFailure) as err:
-        await similar._transcribe(_runner(0.2), "j", engine, Path("x.wav"), True, job, 0.0)
-    assert "did not finish" in str(err.value) and engine.cancelled == []
+async def test_a_score_call_within_the_deadline_returns_the_abc_payload():
+    import base64
+    import json
+    from dpc_client_core.music import audiocpp as ac
 
-
-@pytest.mark.asyncio
-async def test_a_transcription_within_the_deadline_returns_the_answer_and_clears_the_job_slot():
-    engine, job = _Engine(), [None]
-    assert await similar._transcribe(_runner(5.0), "j", engine, Path("x.wav"), True, job, 0.0) == b'{"abc": "X"}'
-    assert job == [None] and engine.cancelled == []
+    b64 = base64.b64encode(b"X:1\nK:C\nCDEF|").decode("ascii")
+    engine = _AudioCppScoreEngine(payload={"artifacts": [{"id": "score", "payload": b64}]})
+    raw = await similar._score_on_audiocpp(_runner(5.0), "j", engine, Path("x.wav"), 0.0)
+    assert json.loads(raw) == {"abc": "X:1\nK:C\nCDEF|", "engine": ac.ENGINE_ID}
+    assert engine.calls[0][0] == ac.SHEETSAGE2_MODEL_ID
+    assert engine.calls[0][3] == ac.SHEETSAGE2_INPUT_RATE and engine.calls[0][4] == 1
+    assert engine.calls[0][5] == 5.0
 
 
 # -- finding 3: the door and the check count the same text --------------------------------------------

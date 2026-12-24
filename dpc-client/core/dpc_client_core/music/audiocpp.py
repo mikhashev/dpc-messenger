@@ -6,16 +6,14 @@ is its supervisor and its calls: one long-lived `audiocpp_server` child for the 
 under the card lease `music:audiocpp` (a voice provider's `AudioCppTranscriber` runs a second, apart, under its own lease), holding at most one model (`max_loaded_models` 1). Vocal
 separation (`separate_vocals`) runs on it when the Mel-Band RoFormer package is in its models folder
 (`vocal_separation_problem`; `separate_vocals` is refused otherwise), the `acemusic` song
-engine, ACE Music V1 Flash, when its package is (`ace_music_problem`), and YuE2 from text and from lyrics with
-an RS-FTW 4.6B backbone (`yue2_problem`, one package per backbone), and with the 3B backbone (`stock`) when its
-package is here and the job needs nothing yue2.cpp alone has yet (`runner.yue2_on_audiocpp`: from text, from lyrics, a
-cover with SheetSage2's package, same style with the YuE2 audio tokenizer's, `audio_tokenizer_problem`), and the describer, Music
-Flamingo 2601, when `[music] describe_alias` is `auto` or `audiocpp` (`music_flamingo_problem`); later slices move the adapters and
-speech to text here.
+engine, ACE Music V1 Flash, when its package is (`ace_music_problem`), YuE2 (`yue2_problem`, covering RS-FTW 4.6B and 3B `stock` packages,
+including covers with SheetSage2 and same-style songs with the YuE2 audio tokenizer,
+`audio_tokenizer_problem`), ACE-Step 1.5 Turbo (`ace_step_problem`), and Music Flamingo 2601
+(`music_flamingo_problem`). Legacy `yue2.cpp` and `acestep.cpp` are retired (ADR-058).
 
 **What is shared.** The child, its log file, the process registry, the stop (CTRL_BREAK_EVENT on
 Windows, SIGTERM elsewhere, then a kill), the states, the idle stop, `in_use` and the card lease are
-`engine_base.SupervisedEngine`, as for yue2.cpp and acestep.cpp. What differs, and why:
+`engine_base.SupervisedEngine`. What differs, and why:
 
 - **The start reads `/health`, not `/props`** (`PROPS_PATH`): audio.cpp has no `/props`; `/health`
   names the build (`version`, `git`).
@@ -555,8 +553,8 @@ MUSIC_FLAMINGO_LICENCE = "nvidia-oneway-noncommercial"
 # backbones (goldhub's finetunes of YuE2 3B with 38 layers instead of 28), each one GGUF file that holds the
 # backbone, the VAE, the tokenizer and the configuration; the job's `backbone` names the package
 # (`job_schemas.YUE2_AUDIOCPP_BACKBONES`, Mike's call, 2026-12-18). The 3B (`stock`) package is a folder: the main
-# GGUF, the F16 VAE and four sidecars, loaded by session options (docs/models/yue2.md, "Component Selection"); when
-# it is here a job it can run goes here, else to yue2.cpp (`runner.yue2_on_audiocpp`). Q8_0 and BF16 for all three.
+# GGUF, the F16 VAE and four sidecars, loaded by session options (docs/models/yue2.md, "Component Selection");
+# Q8_0 and BF16 for all three.
 # VRAM: RS-FTW v2 Q8_0 peaked at 5928 and 6488 MiB for two 60 s songs in the live check of 2026-12-18 (32 steps,
 # cot full); the rest unmeasured. Licence: CC BY-NC-SA 4.0 for RS-FTW, CC BY-NC 4.0 for the 3B.
 YUE2_FAMILY = "yue2"
@@ -1888,7 +1886,7 @@ class AudioCppServer(SupervisedEngine):
 
     def sheetsage2_problem(self) -> Optional[str]:
         """Why SheetSage2 cannot run here, without paths (the capability report reaches peers), or None when it can:
-        the server binary and the SheetSage2 package are both here. A cover job asks it before taking SheetSage2's score (`runner.yue2_on_audiocpp`)."""
+        the server binary and the SheetSage2 package are both here. A cover job asks it before taking SheetSage2's score."""
         return self._package_problem(lambda: SHEETSAGE2_PRECISIONS[SHEETSAGE2_PRECISION], SHEETSAGE2_NAME)
 
     def qwen3_asr_problem(self) -> Optional[str]:
@@ -1914,7 +1912,7 @@ class AudioCppServer(SupervisedEngine):
     def audio_tokenizer_problem(self) -> Optional[str]:
         """Why YuE2's audio tokenizer cannot run on audio.cpp here, without paths, or None when it can: the server
         binary, the tokenizer head and the MERT file beside it are all here. A same-style song asks it, with
-        `yue2_problem` for its backbone (`runner.yue2_on_audiocpp`, `capabilities._same_style_on_audiocpp_problem`)."""
+        `yue2_problem` for its backbone (`capabilities._same_style_on_audiocpp_problem`)."""
         return self._package_problem(lambda: YUE2_AUDIO_TOKENIZER_PRECISIONS[YUE2_AUDIO_TOKENIZER_PRECISION],
                                      YUE2_AUDIO_TOKENIZER_NAME)
 

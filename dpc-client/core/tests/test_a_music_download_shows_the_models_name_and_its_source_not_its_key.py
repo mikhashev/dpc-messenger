@@ -44,9 +44,9 @@ class TestTheSets:
         shown = {s.DOWNLOAD_NAME: s.display_name_of() for s in mmf.SETS.values()}
         assert all(shown.values())
         assert all(name != key for key, name in shown.items())
-        # The two YuE2 3B downloads (yue2.cpp's and audio.cpp's) must not read the same.
+        # Every registered music download has its own distinct name.
         assert len(set(shown.values())) == len(shown)
-        assert shown["yue2-models"] == "YuE2 3B (Q8_0) for yue2.cpp"
+        assert shown[mmf.AUDIOCPP_ACE_STEP_MODELS.DOWNLOAD_NAME] == mmf.AUDIOCPP_ACE_STEP_MODELS.display_name_of()
         assert shown[STOCK] == "YuE2 3B (Q8_0) for audio.cpp"
 
     @pytest.mark.parametrize("chosen,label", [("bf16", "BF16"), ("q8_0", "Q8_0"), ("q4_0", "Q8_0"), (None, "Q8_0")])
@@ -133,8 +133,12 @@ class TestTheService:
         assert (entry["state"], entry["display_name"]) == ("missing", "YuE2 3B (Q8_0) for audio.cpp")
         assert entry["file_count"] == 6 and len(entry["missing_files"]) == 6
         # Never asked for this session: the default entry is named and counted as well.
-        yue = host.service.get_status("yue2-models")
-        assert (yue["state"], yue["display_name"], yue["file_count"]) == ("missing", "YuE2 3B (Q8_0) for yue2.cpp", 2)
+        sheet = host.service.get_status(mmf.AUDIOCPP_SHEETSAGE2_MODELS.DOWNLOAD_NAME)
+        assert (sheet["state"], sheet["display_name"], sheet["file_count"]) == (
+            "missing",
+            mmf.AUDIOCPP_SHEETSAGE2_MODELS.display_name_of(),
+            mmf.AUDIOCPP_SHEETSAGE2_MODELS.file_count(),
+        )
         # A download that lists no files gets neither field.
         assert set(host.service.get_status("strata")) <= {"state", "error"}
         # The key stays the key.

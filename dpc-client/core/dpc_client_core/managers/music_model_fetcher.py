@@ -1,8 +1,8 @@
 """
 Music Model Fetcher: the model files of the music engines, from Hugging Face, pinned.
 
-Download modules in the sense of `ModelDownloadService` (`_OTHER_DOWNLOADS`): `yue2-models`
-(yue2.cpp's YuE2 3B Q8 backbone and its VAE), and one per audio.cpp package DPC runs (ADR-058): `audiocpp-ace-step-models`, `audiocpp-mel-band-roformer-models`, `audiocpp-ace-music-models`, `audiocpp-sheetsage2-models`,
+Download modules in the sense of `ModelDownloadService` (`_OTHER_DOWNLOADS`): one per audio.cpp
+package DPC runs (ADR-058; `yue2-models` and `acestep-models` are retired): `audiocpp-ace-step-models`, `audiocpp-mel-band-roformer-models`, `audiocpp-ace-music-models`, `audiocpp-sheetsage2-models`,
 `audiocpp-qwen3-asr-models`, `audiocpp-gigaam-asr-models`, `audiocpp-gigaam-vad-models`, `audiocpp-rosvot-models`,
 `audiocpp-whisper-large-v3-turbo-models`, `audiocpp-yue2-audio-tokenizer-models` (the tokenizer head and the MERT
 file it reads, `AudioCppPackageSet.COMPANIONS`, for a same-style song on audio.cpp),
@@ -21,17 +21,15 @@ its size and its expected peak VRAM (`purpose_of`). The audio.cpp server itself 
 Only the model files: the engine programs are not fetched here (step 2 of the install card);
 where a program is missing the Create panel says so and offers nothing.
 
-**Where the files go** is where each engine reads them first: yue2.cpp's `serveurperso/`
-subfolder of `[music] yue2_models_dir` (`music/yue2.py` `BACKBONE_FILES["stock"]`,
-`VAE_FILES`), and audio.cpp's `[music] audiocpp_models_dir`. The service gets the folder from `download_config(settings)`, read the way
-the engine reads it (`read_config`), so a folder the person set is the one filled.
+**Where the files go** is audio.cpp's `[music] audiocpp_models_dir`. The service gets the folder from
+`download_config(settings)`, read the way the engine reads it (`read_config`), so a folder the person
+set is the one filled.
 
-**Present** means the pinned file is at its place with the pinned size, or (yue2.cpp) the
-engine finds that role's file at another place it reads; nothing is hashed to say so. A
-present file is never downloaded again. The one exception to "nothing is hashed": audio.cpp's YuE2 audio tokenizer
-package (the head and MERT) is present when yue2.cpp's copy of each file is on disk (`serveurperso/` or `converted/` of
-`[music] yue2_models_dir`) and its size and sha256 match the pin (`yue2_cpp_copy`, hashed once per size and mtime): the
-files are used in place, not copied and not downloaded again (Mike's call, team chat 1036).
+**Present** means the pinned file is at its place with the pinned size; nothing is hashed to say so.
+A present file is never downloaded again. The one exception: audio.cpp's YuE2 audio tokenizer
+package (the head and MERT) is present when an existing copy from `yue2_models_dir` (`serveurperso/`
+or `converted/`) matches the pinned size and sha256 (`yue2_cpp_copy`, hashed once per size and mtime):
+those files are reused in place, not copied or downloaded again.
 
 **Resume.** A file lands in `<name>.part` beside its place. A connection that drops mid-way
 is continued from the `.part` with an HTTP Range request, a few times in one download and

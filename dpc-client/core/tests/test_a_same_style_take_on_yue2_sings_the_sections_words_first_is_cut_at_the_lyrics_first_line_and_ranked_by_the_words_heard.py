@@ -292,7 +292,8 @@ async def test_with_the_switch_on_the_lyrics_start_with_the_sections_words_and_e
         assert req["lyrics"] == "[verse]\nЯ помню старый мост\n\n" + "\n".join(LYRICS)
     assert not gone                                                         # what Whisper heard is removed
     v1, v2 = takes
-    assert v1["file"]["duration_s"] > 0 and v2["file"]["duration_s"] > 0
+    assert v1["file"]["duration_s"] == pytest.approx(29.8, abs=0.05)
+    assert v2["file"]["duration_s"] == pytest.approx(30.0, abs=0.05)
     cut1, cut2 = _sidecar(v1)["song"]["prompt_cut"], _sidecar(v2)["song"]["prompt_cut"]
     assert cut1["fell_back"] is False and cut1["cut_s"] == 10.2 and cut1["first_line_at_s"] == 10.5
     assert cut2["fell_back"] is True and cut2["cut_s"] == 10.0
@@ -373,7 +374,7 @@ async def test_whisper_on_the_card_stops_the_engine_with_the_grant_kept_and_the_
         assert seen == [("section.w1.heard.wav.part", False, True, "audiocpp"),
                         ("take.v1.heard.wav.part", False, True, "audiocpp")]
         assert rig.runner.aligning_engine is None
-        assert rig.store.list_takes(job["id"])[0]["file"]["duration_s"] > 0
+        assert rig.store.list_takes(job["id"])[0]["file"]["duration_s"] == pytest.approx(29.8, abs=0.05)
 
 
 @pytest.mark.asyncio

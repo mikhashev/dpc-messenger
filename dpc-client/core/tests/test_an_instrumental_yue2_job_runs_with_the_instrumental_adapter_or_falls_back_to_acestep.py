@@ -231,3 +231,18 @@ async def test_an_adapter_gone_before_the_run_moves_the_queued_job_to_acestep(tm
         assert job["engine_choice"]["fell_back"]["from"] == "yue2"
         assert "no longer offered" in job["engine_choice"]["reason"]
         assert [t["engine"] for t in rig.store.list_takes(job["id"])] == ["audio.cpp"]
+
+
+@pytest.mark.asyncio
+async def test_instrumental_with_a_voice_adapter_is_refused_at_the_door(tmp_path, monkeypatch):
+    from dpc_client_core.music.jobs import MusicJobError
+
+    yue2_env(monkeypatch)
+    home = tmp_path / "dpc"
+    install_both(home)
+    install_instrumental(home)
+    async with DualRig(home, start_runner=False) as rig:
+        with pytest.raises(MusicJobError) as err:
+            rig.propose(instrumental(adapters=[{"name": VOICES[0]}]))
+        assert err.value.code == "invalid_params"
+        assert "at most one music (AR) and one sound (NAR) adapter per job" in err.value.message

@@ -144,3 +144,11 @@ describe('Create lists every song job type from the schema and renders caption a
         expect(create).not.toContain("job.params?.duration_s ?? '?'");
     });
 });
+
+describe('Instrumental disables the Voice adapter picker and hides voice strengths', () => {
+    it('disables #mc-voice, hides strength inputs, and explains why in #mc-voice-note', () => {
+        expect(create).toContain('disabled={runsOnAudioCpp($musicCreateDraft.backbone) || $musicCreateDraft.instrumental}');
+        expect(create).toContain('$musicCreateDraft.voice && !runsOnAudioCpp($musicCreateDraft.backbone) && !$musicCreateDraft.instrumental');
+        expect(create).toContain('INSTRUMENTAL_NO_VOICE_TEXT');
+    });
+});

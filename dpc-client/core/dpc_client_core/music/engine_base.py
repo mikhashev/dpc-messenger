@@ -1,11 +1,8 @@
 """What the DPC-supervised music engines share (ADR-051 D30, D35; SPEC §12 decisions 31, 40).
 
-DPC runs music engines as child servers: yue2.cpp (`music/yue2.py`) and audio.cpp
-(`music/audiocpp.py`, ADR-058; legacy `acestep.cpp` is retired). The yue2.cpp supervisor speaks its job protocol on
-loopback: `GET /health` answers `{"status": "ok"}`, `GET /props` names the version and the
-models, a job is a `POST` that answers `{"id": ...}`, `GET /job?id=N` polls it,
-`GET /job?id=N&result=1` fetches the result, and `POST /job?id=N&cancel=1` cancels it.
-`SupervisedEngine` holds everything that does not depend on which engine it is:
+DPC runs music engines as a child server: `audio.cpp` (`music/audiocpp.py`, ADR-058; legacy
+`acestep.cpp` and `yue2.cpp` are retired). `SupervisedEngine` holds everything that does not
+depend on which engine it is:
 
 - **The child.** It gets a process group of its own and streams its output to a log file
   under `<DPC home>/logs/`; it is entered in the process registry at its birth (ADR-046),
@@ -75,10 +72,6 @@ from .store import atomic_write_text, music_dir_of
 
 logger = logging.getLogger(__name__)
 
-# A failed job's reason as the engine gave it: kept per engine job until read, bounded.
-_MAX_JOB_ERROR_CHARS = 500
-_MAX_JOB_ERRORS_KEPT = 64
-
 # Its own process group, so CTRL_BREAK_EVENT reaches only the child (as the llama-server
 # supervisor does it).
 CREATION_NEW_PROCESS_GROUP = subprocess.CREATE_NEW_PROCESS_GROUP if sys.platform == "win32" else 0
@@ -86,14 +79,13 @@ CREATION_NEW_PROCESS_GROUP = subprocess.CREATE_NEW_PROCESS_GROUP if sys.platform
 LOOPBACK = "127.0.0.1"
 START_TIMEOUT_S = 60.0
 STOP_GRACE_S = 15.0
-# A multipart upload to a local engine (a source track's WAV, about 17 MB a minute) gets the base time plus
-# a second per MiB, so a long source is not cut off where a short one fits.
+# Upload timeout scaling for large requests/models sent to a local engine.
 UPLOAD_TIMEOUT_BASE_S = 300.0
 UPLOAD_TIMEOUT_S_PER_MIB = 1.0
 
 
 def upload_timeout_s(size_bytes: int) -> float:
-    """The timeout of a multipart POST of `size_bytes` (`submit_form`)."""
+    """Timeout scaled by `size_bytes` for large local engine requests or loads."""
     return UPLOAD_TIMEOUT_BASE_S + UPLOAD_TIMEOUT_S_PER_MIB * max(0, size_bytes) / (1024 * 1024)
 
 
@@ -352,9 +344,6 @@ class SupervisedEngine:
         self._stopping = False
         self._busy = 0
         self._last_used = time.monotonic()
-        # The reason a failed engine job gave in its `GET /job` answer, by engine job id
-        # (yue2.cpp sends `error` since 343c292), taken once by `failure`.
-        self._job_errors: Dict[str, str] = {}
         self._watch_task: Optional[asyncio.Task] = None
         self._idle_task: Optional[asyncio.Task] = None
         self._previous_unloaded_for_start: bool = False
@@ -530,11 +519,6 @@ class SupervisedEngine:
         except OSError:
             return ""
 
-    def failure(self, message: str, engine_job_id: str) -> str:
-        """`message`, with the reason the engine gave for that failed job, then the log tail."""
-        reason = self._job_errors.pop(str(engine_job_id), None)
-        return self.with_log_tail(f"{message}: {reason}" if reason else message)
-
     def with_log_tail(self, message: str) -> str:
         tail = self.tail_log(600)
         last = [ln for ln in tail.splitlines() if ln.strip()][-3:]
@@ -696,9 +680,6 @@ class SupervisedEngine:
             raise
         self._proc = proc
         self._build = None  # a new start reads `build.json` again
-        # A new child numbers its jobs from 1 again: a reason kept for the old child's job N must not
-        # be read for the new child's job N (Anti's review of a3a1f081).
-        self._job_errors.clear()
         try:
             await self._wait_healthy(proc, port)
             props = await self._get_json(self.PROPS_PATH)
@@ -1049,114 +1030,6 @@ class SupervisedEngine:
     def _unreachable(self, exc: Exception, what: str) -> MusicEngineError:
         state = "" if self.alive() else f" ({self._reason or 'the server is not running'})"
         return MusicEngineError("engine_unreachable", f"{self.DISPLAY} did not answer {what}: {exc}{state}")
-
-    async def submit(self, path: str, body: bytes) -> str:
-        """POST a job body (`/lm`, `/synth`); the engine's job id."""
-        import httpx
-        self._last_used = time.monotonic()
-        try:
-            async with self._client(30.0) as client:
-                resp = await client.post(self.base_url + path, content=body,
-                                         headers={"Content-Type": "application/json"})
-        except httpx.HTTPError as exc:
-            raise self._unreachable(exc, f"POST {path}") from exc
-        if resp.status_code != 200:
-            raise MusicEngineError("engine_refused", f"POST {path} answered {resp.status_code}: {resp.text[:300]}")
-        try:
-            job_id = resp.json()["id"]
-        except (ValueError, KeyError, TypeError):
-            raise MusicEngineError("engine_refused", f"POST {path} answered without a job id: {resp.text[:200]}")
-        return str(job_id)
-
-    async def submit_form(self, path: str, request: bytes, files: List[Tuple[str, Path, str]],
-                          fields: Optional[Mapping[str, str]] = None) -> str:
-        """POST a multipart job (`/synth` with source audio): part `request` holds the JSON body and
-        each `(part name, file, content type)` streams a file from disk (acestep.cpp `handle_synth`
-        reads parts `request`, `audio`, `ref_audio`, `src_latents`); `fields` are plain form fields
-        (yue2.cpp `/transcribe` reads `melody_only` as one). The engine's job id."""
-        import httpx
-        self._last_used = time.monotonic()
-        handles = []
-        try:
-            parts: List[Tuple[str, Tuple[str, Any, str]]] = [("request", ("request.json", request, "application/json"))]
-            for name, file, ctype in files:
-                fh = open(file, "rb")
-                handles.append(fh)
-                parts.append((name, (Path(file).name, fh, ctype)))
-            size = len(request) + sum(os.fstat(fh.fileno()).st_size for fh in handles)
-            try:
-                async with self._client(upload_timeout_s(size)) as client:
-                    resp = await client.post(self.base_url + path, files=parts, data=dict(fields or {}))
-            except httpx.HTTPError as exc:
-                raise self._unreachable(exc, f"POST {path}") from exc
-        finally:
-            for fh in handles:
-                fh.close()
-        if resp.status_code != 200:
-            raise MusicEngineError("engine_refused", f"POST {path} answered {resp.status_code}: {resp.text[:300]}")
-        try:
-            job_id = resp.json()["id"]
-        except (ValueError, KeyError, TypeError):
-            raise MusicEngineError("engine_refused", f"POST {path} answered without a job id: {resp.text[:200]}")
-        return str(job_id)
-
-    async def job_status(self, engine_job_id: str) -> str:
-        """`running`, `done`, `failed` or `cancelled`."""
-        import httpx
-        self._last_used = time.monotonic()
-        try:
-            async with self._client(10.0) as client:
-                resp = await client.get(self.base_url + "/job", params={"id": engine_job_id})
-        except httpx.HTTPError as exc:
-            raise self._unreachable(exc, "GET /job") from exc
-        if resp.status_code != 200:
-            raise MusicEngineError("engine_refused", f"GET /job?id={engine_job_id} answered {resp.status_code}: "
-                                                     f"{resp.text[:200]}")
-        try:
-            data = resp.json()
-            status = str(data["status"])
-        except (ValueError, KeyError, TypeError):
-            raise MusicEngineError("engine_refused", f"GET /job answered no status: {resp.text[:200]}")
-        reason = data.get("error") if status == "failed" else None
-        if isinstance(reason, str) and reason.strip():
-            # Engine text, shown to the person: one line, no control characters, bounded.
-            line = " ".join("".join(c if c.isprintable() else " " for c in reason).split())
-            self._job_errors[str(engine_job_id)] = line[:_MAX_JOB_ERROR_CHARS]
-            while len(self._job_errors) > _MAX_JOB_ERRORS_KEPT:
-                self._job_errors.pop(next(iter(self._job_errors)))
-        return status
-
-    async def fetch_result(self, engine_job_id: str, dest: Optional[Path] = None) -> Tuple[str, Optional[bytes]]:
-        """The result of a done job: `(content type, body)`, or `(content type, None)` with
-        the body streamed into `dest` (a synth result can be hundreds of MB)."""
-        import httpx
-        self._last_used = time.monotonic()
-        try:
-            async with self._client(600.0) as client:
-                async with client.stream("GET", self.base_url + "/job",
-                                         params={"id": engine_job_id, "result": "1"}) as resp:
-                    if resp.status_code != 200:
-                        text = (await resp.aread())[:300].decode("utf-8", errors="replace")
-                        raise MusicEngineError("engine_refused",
-                                               f"GET /job result answered {resp.status_code}: {text}")
-                    ctype = resp.headers.get("content-type", "")
-                    if dest is None:
-                        return ctype, await resp.aread()
-                    dest.parent.mkdir(parents=True, exist_ok=True)
-                    with open(dest, "wb") as f:
-                        async for chunk in resp.aiter_bytes(1024 * 1024):
-                            f.write(chunk)
-                    return ctype, None
-        except httpx.HTTPError as exc:
-            raise self._unreachable(exc, "GET /job result") from exc
-
-    async def cancel(self, engine_job_id: str) -> None:
-        """Ask the engine to cancel a job (`POST /job?id=N&cancel=1`); never raises."""
-        try:
-            async with self._client(10.0) as client:
-                await client.post(self.base_url + "/job", params={"id": engine_job_id, "cancel": "1"})
-        except Exception as exc:
-            logger.info("%s: cancelling engine job %s failed: %s", self.DISPLAY, engine_job_id, exc)
 
     # -- identity (blocking) ---------------------------------------------------------
 

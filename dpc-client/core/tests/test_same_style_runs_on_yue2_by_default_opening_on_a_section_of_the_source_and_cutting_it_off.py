@@ -454,7 +454,8 @@ async def test_a_yue2_same_style_song_opens_on_the_sources_codes_in_the_describe
         assert opts["style"] == "kazakh folk ballad, dombra, male vocals, wistful, 96 BPM, D minor"
         assert req["lyrics"] == "" and req["seed"] == 5
         take = rig.store.list_takes(job["id"])[0]
-        assert take["file"]["duration_s"] > 0 and take["title"] == "Same style as Two Strings (v1)"
+        assert take["file"]["duration_s"] == pytest.approx(30.0, abs=0.05)
+        assert take["title"] == "Same style as Two Strings (v1)"
         assert take["qa_report"]["measurements"]["duration_requested_s"] == 30.0
         assert take["qa_report"]["measurements"]["length_mode"] == "cap"
         side = _sidecar(take)
@@ -473,11 +474,15 @@ async def test_a_yue2_same_style_song_opens_on_the_sources_codes_in_the_describe
         assert lineage["relation"] == "same style as" and lineage["engine"] == "audio.cpp"
         assert lineage["caption"] == opts["style"]
 
+        # A second job on the same section reuses the cached codes: only 1 new /v1/tasks/run (no re-tokenize).
+        runs_before = len(list(record.glob("*-tasks-run.json")))
         again = _propose(rig, entry, {"caption": "dombra ballad", "variants": 1, "duration_s": 30,
-                                      "source_section": {"start_s": 0, "end_s": 10}})
+                                      "source_section": {"start_s": 2, "end_s": 12}})
         second = await rig.wait_for(again["id"], DONE)
         assert second["state"] == js.REVIEW, second.get("state_reason")
+        assert len(list(record.glob("*-tasks-run.json"))) == runs_before + 1
         side2 = _sidecar(rig.store.list_takes(again["id"])[0])
+        assert side2["song"]["codes"]["kept_across_jobs"] is True
         assert len(asked) == 1 and side2["song"]["describe"]["status"] == "skipped"
         assert json.loads(rig.store.read_payload(again["id"], "run.v1.request.json"))["request"]["options"]["style"] == "dombra ballad"
 

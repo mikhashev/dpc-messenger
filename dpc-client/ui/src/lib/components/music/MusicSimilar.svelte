@@ -79,11 +79,11 @@
   let support = $derived(songSupport(caps, form));
   let shownCaption = $derived(form.captionEdited || form.mode === 'cover' ? form.caption : captionFromKeep(form));
   let yue2Same = $derived(form.mode === 'same_style' && form.engine === 'yue2');
-  // The line under a cover's engine: audio.cpp when both its packages are here, else why it is yue2.cpp.
+  // The line under a cover's engine: audio.cpp status for the selected backbone and SheetSage2.
   let coverRunsOn = $derived(form.mode === 'cover' && form.engine === 'yue2'
     ? runsOnText(caps, form.backbone, null, null, caps?.audiocpp?.packages?.find(p => p.family === 'yue2' && p.backbone === form.backbone) ?? null, false, 'cover')
     : '');
-  // The line under a same-style song's engine: audio.cpp when the 3B package and its audio tokenizer are here, else why it is yue2.cpp.
+  // The line under a same-style song's engine: audio.cpp status for the selected backbone and audio tokenizer.
   let sameStyleRunsOn = $derived(yue2Same
     ? runsOnText(caps, form.backbone, null, null, caps?.audiocpp?.packages?.find(p => p.family === 'yue2' && p.backbone === (form.backbone || 'stock')) ?? null, false, 'same_style')
     : '');

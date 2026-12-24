@@ -21,64 +21,28 @@ run (`listen_only_source`, `track_not_ready`, `missing_lyrics`).
   audio` the source is sent to `/synth` as `ref_audio`, acestep.cpp's timbre reference
   (`src/pipeline-synth.cpp` `run_text2music`, `ops_encode_timbre`): whether it steers the style beyond
   timbre is not verified.
-- `generate_from_lyrics` on yue2.cpp: one `/synth` per variant with the lines, the from-text path
-  (`MusicJobRunner._produce_yue2`).
-- `generate_similar` on yue2.cpp, the default (Mike 2026-11-26, option 3 "both"), `_same_style_on_yue2`: while the
-  job is queued, the describer (`describe.py`, Music Flamingo by default) listens to the source and its answer
-  fills what the person did not type (the style when the caption is empty, each Keep box checked with no value;
-  typed values win), written as payload `describe.result.json` and kept by the audio's hash; skipped, with the
-  reason recorded, when nothing is asked of it. On the card, yue2.cpp's audio tokenizer (`POST /tokenize`, served
-  when the server runs with `--tokenizer`) turns the source into its semantic codes (25 a second), written as
-  payload `tokenize.result.json` and kept by the audio's hash. Each variant's `/synth` carries the merged style,
-  the lyrics as on the from-text path, the codes as `source_tokens` with the section as `source_start` /
-  `source_end` (`params.source_section`, the first 30 s by default), `cot` off (a continuation without a score
-  renders without one), `cfg_scale` `SIMILAR_CFG_SCALE` and `duration` = section + the new part (yue2.cpp counts
-  the section in the length, src/pipeline.h:378-385). The section opens each take and is rendered in it in the
-  model's own sound, so it is cut off before the take is stored, then a `PROMPT_CUT_FADE_MS` fade-in; stage-1 QA
-  measures the cut take against the new part's length (a cap, as every yue2 take). Whether the source's sound
-  carries into the continuation is not verified (re-rendering a recording's codes comes out in the model's own
-  voice: ai-studio research-singing-voice.md).
-
-  **The section's words and the cut at our first line** (Mike's call, DPC Project team chat 410, 2026-12-17, after
-  three rounds of measurement on 2026-12-16/17: the model continues a sung section by singing the section's own
-  words, so a take sang the job's lyrics in no recognisable language). Each `/synth` carries `cfg_scale` 2.0
-  (yue2.cpp's own is 1.01 with `cot` off, ec23c8f src/prompt.h:135). With `section_words_first` (on by default) DPC's
-  local Whisper hears the section in windows of at most `SECTION_WINDOW_MAX_S` (one 30 s window heard only the
-  first two words), drops its subtitle-credit hallucinations (`lyrics_filter.drop_reason`) and puts the lines it
-  heard first in the lyrics sent, under a `[verse]` tag (`_section_words`, payload `section_words.result.json`); no
-  words heard, the lyrics go as they are, and the take's `song.section_words` says so. When the job has lyrics,
-  every take is heard by Whisper after its section before it is stored (`hear_takes`): it is cut where the job's
-  first line begins (`measured_cut`: the first two heard words in a row that are two words in a row of the first
-  line, `FIRST_LINE_LEAD_S` before it, a first word more than `FIRST_LINE_MAX_GAP_S` before the next placed that
-  far before it), else at the section's length, and `song.prompt_cut` records which; the share of the lyric's
-  distinct words heard in the cut take is its QC `lyrics_heard`, and the job's takes are ranked by it
-  (`qc.rank_takes`). Whisper runs inside the job's own use of the card (`runner._transcribe_in_the_jobs_use`).
-- `generate_similar` on audio.cpp (`_same_style_on_audiocpp`), where audio.cpp can run it (the YuE2 package for the
-  backbone and the YuE2 audio tokenizer's package are both here, `runner.yue2_on_audiocpp`; an RS-FTW backbone only
-  there): the same describer, section words, cut and hearing, but audio.cpp normalises the codes over the whole file it
-  is given, so the section is cut into its own WAV and the YuE2 session tokenizes that alone (`stop_after` `prefix`,
-  `semantic_prefix_audio`); the codes are the payload `tokenize.result.json` (the same name and `{"codes": ...}` shape as
-  yue2.cpp's, kept across jobs by the section WAV's sha256 and the tokenizer's), and each variant's `/v1/tasks/run`
-  carries them as `options.semantic_prefix` with the cot off, `guidance_scale` `SIMILAR_CFG_SCALE`, a floor of the
-  section's frames plus the least new music and a cap of the section plus the new part (the forced frames count in both).
-- `cover` on acestep.cpp: `task_type: cover`, the source as the `audio` part of one `/synth` with every
-  variant, no LM (`run_cover`: the source is VAE-encoded and degraded by an FSQ round trip, the caption
-  steers the style); `cover_strength` is `audio_cover_strength`. The take is as long as the source.
-- `cover` on acestep.cpp's rival, ACE-Step 1.5 Turbo on audio.cpp, when the server and the package are here (the one rule
-  `audiocpp.ace_step_audiocpp_problem`, decided once per run): route `cover` (the FSQ cover tokenizer, no planner), the
-  source as the run's 48 kHz stereo WAV (`run_task(source=...)`), the caption as `text`, the lyrics, the language by
-  the same rule, `options.audio_cover_strength` (the job's `cover_strength`) and the kept bpm, key and time signature as
-  options, one run per variant at seed `seed + i`. The take is as long as the source (QA mode `same`, the same
-  tolerance: both engines render whole 1920-sample latent frames).
-- `cover` on yue2.cpp, the default (Mike 2026-11-26), Ruach Studio's cover chain (`cover_score.py`):
-  the source is heard levelled when it is too loud for the transcriber; SheetSage2 transcribes it to an
-  ABC score (`POST /transcribe`, served when the server runs with `--transcriber`; `melody_only` for
-  `cot` melody, the default), written as payload `transcribe.result.json`; `vocal_only` keeps the
-  score's Vocal voice; the style's tempo and key are made to agree with the score; the lyrics' blocks
-  take the score's section tags by the track's line times (Match sections); each variant's `/synth`
-  carries the score as `abc`, and the source's length as `duration` plus a semantic `min_tokens` at the
-  source's own length (`yue2_cover_length`; Ruach's is a second under it), through the from-text yue2
-  path. QA measures every cover against its source's length (mode `same`, `COVER_SAME_TOLERANCE_S`).
+- `generate_from_lyrics` on YuE2 (audio.cpp): one `/v1/tasks/run` per variant with the lines, via the
+  from-text path (`MusicJobRunner._run_yue2_on_audiocpp`).
+- `generate_similar` on YuE2 (audio.cpp), `_same_style_on_audiocpp`: while the job is queued, the describer
+  (`describe.py`, Music Flamingo 2601 on `audio.cpp`) fills what the person did not type (`describe.result.json`,
+  cached by hash; skipped when nothing is asked). On the card, the section is cut into its own WAV and tokenized
+  by the YuE2 session (`stop_after: "prefix"`, `semantic_prefix_audio`), written as `tokenize.result.json` and
+  kept across jobs by the section WAV's sha256 and the tokenizer pin. Each variant's `/v1/tasks/run` carries the
+  codes as `options.semantic_prefix`, `cot` off, `guidance_scale` `SIMILAR_CFG_SCALE`, a floor of the section's
+  frames plus the least new music, and a cap of the section plus the new part. The section opens each take and is
+  cut off before the take is stored, followed by a `PROMPT_CUT_FADE_MS` fade-in.
+  With `section_words_first` (on by default), local Whisper hears the section in windows of at most
+  `SECTION_WINDOW_MAX_S`, drops subtitle-credit hallucinations (`lyrics_filter.drop_reason`), and prepends the
+  lines under `[verse]` (`_section_words`, `section_words.result.json`). When the job has lyrics, every take is
+  heard by Whisper (`hear_takes`), cut at the first line (`measured_cut`) else at the section length, scored by
+  `lyrics_heard`, and ranked (`qc.rank_takes`). Whisper runs inside the job's card lease.
+- `cover` on ACE-Step 1.5 Turbo (`audio.cpp`, route `cover`): source as `request.audio`, caption as `text`,
+  lyrics, language, `options.audio_cover_strength`, kept bpm/key/time signature, one run per variant at `seed + i`.
+- `cover` on YuE2 (`audio.cpp`, `_cover_on_audiocpp`), Ruach Studio's cover chain (`cover_score.py`): the source
+  is levelled when too loud for the transcriber; SheetSage2 on `audio.cpp` transcribes it to an ABC score
+  (`transcribe.result.json`); `vocal_only` keeps the Vocal voice; tempo/key are aligned; lyrics blocks take the
+  score's section tags (Match sections); each variant sends `options.abc` and source-length token bounds. QA
+  measures every cover against its source's length (mode `same`, `COVER_SAME_TOLERANCE_S`).
 - A web track's audio comes through `web_sources.fetch_audio` (the streaming integration's one place),
   which today raises `web_source_pending_integration`; the door says so first.
 
@@ -454,8 +418,6 @@ async def run_song_job(runner: Any, job: dict) -> None:
         await runner._refuse(job_id, js.ACESTEP_WITHDRAWN_WORDS)
         return
     try:
-        if key == js.ENGINE_YUE2:
-            await runner.yue2_runs_on_audiocpp(job)
         engine = runner.engines.find(ac.KEY if key in (js.ENGINE_YUE2, js.ENGINE_ACESTEP) else key)
         vram_mib: Optional[int] = None
         if key == js.ENGINE_ACESTEP:

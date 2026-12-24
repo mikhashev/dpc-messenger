@@ -729,18 +729,17 @@ async def test_a_running_owner_generation_refuses_the_call_at_once_and_its_engin
 
 
 @pytest.mark.asyncio
-async def test_the_engine_held_by_an_owners_use_refuses_and_once_idle_and_warm_it_serves_the_call(two_nodes):
+async def test_the_engine_held_by_an_owners_use_refuses_and_once_idle_it_serves_the_call(two_nodes):
     n = two_nodes
     await _started(n)
     try:
         engine = n.rig.yue2
         await engine.start()
-        pid = engine._proc.pid
         async with engine.in_use("music job of the owner", wait_s=0):
             refused = n.peer_node.propose(_instrumental())
             done = await n.peer_node.wait_for(refused["id"])
             assert done["state"] == js.FAILED and MUSIC_BUSY_TEXT in done["state_reason"]
-        # Warm, idle, nobody waiting (Johnny #126 point 3): admitted on the engine as it runs.
+        # Idle with nobody waiting: admitted (audio.cpp restarts with the peer's session registration).
         assert engine.card_lease.granted and not engine.busy
         admitted = n.peer_node.propose(_instrumental())
         assert (await n.peer_node.wait_for(admitted["id"]))["state"] == js.REVIEW

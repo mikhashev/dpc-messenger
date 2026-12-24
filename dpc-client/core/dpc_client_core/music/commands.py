@@ -67,17 +67,13 @@ itself.
 (default 9996), which serves a library track's bytes by `track_id` with HTTP `Range`, a
 per-process token and an `Origin` allowlist. The command hands the UI `{base_url, token, ranges_linux}`.
 
-**The engines and the runner** (ADR-051 D30, D35; SPEC §12 decisions 31-34, 40): two
-supervisors, `music/yue2.py` for yue2.cpp, the default engine (Mike #198; settings
-`[music] yue2_binary`, `yue2_models_dir`, `yue2_backbone`, `yue2_port`, `yue2_idle_stop_s`,
-`yue2_adapters_dir`, `yue2_device`, `yue2_max_seq`), and `music/acestep.py` for acestep.cpp
-(`acestep_binary`, `acestep_models_dir`, `acestep_port`, `acestep_idle_stop_s`,
-`acestep_device`), held by `music/engines.py` (`MusicEngines`), which keeps one music engine
-on the card at a time. Their `status()` are the job store's engine probes, so the
-capabilities report the real state and a `generate_from_text` job is queued only when the
-engine it names is installed. `music/runner.py` runs queued jobs one at a time;
-`start_music_jobs` starts it at service start (resuming queued jobs) and `stop_music_jobs`
-stops it and both servers at shutdown. Each change the runner makes is broadcast as
+**The engine and the runner** (ADR-058; `yue2.cpp` and `acestep.cpp` are retired): one
+supervisor, `music/audiocpp.py` (`AudioCppServer`), held by `music/engines.py` (`MusicEngines`),
+serving YuE2 (default), ACE-Step 1.5 Turbo, and ACE Music V1 Flash. YuE2 still keeps
+`[music] yue2_models_dir`, `yue2_adapters_dir`, `yue2_instrumental_adapter`, and
+`audiocpp_yue2_precision` for local adapters and pinned tokenizer/MERT reuse. Its `status()`
+drives the capabilities report; `music/runner.py` runs queued jobs one at a time;
+`start_music_jobs` starts it at service start and `stop_music_jobs` stops it at shutdown. Each change the runner makes is broadcast as
 `music_job_updated` `{job}`, and each engine state change as `music_engine_status`
 `{engine}` (with `engine.key`); `get_music_job` answers the same state for a UI that polls.
 The engine commands (`get_music_engine_status`, `start_music_engine`, `stop_music_engine`)
@@ -1791,7 +1787,11 @@ class MusicCommandsMixin:
     @slow_command
     async def start_music_engine(self, engine: Any = None, backbone: Any = None) -> Dict[str, Any]:
         """Start audio.cpp by hand (`engine`: `yue2`, `acestep` or `audiocpp`, all mapped to audio.cpp;
-        `backbone` is rejected with `invalid_params` because jobs select their own YuE2 backbone)."""
+        `backbone` is rejected with `invalid_params` because jobs select their own YuE2 backbone).
+        Idle holders with no queue behind them (idle Whisper, idle local LLM when `swap_when_idle`
+        is on) are unloaded for the manual start on the card lease's terms; a busy holder or one
+        with a queue refuses immediately with `card_busy` naming the holder. Slow: waits for
+        holders to let go and for `/health`."""
         try:
             chosen = self._music_engine(engine)
             if backbone is not None:

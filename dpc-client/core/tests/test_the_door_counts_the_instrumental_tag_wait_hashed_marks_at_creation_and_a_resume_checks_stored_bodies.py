@@ -296,3 +296,31 @@ async def test_a_resume_with_missing_or_corrupt_stored_synth_body_is_refused_cle
         assert refused["state"] == js.UNSUPPORTED, case
         assert "invalid_payload" in (refused.get("state_reason") or ""), case
         assert "internal error" not in (refused.get("state_reason") or "").lower(), case
+
+
+@pytest.mark.parametrize("case, content", [
+    ("missing_file", None),
+    ("bad_json", b"{not valid json"),
+    ("bad_seed", json.dumps({"model": "yue2-stock", "request": {"lyrics": "la", "seed": "bad", "options": {"style": "indie"}}}).encode()),
+    ("bad_request", json.dumps({"model": "yue2-stock", "request": "nope"}).encode()),
+    ("empty_style", json.dumps({"model": "yue2-stock", "request": {"lyrics": "la", "seed": 43, "options": {"style": "   "}}}).encode()),
+])
+@pytest.mark.asyncio
+async def test_a_resume_checks_second_variant_stored_body_too(tmp_path, monkeypatch, case, content):
+    record = tmp_path / "posts"
+    yue2_env(monkeypatch, record=record)
+    home = tmp_path / "dpc"
+    install_both(home)
+    async with DualRig(home, start_runner=False) as rig:
+        job = rig.store.create_job("generate_from_text", yue2_params(variants=2))
+        name1 = await rig.runner._ace_step_request_name(job, 1, None)
+        name2 = await rig.runner._ace_step_request_name(job, 2, None)
+        build = lambda p, s: build_yue2_audiocpp_body(p, s)
+        await rig.runner._call(rig.store.write_payload, job["id"], name1, build(job["params"], 42), endpoint="/v1/tasks/run")
+        await rig.runner._call(rig.store.write_payload, job["id"], name2, build(job["params"], 43), endpoint="/v1/tasks/run")
+        _write_corrupt_resume_payload(rig, job["id"], name2, content)
+        await rig.runner.run_job(job["id"])
+        refused = rig.store.get_job(job["id"])
+        assert refused["state"] == js.UNSUPPORTED, case
+        assert "invalid_payload" in (refused.get("state_reason") or ""), case
+        assert not list(record.glob("*-tasks-run.json")) and not rig.yue2.alive()

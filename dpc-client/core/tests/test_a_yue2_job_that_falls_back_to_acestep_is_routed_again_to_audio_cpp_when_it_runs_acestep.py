@@ -14,7 +14,8 @@ from tests.test_an_instrumental_yue2_job_runs_with_the_instrumental_adapter_or_f
 
 @pytest.mark.asyncio
 async def test_a_job_fallen_back_to_acestep_runs_on_audio_cpp(tmp_path, monkeypatch):
-    yue2_env(monkeypatch, "skip_instrumental")
+    yue2_env(monkeypatch)
+    monkeypatch.setenv("FAKE_AUDIOCPP_BAD_LORA", "yue2.ar_lora")
     home = tmp_path / "dpc"
     install_both(home)
     install_instrumental(home)
@@ -41,7 +42,8 @@ async def test_a_job_fallen_back_to_acestep_runs_on_audio_cpp(tmp_path, monkeypa
 async def test_a_fallen_back_job_is_failed_not_refused_when_audio_cpp_is_not_set_up(tmp_path, monkeypatch):
     """The real `_run_ace_music(started=True)`: a running job cannot be refused, so it ends `failed` with the reason,
     and `start_job` is not called a second time."""
-    yue2_env(monkeypatch, "skip_instrumental")
+    yue2_env(monkeypatch)
+    monkeypatch.setenv("FAKE_AUDIOCPP_BAD_LORA", "yue2.ar_lora")
     home = tmp_path / "dpc"
     install_both(home)
     install_instrumental(home)
@@ -49,9 +51,16 @@ async def test_a_fallen_back_job_is_failed_not_refused_when_audio_cpp_is_not_set
         starts = []
         real_start = rig.store.start_job
         real_find = rig.runner.engines.find
-        monkeypatch.setattr(rig.runner.engines, "find", lambda key: None if key == "audiocpp" else real_find(key))
-        monkeypatch.setattr(rig.store, "start_job", lambda job_id: (starts.append(job_id), real_start(job_id))[1])
         job = rig.propose(instrumental())
+
+        def find_without_audiocpp_after_fallback(key):
+            current = rig.store.get_job(job["id"])
+            if key == "audiocpp" and current and current["params"]["engine"] == "acestep":
+                return None
+            return real_find(key)
+
+        monkeypatch.setattr(rig.runner.engines, "find", find_without_audiocpp_after_fallback)
+        monkeypatch.setattr(rig.store, "start_job", lambda job_id: (starts.append(job_id), real_start(job_id))[1])
         rig.runner.start()
         job = await rig.wait_for(job["id"], ("review", "failed"))
         assert job["state"] == "failed", job["state_reason"]

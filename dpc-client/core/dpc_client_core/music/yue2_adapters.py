@@ -145,8 +145,8 @@ def adapter_key_half(key: str) -> Optional[str]:
 
 def adapter_layout(header: Mapping[str, Any]) -> Tuple[Optional[str], List[str], Optional[str]]:
     """How DPC offers an adapter, from its header: `("split", halves, None)` for AI-Toolkit
-    keys (split into one file per half), `("whole", [half], None)` for one half in any layout
-    yue2.cpp reads (used as it is), or `(None, [], why)`."""
+    keys (split into one file per half), `("whole", [half], None)` for one half in a native
+    layout audio.cpp reads (used as it is), or `(None, [], why)`."""
     halves, _why = adapter_halves(header)
     if halves:
         return "split", halves, None
@@ -157,7 +157,7 @@ def adapter_layout(header: Mapping[str, Any]) -> Tuple[Optional[str], List[str],
     for k in keys:
         half = adapter_key_half(k)
         if half is None:
-            return None, [], f"key {k!r} is not one yue2.cpp reads (it would refuse the adapter)"
+            return None, [], f"key {k!r} is not one audio.cpp reads (it would refuse the adapter)"
         found.add(half)
     if len(found) > 1:
         return None, [], ("it changes both halves in a layout DPC cannot split into one file per half "

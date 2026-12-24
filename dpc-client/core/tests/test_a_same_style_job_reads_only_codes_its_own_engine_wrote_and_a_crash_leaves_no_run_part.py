@@ -40,29 +40,8 @@ JOB = {"id": "j1", "params": {"source_section": {"start_s": 0.0, "end_s": 1.0}}}
 
 
 @pytest.mark.parametrize("stored, ok", [
-    (b'{"codes": "1,2,3"}', True),                                    # yue2.cpp's answer before the payload said so
-    (b'{"codes": "1,2,3", "engine": "yue2.cpp"}', True),
-    (_audiocpp_payload(), False),
-    (b'{"codes": "1,2,3", "engine": "something else"}', False),
-])
-def test_the_yue2_cpp_path_takes_its_own_codes_and_refuses_another_engines(stored, ok):
-    run = _source_codes_of(stored)
-    if ok:
-        assert run == (stored, True)
-    else:
-        assert isinstance(run, _JobFailure) and "propose the job again" in str(run)
-
-
-def _source_codes_of(stored):
-    try:
-        return asyncio.run(similar._source_codes(_runner(stored), JOB, None, None, [None]))
-    except _JobFailure as exc:
-        return exc
-
-
-@pytest.mark.parametrize("stored, ok", [
     (_audiocpp_payload(), True),
-    (b'{"codes": "1,2,3"}', False),                                   # a yue2.cpp payload
+    (b'{"codes": "1,2,3"}', False),                                   # a legacy yue2.cpp payload
     (b'{"codes": "1,2,3", "engine": "yue2.cpp"}', False),
     (_audiocpp_payload(tokenizer={"file": "t.gguf", "sha256": "sha256:" + "0" * 64}), False),   # another pin
     (json.dumps({"codes": "1", "engine": ac.ENGINE_ID}).encode(), False),                      # no pin recorded
@@ -82,9 +61,7 @@ def test_the_engine_word_is_read_and_written_beside_the_codes():
     assert similar._codes_engine(b'{"codes": "1"}') is None
     assert similar._codes_engine(b"not json") is None and similar._codes_engine(b"[1]") is None
     assert similar._codes_engine(b'{"engine": "audio.cpp"}') == "audio.cpp"
-    tagged = similar._with_engine(b'{"codes": "1,2"}', "yue2.cpp")
-    assert json.loads(tagged) == {"codes": "1,2", "engine": "yue2.cpp"} and similar.parse_codes(tagged) == [1, 2]
-    assert similar._with_engine(b"[1]", "yue2.cpp") == b"[1]" and similar._with_engine(b"x", "y") == b"x"
+    assert similar._codes_engine(_audiocpp_payload()) == ac.ENGINE_ID
 
 
 @pytest.mark.parametrize("raw, requested, expected", [

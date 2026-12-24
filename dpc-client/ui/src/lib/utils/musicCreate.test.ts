@@ -54,6 +54,7 @@ import {
     takeQaBadge,
     upsertJob,
     validateFromTextForm,
+    buildCreateRequest,
     instrumentalChoiceText,
     jobVoiceName,
     configuredDefaultEngineOf,
@@ -892,5 +893,29 @@ describe('Create lists every song and edit job type (not just generate_from_text
         expect(jobTypeLabel({ type: 'generate_from_lyrics' })).toBe('From lyrics');
         expect(jobTypeLabel({ type: 'generate_from_text' })).toBe('');
         expect(jobTypeLabel({ type: 'edit' })).toBe('');
+    });
+});
+
+describe('Instrumental omits voice adapter from proposed params and request metadata', () => {
+    it('omits adapters and voice fields even when a voice was selected first', () => {
+        const form = {
+            ...emptyFromTextForm(DEFAULT_FROM_TEXT_LIMITS, 'yue2'),
+            backbone: 'stock',
+            voice: 'voice-ru-f-contralto-167',
+            voiceMusic: '0.8',
+            voiceSound: '0.6',
+            instrumental: true,
+            style: 'ambient synth',
+        };
+        const checked = validateFromTextForm(form);
+        expect(checked.ok).toBe(true);
+        if (checked.ok) {
+            expect(checked.params.lyrics).toBeNull();
+            expect(checked.params.adapters).toBeUndefined();
+        }
+        const req = buildCreateRequest(form);
+        expect(req.form?.voice).toBeUndefined();
+        expect(req.form?.voice_music).toBeUndefined();
+        expect(req.form?.voice_sound).toBeUndefined();
     });
 });

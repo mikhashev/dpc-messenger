@@ -17,6 +17,7 @@ import asyncio
 import pytest
 
 from dpc_client_core.managers import card_lease
+from dpc_client_core.music import audiocpp as ac, job_schemas as js
 
 from tests._card_lease_helpers import BOUND, fast, holding, nothing_left, swap, until  # noqa: F401
 from tests._whisper_lease_helpers import gpu_whisper, lease_of
@@ -44,8 +45,10 @@ async def busy_music(tmp_path):
     engine.card_lease.rebind(on_yield)
     over = asyncio.Event()
 
+    vram_mib = ac.YUE2_PRECISIONS[js.YUE2_STOCK][ac.YUE2_DEFAULT_PRECISION].vram_mib
+
     async def job():
-        async with engine.in_use("music job J", wait_s=BOUND):
+        async with engine.in_use("music job J", wait_s=BOUND, vram_mib=vram_mib):
             await over.wait()
 
     task = asyncio.create_task(job())
@@ -56,7 +59,7 @@ async def busy_music(tmp_path):
 async def whisper_beside(monkeypatch):
     p = gpu_whisper(monkeypatch)
     assert await asyncio.wait_for(p.transcribe("d", purpose="dictation", wait_s=BOUND), BOUND) == {"text": "d"}
-    assert lease_of(p).beside == "music:yue2" and lease_of(p).state == "running", "warm, idle, beside"
+    assert lease_of(p).beside == "music:audiocpp" and lease_of(p).state == "running", "warm, idle, beside"
     return p
 
 
@@ -66,7 +69,7 @@ async def test_the_idle_whisper_is_asked_first_and_the_busy_job_is_waited_for(tm
     swap(True, 30)
     engine, asked, over, job = await busy_music(tmp_path)
     p = await whisper_beside(monkeypatch)
-    assert set(holding()) == {"music:yue2", "whisper:turbo"}
+    assert set(holding()) == {"music:audiocpp", "whisper:turbo"}
 
     llama = _llama()
     start = asyncio.create_task(llama.ensure_running())
@@ -74,7 +77,7 @@ async def test_the_idle_whisper_is_asked_first_and_the_busy_job_is_waited_for(tm
     assert p.unloads == 1, "the idle cheap holder let go first"
     await asyncio.sleep(0.1)
     assert asked == [], "the busy music job is waited for, never asked"
-    assert not start.done() and holding() == ["music:yue2"]
+    assert not start.done() and holding() == ["music:audiocpp"]
 
     over.set()  # the job ends; its engine is idle (no child here: nothing to give)
     await asyncio.wait_for(job, BOUND)

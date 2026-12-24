@@ -33,6 +33,7 @@ describe('a stock song while the audio.cpp server is missing', () => {
             .toBe('The audio.cpp server is not installed.');
         expect(runsOnText(caps({ audiocpp: false, binary: true }), 'stock', '', null, null))
             .toBe("audio.cpp's YuE2 3B package is not downloaded.");
+        expect(runsOnText(caps({ audiocpp: undefined }), 'stock', '', null, null)).toBe('');
     });
 });
 

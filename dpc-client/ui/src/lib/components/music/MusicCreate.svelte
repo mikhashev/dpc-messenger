@@ -44,6 +44,7 @@
     liveEngineKeyOf,
     runsOnAudioCpp,
     AUDIOCPP_NO_VOICE_TEXT,
+    INSTRUMENTAL_NO_VOICE_TEXT,
     buildCreateRequest,
     cardHolders,
     configuredDefaultEngineOf,
@@ -476,7 +477,7 @@
         <div class="field">
           <label class="field-label" for="mc-voice">Voice (optional)</label>
           <select id="mc-voice" class="list-select" bind:value={$musicCreateDraft.voice} onchange={() => clearError('voice')}
-            disabled={runsOnAudioCpp($musicCreateDraft.backbone)}
+            disabled={runsOnAudioCpp($musicCreateDraft.backbone) || $musicCreateDraft.instrumental}
             aria-invalid={!!errors.voice} aria-describedby="mc-voice-note mc-voice-error">
             <option value="">None</option>
             {#each adapters as a (a.name)}
@@ -488,7 +489,7 @@
       {/if}
     </div>
     {#if selectedEngine === 'yue2'}
-      {#if $musicCreateDraft.voice && !runsOnAudioCpp($musicCreateDraft.backbone)}
+      {#if $musicCreateDraft.voice && !runsOnAudioCpp($musicCreateDraft.backbone) && !$musicCreateDraft.instrumental}
         <div class="form-row">
           <div class="field">
             <label class="field-label" for="mc-voice-music">Voice strength, music half</label>
@@ -502,7 +503,7 @@
           </div>
         </div>
       {/if}
-      <p id="mc-voice-note" class="muted tiny">{runsOnAudioCpp($musicCreateDraft.backbone) ? AUDIOCPP_NO_VOICE_TEXT : voiceNoteText(caps, computeNode, adapters.length)}</p>
+      <p id="mc-voice-note" class="muted tiny">{runsOnAudioCpp($musicCreateDraft.backbone) ? AUDIOCPP_NO_VOICE_TEXT : $musicCreateDraft.instrumental ? INSTRUMENTAL_NO_VOICE_TEXT : voiceNoteText(caps, computeNode, adapters.length)}</p>
     {/if}
 
     <label class="field-label" for="mc-title">Title (optional)</label>

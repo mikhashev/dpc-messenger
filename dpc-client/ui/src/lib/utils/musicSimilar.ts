@@ -1,13 +1,11 @@
 // The pure parts of the "Generate similar" dialog (SPEC flows 10 and 17; ADR-051 row B5; core
 // music/similar.py and job_schemas.normalize_params_song): one dialog with a mode switch, Same style
-// (`generate_similar`: kept attributes, a style description, lyrics none / new / reuse; on yue2.cpp, the default
-// since Mike 2026-11-26, a section of the source's own codes opens the song and is cut off each take, and the
-// describer fills an empty style and each checked Keep box left empty; on acestep.cpp a description or the source's
-// audio as a timbre reference) or Cover (`cover`: the melody and, when the track has them, the
-// lyrics kept, a target style required, yue2.cpp by default (Mike 2026-11-26) or acestep.cpp, as long as
-// the source on both). The core checks everything again and
-// fills the source's facts and the reused lyrics; this module only shapes the request and says what the
-// capability report already says.
+// (`generate_similar`: kept attributes, a style description, lyrics none / new / reuse; on YuE2 on audio.cpp,
+// a section of the source's own codes opens the song and is cut off each take, and the describer fills an empty
+// style and each checked Keep box left empty) or Cover (`cover`: the melody and, when the track has them, the
+// lyrics kept, a target style required, YuE2 by default or ACE-Step 1.5, both on audio.cpp). The core checks
+// everything again and fills the source's facts and the reused lyrics; this module only shapes the request and
+// says what the capability report already says.
 
 import {
     BACKBONE_CHOICES, acestepWithdrawnReason, audioTokenizerPresent, backboneBlocked, coverVerdict, runsOnAudioCpp, sameStyleVerdict, sheetsage2Present, type MusicJob, type MusicRequest,
@@ -46,7 +44,7 @@ export const WEB_PENDING =
     "a web track's audio cannot go to the engine. A same-style song from its description works now.";
 export const REFERENCE_NOTE =
     "The source's audio goes to ACE-Step 1.5 on audio.cpp as a timbre reference; whether it steers the style beyond timbre is not verified.";
-/** Same style on yue2.cpp (core similar.py `_same_style_on_yue2`): what goes in and what is not known. */
+/** Same style on YuE2 (audio.cpp, core similar.py `_same_style_on_audiocpp`): what goes in and what is not known. */
 export const YUE2_SAME_STYLE_NOTE =
     "YuE2 opens on the chosen section of this track's own audio codes and writes on from it; each take is cut where " +
     "the lyrics' first line begins (else at the section's end), so Duration is the new part. Whether the track's " +
@@ -314,7 +312,7 @@ export type SimilarValidation =
     | { ok: true; type: string; trackId: string; params: Record<string, unknown> }
     | { ok: false; errors: SimilarErrors };
 
-/** Whether the request can name a vocal language: acestep.cpp, with lyrics sung (yue2.cpp takes none). */
+/** Whether the request can name a vocal language: ACE-Step 1.5, with lyrics sung (YuE2 takes none). */
 export function takesVocalLanguage(form: SimilarForm): boolean {
     return form.engine === 'acestep' && (form.mode === 'cover' ? form.coverLyrics : form.lyricsMode) !== 'none';
 }
@@ -335,7 +333,7 @@ export function validateSimilarForm(form: SimilarForm): SimilarValidation {
         errors.keep = 'Tempo must be a whole number of BPM.';
     const problem = sourceAudioProblem(form);
     if (problem) errors.source = problem;
-    // Both modes run on yue2.cpp (the default) or acestep.cpp (Mike 2026-11-26; the core's SONG_ENGINES).
+    // Both modes run on audio.cpp (YuE2 default, or ACE-Step 1.5 for covers).
     const engine: SongEngine = form.engine;
     const params: Record<string, unknown> = { caption, variants: form.variants, engine };
     let sectionS = 0;

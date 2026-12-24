@@ -51,7 +51,7 @@ def test_every_job_type_and_edit_action_is_listed_with_a_status_and_a_reason():
     for song in ("generate_from_lyrics", "cover"):
         assert report["job_types"][song]["status"] == "supported", song
     assert report["job_types"]["generate_similar"]["status"] == "unsupported"
-    assert "audio tokenizer" in report["job_types"]["generate_similar"]["reason"]
+    assert "audio.cpp" in report["job_types"]["generate_similar"]["reason"]
     assert report["job_types"]["voice_clone"]["status"] == "unsupported"
     # QC is not a child job: it is folded into the take (mp.qc/1), so the job type stays planned and the
     # feature is supported, each with its own reason

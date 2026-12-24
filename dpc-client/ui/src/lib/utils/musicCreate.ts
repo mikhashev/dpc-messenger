@@ -985,7 +985,7 @@ export function runsOnText(caps: MusicCapabilities | null | undefined, backbone:
     }
     if (stockOnAudioCpp(caps, backbone, voice, instrumental, jobType)) return 'Runs on audio.cpp.';
     const onAudioCpp = caps?.engines?.yue2?.backbones?.stock?.audiocpp;
-    if (!onAudioCpp) return 'Runs on audio.cpp.';
+    if (!onAudioCpp) return '';
     if (jobType === 'cover') {
         if (onAudioCpp.present) return "audio.cpp's SheetSage2 package is not downloaded.";
     } else if (jobType === 'same_style') {
@@ -1066,6 +1066,8 @@ export function liveEngineKeyOf(selected: string, _backbone: string | null | und
 
 /** The note under the voice choice while an audio.cpp backbone is picked. */
 export const AUDIOCPP_NO_VOICE_TEXT = 'RS-FTW runs on audio.cpp, which takes no voice adapter yet: pick Stock for a voice.';
+/** The note under the voice choice while Instrumental is checked. */
+export const INSTRUMENTAL_NO_VOICE_TEXT = 'Instrumental uses audio.cpp\'s single music adapter slot, so a voice adapter cannot be combined with Instrumental.';
 export const ADAPTER_MUSIC_DEFAULT = 0.45;
 export const ADAPTER_SOUND_DEFAULT = 0.35;
 export const VOICE_NOTE = "Voice adapters are trained on real readers' voices without stated consent: for local listening only.";
@@ -1291,7 +1293,7 @@ export function buildCreateRequest(form: FromTextForm): MusicRequest {
     };
     if (engine === 'yue2') {
         payloadForm.backbone = form.backbone || 'stock';
-        if (form.voice && !runsOnAudioCpp(form.backbone)) {
+        if (form.voice && !form.instrumental && !runsOnAudioCpp(form.backbone)) {
             payloadForm.voice = form.voice;
             const vm = asNumber(form.voiceMusic);
             const vs = asNumber(form.voiceSound);
@@ -1366,7 +1368,7 @@ export function validateFromTextForm(form: FromTextForm, limits: FromTextLimits 
     const extra: Record<string, any> = {};
     if (engine === 'yue2') {
         extra.backbone = form.backbone || 'stock';
-        if (form.voice && !runsOnAudioCpp(form.backbone)) {
+        if (form.voice && !form.instrumental && !runsOnAudioCpp(form.backbone)) {
             const music = asNumber(form.voiceMusic);
             const sound = asNumber(form.voiceSound);
             if (![music, sound].every(x => Number.isFinite(x) && x >= 0 && x <= 2)) {

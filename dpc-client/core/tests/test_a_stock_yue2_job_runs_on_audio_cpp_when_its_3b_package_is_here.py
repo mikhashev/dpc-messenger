@@ -192,7 +192,6 @@ async def test_a_stock_job_runs_on_audio_cpp_and_its_record_names_the_3b_files(t
         assert record["licence"]["non_commercial"] is True
         assert "unknown" not in {p["licence"] for p in record["licence"]["components"] if p["role"] == "weights"}
         assert str(tmp_path) not in json.dumps(record)
-        assert runner._yue2_on_audiocpp == {}   # the choice is forgotten when the run ends
     finally:
         await engine.shutdown()
         await svc.stop_music_library()

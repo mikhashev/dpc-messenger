@@ -99,19 +99,19 @@ async def test_a_yue2_take_carries_the_score_the_semantic_tokens_and_batch_one(t
         out = home / "music" / "generated" / job["id"]
         flac = out / "indie-rock-male-vocal_v2.flac"
         rec = tag_of(flac)
-        replay = json.loads(rig.store.read_payload(job["id"], "synth.v2.result.json"))
-        assert rec["engine"] == "yue2.cpp" and rec["variant"] == 2
-        assert rec["semantic_tokens"] == replay["semantic_tokens"] and rec["semantic_tokens_count"] == 25
+        replay = json.loads(rig.store.read_payload(job["id"], "run.v2.result.json"))
+        assert rec["engine"] == "audio.cpp" and rec["variant"] == 2
+        assert rec["semantic_tokens"] == replay["semantic_tokens"] and rec["semantic_tokens_count"] == len(replay["semantic_tokens"].split(","))
         assert rec["score_abc"] == replay["abc"] and rec["backbone"] == "stock" and rec["adapters"] == []
-        assert (rec["seed"], rec["variant_seed"], rec["lm_seed"]) == (42, 43, 43)
-        assert (rec["synth_batch_size"], rec["synth_batch_index"], rec["lm_batch_size"]) == (1, 0, 1)
+        assert (rec["seed"], rec["variant_seed"]) == (42, 43) and "lm_seed" not in rec
+        assert (rec["synth_batch_size"], rec["synth_batch_index"]) == (1, 0)
         assert rec["cot"] == "full" and rec["inference_steps"] == 32
-        assert next(m for m in rec["models"] if m["role"] == "backbone")["sha256"].startswith("sha256:")
+        assert rec["models"][0]["sha256"].startswith("sha256:")
         assert read_flac_streaminfo(flac).md5 == rec["output"]["pcm_md5"]
         side = json.loads(flac.with_suffix(".json").read_text(encoding="utf-8"))
         assert side["schema"] == "mp.provenance/1" and side["semantic_tokens"] == rec["semantic_tokens"]
         entry = next(e for e in rig.library.list_entries() if e["path"].endswith("_v2.flac"))
-        assert entry["provenance"]["engine"] == "yue2.cpp" and entry["provenance"]["has_codes"] is True
+        assert entry["provenance"]["engine"] == "audio.cpp" and entry["provenance"]["has_codes"] is True
 
 
 @pytest.mark.asyncio

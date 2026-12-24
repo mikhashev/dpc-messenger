@@ -127,9 +127,12 @@ def _blob(n: int, seed: int = 1) -> bytes:
 
 class TestThePins:
     def test_each_file_goes_where_its_engine_reads_first(self):
+        from pathlib import Path
+        from dpc_client_core.music import audiocpp as ac
+
         models = mmf.AUDIOCPP_YUE2_STOCK_MODELS
-        assert models.FILES
-        assert all(f.target for f in models.FILES)
+        prec = ac.YUE2_PRECISIONS[ac.YUE2_STOCK][ac.YUE2_DEFAULT_PRECISION]
+        assert {Path(f.target) for f in models.files()} == {Path(p) for p in (prec.package, *prec.companions)}
 
     def test_every_file_is_pinned_by_repo_commit_sha256_and_size(self):
         for f in mmf.AUDIOCPP_YUE2_STOCK_MODELS.FILES:

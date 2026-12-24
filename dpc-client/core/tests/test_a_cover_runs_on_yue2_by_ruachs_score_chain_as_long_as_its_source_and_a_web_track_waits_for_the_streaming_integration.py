@@ -260,7 +260,7 @@ def _yue2_rig(tmp_path, monkeypatch, modes, record):
 async def test_a_yue2_cover_hears_a_loud_source_levelled_sings_the_vocal_line_with_matched_lyrics_and_asks_for_its_length(
         tmp_path, monkeypatch):
     record = tmp_path / "posts"
-    rig = _yue2_rig(tmp_path, monkeypatch, "native_abc,follow_length", record)
+    rig = _yue2_rig(tmp_path, monkeypatch, "", record)
     calls = []
     rig.runner._qa_measure = _qa_recorder(calls)
     loud = {"lufs_i": -9.0, "true_peak_dbtp": -0.1, "lra": 3.0}
@@ -282,9 +282,12 @@ async def test_a_yue2_cover_hears_a_loud_source_levelled_sings_the_vocal_line_wi
         req = body["request"]
         opts = req["options"]
         assert opts["abc"] and opts["cot"] == "melody"
+        assert opts["style"] == "russian rock, 120 BPM"
         assert opts["semantic_min_tokens"] == 150
         song = sidecar_of(rig.store.list_takes(job["id"])[0])["song"]
         assert song["transcribe_level"]["gain_db"] == -7.0 and song["vocal_only"] is True
+        assert song["section_match"]["status"] == "applied" and song["section_match"]["pre_tagged"] is True
+        assert len(song["style_changes"]) == 2 and song["score_sent_sha256"] != song["score_abc_sha256"]
         assert song["length"]["source_s"] == 6.0 and song["lyrics_source"] == "stored"
         assert calls[-1]["length_mode"] == "same" and calls[-1]["requested_s"] == 6.0
         assert calls[-1]["same_tolerance_s"] == 2.0

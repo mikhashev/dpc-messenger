@@ -194,7 +194,7 @@ describe('where stock runs', () => {
             .toBe("audio.cpp's YuE2 3B package is missing 1 file.");
         expect(runsOnText(caps({ present: false }), 'stock', '', null, null))
             .toBe("audio.cpp's YuE2 3B package is not downloaded.");
-        expect(runsOnText(caps(), 'stock', '', null)).toBe('Runs on audio.cpp.');          // yue2.cpp is retired
+        expect(runsOnText(caps(), 'stock', '', null)).toBe('');                             // package status unknown
         expect(runsOnText(caps({ present: true }), 'rs-ftw-4.6b-v2', '', null)).toBe('Runs on audio.cpp.');
         expect(runsOnText(caps({ present: true }), 'stock', '', 'dpc-node-x')).toBe('');   // a peer runs it
     });
