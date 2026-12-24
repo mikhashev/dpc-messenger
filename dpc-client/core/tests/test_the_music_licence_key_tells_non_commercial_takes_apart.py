@@ -8,7 +8,7 @@ Ruach voice adapters, an engine this code has not heard of) is `unknown`.
 """
 
 from dpc_client_core.music import provenance as prov
-from dpc_client_core.music.yue2 import DEFAULT_INSTRUMENTAL_ADAPTER
+from dpc_client_core.music.yue2_adapters import DEFAULT_INSTRUMENTAL_ADAPTER
 
 INSTRUMENTAL = {"name": "YuE2-instrumental-cot-full-loras",
                 "source": {"file": "ar_lora_inst_v3abc.bf16.safetensors", "bytes": 1, "sha256": "sha256:" + "0" * 64}}

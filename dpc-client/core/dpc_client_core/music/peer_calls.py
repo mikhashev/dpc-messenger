@@ -30,8 +30,7 @@ from typing import Any, Awaitable, Callable, Dict, Mapping, Optional, Tuple
 
 from . import job_schemas as js
 from .engine_base import MusicEngineError
-from .runner import (_file_sha256, _range_sha256, _read_range, build_yue2_body, copy_range, multipart_boundary,
-                     read_wav_info, split_multipart_file, variant_seed)
+from .runner import _file_sha256, read_wav_info, variant_seed
 from .store import music_dir_of
 
 logger = logging.getLogger(__name__)
@@ -120,41 +119,28 @@ def rebuild_call(capabilities: Any, engine: Any, kind: Any, raw_params: Any, see
         logger.info("music call refused: invalid %s", exc.field)
         raise CallRefused(INVALID_PARAMS, f"invalid {exc.field}") from None
     from . import audiocpp as ac
-    if getattr(engine, "KEY", None) == ac.KEY:
-        backbone = params.get("backbone") or js.YUE2_BACKBONE_DEFAULT
-        if engine.yue2_problem(backbone) is not None:
-            raise CallRefused(ENGINE_FAILED, "audio.cpp cannot run YuE2 on this node now")
-        adapters = params.get("adapters") or []
-        if adapters:
-            ok, _why = engine.yue2_adapters_fit(adapters)
-            if not ok:
-                raise CallRefused(INVALID_PARAMS, "invalid adapters")
-            offered = {a["name"]: a for a in engine.yue2_offered_adapters()}
-            if any(str(a.get("name")) not in offered for a in adapters):
-                raise CallRefused(INVALID_PARAMS, "invalid adapters")
-        instrumental_lyrics = engine.yue2_instrumental_lyrics_for(adapters) if adapters else None
-        lyrics = params.get("lyrics")
-        why = js.yue2_text_overflow(params["style"], lyrics if lyrics is not None else (instrumental_lyrics or ""),
-                                    float(params["duration_s"]))
-        if why is not None:
-            raise CallRefused(INVALID_PARAMS, "the lyrics and style do not fit the engine's context")
-        from .runner import build_yue2_audiocpp_body
-        vseed = variant_seed(seed, variant - 1)
-        return params, build_yue2_audiocpp_body(params, vseed, instrumental_lyrics=instrumental_lyrics), vseed
-    if capabilities.unsupported_reason(js.GENERATE_FROM_TEXT, params) is not None:
-        raise CallRefused(ENGINE_FAILED, "yue2.cpp cannot run on this node now")
-    try:
-        request_adapters = engine.request_adapters(params.get("adapters") or [])
-    except MusicEngineError:
-        raise CallRefused(INVALID_PARAMS, "invalid adapters") from None
-    instrumental_lyrics = engine.instrumental_lyrics_for(params.get("adapters") or [])
+    if getattr(engine, "KEY", None) != ac.KEY:
+        raise CallRefused(ENGINE_FAILED, "audio.cpp cannot run YuE2 on this node now")
+    backbone = params.get("backbone") or js.YUE2_BACKBONE_DEFAULT
+    if engine.yue2_problem(backbone) is not None:
+        raise CallRefused(ENGINE_FAILED, "audio.cpp cannot run YuE2 on this node now")
+    adapters = params.get("adapters") or []
+    if adapters:
+        ok, _why = engine.yue2_adapters_fit(adapters)
+        if not ok:
+            raise CallRefused(INVALID_PARAMS, "invalid adapters")
+        offered = {a["name"]: a for a in engine.yue2_offered_adapters()}
+        if any(str(a.get("name")) not in offered for a in adapters):
+            raise CallRefused(INVALID_PARAMS, "invalid adapters")
+    instrumental_lyrics = engine.yue2_instrumental_lyrics_for(adapters) if adapters else None
     lyrics = params.get("lyrics")
     why = js.yue2_text_overflow(params["style"], lyrics if lyrics is not None else (instrumental_lyrics or ""),
                                 float(params["duration_s"]))
     if why is not None:
         raise CallRefused(INVALID_PARAMS, "the lyrics and style do not fit the engine's context")
+    from .runner import build_yue2_audiocpp_body
     vseed = variant_seed(seed, variant - 1)
-    return params, build_yue2_body(params, vseed, request_adapters, instrumental_lyrics), vseed
+    return params, build_yue2_audiocpp_body(params, vseed, instrumental_lyrics=instrumental_lyrics), vseed
 
 
 def expected_s_of(params: Mapping[str, Any]) -> Optional[float]:
@@ -165,30 +151,11 @@ def expected_s_of(params: Mapping[str, Any]) -> Optional[float]:
 async def run_yue2_synth(engines: Any, engine: Any, params: Mapping[str, Any], body: bytes, folder: Path, *,
                          timeout_s: float, poll_s: float = 0.5,
                          check: Optional[Callable[[], Awaitable[None]]] = None) -> Dict[str, Any]:
-    """One YuE2 synth on this node's yue2.cpp or audio.cpp, inside the caller's lease use: the other
-    music engine let go of if idle (`MusicEngines.exclusive`), the engine started for the call's backbone
-    and adapters, the request run to its end. Returns `wav`, `replay`, `latent_sha256` and `identity`
-    (plus `precision` and `engine` on audio.cpp). Raises `MusicEngineError`, `asyncio.TimeoutError`
-    (past `timeout_s`), `CallCancelledByOwner` (this node stopped the engine under the call) or what
-    `check` raises (the engine work is cancelled/stopped without misclassifying it as owner stop)."""
-    from . import audiocpp as ac
+    """One YuE2 synth on this node's audio.cpp, inside the caller's lease use."""
     backbone = params.get("backbone") or js.YUE2_BACKBONE_DEFAULT
     adapters = params.get("adapters") or []
-    if getattr(engine, "KEY", None) == ac.KEY:
-        return await _synth_on_audiocpp(engines, engine, backbone, adapters, body, folder,
-                                        timeout_s=timeout_s, poll_s=poll_s, check=check)
-    async with engines.exclusive(js.ENGINE_YUE2, check=check):
-        await engine.start(backbone=backbone, adapters=adapters)
-    exit_before = getattr(engine, "_last_exit", None)
-    try:
-        return await _synth_on_a_started_engine(engine, backbone, adapters, body, folder,
-                                                timeout_s=timeout_s, poll_s=poll_s, check=check)
-    except asyncio.TimeoutError:
-        raise
-    except Exception as exc:
-        if stopped_by_this_node_since(engine, exit_before):
-            raise CallCancelledByOwner(f"{getattr(engine, '_last_exit', {}).get('why')} under the call") from exc
-        raise
+    return await _synth_on_audiocpp(engines, engine, backbone, adapters, body, folder,
+                                    timeout_s=timeout_s, poll_s=poll_s, check=check)
 
 
 async def _synth_on_audiocpp(engines: Any, engine: Any, backbone: str, adapters: Any, body: bytes, folder: Path, *,
@@ -298,56 +265,6 @@ async def _synth_on_audiocpp(engines: Any, engine: Any, backbone: str, adapters:
                     "licence": ac.package_licence(ac.YUE2_FAMILY, backbone)})
     return {"wav": wav, "replay": replay, "latent_sha256": None, "identity": identity,
             "precision": precision.precision, "engine": ac.ENGINE_ID}
-
-
-async def _synth_on_a_started_engine(engine: Any, backbone: str, adapters: Any, body: bytes, folder: Path, *,
-                                     timeout_s: float, poll_s: float,
-                                     check: Optional[Callable[[], Awaitable[None]]]) -> Dict[str, Any]:
-    eid = await engine.submit("/synth", body)
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + timeout_s
-    try:
-        while True:
-            if check is not None:
-                await check()
-            status = await engine.job_status(eid)
-            if status == "done":
-                break
-            if status in ("failed", "cancelled"):
-                raise MusicEngineError("engine_failed", engine.failure(f"yue2.cpp /synth job {eid} {status}", eid))
-            if loop.time() > deadline:
-                raise asyncio.TimeoutError(f"yue2.cpp /synth job {eid} did not finish within {timeout_s:g} s")
-            await asyncio.sleep(poll_s)
-    except BaseException:
-        if engine.alive():
-            try:
-                await engine.cancel(eid)
-            except Exception:
-                logger.warning("music call: cancelling yue2.cpp job %s failed", eid, exc_info=True)
-        raise
-    multipart = folder / "synth.multipart.part"
-    ctype, _ = await engine.fetch_result(eid, multipart)
-    parts = await asyncio.to_thread(split_multipart_file, multipart, multipart_boundary(ctype))
-    audio = [(h, s, e) for h, s, e in parts if "audio/" in h.lower()]
-    replays = [(h, s, e) for h, s, e in parts if "application/json" in h.lower()]
-    latents = [(h, s, e) for h, s, e in parts if "application/octet-stream" in h.lower()]
-    if len(audio) != 1:
-        raise MusicEngineError("engine_failed", f"yue2.cpp returned {len(audio)} audio part(s) for one song")
-    wav = folder / OUTPUT_NAME
-    await asyncio.to_thread(copy_range, multipart, audio[0][1], audio[0][2], wav)
-    replay: Dict[str, Any] = {}
-    if replays:
-        raw = await asyncio.to_thread(_read_range, multipart, replays[0][1], replays[0][2])
-        try:
-            loaded = json.loads(raw.decode("utf-8"))
-            replay = loaded if isinstance(loaded, dict) else {}
-        except (ValueError, UnicodeDecodeError):
-            logger.warning("music call: the engine's replay request is not JSON")
-    latent_sha = (await asyncio.to_thread(_range_sha256, multipart, latents[0][1], latents[0][2])
-                  if latents else None)
-    multipart.unlink(missing_ok=True)
-    identity = await asyncio.to_thread(lambda: engine.identity(backbone=backbone, adapters=adapters))
-    return {"wav": wav, "replay": replay, "latent_sha256": latent_sha, "identity": identity}
 
 
 def engine_output_of(wav: Path, latent_sha256: Optional[str], *, fmt: Optional[str] = None) -> Dict[str, Any]:

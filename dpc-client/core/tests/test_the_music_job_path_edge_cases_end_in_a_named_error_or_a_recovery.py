@@ -96,16 +96,16 @@ async def test_a_payload_the_store_refuses_during_the_run_fails_the_job_with_its
 def test_a_split_file_changed_in_place_with_the_same_size_is_split_again(tmp_path):
     home = tmp_path / "dpc"
     models = install_fake_yue2(home)
-    entries = make_yue2(home).prepare_adapters()
+    entries = make_yue2(home).prepare_yue2_adapters()
     name = VOICES[0]
-    music = models / "loras" / ".split" / f"{name}-music.safetensors"
+    music = models / "loras" / ".split-audiocpp" / f"{name}-music.safetensors"
     good = music.read_bytes()
     flipped = bytearray(good)
     flipped[-1] ^= 0xFF   # the same size, other content
     music.write_bytes(bytes(flipped))
     os.utime(music, ns=(music.stat().st_atime_ns, music.stat().st_mtime_ns + 5 * 10 ** 9))
     assert music.stat().st_size == len(good)
-    again = make_yue2(home).prepare_adapters()
+    again = make_yue2(home).prepare_yue2_adapters()
     assert music.read_bytes() == good, "a same-size file with other content is not trusted"
     assert again[name]["halves"]["music"]["sha256"] == entries[name]["halves"]["music"]["sha256"]
 
@@ -113,10 +113,10 @@ def test_a_split_file_changed_in_place_with_the_same_size_is_split_again(tmp_pat
 def test_an_intact_split_is_reused_without_writing_it_again(tmp_path):
     home = tmp_path / "dpc"
     models = install_fake_yue2(home)
-    make_yue2(home).prepare_adapters()
-    music = models / "loras" / ".split" / f"{VOICES[0]}-music.safetensors"
+    make_yue2(home).prepare_yue2_adapters()
+    music = models / "loras" / ".split-audiocpp" / f"{VOICES[0]}-music.safetensors"
     before = music.stat().st_mtime_ns
-    make_yue2(home).prepare_adapters()
+    make_yue2(home).prepare_yue2_adapters()
     assert music.stat().st_mtime_ns == before
 
 

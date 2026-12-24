@@ -18,12 +18,11 @@ import time
 import pytest
 
 from dpc_client_core.managers import card_lease
-from dpc_client_core.managers.card_lease import LeaseWaitedTooLong
 from dpc_client_core.music import commands
 from tests._acestep_helpers import FakeAudioCppAceStepServer
 from tests._card_lease_helpers import BOUND, fast, holding, hold_open, nothing_left, swap, until, whisper  # noqa: F401
 from tests._music_job_commands_helpers import Service, without_tools
-from tests._yue2_helpers import FakeYue2Server, install_both, yue2_env
+from tests._yue2_helpers import install_both, yue2_env
 from tests.test_one_local_engine_holds_the_card import _strata, card  # noqa: F401
 
 pytestmark = pytest.mark.usefixtures("fast", "card")
@@ -32,9 +31,8 @@ pytestmark = pytest.mark.usefixtures("fast", "card")
 def service_at(home, monkeypatch):
     without_tools(monkeypatch)
     monkeypatch.setattr(commands, "AudioCppServer", FakeAudioCppAceStepServer)
-    monkeypatch.setattr(commands, "Yue2Server", FakeYue2Server)
     service = Service(home)
-    service.settings.get = lambda section, key, fallback=None: "0" if key in ("audiocpp_port", "yue2_port") else fallback
+    service.settings.get = lambda section, key, fallback=None: "0" if key == "audiocpp_port" else fallback
     return service
 
 
@@ -60,7 +58,7 @@ async def test_an_idle_whisper_model_is_unloaded_for_a_start_by_hand(service):
         assert started["status"] == "ok", started
         assert started["engine"]["state"] == "running"
         assert warm.yields and not warm.loaded, "Whisper was asked to let go and unloaded"
-        assert holding() == ["music:yue2"]
+        assert holding() == ["music:audiocpp"]
     finally:
         await finish(service)
     await nothing_left()
@@ -74,7 +72,7 @@ async def test_an_idle_strata_is_swapped_out_for_a_start_by_hand_when_swapping_i
         assert holding() == ["flash"]
         started = await asyncio.wait_for(service.start_music_engine(), 30)
         assert started["status"] == "ok", started
-        assert holding() == ["music:yue2"]
+        assert holding() == ["music:audiocpp"]
         assert strata._proc is None, "Strata's child was stopped by the swap"
     finally:
         await finish(service)
@@ -99,16 +97,10 @@ async def test_an_idle_strata_refuses_a_start_by_hand_when_swapping_is_off(servi
 
 
 @pytest.mark.asyncio
-async def test_a_busy_whisper_refuses_a_start_by_hand_and_the_idle_music_engine_keeps_running(service):
+async def test_a_busy_whisper_refuses_a_start_by_hand(service):
     try:
-        assert (await service.start_music_engine(engine="acestep"))["status"] == "ok"
-        ace = service._music_engine("acestep")
-        assert ace.alive()
-        # Whisper is on the card beside the idle engine only by force here: the refusal under test is
-        # what a busy holder gives, whatever put it there, and the point is that the engine stays.
         busy = whisper()
         over = asyncio.Event()
-        ace.card_lease.release("test makes room")
         holding_it = asyncio.create_task(hold_open(busy.lease, "dictation", over))
         await until(lambda: busy.lease.granted)
         began = time.monotonic()
@@ -116,37 +108,8 @@ async def test_a_busy_whisper_refuses_a_start_by_hand_and_the_idle_music_engine_
         assert time.monotonic() - began < 1.0
         assert refused["status"] == "error" and refused["code"] == "card_busy"
         assert "Whisper" in refused["message"] and not busy.yields, "a busy holder is never asked"
-        assert ace.alive(), "the other music engine was not stopped by a refused start"
         over.set()
         await asyncio.wait_for(holding_it, BOUND)
-    finally:
-        await finish(service)
-
-
-@pytest.mark.asyncio
-async def test_a_refused_start_has_not_stopped_the_idle_other_music_engine(service, monkeypatch):
-    try:
-        assert (await service.start_music_engine(engine="acestep"))["status"] == "ok"
-        ace, yue2 = service._music_engine("acestep"), service._music_engine("yue2")
-
-        async def refuse(what, *, wait_s, **kw):
-            raise LeaseWaitedTooLong("yue2.cpp waited at once for the card and was not granted it: test", "x", "y")
-        monkeypatch.setattr(yue2.card_lease, "acquire", refuse)
-        refused = await asyncio.wait_for(service.start_music_engine(), BOUND)
-        assert refused["status"] == "error" and refused["code"] == "card_busy"
-        assert ace.alive() and ace.card_lease.granted, "the idle engine on the card was left as it was"
-    finally:
-        await finish(service)
-
-
-@pytest.mark.asyncio
-async def test_the_idle_other_music_engine_is_stopped_once_the_card_is_granted(service):
-    try:
-        assert (await service.start_music_engine(engine="acestep"))["status"] == "ok"
-        started = await asyncio.wait_for(service.start_music_engine(), 30)
-        assert started["status"] == "ok", started
-        assert not service._music_engine("acestep").alive() and service._music_engine("yue2").alive()
-        assert holding() == ["music:yue2"]
     finally:
         await finish(service)
 

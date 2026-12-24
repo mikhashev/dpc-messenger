@@ -793,7 +793,7 @@ export type EngineKey = 'yue2' | 'acestep' | 'acemusic';
 /** Mike #198, 2026-11-21: YuE2 is the default engine. */
 export const DEFAULT_ENGINE: EngineKey = 'yue2';
 export const ENGINE_CHOICES: readonly { key: EngineKey; label: string; detail: string }[] = [
-    { key: 'yue2', label: 'YuE2 (yue2.cpp)', detail: 'yue2.cpp · YuE2 3B Q8 · one run per variant · FLAC' },
+    { key: 'yue2', label: 'YuE2 (audio.cpp)', detail: 'audio.cpp · YuE2 3B Q8 · one run per variant · FLAC' },
     { key: 'acestep', label: 'ACE-Step 1.5 (audio.cpp)', detail: 'audio.cpp · turbo BF16 · 8 steps · FLAC' },
     { key: 'acemusic', label: 'ACE Music V1 Flash (audio.cpp)', detail: aceMusicDetail('Q8_0') },
 ];
@@ -843,17 +843,18 @@ function aceStepDetail(caps: MusicCapabilities | null | undefined): string {
 export function installModelFilesName(engineLabel: string, offer: EngineInstallOffer,
                                       caps: MusicCapabilities | null | undefined): string {
     if (offer?.kind !== 'model_files' || !offer.installKey) return `${engineLabel} model files`;
-    const pkg = caps?.audiocpp?.packages?.find(p => p.family === offer.installKey);
+    const pkg = offer.installKey === 'yue2-stock'
+        ? caps?.audiocpp?.packages?.find(p => p.family === 'yue2' && p.backbone === 'stock')
+        : caps?.audiocpp?.packages?.find(p => p.family === offer.installKey);
     if (!pkg) return `audio.cpp ${offer.installKey} package`;
     const precision = pkg.precisions?.find(p => p.precision === pkg.precision)?.label ?? pkg.precision?.toUpperCase() ?? '';
     return `audio.cpp ${pkg.name}${precision ? ` ${precision}` : ''} package`;
 }
 
-/** An engine choice's name in the picker and on the buttons: ACE-Step and YuE2 name the program that runs a song from text
- *  now (`runs_on_by_job`), the rest are as `ENGINE_CHOICES` has them. */
+/** An engine choice's name in the picker and on the buttons: ACE-Step and YuE2 always run on audio.cpp. */
 export function engineChoiceLabel(choice: { key: EngineKey; label: string },
                                   caps: MusicCapabilities | null | undefined): string {
-    if (choice.key === 'yue2') return choice.label.replace(/\(yue2\.cpp\)$/, `(${yue2ProgramOf(caps)})`);
+    if (choice.key === 'yue2') return choice.label.replace(/\((?:yue2|audio)\.cpp\)$/, `(${yue2ProgramOf(caps)})`);
     return choice.key === 'acestep' ? choice.label.replace(/\((?:acestep|audio)\.cpp\)$/, `(${acestepProgramOf(caps)})`) : choice.label;
 }
 
@@ -984,19 +985,19 @@ export function runsOnText(caps: MusicCapabilities | null | undefined, backbone:
     }
     if (stockOnAudioCpp(caps, backbone, voice, instrumental, jobType)) return 'Runs on audio.cpp.';
     const onAudioCpp = caps?.engines?.yue2?.backbones?.stock?.audiocpp;
-    if (!onAudioCpp) return 'Runs on yue2.cpp.';
+    if (!onAudioCpp) return '';
     if (jobType === 'cover') {
-        if (onAudioCpp.present) return "Runs on yue2.cpp: audio.cpp's SheetSage2 package is not downloaded.";
+        if (onAudioCpp.present) return "audio.cpp's SheetSage2 package is not downloaded.";
     } else if (jobType === 'same_style') {
-        if (onAudioCpp.present) return "Runs on yue2.cpp: audio.cpp's YuE2 audio tokenizer package is not downloaded.";
+        if (onAudioCpp.present) return "audio.cpp's YuE2 audio tokenizer package is not downloaded.";
     }
-    if (caps?.audiocpp?.install?.binary_present === false) return 'Runs on yue2.cpp: the audio.cpp server is not installed.';
+    if (caps?.audiocpp?.install?.binary_present === false) return 'The audio.cpp server is not installed.';
     const partly = stockPackage ? missingFilesText(stockPackage.missing_files, stockPackage.file_count) : '';
     if (partly) {
         const n = stockPackage!.missing_files!.length;
-        return `Runs on yue2.cpp: audio.cpp's YuE2 3B package is missing ${n} ${n === 1 ? 'file' : 'files'}.`;
+        return `audio.cpp's YuE2 3B package is missing ${n} ${n === 1 ? 'file' : 'files'}.`;
     }
-    return "Runs on yue2.cpp: audio.cpp's YuE2 3B package is not downloaded.";
+    return "audio.cpp's YuE2 3B package is not downloaded.";
 }
 
 /** The job type the Create panel makes (a song from text), the one `acestepRunsOnAudioCpp` reads when none is named. */
@@ -1013,11 +1014,9 @@ export function acestepProgramOf(_caps?: MusicCapabilities | null | undefined, _
     return 'audio.cpp';
 }
 
-/** The engine program YuE2's `jobType` (a song from text when none is named) runs on with the stock backbone and no
- *  adapter, as the core's `runs_on_by_job` says: `audio.cpp` or `yue2.cpp`. A report without the table (an older core, a
- *  peer's) says yue2.cpp, the engine it always was. */
-export function yue2ProgramOf(caps: MusicCapabilities | null | undefined, jobType?: string | null): string {
-    return caps?.engines?.yue2?.runs_on_by_job?.[jobType || TEXT_JOB_TYPE]?.engine === 'audio.cpp' ? 'audio.cpp' : 'yue2.cpp';
+/** The engine program YuE2 runs on (`yue2.cpp` is retired). */
+export function yue2ProgramOf(_caps?: MusicCapabilities | null | undefined, _jobType?: string | null): string {
+    return 'audio.cpp';
 }
 
 /** Why ACE-Step makes no `jobType` any more, in the core's words (`runs_on_by_job[jobType]` with a null `engine`), or
@@ -1048,28 +1047,27 @@ function yue2OtherwiseText(caps: MusicCapabilities | null | undefined, program: 
 
 /** YuE2's line: the program `runs_on_by_job` names for a song from text, the 3B backbone and, on audio.cpp, the
  *  precision of its package (`backbones.stock.audiocpp.precision`), then what runs on the other program (`yue2OtherwiseText`). */
-function yue2Detail(choice: { detail: string }, caps: MusicCapabilities | null | undefined): string {
+function yue2Detail(_choice: { detail: string }, caps: MusicCapabilities | null | undefined): string {
     const program = yue2ProgramOf(caps);
     const precision = caps?.engines?.yue2?.backbones?.stock?.audiocpp?.precision;
-    const quant = program === 'audio.cpp' && precision ? precision.toUpperCase() : 'Q8';
-    const own = program === 'yue2.cpp' ? choice.detail : `${program} · YuE2 3B ${quant} · one run per variant · FLAC`;
-    return own + yue2OtherwiseText(caps, program);
+    const quant = precision ? precision.toUpperCase() : 'Q8';
+    return `${program} · YuE2 3B ${quant} · one run per variant · FLAC` + yue2OtherwiseText(caps, program);
 }
 
 /** The engine whose live state the Create panel shows and whose Start and Stop it presses: audio.cpp's for ACE Music
- *  once it is available, for YuE2 with an RS-FTW backbone, and for stock with no voice while audio.cpp has its
- *  package; else the selected engine's own. */
-export function liveEngineKeyOf(selected: string, backbone: string | null | undefined,
-                                caps: MusicCapabilities | null | undefined, voice?: string | null,
-                                instrumental?: boolean | null, jobType?: string | null): string {
+ *  once it is available, and always for ACE-Step and YuE2 (`acestep.cpp` and `yue2.cpp` are retired). */
+export function liveEngineKeyOf(selected: string, _backbone: string | null | undefined,
+                                caps: MusicCapabilities | null | undefined, _voice?: string | null,
+                                _instrumental?: boolean | null, _jobType?: string | null): string {
     if (selected === 'acemusic' && caps?.engines?.acemusic?.available) return 'audiocpp';
-    if (selected === 'acestep') return 'audiocpp';
-    if (selected === 'yue2' && (runsOnAudioCpp(backbone) || stockOnAudioCpp(caps, backbone, voice, instrumental, jobType))) return 'audiocpp';
+    if (selected === 'acestep' || selected === 'yue2') return 'audiocpp';
     return selected;
 }
 
 /** The note under the voice choice while an audio.cpp backbone is picked. */
 export const AUDIOCPP_NO_VOICE_TEXT = 'RS-FTW runs on audio.cpp, which takes no voice adapter yet: pick Stock for a voice.';
+/** The note under the voice choice while Instrumental is checked. */
+export const INSTRUMENTAL_NO_VOICE_TEXT = 'Instrumental uses audio.cpp\'s single music adapter slot, so a voice adapter cannot be combined with Instrumental.';
 export const ADAPTER_MUSIC_DEFAULT = 0.45;
 export const ADAPTER_SOUND_DEFAULT = 0.35;
 export const VOICE_NOTE = "Voice adapters are trained on real readers' voices without stated consent: for local listening only.";
@@ -1295,7 +1293,7 @@ export function buildCreateRequest(form: FromTextForm): MusicRequest {
     };
     if (engine === 'yue2') {
         payloadForm.backbone = form.backbone || 'stock';
-        if (form.voice && !runsOnAudioCpp(form.backbone)) {
+        if (form.voice && !form.instrumental && !runsOnAudioCpp(form.backbone)) {
             payloadForm.voice = form.voice;
             const vm = asNumber(form.voiceMusic);
             const vs = asNumber(form.voiceSound);
@@ -1370,7 +1368,7 @@ export function validateFromTextForm(form: FromTextForm, limits: FromTextLimits 
     const extra: Record<string, any> = {};
     if (engine === 'yue2') {
         extra.backbone = form.backbone || 'stock';
-        if (form.voice && !runsOnAudioCpp(form.backbone)) {
+        if (form.voice && !form.instrumental && !runsOnAudioCpp(form.backbone)) {
             const music = asNumber(form.voiceMusic);
             const sound = asNumber(form.voiceSound);
             if (![music, sound].every(x => Number.isFinite(x) && x >= 0 && x <= 2)) {

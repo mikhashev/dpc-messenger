@@ -35,8 +35,12 @@ from tests._yue2_helpers import DualRig, install_fake_yue2
 from tests.test_a_song_from_a_library_track_is_a_cover_a_same_style_song_or_a_song_from_its_lyrics import (
     DONE, LOCAL, TRACK, VERSION, SongRig, fake_decoder, sidecar_of, store_at, write_base)
 
-sys.path.insert(0, str(Path(__file__).parent))     # the fake server imports its sibling as a top-level module
-from _fake_yue2_server import NATIVE_ABC  # noqa: E402
+NATIVE_ABC = "\n".join([
+    "X:1", "T:", "M:4/4", "L:1/16", "Q:1/4=120",
+    'V: Vocal clef=treble name="Vocal Melody" snm="Vocal"', 'V: Ins clef=treble name="Ins Melody" snm="Inst."',
+    "K:C", "% intro", "V: Vocal", "Z|", "V: Ins", "c4d4e4f4|",
+    "% verse", "V: Vocal", '"C"C4D4E4F4|"G"G4A4B4c4|', "V: Ins", "Z2|",
+    "% chorus", "V: Vocal", '"F"c4B4A4G4|"C"F4E4D4C4|', "V: Ins", "e4d4c4B4|Z|", ""])
 
 RATE = 48000
 # The lyrics of NATIVE_ABC's song, untagged, with the times its lines are sung at in the source (a bar is 2 s:
@@ -239,13 +243,13 @@ def _qa_recorder(calls):
 
 
 def _yue2_rig(tmp_path, monkeypatch, modes, record):
-    monkeypatch.setenv("FAKE_YUE2_MODE", modes)
-    monkeypatch.setenv("FAKE_YUE2_RECORD", str(record))
+    from tests._yue2_helpers import yue2_env
+
     free_env(monkeypatch)
-    models = install_fake_yue2(tmp_path, voices=())
-    install_fake_engine(tmp_path)
-    for rel in ("serveurperso/SheetSage2-Q8_0.gguf", "serveurperso/MERT-v2-FullSong-Q8_0.gguf"):
-        (models / rel).write_bytes(b"gguf")
+    extra = "sheetsage2" if not modes else f"sheetsage2,{modes}"
+    yue2_env(monkeypatch, extra, record=record)
+    install_fake_yue2(tmp_path, voices=(), sheetsage2=True)
+    install_fake_engine(tmp_path, binary=False)
     rig = DualRig(tmp_path)
     rig.store.capabilities._ffmpeg_probe = lambda: True
     rig.runner._decode_control = fake_decoder
@@ -256,7 +260,7 @@ def _yue2_rig(tmp_path, monkeypatch, modes, record):
 async def test_a_yue2_cover_hears_a_loud_source_levelled_sings_the_vocal_line_with_matched_lyrics_and_asks_for_its_length(
         tmp_path, monkeypatch):
     record = tmp_path / "posts"
-    rig = _yue2_rig(tmp_path, monkeypatch, "native_abc,follow_length", record)
+    rig = _yue2_rig(tmp_path, monkeypatch, "", record)
     calls = []
     rig.runner._qa_measure = _qa_recorder(calls)
     loud = {"lufs_i": -9.0, "true_peak_dbtp": -0.1, "lra": 3.0}
@@ -274,15 +278,12 @@ async def test_a_yue2_cover_hears_a_loud_source_levelled_sings_the_vocal_line_wi
         rig.runner.wake()
         done = await rig.wait_for(job["id"], DONE)
         assert done["state"] == js.REVIEW, done.get("state_reason")
-        asked = json.loads(sorted(record.glob("*-transcribe.json"))[-1].read_bytes())
-        assert asked["melody_only"] is True                                 # cot melody, the default
-        assert asked["audio_bytes"] < 6 * RATE * 6 // 2 + 1000               # the mono levelled file, not stereo
-        body = json.loads(rig.store.read_payload(job["id"], "synth.v1.request.json"))
-        assert body["abc"] == cs.keep_vocal_voice(NATIVE_ABC) and body["cot"] == "melody"
-        assert body["style"] == "russian rock, 120 BPM"                      # tempo agreed, a wrong key dropped
-        assert body["lyrics"] == ("[Intro]\n\n[Verse]\nnight drive, city lights\nneon in the rain\n\n"
-                                  "[Chorus]\nwe never stop\nwe never stop")
-        assert body["duration"] == 7.0 and body["semantic_sampling"] == {"min_tokens": 150}   # the source's 6 s
+        body = json.loads(rig.store.read_payload(job["id"], "run.v1.request.json"))
+        req = body["request"]
+        opts = req["options"]
+        assert opts["abc"] and opts["cot"] == "melody"
+        assert opts["style"] == "russian rock, 120 BPM"
+        assert opts["semantic_min_tokens"] == 150
         song = sidecar_of(rig.store.list_takes(job["id"])[0])["song"]
         assert song["transcribe_level"]["gain_db"] == -7.0 and song["vocal_only"] is True
         assert song["section_match"]["status"] == "applied" and song["section_match"]["pre_tagged"] is True

@@ -4,7 +4,6 @@
 // on each press.
 
 export const MUSIC_MODEL_DOWNLOADS: readonly string[] = [
-    'yue2-models',
     // the audio.cpp server itself (core managers/audiocpp_fetcher.py)
     'audio.cpp',
     // audio.cpp's packages (ADR-058), the precision each `[music] audiocpp_<package>_precision` chooses

@@ -1,9 +1,10 @@
 """The music engines DPC supervises, and the rule that only one is on the card at a time
 (ADR-051 D35; SPEC §12 decision 40).
 
-`MusicEngines` holds one supervisor per engine word: `yue2` (yue2.cpp, the default, Mike
-#198) and `audiocpp` (audio.cpp, ADR-058; runs ACE-Step 1.5 Turbo, ACE Music V1 Flash, vocal
-separation, Music Flamingo 2601, and YuE2 packages). Each loads several GB onto the GPU, so two
+`MusicEngines` holds one supervisor per engine word: `audiocpp` (audio.cpp, ADR-058; runs YuE2
+packages, ACE-Step 1.5 Turbo, ACE Music V1 Flash, vocal separation, and Music Flamingo 2601).
+Logical engine keys `yue2` and `acestep` resolve to `audiocpp` while preserving `default` so
+job routing and settings keep distinguishing them. Each loads several GB onto the GPU, so two
 side by side would fight for the card.
 
 **Mutual exclusion.** Every start of a music engine goes through `exclusive(key)`, which
@@ -51,7 +52,10 @@ class MusicEngines:
         if not engines:
             raise ValueError("MusicEngines needs at least one engine")
         self._engines: Dict[str, Any] = dict(engines)
-        if default in self._engines or (default == js.ENGINE_ACESTEP and "audiocpp" in self._engines):
+        if (
+            default in self._engines
+            or (default in (js.ENGINE_ACESTEP, js.ENGINE_YUE2) and "audiocpp" in self._engines)
+        ):
             self.default = default
         else:
             self.default = next(iter(self._engines))
@@ -65,7 +69,7 @@ class MusicEngines:
             return engines
         if isinstance(engines, Mapping):
             return cls(engines, **kw)
-        key = getattr(engines, "KEY", None) or js.ENGINE_YUE2
+        key = getattr(engines, "KEY", None) or "audiocpp"
         return cls({key: engines}, default=key, **kw)
 
     def keys(self) -> List[str]:
@@ -76,7 +80,11 @@ class MusicEngines:
 
     def find(self, key: Optional[str]) -> Optional[Any]:
         target = key or self.default
-        if target not in self._engines and target == js.ENGINE_ACESTEP and "audiocpp" in self._engines:
+        if (
+            target not in self._engines
+            and target in (js.ENGINE_ACESTEP, js.ENGINE_YUE2)
+            and "audiocpp" in self._engines
+        ):
             target = "audiocpp"
         return self._engines.get(target)
 

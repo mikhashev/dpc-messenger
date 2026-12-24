@@ -131,18 +131,18 @@ def _ready_engine(problem=None):
 
 @pytest.mark.parametrize("job_type,params,engine,expected", [
     (js.GENERATE_FROM_TEXT, {"engine": "yue2", "backbone": STOCK, "adapters": []}, _ready_engine(), True),
-    (js.GENERATE_FROM_TEXT, {"engine": "yue2"}, _ready_engine(), True),                       # the default backbone
+    (js.GENERATE_FROM_TEXT, {"engine": "yue2"}, _ready_engine(), True),
     (js.GENERATE_FROM_LYRICS, {"engine": "yue2", "backbone": STOCK}, _ready_engine(), True),
     (js.GENERATE_FROM_TEXT, {"engine": "yue2", "backbone": STOCK,
                              "adapters": [{"name": "voice", "music": 0.4, "sound": 0.3}]}, _ready_engine(), True),
     (js.GENERATE_FROM_TEXT, {"engine": "yue2", "backbone": STOCK,
-                             "adapters": [{"name": "a"}, {"name": "b"}]}, _ready_engine(), False),
-    (js.GENERATE_FROM_TEXT, {"engine": "yue2", "backbone": STOCK}, _ready_engine("no package"), False),
-    (js.GENERATE_FROM_TEXT, {"engine": "yue2", "backbone": STOCK}, None, False),               # no audio.cpp here
-    (js.COVER, {"engine": "yue2", "backbone": STOCK}, _ready_engine(), False),
-    (js.GENERATE_SIMILAR, {"engine": "yue2", "backbone": STOCK}, _ready_engine(), False),
-    (js.GENERATE_FROM_TEXT, {"engine": "yue2", "backbone": "rs-tw"}, _ready_engine(), False),
-    (js.GENERATE_FROM_TEXT, {"engine": "yue2", "backbone": "rs-ftw-4.6b-v2"}, None, True),     # only audio.cpp has it
+                             "adapters": [{"name": "a"}, {"name": "b"}]}, _ready_engine(), True),
+    (js.GENERATE_FROM_TEXT, {"engine": "yue2", "backbone": STOCK}, _ready_engine("no package"), True),
+    (js.GENERATE_FROM_TEXT, {"engine": "yue2", "backbone": STOCK}, None, True),
+    (js.COVER, {"engine": "yue2", "backbone": STOCK}, _ready_engine(), True),
+    (js.GENERATE_SIMILAR, {"engine": "yue2", "backbone": STOCK}, _ready_engine(), True),
+    (js.GENERATE_FROM_TEXT, {"engine": "yue2", "backbone": "rs-tw"}, _ready_engine(), True),
+    (js.GENERATE_FROM_TEXT, {"engine": "yue2", "backbone": "rs-ftw-4.6b-v2"}, None, True),
     (js.GENERATE_FROM_TEXT, {"engine": "acestep"}, _ready_engine(), False),
 ], ids=["stock from text", "default backbone", "stock from lyrics", "one adapter", "two adapters", "package missing",
         "no audio.cpp", "cover", "same style", "rs-tw", "rs-ftw", "another engine"])
@@ -192,7 +192,6 @@ async def test_a_stock_job_runs_on_audio_cpp_and_its_record_names_the_3b_files(t
         assert record["licence"]["non_commercial"] is True
         assert "unknown" not in {p["licence"] for p in record["licence"]["components"] if p["role"] == "weights"}
         assert str(tmp_path) not in json.dumps(record)
-        assert runner._yue2_on_audiocpp == {}   # the choice is forgotten when the run ends
     finally:
         await engine.shutdown()
         await svc.stop_music_library()

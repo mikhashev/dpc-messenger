@@ -132,6 +132,9 @@ def _audiocpp_stopped():
     return SimpleNamespace(
         status=lambda: EngineStatus(state="stopped", reason="installed", key="audiocpp"),
         ace_step_problem=lambda: None,
+        yue2_problem=lambda *a, **k: None,
+        sheetsage2_problem=lambda: None,
+        yue2_backbones=lambda *a, **k: {"stock": {"present": True}},
     )
 
 

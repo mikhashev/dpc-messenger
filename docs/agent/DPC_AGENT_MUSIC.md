@@ -19,7 +19,7 @@ Three engines make songs, all started and stopped by DPC on the one GPU card:
 
 | Engine | Job-param word | Used for |
 |---|---|---|
-| YuE2 | `yue2` | Songs from text: the default engine. Also same style, cover and a song from a track's lyrics. Runs on yue2.cpp or on audio.cpp, by backbone (see "YuE2's model") |
+| YuE2 | `yue2` | Songs from text: the default engine. Also same style, cover and a song from a track's lyrics. Runs solely on audio.cpp (`yue2.cpp` is retired, ADR-058; see "YuE2's model") |
 | ACE-Step | `acestep` | Songs from text when asked, covers and region repaints (`regenerate_region`, `fix_seam`). Runs solely on audio.cpp (ACE-Step 1.5 Turbo); `acestep.cpp` is retired (ADR-058). Not offered for same style or a song from a track's lyrics: DPC refuses those on `acestep`, and YuE2 makes them |
 | ACE Music V1 Flash on audio.cpp | `acemusic` | Songs from text when asked, only those (no same style, cover or lyrics song yet); offered when the audio.cpp server and its ACE Music package are installed. Its licence asks for the credit "ACE Music" (https://acemusic.ai) wherever its music is made or played: name it when you tell the person about such a song |
 
@@ -93,7 +93,7 @@ gives, per job type, `{engine, reason}` with `engine` `audio.cpp` and the reason
 song from a track's lyrics, which ACE-Step no longer makes, and the reason says so. For YuE2,
 `engines.yue2.runs_on_by_job` gives the same per job type for the stock backbone with no adapter,
 `runs_on_by_backbone` for a song from text on each backbone, and `runs_on_with_adapter` for one
-with an adapter; `engine` is `audio.cpp` or `yue2.cpp`. For the describer,
+with an adapter; `engine` is `audio.cpp`. For the describer,
 `features.describe.runs_on` is `audio.cpp`.
 
 ### 2. Propose ONE job
@@ -134,15 +134,12 @@ Limits worth knowing before you ask:
 - **YuE2's model.** `backbone` picks the YuE2 weights: `stock` by default, or another name
   `music_capabilities` lists under `engines.yue2.backbones` with `present: true` (`rs-ftw-4.6b-v2`
   and `rs-ftw-4.6b`, the larger RS-FTW fine-tunes, CC BY-NC-SA 4.0; `rs-tw` is retired for new jobs,
-  though stored records keep it and its `cc-by-nc-sa-4.0` licence). Which program runs it follows the
-  backbone and adapter set: an RS-FTW backbone always runs on audio.cpp (a song from text, from a
-  track's lyrics, a cover or same style). `stock` runs on audio.cpp when its 3B package is downloaded
-  there (`engines.yue2.backbones.stock.audiocpp.present`) and the adapters fit within 1 AR + 1 NAR
-  per session (for example, one voice or one instrumental adapter); multi-adapter stacking (>1 per
-  half) stays on yue2.cpp. On audio.cpp a cover also needs the SheetSage2 package (the score) and same
-  style the audio tokenizer's package: an RS-FTW cover or same-style song without it is refused, a
-  `stock` one falls back to yue2.cpp when that can do it. `cot` is `full` (default), `melody` or `off`.
-  `adapters` is a list of at most 4 `{name, music, sound}`, names from `engines.yue2.adapters`;
+  though stored records keep it and its `cc-by-nc-sa-4.0` licence). Every YuE2 backbone runs on
+  audio.cpp (`yue2.cpp` is retired, ADR-058). On audio.cpp a cover also needs the SheetSage2 package
+  (the score) and same style the audio tokenizer's package; a missing package is refused. `cot` is
+  `full` (default), `melody` or `off`. `adapters` (on `stock` only) is a list of at most 2
+  `{name, music, sound}` (1 AR/music + 1 NAR/sound per job, matching audio.cpp's native limit),
+  names from `engines.yue2.adapters`;
   a voice adapter is for local listening only (its note says so), and an instrumental takes
   the instrumental adapter by rule. A backbone whose file is missing, or an adapter the folder
   does not hold, is refused before the person is asked. None of the three exist on `acestep`.
@@ -356,7 +353,7 @@ or `ru`; a code DPC does not know is refused with the list of accepted ones). Si
 - With no text to read it from (`lyrics_mode: "new"` and no lyrics, where the engine writes
   them), **ask the person which language they want before you propose.** Left out there, DPC
   takes the source track's language if it knows it.
-- It is refused on `yue2` ("vocal_language is an acestep or acemusic param; yue2.cpp takes no
+- It is refused on `yue2` ("vocal_language is an acestep or acemusic param; YuE2 on audio.cpp takes no
   language input") and on an instrumental. Leave it out there.
 
 **Who hears the words.** `[music] lyrics_transcriber` is `whisper` (default), `qwen3_asr` or
@@ -409,7 +406,7 @@ Failures read `⚠️ <doing> failed: <code>: <message>`.
 
 | What you see | Meaning | Do |
 |---|---|---|
-| `music_propose_job failed: unsupported: ...` (audio.cpp server or package missing) | That engine is not installed | Tell the owner what is missing; propose with the other engine if `music_capabilities` shows it `available`; missing packages and the audio.cpp server are downloaded from the engine settings; yue2.cpp is built by hand |
+| `music_propose_job failed: unsupported: ...` (audio.cpp server or package missing) | That engine is not installed | Tell the owner what is missing; propose with the other engine if `music_capabilities` shows it `available`; missing packages and the audio.cpp server are downloaded from the engine settings |
 | `unsupported: needs ACE-Step 1.5 on audio.cpp: ...` | A repaint edit with audio.cpp or ACE-Step missing | The same; `remove_region` needs only ffmpeg |
 | `ffmpeg is not on PATH; an edit decodes the track with it (install ffmpeg)` | Edits need ffmpeg | Tell the owner to install it |
 | `music_propose_job: type is required ...` / `type is an argument beside params, not inside it` | `type` was left out, or written inside `params` | Call again with `type` and `params` as two arguments; nothing was asked |
@@ -432,7 +429,7 @@ Failures read `⚠️ <doing> failed: <code>: <message>`.
   Discard, "accept as a new version", and the MP3 / Opus export are the person's actions in
   the window. There is no accept-as-v2.
 - **You cannot install an engine.** The person can install model packages and the audio.cpp
-  server from the engine settings (with consent); the yue2.cpp program is still built by hand.
+  server from the engine settings (with consent).
   DPC starts and stops them. You cannot install any of them. Paths:
   [CONFIGURATION.md `[music]`](../CONFIGURATION.md#music).
 - **Several models run on audio.cpp.** Vocal separation, `acemusic`, ACE-Step (songs from text, covers
@@ -463,8 +460,8 @@ Failures read `⚠️ <doing> failed: <code>: <message>`.
   engine through `compute` (a `compute_sources` entry of `music_capabilities`,
   [ADR-054](../decisions/054-a-peer-runs-music-jobs-on-another-nodes-engines-through-a-remote-music-provider.md));
   every other job type, ACE-Step and ACE Music run on this node's engines only. A peer can run
-  YuE2 on its `audio.cpp` or `yue2.cpp` (`stock`, `rs-ftw-4.6b-v2`, `rs-ftw-4.6b`, with up to
-  1 AR + 1 NAR adapter on `audio.cpp`; `rs-tw` is retired for new jobs).
+  YuE2 on `audio.cpp` (`stock`, `rs-ftw-4.6b-v2`, `rs-ftw-4.6b`, with up to
+  1 AR + 1 NAR adapter; `rs-tw` is retired for new jobs).
 - **No file posting among the twelve.** `chat_post_file` is a separate tool: it can post a take
   into the chat as an audio attachment, and only when the person asks for it.
 - **No scoring.** `music_describe_track`, `music_inspect_track` and QA describe or measure; none of them says which take is best.

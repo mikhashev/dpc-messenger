@@ -6,16 +6,14 @@ is its supervisor and its calls: one long-lived `audiocpp_server` child for the 
 under the card lease `music:audiocpp` (a voice provider's `AudioCppTranscriber` runs a second, apart, under its own lease), holding at most one model (`max_loaded_models` 1). Vocal
 separation (`separate_vocals`) runs on it when the Mel-Band RoFormer package is in its models folder
 (`vocal_separation_problem`; `separate_vocals` is refused otherwise), the `acemusic` song
-engine, ACE Music V1 Flash, when its package is (`ace_music_problem`), and YuE2 from text and from lyrics with
-an RS-FTW 4.6B backbone (`yue2_problem`, one package per backbone), and with the 3B backbone (`stock`) when its
-package is here and the job needs nothing yue2.cpp alone has yet (`runner.yue2_on_audiocpp`: from text, from lyrics, a
-cover with SheetSage2's package, same style with the YuE2 audio tokenizer's, `audio_tokenizer_problem`), and the describer, Music
-Flamingo 2601, when `[music] describe_alias` is `auto` or `audiocpp` (`music_flamingo_problem`); later slices move the adapters and
-speech to text here.
+engine, ACE Music V1 Flash, when its package is (`ace_music_problem`), YuE2 (`yue2_problem`, covering RS-FTW 4.6B and 3B `stock` packages,
+including covers with SheetSage2 and same-style songs with the YuE2 audio tokenizer,
+`audio_tokenizer_problem`), ACE-Step 1.5 Turbo (`ace_step_problem`), and Music Flamingo 2601
+(`music_flamingo_problem`). Legacy `yue2.cpp` and `acestep.cpp` are retired (ADR-058).
 
 **What is shared.** The child, its log file, the process registry, the stop (CTRL_BREAK_EVENT on
 Windows, SIGTERM elsewhere, then a kill), the states, the idle stop, `in_use` and the card lease are
-`engine_base.SupervisedEngine`, as for yue2.cpp and acestep.cpp. What differs, and why:
+`engine_base.SupervisedEngine`. What differs, and why:
 
 - **The start reads `/health`, not `/props`** (`PROPS_PATH`): audio.cpp has no `/props`; `/health`
   names the build (`version`, `git`).
@@ -555,8 +553,8 @@ MUSIC_FLAMINGO_LICENCE = "nvidia-oneway-noncommercial"
 # backbones (goldhub's finetunes of YuE2 3B with 38 layers instead of 28), each one GGUF file that holds the
 # backbone, the VAE, the tokenizer and the configuration; the job's `backbone` names the package
 # (`job_schemas.YUE2_AUDIOCPP_BACKBONES`, Mike's call, 2026-12-18). The 3B (`stock`) package is a folder: the main
-# GGUF, the F16 VAE and four sidecars, loaded by session options (docs/models/yue2.md, "Component Selection"); when
-# it is here a job it can run goes here, else to yue2.cpp (`runner.yue2_on_audiocpp`). Q8_0 and BF16 for all three.
+# GGUF, the F16 VAE and four sidecars, loaded by session options (docs/models/yue2.md, "Component Selection");
+# Q8_0 and BF16 for all three.
 # VRAM: RS-FTW v2 Q8_0 peaked at 5928 and 6488 MiB for two 60 s songs in the live check of 2026-12-18 (32 steps,
 # cot full); the rest unmeasured. Licence: CC BY-NC-SA 4.0 for RS-FTW, CC BY-NC 4.0 for the 3B.
 YUE2_FAMILY = "yue2"
@@ -791,7 +789,7 @@ def read_config(get: Callable[[str, str, str], Any], dpc_home: Path) -> AudioCpp
     s = SettingsReader(get)
     default = default_binary(home)
     binary = s.path("audiocpp_binary") or default
-    from . import yue2 as _yue2
+    from . import yue2_adapters as _yue2
     y_models = s.path("yue2_models_dir") or home / "models" / "music" / "yue2"
     raw_inst = s.text("yue2_instrumental_adapter")
     inst = None if raw_inst.lower() == "none" else (raw_inst or _yue2.DEFAULT_INSTRUMENTAL_ADAPTER)
@@ -1522,7 +1520,7 @@ class AudioCppServer(SupervisedEngine):
     def yue2_adapter_dirs(self) -> List[Path]:
         """The folders YuE2 adapters are read from, in order: `yue2_adapters_dir`, then
         `<yue2_models_dir>/loras` (once, when they are the same folder)."""
-        from . import yue2 as _yue2
+        from . import yue2_adapters as _yue2
         now = self._settings_now()
         y_models = now.yue2_models_dir
         primary = now.yue2_adapters_dir
@@ -1541,7 +1539,7 @@ class AudioCppServer(SupervisedEngine):
 
     def yue2_adapters(self) -> List[Dict[str, Any]]:
         """Every YuE2 adapter in the source folders, offered or not (`problem`)."""
-        from . import yue2 as _yue2
+        from . import yue2_adapters as _yue2
         inst = self._settings_now().yue2_instrumental_adapter
         out: List[Dict[str, Any]] = []
         first: Dict[str, str] = {}
@@ -1562,7 +1560,7 @@ class AudioCppServer(SupervisedEngine):
 
     def yue2_purpose_adapters(self, all_adapters: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Dict[str, Any]]:
         """The adapter of each purpose (`instrumental`), matching `Yue2Server.purpose_adapters`."""
-        from . import yue2 as _yue2
+        from . import yue2_adapters as _yue2
         name = self._settings_now().yue2_instrumental_adapter
         found = {a["name"]: a for a in (self.yue2_adapters() if all_adapters is None else all_adapters)}
         a = found.get(name) if name else None
@@ -1582,7 +1580,7 @@ class AudioCppServer(SupervisedEngine):
 
     def yue2_instrumental_lyrics_for(self, adapters: Sequence[Mapping[str, Any]]) -> Optional[str]:
         """`[instrumental]` when the instrumental adapter is among `adapters`, else None."""
-        from . import yue2 as _yue2
+        from . import yue2_adapters as _yue2
         name = self._settings_now().yue2_instrumental_adapter
         if name and any(str(a.get("name")) == name for a in adapters):
             return _yue2.INSTRUMENTAL_LYRICS
@@ -1591,7 +1589,7 @@ class AudioCppServer(SupervisedEngine):
     def yue2_form_info(self) -> Dict[str, Any]:
         """Adapter fields for the Create form when yue2.cpp is absent or unavailable. No local paths:
         this dict feeds `capabilities.report()`."""
-        from . import yue2 as _yue2
+        from . import yue2_adapters as _yue2
         all_adapters = self.yue2_adapters()
         return {
             "adapters": [{"name": a["name"], "file": a["path"].name, "kind": a["kind"], "layout": a["layout"],
@@ -1605,16 +1603,16 @@ class AudioCppServer(SupervisedEngine):
     @property
     def yue2_split_dir(self) -> Path:
         """audio.cpp's own derived adapter cache (NAR keys remapped to `model.layers.<L>.nar_<proj>`)."""
-        from . import yue2 as _yue2
+        from . import yue2_adapters as _yue2
         y_models = self._settings_now().yue2_models_dir or (self.dpc_home / "models" / "music" / "yue2")
         return y_models / _yue2.LORAS_SUBDIR / _yue2.AUDIOCPP_SPLIT_DIRNAME
 
     def _yue2_manifest_path(self) -> Path:
-        from . import yue2 as _yue2
+        from . import yue2_adapters as _yue2
         return self.yue2_split_dir / _yue2.SPLIT_MANIFEST
 
     def read_yue2_adapter_manifest(self) -> Dict[str, Any]:
-        from . import yue2 as _yue2
+        from . import yue2_adapters as _yue2
         try:
             doc = json.loads(self._yue2_manifest_path().read_text(encoding="utf-8"))
         except (OSError, ValueError):
@@ -1667,7 +1665,7 @@ class AudioCppServer(SupervisedEngine):
     def prepare_yue2_adapters(self) -> Dict[str, Any]:
         """Bring `.split-audiocpp/` up to date with the YuE2 adapter folders, remapping NAR keys
         for audio.cpp (`yue2.remap_audiocpp_nar_key`). Blocking."""
-        from . import yue2 as _yue2
+        from . import yue2_adapters as _yue2
         with self._adapter_split_lock:
             offered = self.yue2_offered_adapters()
             old = self.read_yue2_adapter_manifest()
@@ -1888,7 +1886,7 @@ class AudioCppServer(SupervisedEngine):
 
     def sheetsage2_problem(self) -> Optional[str]:
         """Why SheetSage2 cannot run here, without paths (the capability report reaches peers), or None when it can:
-        the server binary and the SheetSage2 package are both here. A cover job asks it before taking SheetSage2's score (`runner.yue2_on_audiocpp`)."""
+        the server binary and the SheetSage2 package are both here. A cover job asks it before taking SheetSage2's score."""
         return self._package_problem(lambda: SHEETSAGE2_PRECISIONS[SHEETSAGE2_PRECISION], SHEETSAGE2_NAME)
 
     def qwen3_asr_problem(self) -> Optional[str]:
@@ -1914,7 +1912,7 @@ class AudioCppServer(SupervisedEngine):
     def audio_tokenizer_problem(self) -> Optional[str]:
         """Why YuE2's audio tokenizer cannot run on audio.cpp here, without paths, or None when it can: the server
         binary, the tokenizer head and the MERT file beside it are all here. A same-style song asks it, with
-        `yue2_problem` for its backbone (`runner.yue2_on_audiocpp`, `capabilities._same_style_on_audiocpp_problem`)."""
+        `yue2_problem` for its backbone (`capabilities._same_style_on_audiocpp_problem`)."""
         return self._package_problem(lambda: YUE2_AUDIO_TOKENIZER_PRECISIONS[YUE2_AUDIO_TOKENIZER_PRECISION],
                                      YUE2_AUDIO_TOKENIZER_NAME)
 

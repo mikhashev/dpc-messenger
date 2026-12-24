@@ -100,12 +100,12 @@ async def test_a_waiting_job_is_counted_by_the_waiter_behind_it_and_a_running_on
         # The busy holder's 10 s, then the waiting job's own time: known, an estimate.
         assert row["wait"]["known"] is True
         assert row["wait"]["wait_s"] == pytest.approx(10.0 + expected)
-        assert row["wait"]["behind"][-1] == f"yue2.cpp (music job {job['id']})"
+        assert row["wait"]["behind"][-1] == f"audio.cpp (music job {job['id']})"
 
         over.set()
         await asyncio.wait_for(holding_it, BOUND)
         await wait_until(lambda: rig.store.get_job(job["id"])["state"] == "running" and rig.yue2.busy, timeout=30)
-        music_row = next(r for r in base_mod.card_holders() if r["alias"] == "music:yue2")
+        music_row = next(r for r in base_mod.card_holders() if r["alias"] == "music:audiocpp")
         assert music_row["busy"] is True and music_row["eta_s"] is None, "running: unknown, never 0"
         rig.store.cancel_job(job["id"])
         rig.runner.wake()

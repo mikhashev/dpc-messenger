@@ -12,7 +12,7 @@ import {
     validateFromTextForm,
     type MusicCapabilities,
 } from './musicCreate';
-import { YUE2_BACKBONES, YUE2_PRECISIONS, normaliseMusicSettings } from './musicSettings';
+import { YUE2_PRECISIONS, normaliseMusicSettings } from './musicSettings';
 
 const caps = (present: Record<string, boolean>) =>
     ({ engines: { yue2: { backbones: Object.fromEntries(Object.entries(present).map(([k, v]) => [k, { present: v }])) } } }) as unknown as MusicCapabilities;
@@ -22,8 +22,6 @@ describe('the RS-FTW backbones', () => {
         expect(BACKBONE_CHOICES.map(b => b.key)).toEqual(['stock', 'rs-ftw-4.6b-v2', 'rs-ftw-4.6b']);
         expect([...AUDIOCPP_BACKBONES]).toEqual(['rs-ftw-4.6b-v2', 'rs-ftw-4.6b']);
         expect(['stock', '', null].map(runsOnAudioCpp)).toEqual([false, false, false]);
-        // A start of yue2.cpp by hand never names one.
-        expect(YUE2_BACKBONES.some(runsOnAudioCpp)).toBe(false);
     });
 
     it('are blocked on another node, and where their package is missing', () => {
@@ -50,9 +48,9 @@ describe('the RS-FTW backbones', () => {
 });
 
 describe('the engine the panel starts and stops', () => {
-    it('is audio.cpp for an RS-FTW backbone and yue2.cpp for the others', () => {
+    it('is audio.cpp for YuE2 and ACE-Step', () => {
         expect(liveEngineKeyOf('yue2', 'rs-ftw-4.6b-v2', null)).toBe('audiocpp');
-        expect(liveEngineKeyOf('yue2', 'stock', null)).toBe('yue2');
+        expect(liveEngineKeyOf('yue2', 'stock', null)).toBe('audiocpp');
         expect(liveEngineKeyOf('acestep', 'rs-ftw-4.6b-v2', null)).toBe('audiocpp');   // acestep always runs on audio.cpp
         const ace = { engines: { acemusic: { available: true } } } as unknown as MusicCapabilities;
         expect(liveEngineKeyOf('acemusic', undefined, ace)).toBe('audiocpp');

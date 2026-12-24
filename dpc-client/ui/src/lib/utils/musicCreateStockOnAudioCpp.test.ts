@@ -19,7 +19,7 @@ describe('stock on audio.cpp', () => {
     it('moves Start and Stop to audio.cpp with it', () => {
         expect(liveEngineKeyOf('yue2', 'stock', caps(true, true), '')).toBe('audiocpp');
         expect(liveEngineKeyOf('yue2', 'stock', caps(true, true), 'reader-a')).toBe('audiocpp');
-        expect(liveEngineKeyOf('yue2', 'stock', caps(true, false))).toBe('yue2');
+        expect(liveEngineKeyOf('yue2', 'stock', caps(true, false))).toBe('audiocpp');
         expect(liveEngineKeyOf('acestep', 'stock', caps(true, true), '')).toBe('audiocpp');
     });
 

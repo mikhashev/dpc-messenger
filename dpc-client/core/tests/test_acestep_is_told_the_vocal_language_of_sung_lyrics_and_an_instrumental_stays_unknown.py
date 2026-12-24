@@ -161,14 +161,14 @@ def test_a_value_acestep_does_not_list_is_refused(bad):
     assert err.value.field == "vocal_language"
 
 
-def test_yue2_takes_no_language_and_its_bodies_carry_none():
-    with pytest.raises(js.ParamsError, match="yue2.cpp takes no language") as err:
+def test_yue2_takes_no_language():
+    with pytest.raises(js.ParamsError, match="takes no language") as err:
         js.normalize_params_from_text({"lyrics": RUSSIAN, "style": "x", "vocal_language": "ru"})
     assert err.value.field == "vocal_language"
-    with pytest.raises(js.ParamsError, match="yue2.cpp takes no language"):
+    with pytest.raises(js.ParamsError, match="takes no language"):
         song("cover", engine="yue2", lyrics=["ты и я"], vocal_language="ru")
     p = song("generate_from_lyrics", engine="yue2", lyrics=RUSSIAN.split("\n"))
-    assert "vocal_language" not in json.loads(similar.build_yue2_song_body(p, 1))
+    assert "vocal_language" not in p
 
 
 def test_an_instrumental_is_unknown_and_takes_no_other_language():

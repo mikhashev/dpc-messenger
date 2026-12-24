@@ -71,19 +71,23 @@ def test_the_store_refuses_it_with_the_named_code(tmp_path):
 
 @pytest.mark.asyncio
 async def test_the_run_checks_the_text_again_before_any_synth_body_is_written(tmp_path, monkeypatch):
+    from dpc_client_core.music.runner import build_yue2_audiocpp_body
+
     yue2_env(monkeypatch)
     home = tmp_path / "dpc"
     install_both(home)
     async with DualRig(home, start_runner=False) as rig:
         job = rig.store.create_job("generate_from_text", yue2_params())
         grown = dict(job, params=dict(job["params"], lyrics="a" * 60_000))   # as if it changed after the door
-        with pytest.raises(MusicJobError) as err:
-            await rig.runner._yue2_payloads(grown)
-        assert err.value.code == "context_exceeded" and err.value.message.startswith("context_exceeded:")
-        assert rig.store.get_job(job["id"])["payloads"] == []
-        # the same job as it was proposed writes its bodies
-        await rig.runner._yue2_payloads(job)
-        assert len(rig.store.get_job(job["id"])["payloads"]) == 2
+        await rig.runner._run_yue2_on_audiocpp(grown)
+        refused = rig.store.get_job(job["id"])
+        assert refused["state"] == js.UNSUPPORTED
+        assert refused["state_reason"].startswith("context_exceeded:")
+        assert refused["payloads"] == []
+        # a valid job writes its bodies
+        good = rig.store.create_job("generate_from_text", yue2_params())
+        await rig.runner._ace_music_payloads(good, build_yue2_audiocpp_body)
+        assert len(rig.store.get_job(good["id"])["payloads"]) == 2
 
 
 # -- 2: the judge's number bounds sit where they are documented ---------------------------------------------

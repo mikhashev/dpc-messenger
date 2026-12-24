@@ -18,13 +18,9 @@ import pytest
 from dpc_client_core.managers import card_lease
 
 from dpc_client_core.music import audiocpp as ac
-from dpc_client_core.music import job_schemas as js
-from dpc_client_core.music import yue2
-from dpc_client_core.music.yue2 import Yue2Server
 
 from tests._acestep_helpers import free_env, install_fake_engine, make_engine, wait_until
 from tests._card_lease_helpers import BOUND, holding, nothing_left, whisper
-from tests._yue2_helpers import install_fake_yue2, make_yue2, yue2_env
 
 
 @pytest.fixture
@@ -41,15 +37,13 @@ def lease_of(engine):
 
 def test_each_engine_has_one_music_lease_with_its_declared_peak(tmp_path):
     home = tmp_path / "dpc"
-    yue2, audio = make_yue2(home), make_engine(home)
-    assert card_lease.lease_named("music:yue2") is yue2.card_lease
+    audio = make_engine(home)
     assert card_lease.lease_named("music:audiocpp") is audio.card_lease
-    for engine, peak, display in ((yue2, Yue2Server.VRAM_ESTIMATE_MIB, "yue2.cpp"),
-                                  (audio, ac.AudioCppServer.VRAM_ESTIMATE_MIB, "audio.cpp")):
-        lease = engine.card_lease
-        assert (lease.kind, lease.ENGINE, lease.display, lease.vram_mib) == ("music", engine.ENGINE, display, peak)
-        assert lease.yield_cost == "engine" and lease.waits_for_engines is True and lease.shares_with is None
-        assert lease.state == "free" and not lease.granted
+    lease = audio.card_lease
+    assert (lease.kind, lease.ENGINE, lease.display, lease.vram_mib) == (
+        "music", audio.ENGINE, "audio.cpp", ac.AudioCppServer.VRAM_ESTIMATE_MIB)
+    assert lease.yield_cost == "engine" and lease.waits_for_engines is True and lease.shares_with is None
+    assert lease.state == "free" and not lease.granted
 
 
 @pytest.mark.asyncio
@@ -160,45 +154,6 @@ async def test_a_child_that_exits_under_a_jobs_use_lets_go_and_the_next_start_as
             assert lease_of(engine).granted and lease_of(engine)._grant_no == first + 1, "asked again"
             assert lease_of(engine)._busy_for_the_card(lease_of(engine).state)
         assert engine.alive() and lease_of(engine).granted and not engine.busy, "warm: granted, no use"
-    finally:
-        await engine.shutdown()
-    await nothing_left()
-
-
-@pytest.mark.asyncio
-async def test_a_yue2_restart_for_another_backbone_keeps_the_card(tmp_path, monkeypatch):
-    monkeypatch.setitem(yue2.BACKBONE_FILES, "alt", ("alt.gguf",))
-    monkeypatch.setattr(js, "YUE2_CPP_BACKBONES", ("stock", "alt"))
-    yue2_env(monkeypatch)
-    home = tmp_path / "dpc"
-    install_fake_yue2(home, backbones=("stock", "alt"))
-    engine = make_yue2(home)
-    w = whisper()
-    seen, waiter = [], []
-    try:
-        await asyncio.wait_for(engine.start(), 30)
-        first = lease_of(engine)._grant_no
-        real_health = engine._health_ok
-
-        async def health(port):
-            # Inside the restart: the old child is gone, the new one boots.
-            seen.append((lease_of(engine).granted, lease_of(engine).state))
-            if not waiter:
-                waiter.append(asyncio.create_task(w.lease.acquire("dictation", wait_s=20)))
-                await asyncio.sleep(0.3)  # the contender's rounds see a booting engine: never asked
-                assert not lease_of(engine)._draining and lease_of(engine)._yield_task is None
-                assert engine._last_exit["why"] == "swap"
-            return await real_health(port)
-
-        monkeypatch.setattr(engine, "_health_ok", health)
-        await asyncio.wait_for(engine.start(backbone="alt"), 30)
-        assert engine.running_backbone == "alt"
-        assert seen and set(seen) == {(True, "starting")}, "nobody took the card between the two children"
-        assert lease_of(engine)._grant_no == first
-        # Once it answers again it is idle, and the waiter asks it to let go.
-        await asyncio.wait_for(waiter[0], 25)
-        assert holding() == ["whisper:turbo"] and not engine.alive()
-        w.lease.release("test")
     finally:
         await engine.shutdown()
     await nothing_left()

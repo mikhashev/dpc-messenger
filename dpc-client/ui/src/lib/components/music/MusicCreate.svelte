@@ -44,6 +44,7 @@
     liveEngineKeyOf,
     runsOnAudioCpp,
     AUDIOCPP_NO_VOICE_TEXT,
+    INSTRUMENTAL_NO_VOICE_TEXT,
     buildCreateRequest,
     cardHolders,
     configuredDefaultEngineOf,
@@ -205,7 +206,7 @@
     engineError = '';
     try {
       const a = start
-        ? await startEngine(liveEngineKey, liveEngineKey === 'yue2' ? $musicCreateDraft.backbone : undefined)
+        ? await startEngine(liveEngineKey)
         : await stopEngine(liveEngineKey);
       // A start can outlast the call's wait; the status event says how it ends.
       if (!a.ok && !/timed out/i.test(a.message)) engineError = a.message;
@@ -394,7 +395,7 @@
       <div class="form-row" data-install-model-files>
         <button type="button" class="small-btn" onclick={installModelFiles} disabled={installBusy}
           aria-label="Install the {installName}">{installBusy ? 'Asking…' : 'Install model files'}</button>
-        <span class="muted tiny">downloads the {installName} after you agree; the size, free space and licence are shown first{#if installOffer.installKey === 'ace_step'}. ACE-Step 1.5 Turbo runs on audio.cpp for songs from text, covers and region edits{/if}{#if selectedEngine === 'yue2'}. This is enough for songs from text; an instrumental also needs the instrumental adapter, and a cover or same style needs more parts, which this download does not bring yet{/if}</span>
+        <span class="muted tiny">downloads the {installName} after you agree; the size, free space and licence are shown first{#if installOffer.installKey === 'ace_step'}. ACE-Step 1.5 Turbo runs on audio.cpp for songs from text, covers and region edits{/if}{#if installOffer.installKey === 'yue2-stock' || selectedEngine === 'yue2'}. YuE2 runs on audio.cpp for songs from text; an instrumental also needs the instrumental adapter, and a cover or same style needs more parts, which this download does not bring yet{/if}</span>
       </div>
     {:else if installOffer?.kind === 'program_missing'}
       <p class="warn-text" role="status" data-engine-program-missing>{engineProgramMissingText(engineLabel, caps)}</p>
@@ -476,7 +477,7 @@
         <div class="field">
           <label class="field-label" for="mc-voice">Voice (optional)</label>
           <select id="mc-voice" class="list-select" bind:value={$musicCreateDraft.voice} onchange={() => clearError('voice')}
-            disabled={runsOnAudioCpp($musicCreateDraft.backbone)}
+            disabled={runsOnAudioCpp($musicCreateDraft.backbone) || $musicCreateDraft.instrumental}
             aria-invalid={!!errors.voice} aria-describedby="mc-voice-note mc-voice-error">
             <option value="">None</option>
             {#each adapters as a (a.name)}
@@ -488,7 +489,7 @@
       {/if}
     </div>
     {#if selectedEngine === 'yue2'}
-      {#if $musicCreateDraft.voice && !runsOnAudioCpp($musicCreateDraft.backbone)}
+      {#if $musicCreateDraft.voice && !runsOnAudioCpp($musicCreateDraft.backbone) && !$musicCreateDraft.instrumental}
         <div class="form-row">
           <div class="field">
             <label class="field-label" for="mc-voice-music">Voice strength, music half</label>
@@ -502,7 +503,7 @@
           </div>
         </div>
       {/if}
-      <p id="mc-voice-note" class="muted tiny">{runsOnAudioCpp($musicCreateDraft.backbone) ? AUDIOCPP_NO_VOICE_TEXT : voiceNoteText(caps, computeNode, adapters.length)}</p>
+      <p id="mc-voice-note" class="muted tiny">{runsOnAudioCpp($musicCreateDraft.backbone) ? AUDIOCPP_NO_VOICE_TEXT : $musicCreateDraft.instrumental ? INSTRUMENTAL_NO_VOICE_TEXT : voiceNoteText(caps, computeNode, adapters.length)}</p>
     {/if}
 
     <label class="field-label" for="mc-title">Title (optional)</label>

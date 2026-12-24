@@ -67,17 +67,13 @@ itself.
 (default 9996), which serves a library track's bytes by `track_id` with HTTP `Range`, a
 per-process token and an `Origin` allowlist. The command hands the UI `{base_url, token, ranges_linux}`.
 
-**The engines and the runner** (ADR-051 D30, D35; SPEC §12 decisions 31-34, 40): two
-supervisors, `music/yue2.py` for yue2.cpp, the default engine (Mike #198; settings
-`[music] yue2_binary`, `yue2_models_dir`, `yue2_backbone`, `yue2_port`, `yue2_idle_stop_s`,
-`yue2_adapters_dir`, `yue2_device`, `yue2_max_seq`), and `music/acestep.py` for acestep.cpp
-(`acestep_binary`, `acestep_models_dir`, `acestep_port`, `acestep_idle_stop_s`,
-`acestep_device`), held by `music/engines.py` (`MusicEngines`), which keeps one music engine
-on the card at a time. Their `status()` are the job store's engine probes, so the
-capabilities report the real state and a `generate_from_text` job is queued only when the
-engine it names is installed. `music/runner.py` runs queued jobs one at a time;
-`start_music_jobs` starts it at service start (resuming queued jobs) and `stop_music_jobs`
-stops it and both servers at shutdown. Each change the runner makes is broadcast as
+**The engine and the runner** (ADR-058; `yue2.cpp` and `acestep.cpp` are retired): one
+supervisor, `music/audiocpp.py` (`AudioCppServer`), held by `music/engines.py` (`MusicEngines`),
+serving YuE2 (default), ACE-Step 1.5 Turbo, and ACE Music V1 Flash. YuE2 still keeps
+`[music] yue2_models_dir`, `yue2_adapters_dir`, `yue2_instrumental_adapter`, and
+`audiocpp_yue2_precision` for local adapters and pinned tokenizer/MERT reuse. Its `status()`
+drives the capabilities report; `music/runner.py` runs queued jobs one at a time;
+`start_music_jobs` starts it at service start and `stop_music_jobs` stops it at shutdown. Each change the runner makes is broadcast as
 `music_job_updated` `{job}`, and each engine state change as `music_engine_status`
 `{engine}` (with `engine.key`); `get_music_job` answers the same state for a UI that polls.
 The engine commands (`get_music_engine_status`, `start_music_engine`, `stop_music_engine`)
@@ -177,7 +173,7 @@ from .spectrogram import check_window, get_spectrogram, grid_report, load_grid
 from .runner import MusicJobRunner
 from . import describe as mp_describe
 from .stream import DEFAULT_STREAM_PORT, MusicStreamServer
-from .yue2 import Yue2Server, read_config as read_yue2_config, scan_adapters
+from .yue2_adapters import scan_adapters
 
 LOCAL_WHISPER_TYPE = "local_whisper"
 # The rate audio.cpp's speech-recognition models take (docs/models/qwen3_asr.md and gigaam_asr.md: 16 kHz mono WAV).
@@ -1485,33 +1481,28 @@ class MusicCommandsMixin:
     # -- the engine and the runner (ADR-051 D30) --------------------------------------
 
     def _music_engine_set(self) -> MusicEngines:
-        """The music engine supervisors, built on first use; each re-reads its settings
-        before each start. audio.cpp (ADR-058) runs ACE-Step 1.5 Turbo, ACE Music V1 Flash,
-        vocal separation, Music Flamingo 2601, and YuE2 packages."""
+        """The music engine supervisor, built on first use; it re-reads its settings before
+        each start. audio.cpp (ADR-058) runs YuE2 packages, ACE-Step 1.5 Turbo, ACE Music V1
+        Flash, vocal separation, and Music Flamingo 2601."""
         if self._music_engines_instance is None:
             home = self.settings.dpc_home_dir
-
-            def yue2_config():
-                return read_yue2_config(self.settings.get, home)
 
             def audiocpp_config():
                 return read_audiocpp_config(self.settings.get, home)
             self._music_engines_instance = MusicEngines({
-                js.ENGINE_YUE2: Yue2Server(yue2_config(), dpc_home=home, config_source=yue2_config,
-                                           on_change=self._music_engine_changed),
                 AUDIOCPP_KEY: AudioCppServer(audiocpp_config(), dpc_home=home, config_source=audiocpp_config,
                                              on_change=self._music_engine_changed),
             }, default=self._music_default_engine())
         return self._music_engines_instance
 
     def _music_engine(self, engine: Any = None) -> Any:
-        """One engine's supervisor: `engine` is `yue2`, `acestep` (mapped to `audiocpp`) or `audiocpp`,
+        """One engine's supervisor: `engine` is `yue2`, `acestep` (both mapped to `audiocpp`) or `audiocpp`,
         None the default (`invalid_engine` for anything else)."""
         if engine is not None and not isinstance(engine, str):
             raise MusicEngineError("invalid_engine", "engine must be a string: yue2, acestep or audiocpp")
         engines = self._music_engine_set()
         key = engine if engine is not None else engines.default
-        if key == js.ENGINE_ACESTEP:
+        if key in (js.ENGINE_ACESTEP, js.ENGINE_YUE2):
             key = AUDIOCPP_KEY
         return engines.get(key)
 
@@ -1714,12 +1705,9 @@ class MusicCommandsMixin:
             field="describe_alias")
 
     def _music_settings_check_instrumental_adapter(self, config: Mapping[str, Any]) -> None:
-        """Refuse a `yue2_instrumental_adapter` the adapters folders do not hold. The reader
-        takes any name — an absent one means the engine's `missing` state and Instrumental
-        jobs fall back to ACE-Step 1.5 on audio.cpp — so the form stops a typo here; empty (the default
-        adapter) and `none` (no adapter) pass. The folders are read the way
-        `Yue2Server.adapter_dirs` reads them (yue2.py): `yue2_adapters_dir`, then the loras
-        folder of the models folder."""
+        """Refuse a `yue2_instrumental_adapter` the adapters folders do not hold. Empty (the
+        default adapter) and `none` (no adapter) pass. Scans `yue2_adapters_dir` and
+        `<yue2_models_dir>/loras`, matching `AudioCppServer.yue2_adapter_dirs`."""
         if "yue2_instrumental_adapter" not in config:
             return
         text = str(config.get("yue2_instrumental_adapter") or "").strip()
@@ -1798,51 +1786,31 @@ class MusicCommandsMixin:
 
     @slow_command
     async def start_music_engine(self, engine: Any = None, backbone: Any = None) -> Dict[str, Any]:
-        """Start an engine by hand (`engine`: yue2, acestep or audiocpp; the default when omitted;
-        also the way out of an `error` state). For yue2, `backbone` (`stock`)
-        picks the backbone; without it the running one, else `[music] yue2_backbone`. Only
-        one music engine is on the card at a time: the other is stopped when idle, and the
-        start is refused (`engine_busy`) while it runs a job. Anything idle with no queue behind
-        it may be unloaded for the start, on the terms a queued music job gets from the card
-        lease (ADR-052 S4, Mike's call 2026-11-24): an idle Whisper model, an idle local LLM
-        engine when swapping is on. A busy holder, or one with a queue, refuses it at once,
-        named (`card_busy`); the person stops that holder first. A refusal before the grant
-        (`engine_busy` from the first check, `card_busy`) stops nothing; once the lease has let an
-        idle holder go, a later refusal (the switch lock taken, or the other engine made busy, in
-        the short window before `exclusive`) leaves that holder unloaded. Slow: it waits for the
-        holders to let go and for /health."""
+        """Start audio.cpp by hand (`engine`: `yue2`, `acestep` or `audiocpp`, all mapped to audio.cpp;
+        `backbone` is rejected with `invalid_params` because jobs select their own YuE2 backbone).
+        Idle holders with no queue behind them (idle Whisper, idle local LLM when `swap_when_idle`
+        is on) are unloaded for the manual start on the card lease's terms; a busy holder or one
+        with a queue refuses immediately with `card_busy` naming the holder. Slow: waits for
+        holders to let go and for `/health`."""
         try:
             chosen = self._music_engine(engine)
-            if backbone is not None and chosen.KEY != js.ENGINE_YUE2:
-                raise MusicEngineError("invalid_params", "backbone is a yue2 option")
+            if backbone is not None:
+                raise MusicEngineError(
+                    "invalid_params",
+                    "backbone is no longer accepted when starting audio.cpp; jobs select their YuE2 backbone",
+                )
             busy = self._music_engine_job(chosen.KEY)
-            running_backbone = getattr(chosen, "running_backbone", None)
-            if busy and backbone is not None and running_backbone and backbone != running_backbone:
-                raise MusicEngineError("engine_busy", f"music job {busy} is using {chosen.DISPLAY} with the "
-                                                      f"{running_backbone} backbone; cancel it first")
             if getattr(self._music_runner_instance, "aligning_engine", None) == chosen.KEY:
                 # The job keeps this engine's grant for Whisper: a start now would load beside it.
                 raise MusicEngineError("engine_busy", f"Whisper is hearing a music job's takes on {chosen.DISPLAY}'s "
                                                       "card (lyrics aligned, or a same-style job's words); start it "
                                                       "when that is done")
             engines = self._music_engine_set()
-            # The other music engine first, as a check only: a busy one refuses (`engine_busy`); an
-            # idle one is left running, and stopped below once the card is granted, so a start refused
-            # here or at the card step has stopped nothing. (A refusal from `exclusive` below, in the
-            # window after the grant, can follow an idle holder the lease already let go.)
             engines.refuse_while_switching(chosen.KEY)
-            # Then the card (ADR-052 section 3.2): asked for before any lock. It is refused at once,
-            # naming the holder (`card_busy`), when a holder is busy or has a queue behind it; when
-            # every holder is idle with no queue the lease lets them go (an idle Whisper model, the
-            # other music engine, a local LLM engine with swapping on) and waits for that, bounded.
-            # A grant the runner's job holds on this engine is its own and is granted again.
             await chosen._card_for_a_start("start by hand", yields_idle=True)
             try:
                 async with engines.exclusive(chosen.KEY, wait=False):
-                    if chosen.KEY == js.ENGINE_YUE2:
-                        await chosen.start(backbone=backbone)
-                    else:
-                        await chosen.start()
+                    await chosen.start()
             finally:
                 # A start by hand that brought no child up keeps no grant.
                 chosen.card_lease.release_when_empty("a start by hand that did not start", holds=chosen.alive)
@@ -1869,18 +1837,10 @@ class MusicCommandsMixin:
 
     @slow_command
     async def install_music_model_files(self, engine: Any = None) -> Dict[str, Any]:
-        """Ask the owner to download an engine's model files (`engine`: `yue2` or an audio.cpp package such as
-        `ace_step`, `mel_band_roformer`, `acemusic`, `yue2-rs-ftw-4.6b-v2` or `yue2-rs-ftw-4.6b`; omitted uses the
-        default engine, mapping `acestep` to `ace_step`; explicit `engine="acestep"` returns `retired_engine`), or the
-        audio.cpp server itself (`audiocpp`, `managers/audiocpp_fetcher.py`): the Create
-        panel's "Install model files" and the engine settings' Download buttons. It raises the model download
-        consent dialog (`model_download_required` for the set's download name, with the weights' `licence`; an
-        audio.cpp package's purpose names the precision `[music] audiocpp_<package>_precision` chooses); the
-        confirm (`download_model`) fetches the pinned files with progress, resuming a cut file
-        (`managers/music_model_fetcher.py`). The press is the owner's own request, so it is asked again each
-        time and clears an earlier "don't remind me" (`reset_decline`). Files already present are answered at
-        once with no dialog; a second press while the download runs gets the "already downloading" answer. Of the
-        engine programs only the audio.cpp server is downloaded here; yue2.cpp is not (`acestep.cpp` is retired)."""
+        """Ask the owner to download an audio.cpp package (`ace_step`, `mel_band_roformer`, `acemusic`,
+        `yue2-stock`, `yue2-rs-ftw-4.6b-v2`, `yue2-rs-ftw-4.6b`, ...) or the audio.cpp server itself
+        (`audiocpp`). Omitted `engine` resolves the default engine (`acestep` -> `ace_step`, `yue2` ->
+        `yue2-stock`); explicit `engine="acestep"` or `engine="yue2"` returns `retired_engine`."""
         from ..managers import music_model_fetcher
         try:
             if engine == AUDIOCPP_KEY:
@@ -1889,12 +1849,19 @@ class MusicCommandsMixin:
                 return {"status": "error", "code": "retired_engine",
                         "message": "acestep.cpp has been retired; ACE-Step 1.5 Turbo runs on audio.cpp "
                                    "(download package key 'ace_step' instead)"}
+            if engine == js.ENGINE_YUE2:
+                return {"status": "error", "code": "retired_engine",
+                        "message": "yue2.cpp has been retired; YuE2 runs on audio.cpp "
+                                   "(download package key 'yue2-stock' or 'yue2-rs-ftw-4.6b-v2' instead)"}
             if isinstance(engine, str) and engine in music_model_fetcher.AUDIOCPP_PACKAGE_SETS:
                 chosen = self._music_engine("audiocpp")
                 models = music_model_fetcher.AUDIOCPP_PACKAGE_SETS[engine]
             elif engine is None and self._music_engine_set().default == js.ENGINE_ACESTEP:
                 chosen = self._music_engine(AUDIOCPP_KEY)
                 models = music_model_fetcher.AUDIOCPP_ACE_STEP_MODELS
+            elif engine is None and self._music_engine_set().default == js.ENGINE_YUE2:
+                chosen = self._music_engine(AUDIOCPP_KEY)
+                models = music_model_fetcher.AUDIOCPP_YUE2_STOCK_MODELS
             else:
                 chosen = self._music_engine(engine)
                 models = music_model_fetcher.for_engine(chosen.KEY)

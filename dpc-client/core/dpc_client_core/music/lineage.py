@@ -112,7 +112,7 @@ NOTES = [
 ]
 
 _ENGINE_IDS = {
-    "yue2": "yue2.cpp",
+    "yue2": "audio.cpp",
     "acestep": "audio.cpp",
     "ace-step-1.5:text2music": "acestep.cpp",
     "audio-separator": "audio-separator",

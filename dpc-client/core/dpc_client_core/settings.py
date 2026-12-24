@@ -300,7 +300,6 @@ _PERCENT_LITERAL_KEYS: FrozenSet[tuple] = frozenset({
     ('telegram', 'bot_token'),             # set_telegram_discord_settings
     ('discord', 'bot_token'),              # set_telegram_discord_settings
     ('local_engines', 'model_files_dir'),  # set_model_files_dir
-    ('music', 'yue2_binary'),              # set_music_settings (the path parameters)
     ('music', 'yue2_models_dir'),          # set_music_settings (the path parameters)
     ('music', 'yue2_adapters_dir'),        # set_music_settings (the path parameters)
     ('music', 'yue2_instrumental_adapter'),  # set_music_settings
@@ -748,15 +747,9 @@ class Settings:
             'default_engine': _SEEDED_KEYS[('music', 'default_engine')][0],  # Default music generation engine for new jobs (yue2 or acestep)
             'auto_align_lyrics': _SEEDED_KEYS[('music', 'auto_align_lyrics')][0],  # Align generated vocal takes' known lyrics to audio, on the transcriber [music] lyrics_transcriber names: GigaAM v4 on audio.cpp when chosen and able (Russian and English lyrics), else local Whisper when available (writes synced .lrc + library lyrics)
             'lyrics_transcriber': 'whisper',  # What the music player's lyrics Transcribe recognises the words with: whisper (the voice provider, today's path), qwen3_asr (Qwen3-ASR on audio.cpp) or gigaam_asr (GigaAM v4 on audio.cpp, Russian and English). With qwen3_asr or gigaam_asr the track's vocals are separated first (Mel-Band RoFormer on audio.cpp), and a missing server or package is a refusal, never a Whisper run behind your back. With gigaam_asr, Align, Auto-align and same-style's section words and takes also hear on GigaAM (word times, Russian and English lyrics only; another language, a missing package, or a model that answers a text with no word times goes to Whisper as before, and a silent answer is `no_speech`); qwen3_asr never serves them (its word times need a forced aligner). Read at every call; it governs only the player's lyrics, not chat or voice transcription. Stays whisper until DPC installs the audio.cpp server itself; then the default becomes qwen3_asr
-            'yue2_binary': '',  # The yue2.cpp server DPC starts for music jobs, the default engine (ADR-051 D35). Empty = <DPC home>/engines/yue2.cpp/build/yue-server(.exe), or the first one found a few folders down
-            'yue2_models_dir': '',  # The YuE2 weights folder. Empty = <DPC home>/models/music/yue2. Needs serveurperso/YuE2-3B-Q8_0.gguf and serveurperso/YuE2-Vae-F32.gguf
-            'yue2_backbone': 'stock',  # The backbone a start by hand loads: stock (rs-tw was retired; old records keep it). A job names its own
-            'yue2_port': '9994',  # The loopback port of the yue2.cpp server (always 127.0.0.1). 0 = a free port at each start
-            'yue2_idle_stop_s': '300',  # Stop the yue2.cpp server after this many idle seconds to free the GPU card; 0 = as soon as a job ends
-            'yue2_adapters_dir': '',  # The LoRA adapters folder (one level: .safetensors files, or folders holding one). Empty = <yue2_models_dir>/loras/ruach-voices/voices. DPC splits each into music and sound halves under <yue2_models_dir>/loras/.split (yue2.cpp) and .split-audiocpp (audio.cpp)
+            'yue2_models_dir': '',  # Legacy YuE2 folder kept for in-place reuse of pinned audio tokenizer / MERT files, default loras/ parent, and audio.cpp adapter split cache (.split-audiocpp). Empty = <DPC home>/models/music/yue2
+            'yue2_adapters_dir': '',  # The LoRA adapters folder (one level: .safetensors files, or folders holding one). Empty = <yue2_models_dir>/loras/ruach-voices/voices. DPC splits each into music and sound halves under <yue2_models_dir>/loras/.split-audiocpp (audio.cpp)
             'yue2_instrumental_adapter': '',  # The adapter an Instrumental job on YuE2 runs with (a name in the adapters folder or <yue2_models_dir>/loras, read after it). Empty = YuE2-instrumental-cot-full-loras; none = no adapter. Without it Instrumental jobs go to ACE-Step 1.5 on audio.cpp
-            'yue2_device': '',  # Passed to yue2.cpp as --device (CUDA0, Vulkan0, MTL0, CPU). Empty = the engine picks the best device
-            'yue2_max_seq': '0',  # Passed as --max-seq when above 0 (KV cache size; less VRAM, shorter songs). 0 = the model context
             'audiocpp_binary': '',  # The audio.cpp server (audiocpp_server) DPC starts (ADR-058), with model management off (its packages are registered at each start). Empty = the build DPC downloads after consent, <DPC home>/bin/audio.cpp/<tag>/<platform>/audiocpp_server(.exe); another path is an override, logged once and never replaced
             'audiocpp_port': '9993',  # The loopback port of the audio.cpp server (always 127.0.0.1). 0 = a free port at each start
             'audiocpp_idle_stop_s': '300',  # Stop the audio.cpp server after this many idle seconds; letting go of the card unloads its model earlier. 0 = as soon as a job ends
@@ -2040,8 +2033,8 @@ class Settings:
         Empty strings are the readers' defaults (the built-in binary and model folders, the
         default instrumental adapter, the default export folder); the numbers are the values
         a start, a job or a request would use. When a written value is in force, per key:
-        the engine keys are re-read at every engine start (`read_config`, music/yue2.py,
-        music/audiocpp.py) — a resident engine keeps its current value until it is stopped;
+        the engine keys are re-read at every engine start (`read_config`, music/audiocpp.py) —
+        a resident engine keeps its current value until it is stopped;
         `agent_queue_max` and `turn_jobs_max` are read at every propose; `describe_alias`
         at every describe; `auto_align_lyrics` at every take; `lrclib_enabled` per lyrics
         chain run; `export_dir` and `stream_ranges_linux` per export / stream-info request;
@@ -2055,8 +2048,6 @@ class Settings:
         )
         from .music.describe import DESCRIBE_AUTO_WORDS, DESCRIBE_OFF_WORDS
         from .music.lyrics import DEFAULT_LYRICS_TRANSCRIBER, LYRICS_TRANSCRIBERS
-        from .music.job_schemas import YUE2_BACKBONE_DEFAULT, YUE2_CPP_BACKBONES as YUE2_BACKBONES
-        backbone = self._music_form_text('yue2_backbone') or YUE2_BACKBONE_DEFAULT
         raw_describe = self.get('music', 'describe_alias', 'auto')
         trimmed_describe = str(raw_describe).strip()
         low_describe = trimmed_describe.lower()
@@ -2067,16 +2058,10 @@ class Settings:
         else:
             describe_alias = trimmed_describe
         return {
-            # yue2.cpp (read at each start of that engine)
-            "yue2_binary": self._music_form_text('yue2_binary'),
+            # YuE2 folders/adapters reused by audio.cpp (read at each start of audio.cpp)
             "yue2_models_dir": self._music_form_text('yue2_models_dir'),
-            "yue2_backbone": backbone if backbone in YUE2_BACKBONES else YUE2_BACKBONE_DEFAULT,
-            "yue2_port": self._music_form_port('yue2_port', 9994),
-            "yue2_idle_stop_s": self._music_form_seconds('yue2_idle_stop_s', 300.0),
             "yue2_adapters_dir": self._music_form_text('yue2_adapters_dir'),
             "yue2_instrumental_adapter": self._music_form_text('yue2_instrumental_adapter'),
-            "yue2_device": self._music_form_text('yue2_device'),
-            "yue2_max_seq": self._music_form_whole('yue2_max_seq', 0),
             # audio.cpp (read at each start of that engine, ADR-058)
             "audiocpp_binary": self._music_form_text('audiocpp_binary'),
             "audiocpp_port": self._music_form_port('audiocpp_port', 9993),
@@ -2111,11 +2096,8 @@ class Settings:
         }
 
     def set_music_settings(
-        self, yue2_binary: Optional[str] = None,
-        yue2_models_dir: Optional[str] = None, yue2_backbone: Optional[str] = None,
-        yue2_port: Optional[int] = None, yue2_idle_stop_s: Optional[float] = None,
+        self, yue2_models_dir: Optional[str] = None,
         yue2_adapters_dir: Optional[str] = None, yue2_instrumental_adapter: Optional[str] = None,
-        yue2_device: Optional[str] = None, yue2_max_seq: Optional[int] = None,
         agent_queue_max: Optional[int] = None, turn_jobs_max: Optional[int] = None,
         describe_alias: Optional[str] = None, auto_align_lyrics: Optional[bool] = None,
         lrclib_enabled: Optional[bool] = None, lyrics_transcriber: Optional[str] = None,
@@ -2131,31 +2113,13 @@ class Settings:
         audiocpp_gigaam_asr_precision: Optional[str] = None,
         audiocpp_yue2_precision: Optional[str] = None,
     ) -> None:
-        """Write the `[music]` keys the two music forms cover; a left-out key keeps its
-        stored value.
-
-        ValueError, one sentence naming `music.key`, and nothing written, unless each given
-        value is one its reader takes: the ports whole numbers 0..65535, 0 being a free port
-        at each start (the engine readers take it, and the stream server binds 0 and then
-        keeps the port it was given); the idle/poll figures numbers of at least 0 (the poll
-        figure above 0: the reader takes any number, but a poll of 0 or less is a busy
-        loop); `yue2_backbone` stock and the
-        devices CUDA0, Vulkan0, MTL0 or CPU (the readers' own sets — empty lets the engine
-        pick); `yue2_max_seq` a whole number of at least 0; the queue limits at least 1
-        (`_music_positive_int` replaces a smaller figure with the default, so 0 is refused
-        here rather than silently undone); the booleans booleans; `export_dir` empty (the
-        default export folder) or an absolute path that is not a filesystem root — the two
-        checks `_music_export_root` applies at each export, applied at save instead. The
-        alias checks the command that calls this does (it can see the loaded providers and
-        the adapters folders). The audio.cpp package precisions are a word audio.cpp offers for
-        that package (`music/audiocpp.py` *_PRECISIONS), case ignored."""
+        """Write `[music]` keys covered by the music forms; omitted keys keep stored values."""
         from .music.audiocpp import (
             ACE_MUSIC_PRECISIONS, ACE_STEP_PRECISIONS, GIGAAM_ASR_PRECISIONS, MEL_BAND_ROFORMER_PRECISIONS,
             QWEN3_ASR_PRECISIONS, YUE2_PRECISION_WORDS,
         )
-        from .music.job_schemas import YUE2_CPP_BACKBONES as YUE2_BACKBONES
         values: Dict[str, str] = {}
-        for key, given in (('yue2_binary', yue2_binary), ('yue2_models_dir', yue2_models_dir),
+        for key, given in (('yue2_models_dir', yue2_models_dir),
                            ('yue2_adapters_dir', yue2_adapters_dir),
                            ('audiocpp_binary', audiocpp_binary),
                            ('audiocpp_models_dir', audiocpp_models_dir)):
@@ -2163,15 +2127,13 @@ class Settings:
                 if not isinstance(given, str):
                     raise ValueError(f"music.{key} must be a path (empty = the default).")
                 values[key] = given.strip()
-        for key, given in (('yue2_port', yue2_port),
-                           ('stream_port', stream_port), ('audiocpp_port', audiocpp_port)):
+        for key, given in (('stream_port', stream_port), ('audiocpp_port', audiocpp_port)):
             if given is not None:
                 if isinstance(given, bool) or not isinstance(given, int) or not 0 <= given <= 65535:
                     raise ValueError(f"music.{key} must be a whole number from 0 to 65535 "
                                      f"(0 = a free port at each start).")
                 values[key] = str(given)
-        for key, given in (('yue2_idle_stop_s', yue2_idle_stop_s),
-                           ('audiocpp_idle_stop_s', audiocpp_idle_stop_s)):
+        for key, given in (('audiocpp_idle_stop_s', audiocpp_idle_stop_s),):
             if given is not None:
                 if (isinstance(given, bool) or not isinstance(given, (int, float))
                         or not math.isfinite(given) or given < 0):
@@ -2182,12 +2144,6 @@ class Settings:
                     or not math.isfinite(poll_interval_s) or poll_interval_s <= 0):
                 raise ValueError("music.poll_interval_s must be a number of seconds above 0.")
             values['poll_interval_s'] = _figure_text(poll_interval_s)
-        for key, given in (('yue2_device', yue2_device),):
-            if given is not None:
-                if not isinstance(given, str) or given.strip() not in ('', 'CUDA0', 'Vulkan0', 'MTL0', 'CPU'):
-                    raise ValueError(f"music.{key} must be one of CUDA0, Vulkan0, MTL0, CPU, or empty "
-                                     "(the engine picks).")
-                values[key] = given.strip()
         for key, given, offered in (('audiocpp_mel_band_roformer_precision', audiocpp_mel_band_roformer_precision,
                                      MEL_BAND_ROFORMER_PRECISIONS),
                                     ('audiocpp_ace_music_precision', audiocpp_ace_music_precision,
@@ -2203,20 +2159,11 @@ class Settings:
                 if not isinstance(given, str) or given.strip().lower() not in offered:
                     raise ValueError(f"music.{key} must be one of {', '.join(offered)}.")
                 values[key] = given.strip().lower()
-        if yue2_backbone is not None:
-            if not isinstance(yue2_backbone, str) or yue2_backbone.strip() not in YUE2_BACKBONES:
-                raise ValueError(f"music.yue2_backbone must be one of {', '.join(YUE2_BACKBONES)}.")
-            values['yue2_backbone'] = yue2_backbone.strip()
         if yue2_instrumental_adapter is not None:
             if not isinstance(yue2_instrumental_adapter, str):
                 raise ValueError("music.yue2_instrumental_adapter must be an adapter name, 'none', or empty "
                                  "(the default adapter).")
             values['yue2_instrumental_adapter'] = yue2_instrumental_adapter.strip()
-        if yue2_max_seq is not None:
-            if isinstance(yue2_max_seq, bool) or not isinstance(yue2_max_seq, int) or yue2_max_seq < 0:
-                raise ValueError("music.yue2_max_seq must be a whole number of at least 0 (0 = the model "
-                                 "context).")
-            values['yue2_max_seq'] = str(yue2_max_seq)
         for key, given in (('agent_queue_max', agent_queue_max), ('turn_jobs_max', turn_jobs_max)):
             if given is not None:
                 if isinstance(given, bool) or not isinstance(given, int) or given < 1:

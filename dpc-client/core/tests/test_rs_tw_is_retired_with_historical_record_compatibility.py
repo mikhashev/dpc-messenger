@@ -3,16 +3,15 @@ jobs/takes and provenance licence lookups remain valid."""
 
 import pytest
 
+from dpc_client_core.music import audiocpp as ac
 from dpc_client_core.music import job_schemas as js
 from dpc_client_core.music import provenance as prov
-from dpc_client_core.music import yue2 as y2
 
 
-def test_rs_tw_is_not_offered_in_active_backbones_or_yue2_files():
-    assert "rs-tw" not in js.YUE2_CPP_BACKBONES
+def test_rs_tw_is_not_offered_in_active_backbones_or_audiocpp_precisions():
     assert "rs-tw" not in js.YUE2_BACKBONES
     assert "rs-tw" in js.LEGACY_YUE2_BACKBONES
-    assert "rs-tw" not in y2.BACKBONE_FILES
+    assert "rs-tw" not in ac.YUE2_PRECISIONS
 
 
 def test_new_jobs_refuse_rs_tw_backbone():
@@ -62,9 +61,3 @@ def test_historical_rs_tw_records_still_validate_and_keep_licence():
     lic = prov.licence_record("yue2.cpp", backbone="rs-tw")
     assert lic["non_commercial"] is True
     assert "cc-by-nc-sa-4.0" in lic["key"]
-
-
-def test_yue2_installed_problem_does_not_keyerror_without_rs_tw(tmp_path):
-    engine = y2.Yue2Server(y2.Yue2Config(binary=tmp_path / "missing", models_dir=tmp_path), dpc_home=tmp_path)
-    problem = engine.installed_problem()
-    assert problem and "no backbone" in problem

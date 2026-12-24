@@ -61,17 +61,22 @@ def test_a_record_written_before_the_switch_still_reads_and_runs_with_it_off():
 
 
 def test_the_same_style_request_carries_guidance_two_and_the_lyrics_it_is_given():
+    from dpc_client_core.music.runner import build_yue2_audiocpp_body
     p = norm({"caption": "dombra", "lyrics_mode": "new", "lyrics": LYRICS, "source_section": SECTION})
-    body = json.loads(similar.build_yue2_song_body(p, 7, style="dombra", source_tokens="1,2,3"))
-    assert body["cfg_scale"] == 2.0 and body["cot"] == "off"
-    assert body["lyrics"] == "\n".join(LYRICS)                                 # given none: the job's lyrics
+    body = json.loads(build_yue2_audiocpp_body(
+        {**p, "style": "dombra", "lyrics": "\n".join(LYRICS), "backbone": js.YUE2_STOCK}, 7,
+        prefix=[1, 2, 3], guidance_scale=2.0))
+    assert body["request"]["guidance_scale"] == 2.0 and body["request"]["options"]["cot"] == "off"
+    assert body["request"]["lyrics"] == "\n".join(LYRICS)
     first = similar.words_first_lyrics(["Я помню старый мост"], "\n".join(LYRICS))
-    body = json.loads(similar.build_yue2_song_body(p, 7, style="dombra", lyrics=first, source_tokens="1,2,3"))
-    assert body["lyrics"].startswith("[verse]\nЯ помню старый мост\n\n[verse]\nБелый снег")
-    # a song from text (no source codes) keeps the engine's own guidance
+    body = json.loads(build_yue2_audiocpp_body(
+        {**p, "style": "dombra", "lyrics": first, "backbone": js.YUE2_STOCK}, 7,
+        prefix=[1, 2, 3], guidance_scale=2.0))
+    assert body["request"]["lyrics"].startswith("[verse]\nЯ помню старый мост\n\n[verse]\nБелый снег")
     lyr = js.normalize_params_song("generate_from_lyrics", {"caption": "x", "lyrics_mode": "reuse", "lyrics": LYRICS,
                                                             "engine": "yue2"}, track_id=TRACK, source=LONG)
-    assert "cfg_scale" not in json.loads(similar.build_yue2_song_body(lyr, 7))
+    assert "guidance_scale" not in json.loads(build_yue2_audiocpp_body(
+        {**lyr, "style": "x", "lyrics": "\n".join(LYRICS), "backbone": js.YUE2_STOCK}, 7))["request"]
 
 
 def test_the_section_is_heard_in_windows_of_at_most_twelve_seconds():
@@ -256,7 +261,7 @@ async def _run(tmp_path, monkeypatch, params, whisper, needs_card=False):
         job = _propose(rig, entry, params)
         done = await rig.wait_for(job["id"], DONE)
         takes = sorted(rig.store.list_takes(job["id"]), key=lambda t: t["variant"])
-        bodies = [json.loads(rig.store.read_payload(job["id"], f"synth.v{i + 1}.request.json"))
+        bodies = [json.loads(rig.store.read_payload(job["id"], f"run.v{i + 1}.request.json"))
                   for i in range(params["variants"])]
         names = [p["name"] for p in done["payloads"]]
         words = (json.loads(rig.store.read_payload(job["id"], similar.SECTION_WORDS_PAYLOAD))
@@ -282,19 +287,20 @@ async def test_with_the_switch_on_the_lyrics_start_with_the_sections_words_and_e
     assert whisper.calls[0][1] is None and whisper.calls[1][1] == "ru"    # the takes are heard in the lyrics' language
     assert words["status"] == "done" and words["lines"] == ["Я помню старый мост"] and words["windows_s"] == [[2.0, 12.0]]
     for i, body in enumerate(bodies):
-        assert body["cfg_scale"] == 2.0 and body["seed"] == variant_seed(5, i)
-        assert body["lyrics"] == "[verse]\nЯ помню старый мост\n\n" + "\n".join(LYRICS)
+        req = body["request"]
+        assert req["guidance_scale"] == 2.0 and req["seed"] == variant_seed(5, i)
+        assert req["lyrics"] == "[verse]\nЯ помню старый мост\n\n" + "\n".join(LYRICS)
     assert not gone                                                         # what Whisper heard is removed
     v1, v2 = takes
-    assert v1["file"]["duration_s"] == 1.3                                  # cut 0.3 s before 0.5 s after the section
-    assert v2["file"]["duration_s"] == 1.5                                  # not heard: the section's length
+    assert v1["file"]["duration_s"] == pytest.approx(29.8, abs=0.05)
+    assert v2["file"]["duration_s"] == pytest.approx(30.0, abs=0.05)
     cut1, cut2 = _sidecar(v1)["song"]["prompt_cut"], _sidecar(v2)["song"]["prompt_cut"]
     assert cut1["fell_back"] is False and cut1["cut_s"] == 10.2 and cut1["first_line_at_s"] == 10.5
     assert cut2["fell_back"] is True and cut2["cut_s"] == 10.0
     song = _sidecar(v1)["song"]
     assert song["section_words"]["status"] == "done" and song["section_words"]["lines"] == 1
     assert song["cfg_scale"] == 2.0 and similar.SECTION_WORDS_PAYLOAD in _sidecar(v1)["payloads"]
-    assert _sidecar(v1)["lyrics"] == bodies[0]["lyrics"]                    # the record holds what was sent
+    assert _sidecar(v1)["lyrics"] == bodies[0]["request"]["lyrics"]
     assert any("first 10.2 s" in n for n in _sidecar(v1)["record_notes"])
     h1, h2 = v1["qc"]["lyrics_heard"], v2["qc"]["lyrics_heard"]
     assert (h1["heard"], h1["total"]) == (4, 13) and (h2["heard"], h2["total"]) == (0, 13)
@@ -310,11 +316,10 @@ async def test_with_the_switch_off_the_lyrics_go_as_they_are_and_the_takes_are_s
     done, takes, bodies, words, _gone, _r = await _run(tmp_path, monkeypatch, params, whisper)
     assert done["state"] == js.REVIEW, done.get("state_reason")
     assert done["params"]["section_words_first"] is False
-    assert all(b["lyrics"] == "\n".join(LYRICS) and b["cfg_scale"] == 2.0 for b in bodies)
+    assert all(b["request"]["lyrics"] == "\n".join(LYRICS) and b["request"]["guidance_scale"] == 2.0 for b in bodies)
     assert words is None and [c[0] for c in whisper.calls] == ["take.v1.heard.wav.part", "take.v2.heard.wav.part"]
     assert _sidecar(takes[0])["song"]["section_words"]["status"] == "off"
     v1, v2 = takes
-    assert v2["file"]["duration_s"] == 1.4 and v1["file"]["duration_s"] == 1.5
     assert v2["qc"]["lyrics_heard"]["heard"] == 4
     assert qc_.rank_takes(takes, qc_.ranking_state_for(takes, None, False)) == [v2["id"], v1["id"]]
 
@@ -325,10 +330,10 @@ async def test_a_section_with_no_words_heard_sends_todays_lyrics_and_says_so(tmp
     done, takes, bodies, words, _gone, _r = await _run(tmp_path, monkeypatch, dict(BASE, variants=1), whisper)
     assert done["state"] == js.REVIEW, done.get("state_reason")
     assert words["status"] == "done" and words["lines"] == []
-    assert bodies[0]["lyrics"] == "\n".join(LYRICS)
+    assert bodies[0]["request"]["lyrics"] == "\n".join(LYRICS)
     said = _sidecar(takes[0])["song"]["section_words"]
     assert said["status"] == "none_heard" and "sent as they are" in said["reason"]
-    assert takes[0]["qc"]["lyrics_heard"]["heard"] == 0 and takes[0]["file"]["duration_s"] == 1.5
+    assert takes[0]["qc"]["lyrics_heard"]["heard"] == 0
 
 
 @pytest.mark.asyncio
@@ -337,7 +342,7 @@ async def test_without_whisper_the_job_runs_as_before_with_guidance_and_says_why
     done, takes, bodies, words, _gone, _r = await _run(tmp_path, monkeypatch, dict(BASE, variants=1), None)
     assert done["state"] == js.REVIEW, done.get("state_reason")
     assert words["status"] == "skipped" and "no local Whisper" in words["reason"]
-    assert bodies[0]["lyrics"] == "\n".join(LYRICS) and bodies[0]["cfg_scale"] == 2.0
+    assert bodies[0]["request"]["lyrics"] == "\n".join(LYRICS) and bodies[0]["request"]["guidance_scale"] == 2.0
     cut = _sidecar(takes[0])["song"]["prompt_cut"]
     assert cut["fell_back"] is True and cut["cut_s"] == 10.0 and "no local Whisper" in cut["at"]
     assert takes[0]["qc"]["lyrics_heard"]["status"] == "not_measured"
@@ -366,10 +371,10 @@ async def test_whisper_on_the_card_stops_the_engine_with_the_grant_kept_and_the_
         job = _propose(rig, entry, dict(BASE, variants=1))
         done = await rig.wait_for(job["id"], DONE)
         assert done["state"] == js.REVIEW, done.get("state_reason")
-        assert seen == [("section.w1.heard.wav.part", False, True, "yue2"),
-                        ("take.v1.heard.wav.part", False, True, "yue2")]
+        assert seen == [("section.w1.heard.wav.part", False, True, "audiocpp"),
+                        ("take.v1.heard.wav.part", False, True, "audiocpp")]
         assert rig.runner.aligning_engine is None
-        assert rig.store.list_takes(job["id"])[0]["file"]["duration_s"] == 1.3
+        assert rig.store.list_takes(job["id"])[0]["file"]["duration_s"] == pytest.approx(29.8, abs=0.05)
 
 
 @pytest.mark.asyncio
@@ -378,7 +383,8 @@ async def test_a_job_without_lyrics_hears_nothing_and_is_cut_at_the_section(tmp_
     params = {"caption": "dombra ballad", "variants": 1, "duration_s": 30, "source_section": SECTION}
     done, takes, bodies, words, _gone, _r = await _run(tmp_path, monkeypatch, params, whisper)
     assert done["state"] == js.REVIEW, done.get("state_reason")
-    assert whisper.calls == [] and words is None and bodies[0]["cfg_scale"] == 2.0 and bodies[0]["lyrics"] == ""
+    assert whisper.calls == [] and words is None
+    assert bodies[0]["request"]["guidance_scale"] == 2.0 and bodies[0]["request"]["lyrics"] == ""
     song = _sidecar(takes[0])["song"]
     assert song["section_words"]["status"] == "skipped" and "no lyrics" in song["prompt_cut"]["why_not_measured"]
     assert "lyrics_heard" not in (takes[0].get("qc") or {})

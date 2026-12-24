@@ -115,14 +115,13 @@ def test_a_score_that_leaves_no_room_for_the_music_is_refused_with_the_numbers()
 
 @pytest.mark.asyncio
 async def test_a_take_whose_score_cannot_fit_never_reaches_synth(tmp_path, monkeypatch):
+    from tests._yue2_helpers import yue2_env
+
     record = tmp_path / "posts"
-    monkeypatch.setenv("FAKE_YUE2_MODE", "big_abc")
-    monkeypatch.setenv("FAKE_YUE2_RECORD", str(record))
     free_env(monkeypatch)
-    models = install_fake_yue2(tmp_path, voices=())
-    install_fake_engine(tmp_path)
-    for rel in ("serveurperso/SheetSage2-Q8_0.gguf", "serveurperso/MERT-v2-FullSong-Q8_0.gguf"):
-        (models / rel).write_bytes(b"gguf")
+    yue2_env(monkeypatch, "sheetsage2,big_abc", record=record)
+    install_fake_yue2(tmp_path, voices=(), sheetsage2=True)
+    install_fake_engine(tmp_path, binary=False)
     rig = DualRig(tmp_path)
     rig.store.capabilities._ffmpeg_probe = lambda: True
     rig.runner._decode_control = fake_decoder
@@ -137,9 +136,10 @@ async def test_a_take_whose_score_cannot_fit_never_reaches_synth(tmp_path, monke
         done = await rig.wait_for(job["id"], DONE)
         assert done["state"] == js.FAILED
         assert done["state_reason"].startswith("context_exceeded:"), done["state_reason"]
-        assert list(record.glob("*-transcribe.json")) and not list(record.glob("*-synth.json"))
+        runs = [json.loads(p.read_bytes()) for p in sorted(record.glob("*-tasks-run.json"))]
+        assert [r["model"] for r in runs] == ["sheetsage2"]
         names = {p["name"] for p in rig.store.get_job(job["id"])["payloads"]}
-        assert similar.TRANSCRIBE_PAYLOAD in names and "synth.v1.request.json" not in names
+        assert similar.TRANSCRIBE_PAYLOAD in names and "run.v1.request.json" not in names
 
 
 # -- finding 2: the transcribe timeout ----------------------------------------------------------------
@@ -153,38 +153,27 @@ def test_the_transcribe_timeout_scales_with_the_source_and_is_never_under_the_fl
 
 @pytest.mark.asyncio
 async def test_transcribe_waits_the_scaled_time_not_the_flat_one(monkeypatch):
+    import base64
+
     monkeypatch.setattr(similar, "TRANSCRIBE_S_PER_SOURCE_S", 0.05)
     monkeypatch.setattr(similar, "TRANSCRIBE_SLACK_S", 0.0)
-    runner = types.SimpleNamespace(engine_job_timeout_s=0.05, engine_poll_s=0.01, _check=lambda job_id: _noop())
-    state = {"polls": 0, "cancelled": False}
+    seen = []
+
+    async def engine_call(job_id, engine, coro):
+        return await coro
+
+    runner = types.SimpleNamespace(engine_job_timeout_s=0.05, engine_poll_s=0.01, _check=lambda job_id: _noop(),
+                                 _engine_call=engine_call)
 
     class Engine:
-        DISPLAY = "yue2.cpp"
+        async def run_task(self, model, request, *, source=None, rate=None, channels=None, timeout_s=None):
+            seen.append(timeout_s)
+            b64 = base64.b64encode(b"X:1\nK:C\nC|").decode("ascii")
+            return {"artifacts": [{"id": "score", "payload": b64}]}
 
-        async def submit_form(self, *a, **k):
-            return "e1"
-
-        async def job_status(self, eid):
-            state["polls"] += 1
-            return "done" if state["polls"] > 9 else "running"       # done after about 0.1 s
-
-        async def cancel(self, eid):
-            state["cancelled"] = True
-
-        async def fetch_result(self, eid, _x):
-            return "application/json", b'{"abc": "X"}'
-
-        def with_log_tail(self, s):
-            return s
-
-    from dpc_client_core.music.runner import _JobFailure
-    job = [None]
-    with pytest.raises(_JobFailure):                                   # flat 0.05 s: a 2 s source gets 0.1 s, not this
-        await similar._transcribe(runner, "j", Engine(), Path("x.wav"), True, job, 0.0)
-    assert state["cancelled"]
-    state.update(polls=0, cancelled=False)
-    assert await similar._transcribe(runner, "j", Engine(), Path("x.wav"), True, job, 4.0) == b'{"abc": "X"}'
-    assert not state["cancelled"]
+    await similar._score_on_audiocpp(runner, "j", Engine(), Path("x.wav"), 0.0)
+    await similar._score_on_audiocpp(runner, "j", Engine(), Path("x.wav"), 4.0)
+    assert seen == [0.05, pytest.approx(0.2)]
 
 
 async def _noop():

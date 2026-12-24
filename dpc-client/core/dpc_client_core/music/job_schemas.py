@@ -203,13 +203,12 @@ FROM_TEXT_ENGINES = (ENGINE_YUE2, ENGINE_ACESTEP, ENGINE_ACEMUSIC)
 DEFAULT_FROM_TEXT_ENGINE = ENGINE_YUE2             # Mike #198, 2026-11-21
 LEGACY_ACESTEP_ENGINE = "ace-step-1.5:text2music"  # the one value before 2026-11-21
 FROM_TEXT_ENGINE = LEGACY_ACESTEP_ENGINE           # the old name, kept for callers
-ENGINE_IDS = {ENGINE_YUE2: "yue2.cpp", ENGINE_ACESTEP: "audio.cpp", ENGINE_ACEMUSIC: "audio.cpp"}
+ENGINE_IDS = {ENGINE_YUE2: "audio.cpp", ENGINE_ACESTEP: "audio.cpp", ENGINE_ACEMUSIC: "audio.cpp"}
 
 # The words a capability report's `runs_on*` field takes for the program that does the work (one vocabulary:
 # `engines.acestep.runs_on_by_job[job].engine`, `features.describe.runs_on`).
 RUNS_ON_AUDIOCPP = "audio.cpp"
-RUNS_ON_YUE2_CPP = "yue2.cpp"
-RUNS_ON_ENGINES = (RUNS_ON_AUDIOCPP, RUNS_ON_YUE2_CPP)
+RUNS_ON_ENGINES = (RUNS_ON_AUDIOCPP,)
 
 # Both engines.
 VARIANTS_MIN, VARIANTS_MAX, VARIANTS_DEFAULT = 1, 4, 2
@@ -249,20 +248,18 @@ def acemusic_prompt_chars(style: str, lyrics: Optional[str]) -> int:
 
 # yue2.cpp [P] (decision 40): the duration is a cap.
 YUE2_DURATION_MIN_S, YUE2_DURATION_MAX_S, YUE2_DURATION_DEFAULT_S = 30, 360, 180
-# The backbones yue2.cpp loads, and those audio.cpp runs (`music/audiocpp.py` YUE2_PRECISIONS, Mike's call,
-# 2026-12-18): a job's backbone picks the server. RS-FTW runs from text, from lyrics, a cover and same style, and
-# with no adapter (`check_audiocpp_backbone`).
-YUE2_STOCK = "stock"   # the 3B backbone: yue2.cpp, or audio.cpp when its package is here (`runner.yue2_on_audiocpp`)
-YUE2_CPP_BACKBONES = (YUE2_STOCK,)
+# The backbones YuE2 runs on audio.cpp (`music/audiocpp.py` YUE2_PRECISIONS): `stock` (3B, with adapters) and
+# RS-FTW (4.6B, no adapters; `check_audiocpp_backbone`).
+YUE2_STOCK = "stock"
 LEGACY_YUE2_BACKBONES = ("rs-tw",)   # historical: accepted only when reading stored jobs/takes from disk
 YUE2_AUDIOCPP_BACKBONES = ("rs-ftw-4.6b-v2", "rs-ftw-4.6b")
-YUE2_BACKBONES = YUE2_CPP_BACKBONES + YUE2_AUDIOCPP_BACKBONES
+YUE2_BACKBONES = (YUE2_STOCK,) + YUE2_AUDIOCPP_BACKBONES
 YUE2_BACKBONE_DEFAULT = "stock"
 YUE2_COT_MODES = ("full", "melody", "off")
 YUE2_COT_DEFAULT = "full"
 YUE2_STEPS = 32
 YUE2_PEAK_CLIP = 10
-YUE2_ADAPTERS_MAX = 4
+YUE2_ADAPTERS_MAX = 2
 # The lyrics and the style of a text job together, in UTF-8 bytes. Both go into the engine request
 # that is written to disk before it is sent (`jobs.MAX_PAYLOAD_BYTES`, 8 MiB); JSON turns a control
 # character into six bytes, so a text under this bound always fits (6 x 1 MiB is under 8 MiB). A real
@@ -732,7 +729,10 @@ def _normalize_adapters(raw: Any) -> list:
     if not isinstance(raw, list):
         raise ParamsError("adapters", "adapters must be a list of {name, music, sound}")
     if len(raw) > YUE2_ADAPTERS_MAX:
-        raise ParamsError("adapters", f"at most {YUE2_ADAPTERS_MAX} adapters, got {len(raw)}")
+        raise ParamsError(
+            "adapters",
+            f"at most {YUE2_ADAPTERS_MAX} adapters (1 music/AR + 1 sound/NAR on audio.cpp), got {len(raw)}",
+        )
     out, seen = [], set()
     for i, item in enumerate(raw):
         if not isinstance(item, Mapping) or not set(item) <= {"name", "music", "sound", "scale"} \
@@ -772,7 +772,7 @@ def check_vocal_language(params: Mapping[str, Any], engine: str, instrumental: b
         raise ParamsError("vocal_language", f"vocal_language must be one of {', '.join(ACESTEP_VOCAL_LANGUAGES)}, "
                                             f"or left out, got {raw!r}")
     if engine not in (ENGINE_ACESTEP, ENGINE_ACEMUSIC):
-        raise ParamsError("vocal_language", "vocal_language is an acestep or acemusic param; yue2.cpp takes no "
+        raise ParamsError("vocal_language", "vocal_language is an acestep or acemusic param; YuE2 on audio.cpp takes no "
                                             "language input (leave it out, or name engine acestep or acemusic)")
     if instrumental and value != VOCAL_LANGUAGE_UNKNOWN:
         raise ParamsError("vocal_language", "an instrumental has no vocal language; leave vocal_language out")
@@ -1096,7 +1096,7 @@ def yue2_text_overflow(style: str, lyrics: Optional[str], duration_s: float) -> 
         return None
     return (f"the style and the lyrics are {sent} bytes as sent, about {room['prompt_tokens_est']} tokens; with the "
             f"{room['budget_tokens']} music positions a {duration_s:g} s cap asks for and the end token that is "
-            f"{-room['left']} over yue2.cpp's {YUE2_CONTEXT}-position context (shorten the lyrics or the cap, or "
+            f"{-room['left']} over YuE2's {YUE2_CONTEXT}-position context (shorten the lyrics or the cap, or "
             "use acestep)")
 
 
@@ -1238,12 +1238,12 @@ def _song_lyrics(job_type: str, engine: str, params: Mapping[str, Any]) -> Dict[
         if lines is not None:
             raise ParamsError("lyrics", "lyrics_mode none sends no lyrics; leave lyrics null")
         if job_type == COVER and engine == ENGINE_YUE2:
-            raise SongParamsError("missing_lyrics", "lyrics", "a cover on yue2.cpp sings the source's melody "
+            raise SongParamsError("missing_lyrics", "lyrics", "a cover on YuE2 (audio.cpp) sings the source's melody "
                                   "from its score with the original lyrics: without them it cannot run (a technical "
                                   "limit; a cover on ACE-Step (audio.cpp) works without lyrics)")
     elif mode == "reuse" and lines is None:
         if job_type == COVER and engine == ENGINE_YUE2:
-            raise SongParamsError("missing_lyrics", "lyrics", "a cover on yue2.cpp sings the source's melody with its "
+            raise SongParamsError("missing_lyrics", "lyrics", "a cover on YuE2 (audio.cpp) sings the source's melody with its "
                                   "lyrics, and the track has none stored (a technical limit; a cover on ACE-Step (audio.cpp) "
                                   "works without lyrics)")
         raise ParamsError("lyrics", "lyrics_mode reuse needs the track's lyrics lines; the track has none stored")
@@ -1293,12 +1293,12 @@ def _song_duration(job_type: str, engine: str, params: Mapping[str, Any], src_s:
         if check_context and engine == ENGINE_YUE2 and ceiling < YUE2_COVER_MIN_S:
             raise SongParamsError("context_exceeded", "lyrics",
                                   f"the caption and the lyrics, with what the run may add (the tempo, section tags), "
-                                  f"are {text_bytes} bytes; with the score a cover on yue2.cpp needs, they leave no "
+                                  f"are {text_bytes} bytes; with the score a cover on YuE2 needs, they leave no "
                                   f"room in its {YUE2_CONTEXT}-position context for the music (shorten the text, or "
                                   "cover on acestep)")
         if src_s > ceiling:
             why = (f"DPC's {dmax} s bound for ACE-Step (audio.cpp)" if engine == ENGINE_ACESTEP else
-                   f"yue2.cpp's {YUE2_CONTEXT}-position context is shared: {YUE2_FRAME_RATE} frames a second of music, "
+                   f"YuE2's {YUE2_CONTEXT}-position context is shared: {YUE2_FRAME_RATE} frames a second of music, "
                    f"{YUE2_SCORE_TOKENS_PER_S} tokens a second reserved for the score and about "
                    f"{YUE2_PROMPT_FIXED_TOKENS + math.ceil(text_bytes * YUE2_TEXT_TOKENS_PER_BYTE)} for the text")
             raise SongParamsError("source_too_long", "track_id", f"the source is {src_s:g} s; a cover on "
@@ -1322,7 +1322,7 @@ def _similar_duration(params: Mapping[str, Any], src_s: Optional[float], section
     if not _is_number(duration) or not dmin <= duration <= dmax:
         raise ParamsError("duration_s", f"duration_s (the new part, after the {section_s:g} s section that opens it) "
                                         f"must be from {dmin:g} to {dmax:g} s: the section and the new part together "
-                                        f"stay within yue2.cpp's {SIMILAR_YUE2_MAX_TOTAL_S:g} s, got {duration!r}")
+                                        f"stay within YuE2's {SIMILAR_YUE2_MAX_TOTAL_S:g} s, got {duration!r}")
     return duration
 
 
@@ -1378,10 +1378,10 @@ def check_audiocpp_backbone(backbone: str, *, job_type: str = GENERATE_FROM_TEXT
     if job_type not in (GENERATE_FROM_TEXT, GENERATE_FROM_LYRICS, COVER, GENERATE_SIMILAR):
         raise ParamsError("backbone", f"backbone {backbone} runs on audio.cpp, which makes songs from text, from "
                                       f"lyrics, covers and same-style songs only in this DPC; a {job_type} job on YuE2 "
-                                      f"runs on yue2.cpp with backbone {', '.join(YUE2_CPP_BACKBONES)}")
+                                      f"uses backbone {YUE2_STOCK}")
     if adapters:
         raise ParamsError("adapters", f"backbone {backbone} runs on audio.cpp, which takes no adapter in this DPC; "
-                                      f"leave the adapters out, or use backbone {', '.join(YUE2_CPP_BACKBONES)}")
+                                      f"leave the adapters out, or use backbone {YUE2_STOCK}")
 
 
 def _song_yue2(job_type: str, params: Mapping[str, Any], *, allow_legacy_backbone: bool = False) -> Dict[str, Any]:
@@ -1395,7 +1395,7 @@ def _song_yue2(job_type: str, params: Mapping[str, Any], *, allow_legacy_backbon
         # a score planned now is not the one the codes follow), so `off` is what runs and the only value taken.
         cot = params.get("cot", "off")
         if cot != "off":
-            raise ParamsError("cot", f"same style on yue2.cpp continues the source's codes with no score: cot is off, "
+            raise ParamsError("cot", f"same style on YuE2 (audio.cpp) continues the source's codes with no score: cot is off, "
                                      f"got {cot!r}")
         return {"backbone": backbone, "cot": cot}
     modes = COVER_COT_MODES if job_type == COVER else YUE2_COT_MODES
@@ -1416,9 +1416,9 @@ def _similar_section(raw: Any, src_s: Optional[float]) -> Dict[str, float]:
     `SIMILAR_SECTION_MAX_S` long. `source_too_short` for a source shorter than the shortest section."""
     if src_s is None:
         raise SongParamsError("track_not_ready", "track_id", "the source's length is not known yet; same style on "
-                              "yue2.cpp opens on a section of it once the track is read")
+                              "YuE2 (audio.cpp) opens on a section of it once the track is read")
     if src_s < SIMILAR_SECTION_MIN_S:
-        raise SongParamsError("source_too_short", "track_id", f"the source is {src_s:g} s; same style on yue2.cpp opens "
+        raise SongParamsError("source_too_short", "track_id", f"the source is {src_s:g} s; same style on YuE2 (audio.cpp) opens "
                               f"on a section of at least {SIMILAR_SECTION_MIN_S:g} s of it (use acestep)")
     whole = math.floor(src_s * YUE2_FRAME_RATE) / YUE2_FRAME_RATE
     if raw is None:
@@ -1521,12 +1521,12 @@ def normalize_params_song(job_type: str, params: Any, *, track_id: Optional[str]
     if job_type == COVER and params.get("reference", "audio") != "audio":
         raise ParamsError("reference", "a cover always uses the source's audio (reference audio)")
     if similar_yue2 and params.get("reference", "audio") != "audio":
-        raise ParamsError("reference", "same style on yue2.cpp always opens on a section of the source's own audio "
+        raise ParamsError("reference", "same style on YuE2 (audio.cpp) always opens on a section of the source's own audio "
                                        "codes (reference audio); a description alone runs on acestep")
     if reference not in REFERENCES:
         raise ParamsError("reference", f"reference must be one of {', '.join(REFERENCES)}, got {reference!r}")
     if reference == "audio" and engine == ENGINE_YUE2 and not always_audio:
-        raise ParamsError("reference", "yue2.cpp takes no reference audio for a new song; use acestep or "
+        raise ParamsError("reference", "YuE2 (audio.cpp) takes no reference audio for a new song; use acestep or "
                                        "reference description")
     out["reference"] = reference
     if reference == "audio" and job_type != COVER:
@@ -1567,7 +1567,7 @@ def normalize_params_song(job_type: str, params: Any, *, track_id: Optional[str]
             raise SongParamsError("context_exceeded", "lyrics", f"the caption and the lyrics are {sent_bytes} bytes as "
                                   f"sent, about {room['prompt_tokens_est']} tokens; with the {room['budget_tokens']} "
                                   f"music positions a {out['duration_s']:g} s cap asks for and the end token that is "
-                                  f"{-room['left']} over yue2.cpp's {YUE2_CONTEXT}-position context (shorten the "
+                                  f"{-room['left']} over YuE2's {YUE2_CONTEXT}-position context (shorten the "
                                   "lyrics or the cap, or use acestep)")
     seed = params.get("seed")
     if seed is not None and (not _is_int(seed) or not SEED_MIN <= seed <= SEED_MAX):
@@ -1583,7 +1583,7 @@ def normalize_params_song(job_type: str, params: Any, *, track_id: Optional[str]
     if not similar_yue2:
         given = [k for k in _SONG_SIMILAR_YUE2_KEYS if k in params]
         if given:
-            raise ParamsError(given[0], f"{given[0]} is a param of same style on yue2.cpp")
+            raise ParamsError(given[0], f"{given[0]} is a param of same style on YuE2 (audio.cpp)")
     if engine == ENGINE_YUE2:
         out.update(_song_yue2(job_type, params, allow_legacy_backbone=allow_legacy_backbone))
     else:

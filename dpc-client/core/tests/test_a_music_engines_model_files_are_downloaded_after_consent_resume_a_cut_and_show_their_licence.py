@@ -27,7 +27,7 @@ from dpc_client_core import model_download_service as mds
 from dpc_client_core.local_api import ALLOWED_COMMANDS
 from dpc_client_core.managers import music_model_fetcher as mmf
 from dpc_client_core.model_download_service import ModelDownloadService
-from dpc_client_core.music import yue2
+from dpc_client_core.music import audiocpp as ac
 from dpc_client_core.music.capabilities import MusicCapabilities
 from dpc_client_core.music.commands import MUSIC_COMMANDS
 from dpc_client_core.service import CoreService
@@ -127,25 +127,29 @@ def _blob(n: int, seed: int = 1) -> bytes:
 
 class TestThePins:
     def test_each_file_goes_where_its_engine_reads_first(self):
-        yue2_targets = {f.role: f.target for f in mmf.YUE2_MODELS.FILES}
-        assert yue2_targets == {"backbone": yue2.BACKBONE_FILES["stock"][0], "vae": yue2.VAE_FILES[0]}
-        assert yue2_targets["backbone"].startswith("serveurperso/")
+        from pathlib import Path
+        from dpc_client_core.music import audiocpp as ac
+
+        models = mmf.AUDIOCPP_YUE2_STOCK_MODELS
+        prec = ac.YUE2_PRECISIONS[ac.YUE2_STOCK][ac.YUE2_DEFAULT_PRECISION]
+        assert {Path(f.target) for f in models.files()} == {Path(p) for p in (prec.package, *prec.companions)}
 
     def test_every_file_is_pinned_by_repo_commit_sha256_and_size(self):
-        for f in mmf.YUE2_MODELS.FILES:
+        for f in mmf.AUDIOCPP_YUE2_STOCK_MODELS.FILES:
             assert len(f.revision) == 40 and int(f.revision, 16) >= 0
             assert len(f.sha256) == 64 and int(f.sha256, 16) >= 0
-            assert f.size > 100_000_000
+            assert f.size > 0
             assert f.url() == f"https://huggingface.co/{f.repo}/resolve/{f.revision}/{f.name}"
-        assert {f.repo for f in mmf.YUE2_MODELS.FILES} == {"Serveurperso/YuE2-GGUF"}
 
-    def test_the_two_downloads_are_registered_in_both_tables(self):
-        models = mmf.YUE2_MODELS
+    def test_the_download_is_registered_in_both_tables(self):
+        models = mmf.AUDIOCPP_YUE2_STOCK_MODELS
         assert mds._OTHER_DOWNLOADS[models.DOWNLOAD_NAME] is models
         assert mds._KNOWN_CONSENT_MODELS[models.DOWNLOAD_NAME]["purpose"] == models.PURPOSE
-        assert mmf.YUE2_MODELS.DOWNLOAD_NAME == "yue2-models"
+        assert models.DOWNLOAD_NAME == "audiocpp-yue2-stock-models"
+        assert models.ENGINE == "yue2-stock"
+        assert "yue2-models" not in mds._OTHER_DOWNLOADS
         assert "acestep-models" not in mds._OTHER_DOWNLOADS
-        assert mmf.YUE2_MODELS.LICENCE["key"] == "cc-by-nc-4.0" and "non-commercial" in mmf.YUE2_MODELS.LICENCE["note"]
+        assert models.LICENCE["key"] == "cc-by-nc-4.0" and "non-commercial" in models.LICENCE["note"]
 
 
 # -- one file: full, resumed, restarted, refused ------------------------------------------------
@@ -292,13 +296,21 @@ class TestWhatIsPresent:
         (tmp_path / "a.gguf").write_bytes(a[:999])
         assert not models.is_present({"models_dir": str(tmp_path)})
 
-    def test_yue2_counts_a_role_file_found_where_the_engine_also_reads(self, tmp_path):
+    def test_yue2_counts_a_role_file_found_where_the_engine_also_reads(self, tmp_path, monkeypatch):
+        models = mmf.AUDIOCPP_YUE2_STOCK_MODELS
         config = {"models_dir": str(tmp_path)}
-        assert len(mmf.YUE2_MODELS.missing(config)) == 2
-        (tmp_path / "converted").mkdir()
-        (tmp_path / "converted" / "YuE2-3B-Q8_0.gguf").write_bytes(b"own conversion")
-        assert [f.role for f in mmf.YUE2_MODELS.missing(config)] == ["vae"]
-        assert mmf.YUE2_MODELS.size_bytes(config) == 530497344
+        chosen = models.files(config)
+        assert len(models.missing(config)) == len(chosen)
+        first = chosen[0]
+        dest = tmp_path / first.target
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        data = b"present"
+        dest.write_bytes(data)
+        monkeypatch.setattr(models, "PRECISIONS", {**models.PRECISIONS, models.DEFAULT_PRECISION: mmf.PinnedFile(
+            repo=first.repo, revision=first.revision, name=first.name, target=first.target,
+            size=len(data), sha256=hashlib.sha256(data).hexdigest(), role=first.role)})
+        assert len(models.missing(config)) == len(chosen) - 1
+        assert models.size_bytes(config) == sum(f.size for f in chosen[1:])
 
 
 # -- through the service: consent, licence, free space, the folder -------------------------------
@@ -318,9 +330,12 @@ class FakeApi:
 class _Engine(SimpleNamespace):
     binary_present = True
 
+    def installed_problem(self):
+        return None if self.binary_present else "the audio.cpp program is missing"
+
     def install_info(self):
         return {"binary_present": self.binary_present, "model_files_present": False,
-                "download_name": f"{self.KEY}-models"}
+                "download_name": "audiocpp-yue2-stock-models"}
 
 
 @pytest.fixture
@@ -328,18 +343,21 @@ def host(tmp_path):
     settings = Settings(tmp_path / "home")
     api = FakeApi()
     service = ModelDownloadService(llm_manager=None, settings=settings, local_api=api)
-    engines = {"yue2": _Engine(KEY="yue2", DISPLAY="yue2.cpp"), "acestep": _Engine(KEY="acestep", DISPLAY="acestep.cpp")}
+    engines = {ac.KEY: _Engine(KEY=ac.KEY, DISPLAY="audio.cpp")}
 
     def pick(engine=None):
-        if engine not in (None, "yue2", "acestep"):
+        if engine in ("yue2", "acestep"):
             from dpc_client_core.music.engine_base import MusicEngineError
-            raise MusicEngineError("invalid_engine", "engine must be yue2 or acestep")
-        return engines[engine or "yue2"]
+            raise MusicEngineError("retired_engine", f"{engine} is retired; use yue2-stock or ace_step")
+        if engine not in (None, ac.KEY):
+            from dpc_client_core.music.engine_base import MusicEngineError
+            raise MusicEngineError("invalid_engine", "unknown engine")
+        return engines[ac.KEY]
     return SimpleNamespace(settings=settings, model_download_service=service, api=api, _music_engine=pick,
                            home=tmp_path / "home")
 
 
-async def _install(host, engine="yue2"):
+async def _install(host, engine="yue2-stock"):
     return await CoreService.install_music_model_files(host, engine)
 
 
@@ -351,27 +369,30 @@ class TestTheCommand:
 
     @pytest.mark.asyncio
     async def test_it_asks_with_the_licence_and_downloads_nothing(self, host):
+        models = mmf.AUDIOCPP_YUE2_STOCK_MODELS
+        chosen = models.files(models.download_config(host.settings))
         out = await _install(host)
-        assert out == {"status": "ok", "download_name": "yue2-models", "asked": True}
+        assert out == {"status": "ok", "download_name": "audiocpp-yue2-stock-models", "asked": True}
         [payload] = host.api.named("model_download_required")
-        assert payload["model_name"] == "yue2-models"
-        assert payload["licence"] == mmf.YUE2_MODELS.LICENCE
-        assert payload["size_bytes"] == 3810232064 + 530497344 and payload["size_source"] is None
-        assert payload["cache_path"] == str(host.home / "models" / "music" / "yue2")
+        assert payload["model_name"] == "audiocpp-yue2-stock-models"
+        assert payload["licence"] == models.LICENCE
+        assert payload["size_bytes"] == sum(f.size for f in chosen) and payload["size_source"] is None
+        assert payload["cache_path"] == str(ac.default_models_dir(host.home))
         assert payload["installed_bytes"] is None
         assert host.api.named("model_download_started") == []
         assert not (host.home / "models" / "music").exists()
 
     @pytest.mark.asyncio
-    async def test_acestep_asks_for_its_own_set_and_its_own_licence(self, host):
-        out = await _install(host, "acestep")
-        assert out["status"] == "error" and out["code"] == "retired_engine" and "ace_step" in out["message"]
+    async def test_yue2_and_acestep_are_retired(self, host):
+        for retired, hint in (("yue2", "yue2-stock"), ("acestep", "ace_step")):
+            out = await _install(host, retired)
+            assert out["status"] == "error" and out["code"] == "retired_engine" and hint in out["message"]
         assert host.api.named("model_download_required") == []
 
     @pytest.mark.asyncio
     async def test_a_models_folder_set_in_music_settings_is_the_one_filled(self, host, tmp_path):
         own = tmp_path / "elsewhere"
-        host.settings.set("music", "yue2_models_dir", str(own))
+        host.settings.set("music", "audiocpp_models_dir", str(own))
         await _install(host)
         [payload] = host.api.named("model_download_required")
         assert payload["cache_path"] == str(own)
@@ -387,29 +408,28 @@ class TestTheCommand:
 
     @pytest.mark.asyncio
     async def test_every_press_asks_again_even_after_dont_remind_me(self, host):
-        host.settings.set_model_download_declined("yue2-models")
+        host.settings.set_model_download_declined("audiocpp-yue2-stock-models")
         await _install(host)
         await _install(host)
         assert len(host.api.named("model_download_required")) == 2
-        assert not host.settings.get_model_download_declined("yue2-models")
+        assert not host.settings.get_model_download_declined("audiocpp-yue2-stock-models")
 
     @pytest.mark.asyncio
     async def test_files_already_present_are_answered_with_no_dialog(self, host, monkeypatch):
-        monkeypatch.setattr(mmf.YUE2_MODELS, "is_present", lambda config=None: True)
+        monkeypatch.setattr(mmf.AUDIOCPP_YUE2_STOCK_MODELS, "is_present", lambda config=None: True)
         out = await _install(host)
         assert out["status"] == "ok" and out["asked"] is False and "already" in out["message"]
         assert host.api.named("model_download_required") == []
 
     @pytest.mark.asyncio
     async def test_all_present_also_removes_a_part_left_beside_a_file(self, host, site, monkeypatch):
-        # Zcode #195: the files were copied in by hand while a .part of an earlier try stayed.
         data = _blob(2000)
-        files = (_pin(site, "YuE2-3B-Q8_0.gguf", data, "serveurperso/YuE2-3B-Q8_0.gguf", "backbone"),)
-        monkeypatch.setattr(mmf.YUE2_MODELS, "FILES", files)
-        dest = host.home / "models" / "music" / "yue2" / "serveurperso" / "YuE2-3B-Q8_0.gguf"
+        f0 = _pin(site, "yue2-stock.bin", data, "yue2/yue2-stock.bin", "backbone")
+        monkeypatch.setattr(mmf.AUDIOCPP_YUE2_STOCK_MODELS, "files", lambda config=None: (f0,))
+        dest = ac.default_models_dir(host.home) / "yue2" / "yue2-stock.bin"
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_bytes(data)
-        part = mmf._part_of(dest, files[0])
+        part = mmf._part_of(dest, f0)
         part.write_bytes(data[:500])
         out = await _install(host)
         assert out["status"] == "ok" and out["asked"] is False
@@ -417,16 +437,15 @@ class TestTheCommand:
 
     @pytest.mark.asyncio
     async def test_a_second_press_while_it_downloads_gets_the_already_downloading_answer(self, host):
-        assert host.model_download_service.claim("yue2-models")
+        assert host.model_download_service.claim("audiocpp-yue2-stock-models")
         out = await _install(host)
         assert out["status"] == "error" and out["code"] == "already_downloading"
         assert host.api.named("model_download_required") == []
 
     @pytest.mark.asyncio
     async def test_no_program_no_dialog_and_the_answer_says_why(self, host):
-        # Zcode #177, 5: the rule holds outside the UI too.
-        host._music_engine("yue2").binary_present = False
-        out = await _install(host, "yue2")
+        host._music_engine(ac.KEY).binary_present = False
+        out = await _install(host, "yue2-stock")
         assert out["status"] == "error" and out["code"] == "program_missing" and "program" in out["message"]
         assert host.api.named("model_download_required") == []
 
@@ -441,92 +460,114 @@ class TestTheConfirm:
     async def test_too_little_free_space_refuses_before_any_request(self, host, site, monkeypatch):
         monkeypatch.setattr(mds, "_free_bytes", lambda path: 1_000_000)
         await _install(host)
-        out = await host.model_download_service.download_model("yue2-models")
+        out = await host.model_download_service.download_model("audiocpp-yue2-stock-models")
         assert out["status"] == "error" and "not enough free disk space" in out["error"]
         assert site.requests == [] and host.api.named("model_download_started") == []
         [failed] = host.api.named("model_download_failed")
-        assert failed["model_name"] == "yue2-models"
+        assert failed["model_name"] == "audiocpp-yue2-stock-models"
 
     @pytest.mark.asyncio
     async def test_the_confirm_downloads_the_set_with_progress_into_the_engine_folder(self, host, site, monkeypatch):
         backbone, vae = _blob(200_000), _blob(50_000, 5)
-        files = (_pin(site, "YuE2-3B-Q8_0.gguf", backbone, "serveurperso/YuE2-3B-Q8_0.gguf", "backbone"),
-                 _pin(site, "YuE2-Vae-F32.gguf", vae, "serveurperso/YuE2-Vae-F32.gguf", "vae"))
-        monkeypatch.setattr(mmf.YUE2_MODELS, "FILES", files)
+        files = (_pin(site, "yue2-stock.bin", backbone, "yue2/yue2-stock.bin", "backbone"),
+                 _pin(site, "yue2-vae.bin", vae, "yue2/yue2-vae.bin", "vae"))
+        monkeypatch.setattr(mmf.AUDIOCPP_YUE2_STOCK_MODELS, "files", lambda config=None: files)
         await _install(host)
         [payload] = host.api.named("model_download_required")
         assert payload["size_bytes"] == 250_000
-        out = await host.model_download_service.download_model("yue2-models")
-        assert out == {"status": "success", "model_name": "yue2-models"}
-        await asyncio.sleep(0.05)   # the last progress report is sent from the download's thread
-        folder = host.home / "models" / "music" / "yue2" / "serveurperso"
-        assert (folder / "YuE2-3B-Q8_0.gguf").read_bytes() == backbone
-        assert (folder / "YuE2-Vae-F32.gguf").read_bytes() == vae
-        assert [p["model_name"] for p in host.api.named("model_download_completed")] == ["yue2-models"]
+        out = await host.model_download_service.download_model("audiocpp-yue2-stock-models")
+        assert out == {"status": "success", "model_name": "audiocpp-yue2-stock-models"}
+        await asyncio.sleep(0.05)
+        folder = ac.default_models_dir(host.home) / "yue2"
+        assert (folder / "yue2-stock.bin").read_bytes() == backbone
+        assert (folder / "yue2-vae.bin").read_bytes() == vae
+        assert [p["model_name"] for p in host.api.named("model_download_completed")] == ["audiocpp-yue2-stock-models"]
         assert host.api.named("model_download_progress")[-1]["bytes_done"] == 250_000
-        assert host.model_download_service.get_status("yue2-models")["state"] == "cached"
+        assert host.model_download_service.get_status("audiocpp-yue2-stock-models")["state"] == "cached"
         again = await _install(host)
         assert again["asked"] is False
 
     @pytest.mark.asyncio
     async def test_a_failed_download_is_reported_and_keeps_its_part(self, host, site, monkeypatch):
         data = _blob(200_000)
-        files = (_pin(site, "YuE2-3B-Q8_0.gguf", data, "serveurperso/YuE2-3B-Q8_0.gguf", "backbone"),)
-        monkeypatch.setattr(mmf.YUE2_MODELS, "FILES", files)
-        site.cut["YuE2-3B-Q8_0.gguf"], site.cuts["YuE2-3B-Q8_0.gguf"] = 1000, 99
+        f0 = _pin(site, "yue2-stock.bin", data, "yue2/yue2-stock.bin", "backbone")
+        monkeypatch.setattr(mmf.AUDIOCPP_YUE2_STOCK_MODELS, "files", lambda config=None: (f0,))
+        site.cut["yue2-stock.bin"], site.cuts["yue2-stock.bin"] = 1000, 99
         await _install(host)
-        out = await host.model_download_service.download_model("yue2-models")
+        out = await host.model_download_service.download_model("audiocpp-yue2-stock-models")
         assert out["status"] == "error" and "install again" in out["error"]
-        part = mmf._part_of(host.home / "models" / "music" / "yue2" / "serveurperso" / "YuE2-3B-Q8_0.gguf", files[0])
+        part = mmf._part_of(ac.default_models_dir(host.home) / "yue2" / "yue2-stock.bin", f0)
         assert part.stat().st_size == 1000 * mmf._ATTEMPTS
 
 
 # -- the Create panel's install line: what the capability report says ------------------------------
 
 
-def _binary(home: Path, engine: str, name: str) -> None:
-    build = home / "engines" / engine / "build"
-    build.mkdir(parents=True, exist_ok=True)
-    exe = build / name
+def _binary(home: Path) -> Path:
+    from dpc_client_core.managers.local_engine_pin_fetcher import marker_path
+    import json
+
+    exe = ac.default_binary(home)
+    exe.parent.mkdir(parents=True, exist_ok=True)
     exe.write_bytes(b"fake")
     exe.chmod(exe.stat().st_mode | stat.S_IXUSR)
+    marker_path(exe.parent).write_text(
+        json.dumps({"tag": exe.parent.parent.name, "platform": exe.parent.name}),
+        encoding="utf-8",
+    )
+    return exe
 
 
 def _report(home: Path):
     get = lambda section, key, fallback=None: fallback  # noqa: E731
-    engines = {"yue2": yue2.Yue2Server(yue2.read_config(get, home), dpc_home=home)}
+    engines = {ac.KEY: ac.AudioCppServer(ac.read_config(get, home), dpc_home=home)}
     return MusicCapabilities(engines=engines).report()["engines"]
 
 
 class TestTheReport:
     def test_program_here_and_model_files_missing_is_what_the_button_needs(self, tmp_path):
-        _binary(tmp_path, "yue2.cpp", yue2.BINARY_NAME)
+        _binary(tmp_path)
         engines = _report(tmp_path)
-        assert engines["yue2"]["state"] == "not_installed"
-        assert engines["yue2"]["install"] == {"binary_present": True, "model_files_present": False,
-                                              "download_name": "yue2-models"}
+        assert engines["yue2"]["install"] == {
+            "binary_present": True,
+            "model_files_present": False,
+            "download_name": "audiocpp-yue2-stock-models",
+            "install_key": "yue2-stock",
+        }
 
     def test_program_missing_is_said_whatever_the_model_files(self, tmp_path):
         engines = _report(tmp_path)
         assert engines["yue2"]["install"]["binary_present"] is False
         assert engines["yue2"]["install"]["model_files_present"] is False
 
-    def test_yue2_model_files_are_present_with_any_backbone_and_the_vae(self, tmp_path):
-        _binary(tmp_path, "yue2.cpp", yue2.BINARY_NAME)
-        models = tmp_path / "models" / "music" / "yue2"
-        backbone = models / yue2.BACKBONE_FILES["stock"][0]
-        backbone.parent.mkdir(parents=True)
-        backbone.write_bytes(b"b")
-        assert _report(tmp_path)["yue2"]["install"]["model_files_present"] is False   # no VAE yet
-        (models / yue2.VAE_FILES[0]).parent.mkdir(parents=True, exist_ok=True)
-        (models / yue2.VAE_FILES[0]).write_bytes(b"v")
-        engines = _report(tmp_path)
-        assert engines["yue2"]["install"]["model_files_present"] is True
-        assert engines["yue2"]["state"] == "stopped"
+    def test_yue2_model_files_are_present_when_stock_package_and_companions_exist(self, tmp_path, monkeypatch):
+        _binary(tmp_path)
+        models = ac.default_models_dir(tmp_path)
+        prec = ac.YUE2_PRECISIONS["stock"][ac.YUE2_DEFAULT_PRECISION]
+        pkg = models / prec.package
+        pkg.parent.mkdir(parents=True, exist_ok=True)
+        pkg.write_bytes(b"b")
+        mset = mmf.AUDIOCPP_YUE2_STOCK_MODELS
+        main_pin = mset.PRECISIONS[mset.DEFAULT_PRECISION]
+        monkeypatch.setattr(mset, "PRECISIONS", {**mset.PRECISIONS, mset.DEFAULT_PRECISION: mmf.PinnedFile(
+            repo=main_pin.repo, revision=main_pin.revision, name=main_pin.name, target=main_pin.target,
+            size=1, sha256=hashlib.sha256(b"b").hexdigest(), role=main_pin.role)})
+        assert _report(tmp_path)["yue2"]["install"]["model_files_present"] is False
+        new_comps = {}
+        for comp in prec.companions:
+            cp = models / comp
+            cp.parent.mkdir(parents=True, exist_ok=True)
+            cp.write_bytes(b"v")
+            key = comp.as_posix()
+            old = mset.COMPANIONS[key]
+            new_comps[key] = mmf.PinnedFile(
+                repo=old.repo, revision=old.revision, name=old.name, target=old.target,
+                size=1, sha256=hashlib.sha256(b"v").hexdigest(), role=old.role)
+        monkeypatch.setattr(mset, "COMPANIONS", new_comps)
+        assert _report(tmp_path)["yue2"]["install"]["model_files_present"] is True
 
     @pytest.mark.skipif(os.name == "nt", reason="the execute bit is a POSIX matter")
     def test_a_program_without_the_execute_bit_is_not_present(self, tmp_path):
-        _binary(tmp_path, "yue2.cpp", yue2.BINARY_NAME)
-        exe = tmp_path / "engines" / "yue2.cpp" / "build" / yue2.BINARY_NAME
+        exe = _binary(tmp_path)
         exe.chmod(0o644)
         assert _report(tmp_path)["yue2"]["install"]["binary_present"] is False

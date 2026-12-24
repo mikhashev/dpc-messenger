@@ -356,8 +356,9 @@ def main():
                 return error(500, "SheetSage2 requires the midi task", "server_error")
             if audio is None:
                 return error(400, "SheetSage2 requires audio input", "invalid_request_error")
+            abc_text = ("X:1\nK:C\n" + "|C D E F|" * 4000) if "big_abc" in modes else SHEETSAGE2_ABC
             return web.json_response({"artifacts": [
-                {"id": "score", "kind": "custom", "payload": base64.b64encode(SHEETSAGE2_ABC.encode("utf-8")).decode("ascii"),
+                {"id": "score", "kind": "custom", "payload": base64.b64encode(abc_text.encode("utf-8")).decode("ascii"),
                  "meta": {"mime": "text/vnd.abc", "format": "abc"}},
                 {"id": "events", "kind": "custom", "payload": "[]", "meta": {"mime": "application/json"}}],
                 "timing": {"wall_ms": 1.0}})

@@ -19,13 +19,10 @@ from dpc_client_core.managers.llama_server_supervisor import LlamaServerSupervis
 from dpc_client_core.managers.strata_supervisor import StrataSupervisor
 from dpc_client_core.providers.whisper_provider import whisper_vram_mib
 
-from dpc_client_core.music.yue2 import Yue2Server
-
-from tests._card_lease_helpers import music, whisper
+from tests._card_lease_helpers import _YUE2_VRAM_ESTIMATE_MIB as YUE2_PEAK, music, whisper
 from tests.test_strata_supervisor import _FakeProc
 
 TOTAL = 32623
-YUE2_PEAK = Yue2Server.VRAM_ESTIMATE_MIB
 READING = {"free": 30000, "total": TOTAL, "reserve": 2048, "reserve_source": "the desktop reserve"}
 
 

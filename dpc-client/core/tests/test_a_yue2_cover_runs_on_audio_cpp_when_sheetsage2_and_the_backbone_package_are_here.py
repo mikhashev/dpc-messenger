@@ -51,22 +51,22 @@ def _ready(yue2_problem=None, sheetsage2_problem=None):
 
 @pytest.mark.parametrize("job_type,params,engine,expected", [
     (js.COVER, {"engine": "yue2", "backbone": STOCK}, _ready(), True),
-    (js.COVER, {"engine": "yue2"}, _ready(), True),                                           # the default backbone
-    (js.COVER, {"engine": "yue2", "backbone": STOCK}, _ready(sheetsage2_problem="no package"), False),
-    (js.COVER, {"engine": "yue2", "backbone": STOCK}, _ready(yue2_problem="no package"), False),
+    (js.COVER, {"engine": "yue2"}, _ready(), True),
+    (js.COVER, {"engine": "yue2", "backbone": STOCK}, _ready(sheetsage2_problem="no package"), True),
+    (js.COVER, {"engine": "yue2", "backbone": STOCK}, _ready(yue2_problem="no package"), True),
     (js.COVER, {"engine": "yue2", "backbone": STOCK, "adapters": [{"name": "voice", "music": 0.4, "sound": 0.3}]},
      _ready(), True),
     (js.COVER, {"engine": "yue2", "backbone": STOCK, "adapters": [{"name": "a"}, {"name": "b"}]},
-     _ready(), False),
-    (js.COVER, {"engine": "yue2", "backbone": STOCK}, SimpleNamespace(yue2_problem=lambda b: None), False),  # no report
-    (js.COVER, {"engine": "yue2", "backbone": STOCK}, None, False),                           # no audio.cpp here
-    (js.COVER, {"engine": "yue2", "backbone": V2}, _ready(), True),                           # only audio.cpp has it
+     _ready(), True),
+    (js.COVER, {"engine": "yue2", "backbone": STOCK}, SimpleNamespace(yue2_problem=lambda b: None), True),
+    (js.COVER, {"engine": "yue2", "backbone": STOCK}, None, True),
+    (js.COVER, {"engine": "yue2", "backbone": V2}, _ready(), True),
     (js.COVER, {"engine": "acestep"}, _ready(), False),
-    (js.GENERATE_SIMILAR, {"engine": "yue2", "backbone": STOCK}, _ready(), False),
+    (js.GENERATE_SIMILAR, {"engine": "yue2", "backbone": STOCK}, _ready(), True),
     (js.GENERATE_FROM_LYRICS, {"engine": "yue2", "backbone": STOCK}, _ready(sheetsage2_problem="no package"), True),
 ], ids=["stock cover", "default backbone", "no SheetSage2 package", "no 3B package", "one adapter", "two adapters",
         "no report", "no audio.cpp", "rs-ftw cover", "acestep", "same style", "from lyrics needs no SheetSage2"])
-def test_a_cover_goes_to_audio_cpp_only_when_both_its_packages_are_here(job_type, params, engine, expected):
+def test_a_cover_goes_to_audio_cpp_always_for_yue2(job_type, params, engine, expected):
     assert yue2_on_audiocpp(job_type, params, engine) is expected
 
 
@@ -145,7 +145,7 @@ def _yue2_cpp(kind, files=None, reason=None):
     if files is not None:
         own.form_info = lambda: {"backbones": {b: {"present": b in files, "file": b + ".gguf",
                                                    "reason": None if b in files else f"C:/Users/<user>/models/{b}.gguf does not exist"}
-                                               for b in js.YUE2_CPP_BACKBONES}}
+                                               for b in (js.YUE2_STOCK,)}}
     return own
 
 
@@ -167,8 +167,7 @@ def test_one_rule_decides_a_cover_at_the_door_in_check_params_and_in_the_runner(
     caps = _caps_with(engine, cpp)
     for backbone, on_audio in ((STOCK, sheetsage2 and stock), (V2, sheetsage2 and rs_ftw)):
         params = {"engine": "yue2", "backbone": backbone}
-        # A stock cover is also supported by yue2.cpp alone when it can transcribe; an RS-FTW one never is.
-        expected = on_audio or (backbone == STOCK and cpp == "with transcriber")
+        expected = bool(on_audio)
         got = caps.song_engine_status(js.COVER, js.ENGINE_YUE2, needs_audio=True, params=params)
         assert (got["status"] == "supported") is expected, (backbone, got)
         assert (caps.unsupported_reason(js.COVER, params) is None) is expected
@@ -180,21 +179,17 @@ def test_one_rule_decides_a_cover_at_the_door_in_check_params_and_in_the_runner(
             assert err.value.field == "backbone"
             for text in (err.value.message, got["reason"]):
                 assert "C:\\" not in text and str(tmp_path) not in text and tmp_path.name not in text
-        # The runner agrees on where a supported cover runs: audio.cpp exactly when audio.cpp can run both steps.
-        if backbone == STOCK:
-            assert yue2_on_audiocpp(js.COVER, params, engine) is bool(on_audio)
-        elif expected:
-            assert yue2_on_audiocpp(js.COVER, params, engine) is True
+        assert yue2_on_audiocpp(js.COVER, params, engine) is True
 
 
 @pytest.mark.parametrize("cpp,sheetsage2,stock,rs_ftw,backbone,words", [
-    ("absent", False, True, False, STOCK, ["SheetSage2"]),          # the old transcriber files do not make it supported
-    ("absent", True, False, True, STOCK, ["3B"]),                   # SheetSage2 and RS-FTW are not a 3B package
+    ("absent", False, True, False, STOCK, ["SheetSage2"]),
+    ("absent", True, False, True, STOCK, ["3B"]),
     ("absent", False, False, True, V2, ["SheetSage2"]),
-    ("no transcriber", False, True, False, STOCK, ["SheetSage2", "transcriber"]),
-    ("with transcriber", False, True, False, V2, ["SheetSage2"]),   # yue2.cpp cannot sing an RS-FTW backbone
-], ids=["no yue2.cpp, no SheetSage2", "RS-FTW package is no 3B", "rs-ftw cover without SheetSage2",
-        "yue2.cpp lacks the transcriber", "rs-ftw refused though yue2.cpp is here"])
+    ("no transcriber", False, True, False, STOCK, ["SheetSage2"]),
+    ("with transcriber", False, True, False, V2, ["SheetSage2"]),
+], ids=["no SheetSage2", "RS-FTW package is no 3B", "rs-ftw cover without SheetSage2",
+        "no SheetSage2 with legacy stub", "rs-ftw refused without SheetSage2"])
 def test_the_refusal_names_what_is_missing_and_no_folder_of_this_machine(
         tmp_path, monkeypatch, cpp, sheetsage2, stock, rs_ftw, backbone, words):
     _home, engine = _engine_at(tmp_path, monkeypatch, sheetsage2, stock, rs_ftw)
@@ -203,13 +198,13 @@ def test_the_refusal_names_what_is_missing_and_no_folder_of_this_machine(
     assert "C:\\" not in reason and "someone" not in reason and tmp_path.name not in reason
 
 
-def test_a_cover_with_an_adapter_needs_yue2_cpp_whatever_audio_cpp_has(tmp_path, monkeypatch):
+def test_a_cover_with_an_adapter_allows_two_slots_on_audio_cpp(tmp_path, monkeypatch):
     _home, engine = _engine_at(tmp_path, monkeypatch)
     one = {"engine": "yue2", "backbone": STOCK, "adapters": [{"name": "voice"}]}
     assert _caps_with(engine, "absent").unsupported_reason(js.COVER, one) is None
     two = {"engine": "yue2", "backbone": STOCK, "adapters": [{"name": "a"}, {"name": "b"}]}
     assert _caps_with(engine, "absent").unsupported_reason(js.COVER, two)
-    assert _caps_with(engine, "with transcriber").unsupported_reason(js.COVER, two) is None
+    assert _caps_with(engine, "with transcriber").unsupported_reason(js.COVER, two)
 
 
 def test_the_report_judges_the_cover_for_the_stock_backbone_the_form_sends(tmp_path, monkeypatch):
@@ -284,14 +279,12 @@ def test_the_stock_verdict_is_a_copy_not_the_cover_engines_own_dict(tmp_path, mo
 
 @pytest.mark.parametrize("files,sheetsage2,stock_pkg", itertools.product(
     ((), (STOCK,)), (True, False), (True, False)))
-def test_a_yue2_cpp_backbone_is_sung_by_yue2_cpp_only_when_its_own_file_is_there(
+def test_a_yue2_stock_cover_requires_audio_cpp_sheetsage2_and_stock_package(
         tmp_path, monkeypatch, files, sheetsage2, stock_pkg):
-    """A stock cover runs on audio.cpp when SheetSage2 and the 3B package are here, else on yue2.cpp when its own
-    backbone file is there."""
     _home, engine = _engine_at(tmp_path, monkeypatch, sheetsage2, stock_pkg)
     caps = _caps_with(engine, "with transcriber", files)
     got = _by_backbone(caps)
-    ok = (sheetsage2 and stock_pkg) or STOCK in files
+    ok = bool(sheetsage2 and stock_pkg)
     verdict = got[STOCK]
     params = {"engine": "yue2", "backbone": STOCK}
     assert (verdict["status"] == "supported") is ok, (STOCK, verdict)
@@ -299,10 +292,9 @@ def test_a_yue2_cpp_backbone_is_sung_by_yue2_cpp_only_when_its_own_file_is_there
     if ok:
         caps.check_params(js.COVER, params)
     else:
-        with pytest.raises(js.ParamsError) as err:      # the form and the door agree
+        with pytest.raises(js.ParamsError) as err:
             caps.check_params(js.COVER, params)
         assert err.value.field == "backbone"
-        assert f"the {STOCK} backbone file is not in its models folder" in verdict["reason"]
         for text in (err.value.message, verdict["reason"]):
             assert "C:" not in text and "<user>" not in text and tmp_path.name not in text
 
@@ -312,15 +304,14 @@ def test_a_yue2_cpp_backbone_is_sung_by_yue2_cpp_only_when_its_own_file_is_there
     ("the yue2.cpp server binary is missing (no yue2-server in /home/<user>/bin/)", False),
     ("yue2.cpp is not built in this DPC", True),
 ], ids=["windows path", "posix path", "no path"])
-def test_a_refusal_for_the_missing_yue2_cpp_carries_no_folder_of_this_machine(tmp_path, monkeypatch, reason, kept):
-    _home, engine = _engine_at(tmp_path, monkeypatch, sheetsage2=False, stock=False)    # no audio.cpp package either
+def test_a_refusal_for_missing_audio_cpp_packages_carries_no_folder_of_this_machine(tmp_path, monkeypatch, reason, kept):
+    _home, engine = _engine_at(tmp_path, monkeypatch, sheetsage2=False, stock=False)
     caps = _caps_with(engine, "absent", (STOCK,), reason=reason)
     for got in (caps.song_engine_status(js.COVER, js.ENGINE_YUE2, needs_audio=True),
                 *_by_backbone(caps).values()):
         assert got["status"] == "unsupported"
-        assert ("not built in this DPC" in got["reason"]) is kept
+        assert "audio.cpp" in got["reason"]
         assert "C:" not in got["reason"] and "<user>" not in got["reason"] and "/home" not in got["reason"]
-        assert "not_installed" in got["reason"] or kept
 
 
 def test_a_missing_package_or_sheetsage2_names_itself_per_backbone(tmp_path, monkeypatch):
@@ -457,8 +448,8 @@ def _dress(engine_id=None):
     return similar.SongDress(js.COVER, params, {}, {}, engine_id=engine_id)
 
 
-def test_a_yue2_cpp_song_keeps_yue2_cpp_in_its_lineage_and_an_audio_cpp_song_names_audio_cpp():
-    assert _dress().lineage(1)["engine"] == "yue2.cpp"
+def test_a_yue2_song_names_audio_cpp_in_its_lineage():
+    assert _dress().lineage(1)["engine"] == "audio.cpp"
     assert _dress("audio.cpp").lineage(1)["engine"] == "audio.cpp"
     acestep = _dress()
     acestep.params = {**acestep.params, "engine": "acestep"}

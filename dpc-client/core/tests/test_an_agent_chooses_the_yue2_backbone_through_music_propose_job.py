@@ -54,4 +54,4 @@ async def test_an_agents_backbone_reaches_the_job_or_is_refused_before_the_perso
             assert [j["params"]["backbone"] for j in jobs] == [backbone]
             assert len(person.asked) == 1
         else:
-            assert "backbone" in out and jobs == [] and person.asked == [], out
+            assert ("backbone" in out or "no YuE2 model package" in out) and jobs == [] and person.asked == [], out

@@ -52,10 +52,10 @@ describe('a checkbox or a select saves at once', () => {
     it('a neighbouring input: a select picks a text value, and a number goes out as a number', async () => {
         const r = rig();
         r.form.lyrics_transcriber = 'gigaam_asr';
-        r.form.yue2_port = 9000;
+        r.form.audiocpp_port = 9000;
         await r.auto.commit('lyrics_transcriber');
-        await r.auto.commit('yue2_port');
-        expect(r.sent).toEqual([{ lyrics_transcriber: 'gigaam_asr' }, { yue2_port: 9000 }]);
+        await r.auto.commit('audiocpp_port');
+        expect(r.sent).toEqual([{ lyrics_transcriber: 'gigaam_asr' }, { audiocpp_port: 9000 }]);
     });
 });
 
@@ -82,7 +82,7 @@ describe('a text field saves only when committed', () => {
     it('an empty text value is a value, not a skip', async () => {
         const r = rig();
         r.form.export_dir = '';
-        r.form.yue2_binary = '';
+        r.form.audiocpp_binary = '';
         await r.auto.commit('export_dir');
         expect(r.sent).toEqual([]);
     });
@@ -91,22 +91,22 @@ describe('a text field saves only when committed', () => {
 describe('a refused save', () => {
     it('shows the message on the key, writes nothing, and the form keeps its value', async () => {
         const r = rig(() => refused('port out of range'));
-        r.form.yue2_port = 70000;
-        await r.auto.commit('yue2_port');
-        expect(r.log).toContain('refused:yue2_port:port out of range');
-        expect(r.form.yue2_port).toBe(70000);
-        expect(r.stored().yue2_port).toBe(emptyMusicSettings().yue2_port);
+        r.form.audiocpp_port = 70000;
+        await r.auto.commit('audiocpp_port');
+        expect(r.log).toContain('refused:audiocpp_port:port out of range');
+        expect(r.form.audiocpp_port).toBe(70000);
+        expect(r.stored().audiocpp_port).toBe(emptyMusicSettings().audiocpp_port);
     });
 
     it('does not hold the next key back: only the changed key is sent, the refused one is not sent again', async () => {
         let refuse = true;
-        const r = rig(p => (refuse && 'yue2_port' in p ? refused('bad port', 'yue2_port') : ok()));
-        r.form.yue2_port = 70000;
-        await r.auto.commit('yue2_port');
+        const r = rig(p => (refuse && 'audiocpp_port' in p ? refused('bad port', 'audiocpp_port') : ok()));
+        r.form.audiocpp_port = 70000;
+        await r.auto.commit('audiocpp_port');
         refuse = false;
         r.form.auto_align_lyrics = false;
         await r.auto.commit('auto_align_lyrics');
-        expect(r.sent).toEqual([{ yue2_port: 70000 }, { auto_align_lyrics: false }]);
+        expect(r.sent).toEqual([{ audiocpp_port: 70000 }, { auto_align_lyrics: false }]);
         expect(r.log).toContain('saved:auto_align_lyrics');
     });
 
@@ -125,27 +125,27 @@ describe('a refused save', () => {
     }
 
     it('when the core names one key of several, that key shows the message and the others are sent again', async () => {
-        const { r, release, head } = gated(p => ('yue2_port' in p && 'lrclib_enabled' in p ? refused('bad port', 'yue2_port') : ok()));
-        r.form.yue2_port = 70000;
+        const { r, release, head } = gated(p => ('audiocpp_port' in p && 'lrclib_enabled' in p ? refused('bad port', 'audiocpp_port') : ok()));
+        r.form.audiocpp_port = 70000;
         r.form.lrclib_enabled = false;
-        void r.auto.commit('yue2_port'); void r.auto.commit('lrclib_enabled');
+        void r.auto.commit('audiocpp_port'); void r.auto.commit('lrclib_enabled');
         release();
         await head;
-        expect(r.sent[1]).toEqual({ lrclib_enabled: false, yue2_port: 70000 });
-        expect(r.log).toContain('refused:yue2_port:bad port');
+        expect(r.sent[1]).toEqual({ lrclib_enabled: false, audiocpp_port: 70000 });
+        expect(r.log).toContain('refused:audiocpp_port:bad port');
         expect(r.stored().lrclib_enabled).toBe(false);
-        expect(r.stored().yue2_port).toBe(emptyMusicSettings().yue2_port);
+        expect(r.stored().audiocpp_port).toBe(emptyMusicSettings().audiocpp_port);
     });
 
     it('a batch of two refused as "config" is retried key by key: the bad one shows the message, the good one is saved', async () => {
-        const { r, release, head } = gated(p => (p.yue2_port === 70000 ? refused('port out of range', 'config') : ok()));
-        r.form.yue2_port = 70000;
+        const { r, release, head } = gated(p => (p.audiocpp_port === 70000 ? refused('port out of range', 'config') : ok()));
+        r.form.audiocpp_port = 70000;
         r.form.lrclib_enabled = false;
-        void r.auto.commit('yue2_port'); void r.auto.commit('lrclib_enabled');
+        void r.auto.commit('audiocpp_port'); void r.auto.commit('lrclib_enabled');
         release();
         await head;
-        expect(r.sent.slice(1)).toEqual([{ yue2_port: 70000, lrclib_enabled: false }, { yue2_port: 70000 }, { lrclib_enabled: false }]);
-        expect(r.log).toContain('refused:yue2_port:port out of range');
+        expect(r.sent.slice(1)).toEqual([{ audiocpp_port: 70000, lrclib_enabled: false }, { audiocpp_port: 70000 }, { lrclib_enabled: false }]);
+        expect(r.log).toContain('refused:audiocpp_port:port out of range');
         expect(r.log).not.toContain('refused:lrclib_enabled:port out of range');
         expect(r.log).toContain('saved:lrclib_enabled');
         expect(r.stored().lrclib_enabled).toBe(false);
@@ -153,33 +153,33 @@ describe('a refused save', () => {
 
     it('a batch of two that are both bad: each shows its own message', async () => {
         const { r, release, head } = gated(() => refused('no', 'config'));
-        r.form.yue2_port = 70000;
+        r.form.stream_port = 70000;
         r.form.audiocpp_port = 70001;
-        void r.auto.commit('yue2_port'); void r.auto.commit('audiocpp_port');
+        void r.auto.commit('stream_port'); void r.auto.commit('audiocpp_port');
         release();
         await head;
-        expect(r.log.filter(l => l.startsWith('refused:'))).toEqual(['refused:yue2_port:no', 'refused:audiocpp_port:no']);
+        expect(r.log.filter(l => l.startsWith('refused:'))).toEqual(['refused:stream_port:no', 'refused:audiocpp_port:no']);
     });
 
     it('a single key refused as "config" shows the message once and is not retried', async () => {
         const r = rig(() => refused('bad', 'config'));
-        r.form.yue2_port = 70000;
-        await r.auto.commit('yue2_port');
-        expect(r.sent).toEqual([{ yue2_port: 70000 }]);
-        expect(r.log.filter(l => l.startsWith('refused:'))).toEqual(['refused:yue2_port:bad']);
+        r.form.audiocpp_port = 70000;
+        await r.auto.commit('audiocpp_port');
+        expect(r.sent).toEqual([{ audiocpp_port: 70000 }]);
+        expect(r.log.filter(l => l.startsWith('refused:'))).toEqual(['refused:audiocpp_port:bad']);
     });
 
     it('editing the key again clears its message before the new try', async () => {
         let refuse = true;
         const r = rig(() => (refuse ? refused('no') : ok()));
-        r.form.yue2_port = 0;
-        await r.auto.commit('yue2_port');
+        r.form.audiocpp_port = 0;
+        await r.auto.commit('audiocpp_port');
         refuse = false;
-        r.form.yue2_port = 9000;
-        await r.auto.commit('yue2_port');
-        expect(r.log.filter(l => l === 'cleared:yue2_port').length).toBe(2);
+        r.form.audiocpp_port = 9000;
+        await r.auto.commit('audiocpp_port');
+        expect(r.log.filter(l => l === 'cleared:audiocpp_port').length).toBe(2);
         expect(r.log[r.log.length - 1]).toBe('idle');
-        expect(r.log).toContain('saved:yue2_port');
+        expect(r.log).toContain('saved:audiocpp_port');
     });
 });
 
@@ -195,16 +195,16 @@ describe('two saves in flight', () => {
             order.push('end');
             return ok();
         });
-        r.form.yue2_idle_stop_s = 10;
-        const a = r.auto.commit('yue2_idle_stop_s');
-        r.form.yue2_idle_stop_s = 20;
-        void r.auto.commit('yue2_idle_stop_s');   // while the first is in flight
+        r.form.audiocpp_idle_stop_s = 10;
+        const a = r.auto.commit('audiocpp_idle_stop_s');
+        r.form.audiocpp_idle_stop_s = 20;
+        void r.auto.commit('audiocpp_idle_stop_s');   // while the first is in flight
         await Promise.resolve();
-        expect(order).toEqual(['start:{"yue2_idle_stop_s":10}']);
+        expect(order).toEqual(['start:{"audiocpp_idle_stop_s":10}']);
         release();
         await a;
-        expect(order).toEqual(['start:{"yue2_idle_stop_s":10}', 'end', 'start:{"yue2_idle_stop_s":20}', 'end']);
-        expect(r.stored().yue2_idle_stop_s).toBe(20);
+        expect(order).toEqual(['start:{"audiocpp_idle_stop_s":10}', 'end', 'start:{"audiocpp_idle_stop_s":20}', 'end']);
+        expect(r.stored().audiocpp_idle_stop_s).toBe(20);
     });
 
     it('a request during a run asks for one more run, however many arrive', async () => {
@@ -222,16 +222,16 @@ describe('two saves in flight', () => {
 
 describe('a load that lands while the form is held', () => {
     it('keeps the held keys (edited, or refused) and takes the loaded value for every other key', () => {
-        const draft = { ...emptyMusicSettings(), yue2_port: 70000, describe_alias: 'typed', lrclib_enabled: true };
-        const loaded = { ...emptyMusicSettings(), yue2_port: 9994, describe_alias: 'auto', lrclib_enabled: false };
-        const merged = mergeLoaded(draft, loaded, new Set(['yue2_port', 'describe_alias']));
-        expect(merged.yue2_port).toBe(70000);
+        const draft = { ...emptyMusicSettings(), audiocpp_port: 70000, describe_alias: 'typed', lrclib_enabled: true };
+        const loaded = { ...emptyMusicSettings(), audiocpp_port: 9994, describe_alias: 'auto', lrclib_enabled: false };
+        const merged = mergeLoaded(draft, loaded, new Set(['audiocpp_port', 'describe_alias']));
+        expect(merged.audiocpp_port).toBe(70000);
         expect(merged.describe_alias).toBe('typed');
         expect(merged.lrclib_enabled).toBe(false);
     });
 
     it('nothing held: the form is the loaded copy', () => {
-        const loaded = { ...emptyMusicSettings(), yue2_port: 1234 };
+        const loaded = { ...emptyMusicSettings(), audiocpp_port: 1234 };
         expect(mergeLoaded(emptyMusicSettings(), loaded, new Set())).toEqual(loaded);
     });
 });
@@ -239,10 +239,10 @@ describe('a load that lands while the form is held', () => {
 describe('draftForKeys', () => {
     it('takes only the named keys from the form and the rest from the stored copy', () => {
         const stored = emptyMusicSettings();
-        const form = { ...stored, yue2_port: 1, audiocpp_port: 2 };
-        const out = draftForKeys(stored, form, ['yue2_port']);
-        expect(out.yue2_port).toBe(1);
-        expect(out.audiocpp_port).toBe(stored.audiocpp_port);
+        const form = { ...stored, audiocpp_port: 1, stream_port: 2 };
+        const out = draftForKeys(stored, form, ['audiocpp_port']);
+        expect(out.audiocpp_port).toBe(1);
+        expect(out.stream_port).toBe(stored.stream_port);
     });
 });
 
@@ -250,23 +250,23 @@ describe('an emptied number field', () => {
     it('is told "Enter a number" and nothing is sent (null, undefined and NaN alike)', async () => {
         for (const empty of [null, undefined, NaN]) {
             const r = rig();
-            (r.form as any).yue2_port = empty;
-            await r.auto.commit('yue2_port');
+            (r.form as any).audiocpp_port = empty;
+            await r.auto.commit('audiocpp_port');
             expect(r.sent).toEqual([]);
-            expect(r.log).toContain(`refused:yue2_port:${NUMBER_NEEDED_TEXT}`);
+            expect(r.log).toContain(`refused:audiocpp_port:${NUMBER_NEEDED_TEXT}`);
             expect(r.log.some(l => l.startsWith('saved:'))).toBe(false);
         }
     });
 
     it('a zero is a number and goes out; so does a text field that is emptied', async () => {
         const r = rig();
-        r.form.yue2_idle_stop_s = 0;
+        r.form.audiocpp_idle_stop_s = 0;
         r.form.export_dir = 'x';
-        await r.auto.commit('yue2_idle_stop_s');
+        await r.auto.commit('audiocpp_idle_stop_s');
         await r.auto.commit('export_dir');
         r.form.export_dir = '';
         await r.auto.commit('export_dir');
-        expect(r.sent).toEqual([{ yue2_idle_stop_s: 0 }, { export_dir: 'x' }, { export_dir: '' }]);
+        expect(r.sent).toEqual([{ audiocpp_idle_stop_s: 0 }, { export_dir: 'x' }, { export_dir: '' }]);
     });
 
     it('in a batch the empty one is refused and the valid one is still saved', async () => {
@@ -302,10 +302,10 @@ describe('a load landing while a field is held', () => {
         const p = r.auto.commit('describe_alias');
         expect(r.auto.pending().size).toBe(0);                    // queue is empty: it is in flight
         expect([...r.auto.held()]).toEqual(['describe_alias']);
-        const loaded = { ...emptyMusicSettings(), describe_alias: 'old', yue2_port: 1234 };
+        const loaded = { ...emptyMusicSettings(), describe_alias: 'old', audiocpp_port: 1234 };
         const merged = mergeLoaded(r.form, loaded, r.auto.held());
         expect(merged.describe_alias).toBe('mine');
-        expect(merged.yue2_port).toBe(1234);
+        expect(merged.audiocpp_port).toBe(1234);
         release();
         await p;
         expect([...r.auto.held()]).toEqual([]);
@@ -324,10 +324,10 @@ describe('a load landing while a field is held', () => {
 
     it('a number being typed is kept, and a typed field put back to the merged value takes the load', () => {
         const previous = emptyMusicSettings();
-        const typed = mergeLoaded({ ...previous, yue2_port: 77 }, { ...previous, yue2_port: 5 }, new Set(), previous);
-        expect(typed.yue2_port).toBe(77);
-        const back = mergeLoaded({ ...previous }, { ...previous, yue2_port: 5 }, new Set(), previous);
-        expect(back.yue2_port).toBe(5);
+        const typed = mergeLoaded({ ...previous, audiocpp_port: 77 }, { ...previous, audiocpp_port: 5 }, new Set(), previous);
+        expect(typed.audiocpp_port).toBe(77);
+        const back = mergeLoaded({ ...previous }, { ...previous, audiocpp_port: 5 }, new Set(), previous);
+        expect(back.audiocpp_port).toBe(5);
     });
 });
 
@@ -356,11 +356,11 @@ describe('flush on close', () => {
 
     it('does not send a refused value again unless it changed (the neighbour: it changed)', async () => {
         const r = rig(() => refused('no'));
-        r.form.yue2_port = 70000;
-        await r.auto.commit('yue2_port');
+        r.form.audiocpp_port = 70000;
+        await r.auto.commit('audiocpp_port');
         await r.auto.flush();
         expect(r.sent.length).toBe(1);
-        r.form.yue2_port = 70001;
+        r.form.audiocpp_port = 70001;
         await r.auto.flush();
         expect(r.sent.length).toBe(2);
     });
@@ -376,21 +376,21 @@ describe('flush on close', () => {
         let release: () => void = () => {};
         const gate = new Promise<void>(res => { release = res; });
         const r = rig(async () => { await gate; return answer(); });
-        r.form.yue2_port = 70000;
-        const sending = r.auto.commit('yue2_port');
+        r.form.audiocpp_port = 70000;
+        const sending = r.auto.commit('audiocpp_port');
         return { r, sending, release };
     }
 
     it('Close shows the refusal when the field is back, without a blur, at the value whose refusal came while it was changed (Anti #959)', async () => {
         const { r, sending, release } = slowPort(() => refused('port out of range'));
-        r.form.yue2_port = 9998;           // typed over it while the save of 70000 runs; no blur
+        r.form.audiocpp_port = 9998;           // typed over it while the save of 70000 runs; no blur
         release();
         await sending;
         expect(r.log.filter(l => l.startsWith('refused:'))).toEqual([]);   // the refusal belongs to 70000: nothing shown
-        r.form.yue2_port = 70000;          // and back, then Close
+        r.form.audiocpp_port = 70000;          // and back, then Close
         await r.auto.flush();
         expect(r.sent.length).toBe(1);     // the refused value is still not sent again
-        expect(r.log.filter(l => l.startsWith('refused:'))).toEqual(['refused:yue2_port:port out of range']);
+        expect(r.log.filter(l => l.startsWith('refused:'))).toEqual(['refused:audiocpp_port:port out of range']);
     });
 
     it('Close does not repeat a refusal that is on screen (the neighbour: the value stayed as sent)', async () => {
@@ -399,28 +399,28 @@ describe('flush on close', () => {
         await sending;
         await r.auto.flush();
         await r.auto.flush();
-        expect(r.log.filter(l => l.startsWith('refused:'))).toEqual(['refused:yue2_port:port out of range']);
+        expect(r.log.filter(l => l.startsWith('refused:'))).toEqual(['refused:audiocpp_port:port out of range']);
     });
 
     it('Close says nothing for a field that was refused and then really changed (the neighbour)', async () => {
         const r = rig(() => refused('port out of range'));
-        r.form.yue2_port = 70000;
-        await r.auto.commit('yue2_port');
-        r.form.yue2_port = 9998;
+        r.form.audiocpp_port = 70000;
+        await r.auto.commit('audiocpp_port');
+        r.form.audiocpp_port = 9998;
         r.log.length = 0;
         await r.auto.flush();
         expect(r.sent.length).toBe(2);     // the new value is sent
-        expect(r.log.filter(l => l.startsWith('refused:'))).toEqual(['refused:yue2_port:port out of range']);
+        expect(r.log.filter(l => l.startsWith('refused:'))).toEqual(['refused:audiocpp_port:port out of range']);
     });
 
     it('Close says nothing for a key that was saved after a refusal (the neighbour)', async () => {
         let refuse = true;
         const r = rig(() => (refuse ? refused('no') : ok()));
-        r.form.yue2_port = 70000;
-        await r.auto.commit('yue2_port');
+        r.form.audiocpp_port = 70000;
+        await r.auto.commit('audiocpp_port');
         refuse = false;
-        r.form.yue2_port = 9000;
-        await r.auto.commit('yue2_port');
+        r.form.audiocpp_port = 9000;
+        await r.auto.commit('audiocpp_port');
         r.log.length = 0;
         await r.auto.flush();
         expect(r.log).toEqual([]);
@@ -521,14 +521,14 @@ describe('Close right after a blur does not send twice (P2)', () => {
     it('a flush while the same value is in flight sends nothing more; the neighbour: a newer value goes after it', async () => {
         let release: () => void = () => {};
         const gate = new Promise<void>(res => { release = res; });
-        const r = rig(async () => { await gate; return refused('no', 'yue2_port'); });
-        r.form.yue2_port = 70000;
-        void r.auto.commit('yue2_port');          // the blur
+        const r = rig(async () => { await gate; return refused('no', 'audiocpp_port'); });
+        r.form.audiocpp_port = 70000;
+        void r.auto.commit('audiocpp_port');          // the blur
         const done = r.auto.flush();               // the click on Close
         release();
         await done;
         expect(r.sent.length).toBe(1);
-        r.form.yue2_port = 70001;
+        r.form.audiocpp_port = 70001;
         await r.auto.flush();
         expect(r.sent.length).toBe(2);
     });
@@ -566,24 +566,24 @@ describe('review #954: a refusal belongs to the value that was sent', () => {
     it('P1-1: a value corrected while the refused save ran is still saved on close, and the old message stays off it', async () => {
         let release!: () => void;
         const gate = new Promise<void>(res => { release = res; });
-        const r = rig(async p => { if (p.yue2_port === 70000) { await gate; return refused('port out of range'); } return ok(); });
-        r.form.yue2_port = 70000;
-        const first = r.auto.commit('yue2_port');
+        const r = rig(async p => { if (p.audiocpp_port === 70000) { await gate; return refused('port out of range'); } return ok(); });
+        r.form.audiocpp_port = 70000;
+        const first = r.auto.commit('audiocpp_port');
         await Promise.resolve();
-        r.form.yue2_port = 9998;                       // corrected while the save of 70000 is in flight
+        r.form.audiocpp_port = 9998;                       // corrected while the save of 70000 is in flight
         release();
         await first;
         expect(r.log.filter(l => l.startsWith('refused:'))).toEqual([]);   // no message beside 9998
         await r.auto.flush();
-        expect(r.sent.at(-1)).toEqual({ yue2_port: 9998 });
-        expect(r.stored().yue2_port).toBe(9998);
+        expect(r.sent.at(-1)).toEqual({ audiocpp_port: 9998 });
+        expect(r.stored().audiocpp_port).toBe(9998);
     });
 
     it('P1-1 neighbour: a value left as sent keeps its message and is not sent again by flush', async () => {
         const r = rig(() => refused('port out of range'));
-        r.form.yue2_port = 70000;
-        await r.auto.commit('yue2_port');
-        expect(r.log).toContain('refused:yue2_port:port out of range');
+        r.form.audiocpp_port = 70000;
+        await r.auto.commit('audiocpp_port');
+        expect(r.log).toContain('refused:audiocpp_port:port out of range');
         const n = r.sent.length;
         await r.auto.flush();
         expect(r.sent.length).toBe(n);
@@ -591,17 +591,17 @@ describe('review #954: a refusal belongs to the value that was sent', () => {
 
     it('P2-3: a NaN number is refused once and flush does not resend it for ever', async () => {
         const r = rig();
-        (r.form as any).yue2_port = NaN;
-        await r.auto.commit('yue2_port');
-        expect(r.log.filter(l => l.startsWith('refused:'))).toEqual([`refused:yue2_port:${NUMBER_NEEDED_TEXT}`]);
+        (r.form as any).audiocpp_port = NaN;
+        await r.auto.commit('audiocpp_port');
+        expect(r.log.filter(l => l.startsWith('refused:'))).toEqual([`refused:audiocpp_port:${NUMBER_NEEDED_TEXT}`]);
         await r.auto.flush();
         await r.auto.flush();
         expect(r.log.filter(l => l.startsWith('refused:')).length).toBe(1);
         expect(r.sent).toEqual([]);
         // neighbour: a number typed after the NaN is sent
-        r.form.yue2_port = 9000;
+        r.form.audiocpp_port = 9000;
         await r.auto.flush();
-        expect(r.sent).toEqual([{ yue2_port: 9000 }]);
+        expect(r.sent).toEqual([{ audiocpp_port: 9000 }]);
     });
 
     it('P2-1: a value put back to its older one while a save ran survives the load of the saved one', () => {

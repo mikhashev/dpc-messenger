@@ -1,8 +1,8 @@
 """
 Music Model Fetcher: the model files of the music engines, from Hugging Face, pinned.
 
-Download modules in the sense of `ModelDownloadService` (`_OTHER_DOWNLOADS`): `yue2-models`
-(yue2.cpp's YuE2 3B Q8 backbone and its VAE), and one per audio.cpp package DPC runs (ADR-058): `audiocpp-ace-step-models`, `audiocpp-mel-band-roformer-models`, `audiocpp-ace-music-models`, `audiocpp-sheetsage2-models`,
+Download modules in the sense of `ModelDownloadService` (`_OTHER_DOWNLOADS`): one per audio.cpp
+package DPC runs (ADR-058; `yue2-models` and `acestep-models` are retired): `audiocpp-ace-step-models`, `audiocpp-mel-band-roformer-models`, `audiocpp-ace-music-models`, `audiocpp-sheetsage2-models`,
 `audiocpp-qwen3-asr-models`, `audiocpp-gigaam-asr-models`, `audiocpp-gigaam-vad-models`, `audiocpp-rosvot-models`,
 `audiocpp-whisper-large-v3-turbo-models`, `audiocpp-yue2-audio-tokenizer-models` (the tokenizer head and the MERT
 file it reads, `AudioCppPackageSet.COMPANIONS`, for a same-style song on audio.cpp),
@@ -21,17 +21,15 @@ its size and its expected peak VRAM (`purpose_of`). The audio.cpp server itself 
 Only the model files: the engine programs are not fetched here (step 2 of the install card);
 where a program is missing the Create panel says so and offers nothing.
 
-**Where the files go** is where each engine reads them first: yue2.cpp's `serveurperso/`
-subfolder of `[music] yue2_models_dir` (`music/yue2.py` `BACKBONE_FILES["stock"]`,
-`VAE_FILES`), and audio.cpp's `[music] audiocpp_models_dir`. The service gets the folder from `download_config(settings)`, read the way
-the engine reads it (`read_config`), so a folder the person set is the one filled.
+**Where the files go** is audio.cpp's `[music] audiocpp_models_dir`. The service gets the folder from
+`download_config(settings)`, read the way the engine reads it (`read_config`), so a folder the person
+set is the one filled.
 
-**Present** means the pinned file is at its place with the pinned size, or (yue2.cpp) the
-engine finds that role's file at another place it reads; nothing is hashed to say so. A
-present file is never downloaded again. The one exception to "nothing is hashed": audio.cpp's YuE2 audio tokenizer
-package (the head and MERT) is present when yue2.cpp's copy of each file is on disk (`serveurperso/` or `converted/` of
-`[music] yue2_models_dir`) and its size and sha256 match the pin (`yue2_cpp_copy`, hashed once per size and mtime): the
-files are used in place, not copied and not downloaded again (Mike's call, team chat 1036).
+**Present** means the pinned file is at its place with the pinned size; nothing is hashed to say so.
+A present file is never downloaded again. The one exception: audio.cpp's YuE2 audio tokenizer
+package (the head and MERT) is present when an existing copy from `yue2_models_dir` (`serveurperso/`
+or `converted/`) matches the pinned size and sha256 (`yue2_cpp_copy`, hashed once per size and mtime):
+those files are reused in place, not copied or downloaded again.
 
 **Resume.** A file lands in `<name>.part` beside its place. A connection that drops mid-way
 is continued from the `.part` with an HTTP Range request, a few times in one download and
@@ -279,14 +277,6 @@ RS_FTW_V2_REPO = "goldhub/YuE2-RS-FTW-4.6B_v2"
 RS_FTW_V2_REVISION = "989cd2a56cdf68c3c4eb0da0831c5e0cdafa1f59"
 RS_FTW_V1_REPO = "goldhub/YuE2-RS-FTW-4.6B"
 RS_FTW_V1_REVISION = "10499d2518ef77a73deee0a5e161c9993bc62ecf"
-
-YUE2_FILES: Tuple[PinnedFile, ...] = (
-    PinnedFile(YUE2_REPO, YUE2_REVISION, "YuE2-3B-Q8_0.gguf", "serveurperso/YuE2-3B-Q8_0.gguf",
-               3810232064, "41121ce97786d7795a325bcf123ca196956c03bb252c9e75384cfc1f2fc19e6b", "backbone"),
-    PinnedFile(YUE2_REPO, YUE2_REVISION, "YuE2-Vae-F32.gguf", "serveurperso/YuE2-Vae-F32.gguf",
-               530497344, "93e49dfb1970e89ad64cacb17cf13b5d05f6bb30ef7ed3adae3050bcb728638a", "vae"),
-)
-
 
 # Each precision of an audio.cpp package; `target` is the package path the engine loads
 # (`music/audiocpp.py` *_PRECISIONS), `role` the precision word.
@@ -704,10 +694,9 @@ class MusicModelSet:
     # -- the folder --------------------------------------------------------------------
 
     def download_config(self, settings: Any) -> Dict[str, Any]:
-        """`{"models_dir": ...}` as the engine reads it from `[music]` (its `read_config`)."""
+        """`{"models_dir": ...}` under DPC home (audio.cpp packages override this in `AudioCppPackageSet`)."""
         home = Path(settings.dpc_home_dir)
-        from ..music.yue2 import read_config
-        return {"models_dir": str(read_config(settings.get, home).models_dir)}
+        return {"models_dir": str(home.joinpath("models", "music", *self._models_subdir))}
 
     def models_dir(self, config: Optional[Dict[str, Any]] = None) -> Path:
         raw = (config or {}).get("models_dir")
@@ -718,11 +707,9 @@ class MusicModelSet:
     def _elsewhere(self, role: str, config: Optional[Dict[str, Any]] = None,
                    pinned: Optional[PinnedFile] = None) -> Sequence[str]:
         """The other places the engine reads `role`'s file from, beside the target: relative to the models folder, or
-        absolute where the file is another engine's own (audio.cpp's YuE2 audio tokenizer reads yue2.cpp's copy of
-        its two files, `yue2_cpp_copy_paths`, and `_present` hashes those against the pin)."""
-        if self.ENGINE == "yue2":
-            from ..music import yue2
-            return {"backbone": tuple(yue2.BACKBONE_FILES["stock"]), "vae": tuple(yue2.VAE_FILES)}.get(role, ())
+        absolute where the file is an existing legacy copy (audio.cpp's YuE2 audio tokenizer reads `[music]
+        yue2_models_dir` copies of its two files in place, `yue2_cpp_copy_paths`, and `_present` hashes those against
+        the pin)."""
         if getattr(self, "FAMILY", None) == YUE2_AUDIO_TOKENIZER_FAMILY and pinned is not None:
             return tuple(str(p) for p in yue2_cpp_copy_paths(pinned, (config or {}).get("yue2_models_dir")))
         return ()
@@ -815,20 +802,6 @@ class MusicModelSet:
             seen[0] = done
         if on_progress and total:
             on_progress(total, total)
-
-
-YUE2_MODELS = MusicModelSet(
-    engine="yue2",
-    download_name="yue2-models",
-    name="YuE2 3B (Q8_0) for yue2.cpp",
-    purpose="Making songs with yue2.cpp in the Music Player's Create panel (the YuE2 3B Q8 backbone and its VAE)",
-    consequence="yue2.cpp stays not installed in the Create panel until its model files are downloaded.",
-    licence={"key": "cc-by-nc-4.0",
-             "url": f"https://huggingface.co/{YUE2_REPO}/blob/{YUE2_REVISION}/LICENSE",
-             "note": "CC BY-NC 4.0: non-commercial use only"},
-    files=YUE2_FILES,
-    models_subdir=("yue2",),
-)
 
 
 class AudioCppPackageSet(MusicModelSet):
@@ -1057,7 +1030,7 @@ AUDIOCPP_YUE2_AUDIO_TOKENIZER_MODELS = AudioCppPackageSet(
     download_name="audiocpp-yue2-audio-tokenizer-models",
     purpose=("Turning a section of a track into the codes a same-style song opens on, with YuE2's audio tokenizer "
              "(a head on MERT) on audio.cpp"),
-    consequence="Same style on YuE2 keeps running on yue2.cpp until the audio tokenizer package for audio.cpp is downloaded.",
+    consequence="Same style on YuE2 stays unavailable until the audio tokenizer package for audio.cpp is downloaded.",
     licence={"key": "cc-by-nc-4.0",
              "url": f"https://huggingface.co/{YUE2_REPO}/blob/{YUE2_REVISION}/LICENSE",
              "note": ("CC BY-NC 4.0: non-commercial use only (Mothersuperior's realaudio tokenizer v4 head and "
@@ -1122,15 +1095,14 @@ AUDIOCPP_YUE2_STOCK_MODELS = AudioCppPackageSet(
     precisions=YUE2_STOCK_FILES,
     companions=YUE2_STOCK_COMPANION_FILES,
     download_name="audiocpp-yue2-stock-models",
-    purpose="Making songs with YuE2 3B on audio.cpp (backbone stock) instead of yue2.cpp",
-    consequence="The YuE2 backbone stock keeps running on yue2.cpp until its audio.cpp package is downloaded.",
+    purpose="Making songs with YuE2 3B on audio.cpp (backbone stock)",
+    consequence="The YuE2 backbone stock stays not installed in the Create panel until its audio.cpp package is downloaded.",
     licence={"key": "cc-by-nc-4.0",
              "url": f"https://huggingface.co/{YUE2_GGUF_REPO}/blob/{YUE2_GGUF_REVISION}/README.md",
              "note": "CC BY-NC 4.0: non-commercial use only"},
 )
 
 SETS: Dict[str, MusicModelSet] = {
-    "yue2": YUE2_MODELS,
     "mel_band_roformer": AUDIOCPP_MEL_BAND_ROFORMER_MODELS,
     "acemusic": AUDIOCPP_ACE_MUSIC_MODELS,
     "ace_step": AUDIOCPP_ACE_STEP_MODELS,

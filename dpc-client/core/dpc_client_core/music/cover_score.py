@@ -1,7 +1,7 @@
-"""The score side of a yue2.cpp cover: what SheetSage2's transcription is used for before the song is sung.
+"""The score side of a YuE2 cover: what SheetSage2's transcription is used for before the song is sung.
 
-A cover on yue2.cpp (`similar._cover_on_yue2`) sends the engine a score of the source, written by yue2.cpp's
-`/transcribe` in its native two-voice ABC dialect (a `Vocal` voice for the sung line, an `Ins` voice for the
+A cover on YuE2 (`similar._cover_on_audiocpp`) sends the engine a score of the source, written by SheetSage2
+on `audio.cpp` in two-voice ABC dialect (a `Vocal` voice for the sung line, an `Ins` voice for the
 lead instrument, `% <name>` comment lines that name the sections). This module does the pure text and number
 work around that score:
 
