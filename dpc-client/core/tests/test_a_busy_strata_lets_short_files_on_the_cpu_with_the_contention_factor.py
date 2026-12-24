@@ -22,11 +22,11 @@ from dpc_client_core.managers.llama_server_supervisor import card_held_for
 from dpc_client_core.providers.whisper_provider import transcribe_with_route
 
 from tests._card_lease_helpers import BOUND, fast, holding, nothing_left, until, waiting  # noqa: F401
-from tests._whisper_lease_helpers import cpu_twin, gpu_whisper, host_ram, l12_settings
+from tests._whisper_lease_helpers import cpu_twin, gpu_whisper, host_ram, l12_settings, slow_cpu  # noqa: F401
 from tests.test_music_swaps_out_an_idle_supervisor_when_nothing_waits import quick, running_strata  # noqa: F401
 from tests.test_one_local_engine_holds_the_card import card  # noqa: F401
 
-pytestmark = pytest.mark.usefixtures("fast", "quick")
+pytestmark = pytest.mark.usefixtures("slow_cpu", "fast", "quick")
 
 
 def ask(p, audio_s, **kw):

@@ -39,11 +39,12 @@ _SHUTDOWN_DRAIN_FRACTION = 0.8
 #   cuda, measured 2026-12-24 on an RTX PRO 4500 (warm): 30 s of audio in 0.3 s, 206 s in 1.3, 317 s in 2.7, 319 s in
 #     1.6-5.1, 384 s in up to 10.9; the first call of a 30 s clip 3.4 s; songs in windows: 100 s in 2.2 s, 206 s in 6.9,
 #     317 s in 7.0, 384 s in 8.8. The pairs err long for most of them.
-#   cpu: an ESTIMATE, not a measurement: audio.cpp's Whisper was never timed on a CPU here.
+#   cpu, measured 2026-12-24 on one desktop processor of 32 threads (warm): 30 s of audio in 4.4-4.7 s, 56 s in 18; a
+#     song of 56 s in windows 33-35 s; the start about 2 s. A weaker processor is slower: its own first call corrects it.
 # A backend absent here (metal, vulkan) is unknown until measured.
 _START_FIGURES: Dict[str, Dict[str, Any]] = {
     "cuda": {"start_s": 3.1, "voice": (0.3, 75.0), "song": (0.5, 35.0)},
-    "cpu": {"start_s": 3.0, "voice": (0.5, 1.0), "song": (0.5, 0.7)},
+    "cpu": {"start_s": 2.0, "voice": (0.5, 3.0), "song": (0.5, 1.6)},
 }
 # What this process measured, per backend: `start_s`, and the audio seconds heard per second of a warm call by `voice` or
 # `song`. Per process, not per provider: the model is the same for every alias, and a reload builds new objects.
@@ -58,10 +59,9 @@ MIN_MARGIN_S = 10.0
 CPU_TWIN_SUFFIX = "@cpu"
 # The twin's own idle stop (L12, "Residency": short, proposed 60 s; Mike #71). A start value.
 TWIN_IDLE_UNLOAD_S = 60.0
-# L12, "Enough RAM": a cold CPU route is taken only when available host RAM covers the CPU server plus a margin. An
-# ESTIMATE: the peak measured on the card (1364 MiB for the Q8_0 weights and their buffers) stands in for the CPU
-# server's memory, which was never measured.
-_TWIN_RAM_MIB = 1400
+# L12, "Enough RAM": a cold CPU route is taken only when available host RAM covers the CPU server plus a margin.
+# Measured 2026-12-24: the CPU server's working set peaked at 2168 MiB, for a voice recording and for a song.
+_TWIN_RAM_MIB = 2200
 _RAM_MARGIN_MIB = 1024
 # L12's three settings, `[local_transcription]` (settings.py reads the file first): the code defaults
 # when no source is registered (a provider built outside the service). Item 9 (2026-11-23): cpu_max_s

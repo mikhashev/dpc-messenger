@@ -88,7 +88,7 @@ async def test_too_little_ram_for_the_twin_is_refused_with_the_reason(tmp_path, 
     with pytest.raises(LeaseWouldWaitOnItself) as refused:
         await in_its_own_turn(lambda: transcribe_with_route(p, "f", **ask(p, 120.0)))
     assert str(refused.value) == (
-        "Not transcribed: the CPU could not take it (2000 MiB of host RAM available, 2424 MiB needed), "
+        "Not transcribed: the CPU could not take it (2000 MiB of host RAM available, 3224 MiB needed), "
         "and this turn holds the card (the local model 'flash'), so nothing was queued.")
     assert twin.loads == 0 and waiting() == []
     await nothing_left()

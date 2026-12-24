@@ -456,11 +456,12 @@ transformers Whisper is no longer where a call goes when audio.cpp cannot take i
 3. **A failure is the call's.** What is missing is said: the server or the package opens the download consent dialog; no
    DPC build for the machine names the route of an own build (`[music] audiocpp_binary`); no ffmpeg, an undecodable file
    and a build that refuses `auto` are readable errors without a dialog. A failed server is stopped, as before.
-4. **Estimates are audio.cpp's own.** CUDA's start figures were measured on one RTX PRO 4500 on 2026-12-24. The CPU's speed
-   and memory are estimates, never measured; Metal and Vulkan have no figure until a call has run.
+4. **Estimates are audio.cpp's own.** CUDA's start figures were measured on one RTX PRO 4500 on 2026-12-24. The CPU's
+   were measured the same day on one desktop processor of 32 threads: 30 s of speech in 4.4 to 4.7 s, 56 s in 18 s, a song
+   of 56 s in 33 to 35 s, a peak working set of 2168 MiB. A weaker processor is slower. Metal and Vulkan have no figure until a call has run.
 5. **Settings.** `[background_models] whisper_idle_s` is removed (ignored when still in `config.ini`);
    `[local_transcription] idle_unload_s` is the one idle setting.
 6. **Files and records.** A Whisper copy in the Hugging Face cache is no longer used and is not deleted; the download
    dialog says so. Records that name `local_whisper` or `local_whisper_mlx` stay readable.
-7. **Unverified.** No call has been heard on a real Mac: the Metal build is cross-compiled. Neither Vulkan on Linux nor the
-   CPU has been timed.
+7. **Unverified.** No call has been heard on a real Mac: the Metal build is cross-compiled. Vulkan on Linux has
+   not been timed.

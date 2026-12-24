@@ -15,9 +15,9 @@ import pytest
 from dpc_client_core.providers.whisper_provider import TWIN_IDLE_UNLOAD_S, transcribe_with_route
 
 from tests._card_lease_helpers import BOUND, fast, hold_open, music, nothing_left, until, waiting, whisper  # noqa: F401
-from tests._whisper_lease_helpers import cpu_twin, gpu_whisper, host_ram, warm
+from tests._whisper_lease_helpers import cpu_twin, gpu_whisper, host_ram, slow_cpu, warm  # noqa: F401
 
-pytestmark = pytest.mark.usefixtures("fast")
+pytestmark = pytest.mark.usefixtures("slow_cpu", "fast")
 
 AUDIO_S = 20.0
 

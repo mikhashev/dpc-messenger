@@ -88,7 +88,7 @@ async def test_the_twins_own_ram_check_is_a_load_failure_too(monkeypatch):
     p = gpu_whisper(monkeypatch)
     twin = p._the_cpu_twin()
     host_ram(monkeypatch, 1000)
-    with pytest.raises(TwinDidNotLoad, match="1000 MiB of host RAM available, 2424 MiB needed"):
+    with pytest.raises(TwinDidNotLoad, match="1000 MiB of host RAM available, 3224 MiB needed"):
         await asyncio.wait_for(twin.transcribe("f", audio_s=30.0), BOUND)
     assert not twin.is_model_loaded()
 

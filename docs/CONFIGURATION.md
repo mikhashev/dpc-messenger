@@ -1145,8 +1145,9 @@ stopped, not only unloaded, after `[local_transcription] idle_unload_s` without 
 alias wins), when it yields the card, and on cancel. The lease declares the package's measured peak (1400 MiB; 1364 MiB
 measured with the CUDA context), so a voice message is heard beside a running song when the card holds both and waits
 for it when it does not. The CPU twin runs the same server with `--backend cpu`, holds no lease and stops after 60 s
-without calls (`cpu_idle_unload_s` on the alias). Its speed on the CPU was never measured: DPC starts from an estimate
-(one second of work per second of audio) and uses what it measures once a call has run.
+without calls (`cpu_idle_unload_s` on the alias). On one desktop processor of 32 threads it
+heard 30 s of speech in about 4.5 s and 56 s in 18 s, with 2.2 GB of RAM; a weaker processor is slower. DPC starts from
+those figures and uses what it measures once a call has run.
 
 *The device* picks the server's backend. `cpu` is always the CPU. On DPC's own build every other word is what that build
 runs on here (the table below), the CPU where it can use no card. On a binary of your own, `mps` and `mlx` are Metal,

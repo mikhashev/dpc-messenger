@@ -12,6 +12,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Dict, List, Optional
 
+import pytest
+
 from dpc_client_core.music import audiocpp
 from dpc_client_core.music.engine_base import MusicEngineError
 from dpc_client_core.providers import whisper_provider as wp
@@ -161,6 +163,13 @@ def warm(p: LocalWhisperProvider) -> None:
     server = server_of(p)
     server._proc = SimpleNamespace(returncode=None, pid=None)
     server._set_state("running")
+
+
+@pytest.fixture
+def slow_cpu(monkeypatch):
+    """A CPU that hears one second of audio a second after a 3 s start: the route tests compare with these figures of
+    their own, so that a new measurement in `_START_FIGURES` does not move their borders."""
+    monkeypatch.setitem(wp._START_FIGURES, "cpu", {"start_s": 3.0, "voice": (0.5, 1.0), "song": (0.5, 0.7)})
 
 
 def host_ram(monkeypatch, mib: Optional[float]) -> None:

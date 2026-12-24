@@ -21,9 +21,9 @@ from dpc_client_core.managers.llama_server_supervisor import serving_a_peer
 from dpc_client_core.providers.whisper_provider import RoutedToCpu, transcribe_with_route
 
 from tests._card_lease_helpers import BOUND, fast, hold_open, music, nothing_left, until, waiting, whisper  # noqa: F401
-from tests._whisper_lease_helpers import cpu_twin, gpu_whisper, host_ram, l12_settings, lease_of, warm
+from tests._whisper_lease_helpers import cpu_twin, gpu_whisper, host_ram, l12_settings, lease_of, slow_cpu, warm  # noqa: F401
 
-pytestmark = pytest.mark.usefixtures("fast")
+pytestmark = pytest.mark.usefixtures("slow_cpu", "fast")
 
 PLENTY = 64_000
 
@@ -157,7 +157,7 @@ async def test_too_little_ram_for_a_cold_twin_takes_the_line_and_a_warm_twin_nee
     over, task = await busy(music(), "music job J")
     with pytest.raises(LeaseWaitedTooLong):
         await asyncio.wait_for(transcribe_with_route(p, "f", **ask(p, 60.0, wait_s=0.1)), BOUND)
-    assert p.last_route["route"] == "line" and "2000 MiB of host RAM available, 2424 MiB needed" in p.last_route["why"]
+    assert p.last_route["route"] == "line" and "2000 MiB of host RAM available, 3224 MiB needed" in p.last_route["why"]
     assert twin.loads == 0
 
     warm(twin)  # already in RAM

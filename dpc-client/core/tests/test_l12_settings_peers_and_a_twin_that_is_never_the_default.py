@@ -28,7 +28,7 @@ from dpc_client_core.settings import _SEEDED_KEYS, Settings
 
 from tests._card_lease_helpers import BOUND, fast, hold_open, music, nothing_left, until  # noqa: F401
 from tests._voice_cascade_helpers import busy_music  # noqa: F401
-from tests._whisper_lease_helpers import cpu_twin, gpu_whisper, host_ram, l12_settings
+from tests._whisper_lease_helpers import cpu_twin, gpu_whisper, host_ram, l12_settings, slow_cpu  # noqa: F401
 
 KEYS = {"cpu_max_s": 600.0, "cpu_max_audio_s": 300.0, "cpu_contention_factor": 1.0}
 
@@ -69,7 +69,7 @@ class TestTheSettings:
         assert cpu_route_settings() == {**KEYS, "cpu_max_s": 90.0, "cpu_max_audio_s": 0.0}
 
 
-@pytest.mark.usefixtures("fast")
+@pytest.mark.usefixtures("slow_cpu", "fast")
 class TestAPeer:
     @pytest.mark.asyncio
     async def test_with_the_owners_setting_a_short_file_goes_to_the_twin(self, monkeypatch, busy_music):
@@ -132,7 +132,7 @@ class TestTheTwinIsNeverTheDefault:
 
 class TestTheRamCheck:
     def test_the_check_needs_the_twin_plus_the_margin(self, monkeypatch):
-        monkeypatch.setattr(whisper_provider, "available_ram_mib", lambda: 2424.0)
+        monkeypatch.setattr(whisper_provider, "available_ram_mib", lambda: 3224.0)
         assert cpu_ram_check()[0] is True
-        monkeypatch.setattr(whisper_provider, "available_ram_mib", lambda: 2423.0)
+        monkeypatch.setattr(whisper_provider, "available_ram_mib", lambda: 3223.0)
         assert cpu_ram_check()[0] is False

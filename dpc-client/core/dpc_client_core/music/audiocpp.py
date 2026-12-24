@@ -2810,8 +2810,9 @@ class AudioCppTranscriber(AudioCppServer):
 
     def _run_timeout_s(self, audio_s: Optional[float]) -> Optional[float]:
         """The most one request may take, from the audio's length; None (the upload's own bound) when it is not known.
-        A GPU server hears at 30x real time or better (measured on an RTX PRO 4500); audio.cpp's CPU speed is
-        unmeasured, so a CPU server gets 6 times the audio plus 300 s rather than twice the audio."""
+        A GPU server hears at 30x real time or better (measured on an RTX PRO 4500); on a CPU it was
+        measured at 1.6x to 6x on one desktop processor and a weaker one is slower, so a CPU server gets 6 times the audio
+        plus 300 s rather than twice the audio."""
         if not isinstance(audio_s, (int, float)) or isinstance(audio_s, bool) or audio_s <= 0:
             return None
         return 300.0 + 6.0 * float(audio_s) if self.cpu else 120.0 + 2.0 * float(audio_s)

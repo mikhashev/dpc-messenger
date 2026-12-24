@@ -1,7 +1,7 @@
 """ADR-052 L10 and L4 for Whisper on audio.cpp (ADR-058, the retirement amendment): how long a transcription is expected to
 take, and what a door asks of the card with it.
 
-`_START_FIGURES` are audio.cpp's own: cuda measured on 2026-12-24, the CPU an estimate, metal and vulkan unknown. A call this
+`_START_FIGURES` are audio.cpp's own: cuda and the CPU measured on 2026-12-24, metal and vulkan unknown. A call this
 process has run replaces them, per backend and apart for a voice recording and a song. Unknown is None, never 0.
 """
 
@@ -48,6 +48,9 @@ def test_the_start_figures_hold_the_calls_they_were_taken_from():
     for audio_s, took in ((100, 2.2), (206, 6.9), (317, 7.0), (384, 8.8)):
         assert work(GPU, "song", audio_s) >= took - 1.0
     assert work(GPU, "voice", 30) + GPU["start_s"] >= 3.4                 # the first call of a 30 s clip
+    for kind, audio_s, took in (("voice", 30, 4.7), ("voice", 56, 18.3), ("song", 56, 35.3)):
+        assert work(CPU, kind, audio_s) >= took - 0.1
+    assert work(CPU, "voice", 30) + CPU["start_s"] >= 6.9
 
 
 @pytest.mark.parametrize("backend", ["metal", "vulkan"])
