@@ -703,7 +703,8 @@ def test_peer_wait_s_is_the_owners_setting_with_its_default_and_a_bad_value_is_r
 @pytest.mark.asyncio
 async def test_a_running_owner_generation_refuses_the_call_at_once_and_its_engine_is_untouched(two_nodes, monkeypatch):
     n = two_nodes
-    monkeypatch.setenv("FAKE_YUE2_MODE", "slow_synth")       # the owner's /synth never ends on its own
+    yue2_env(monkeypatch, "slow_synth")
+    monkeypatch.setenv("FAKE_AUDIOCPP_SLOW_S", "60")         # the owner's run outlasts every retry of the peer
     await _started(n)
     try:
         n.rig.runner.start()
