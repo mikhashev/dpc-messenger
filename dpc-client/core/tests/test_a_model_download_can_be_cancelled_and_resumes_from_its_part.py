@@ -119,6 +119,16 @@ async def _wait(event, seconds=5):
     assert await asyncio.to_thread(event.wait, seconds), "the server never saw the request"
 
 
+async def _wait_for_part(tmp_path, seconds=5):
+    """The client has the answer and opened the .part. `site.arrived` only says the server sent bytes:
+    a cancel before the client reads them rightly leaves no .part."""
+    for _ in range(seconds * 100):
+        if _part(tmp_path):
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError("the client never opened the .part")
+
+
 class TestCancelMidFile:
     @pytest.mark.asyncio
     async def test_a_cancel_stops_at_the_next_chunk_keeps_the_part_and_says_cancelled(
@@ -128,6 +138,7 @@ class TestCancelMidFile:
         site.hold = "a.gguf"
         task = asyncio.create_task(service.download_model("t-models"))
         await _wait(site.arrived)
+        await _wait_for_part(tmp_path)
 
         started = service.local_api.named("model_download_started")
         assert started == [{"model_name": "t-models", "cancellable": True}]
@@ -156,6 +167,7 @@ class TestCancelMidFile:
         site.hold = "a.gguf"
         task = asyncio.create_task(service.download_model("t-models"))
         await _wait(site.arrived)
+        await _wait_for_part(tmp_path)
         await service.cancel_download("t-models")
         site.release.set()
         await task
