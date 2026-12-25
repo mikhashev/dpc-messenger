@@ -88,12 +88,12 @@ async def test_a_node_with_the_dht_off_is_blocked_all_the_same(node):
 
 
 def test_the_service_builds_the_dht_with_the_question_wired_to_the_firewall():
-    """A source guard: start_server binds real ports, so it is not run here.
+    """A source guard: start_dht binds real ports, so it is not run here.
     The callable must read `self.firewall` when asked, not capture it at start."""
     import inspect
     from dpc_client_core.p2p_manager import P2PManager
 
-    source = inspect.getsource(P2PManager.start_server)
+    source = inspect.getsource(P2PManager.start_dht)
     built = source[source.index("DHTManager("):]
     built = built[:built.index("await self.dht_manager.start")]
     assert 'is_blocked=lambda nid: is_blocked_by(getattr(self, "firewall", None), nid)' in built

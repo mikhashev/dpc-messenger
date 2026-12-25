@@ -629,10 +629,13 @@ async def main():
         await service.stop()
         # Ensure the main service task is also cancelled
         service_task.cancel()
+        start_error = None
         try:
             await service_task
         except asyncio.CancelledError:
             pass # Expected
+        except Exception as e:
+            start_error = e  # raised below, once the pools that would hold the exit are stopped
         # Same disease as the default pool below, different pool: every agent
         # tool call runs on the shared tool executor, which nobody stopped
         # either. Bounded here rather than in the helper, so a tool that
@@ -667,6 +670,9 @@ async def main():
         # op parks the process inside IocpProactor.close and nothing else
         # reaches the log.
         log_live_non_daemon_threads()
+        if start_error is not None:
+            logger.error("The Core Service ended with an error: %s", start_error)
+            raise start_error
 
 # Set by the shutdown path so the proactor hook below can tell the final
 # loop close from the short-lived per-call loops agent tools open and close

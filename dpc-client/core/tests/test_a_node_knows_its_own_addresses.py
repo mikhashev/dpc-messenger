@@ -259,8 +259,7 @@ def test_the_addresses_are_learned_even_with_the_dht_switched_off():
 
     from dpc_client_core.p2p_manager import P2PManager
 
-    source = inspect.getsource(P2PManager.start_server)
-    learn = source.index("own_addresses.learn_local_interfaces()")
-    gate = source.index("if self.settings.get_dht_enabled():")
+    listen = inspect.getsource(P2PManager.listen)
 
-    assert learn < gate, "the address set is learned inside the DHT block again"
+    assert "own_addresses.learn_local_interfaces()" in listen, "the address set is not learned on listening"
+    assert "get_dht_enabled" not in listen, "the address set is learned behind the DHT switch again"

@@ -503,8 +503,16 @@ class P2PManager:
     # --- Direct TLS Connection Methods (existing code) ---
 
     async def start_server(self, host: str = "0.0.0.0", port: int = 8888):
+        """Listen for direct connections, then start the DHT and look for its peers."""
+        await self.listen(host, port)
+        await self.start_dht()
+        await self.bootstrap_dht()
+
+    async def listen(self, host: str = "0.0.0.0", port: int = 8888):
         """
         Starts the raw TLS server to listen for direct connections.
+
+        Returns once the port is bound; a port that cannot be bound raises OSError.
 
         Supports IPv4, IPv6, and dual-stack modes:
         - host="0.0.0.0": IPv4 only
@@ -517,7 +525,6 @@ class P2PManager:
         """
         ssl_context = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
         ssl_context.load_cert_chain(certfile=self.cert_file, keyfile=self.key_file)
-        self._listen_port = port  # the port our local_addresses name
 
         async def _listen(bind_host: str):
             # One clock for "connected and not yet proved": the TLS handshake
@@ -528,6 +535,14 @@ class P2PManager:
                 self._handle_direct_connection, bind_host, port,
                 ssl=ssl_context, ssl_handshake_timeout=self._hello_timeout,
             )
+
+        async def _listen_dual():
+            server_v4 = await _listen("0.0.0.0")
+            try:
+                return server_v4, await _listen("::")
+            except BaseException:
+                server_v4.close()
+                raise
 
         if host == "dual":
             # Windows requires separate IPv4 and IPv6 listeners
@@ -540,8 +555,7 @@ class P2PManager:
                 logger.info("Windows detected - creating separate IPv4 and IPv6 listeners")
 
                 try:
-                    server_v4 = await _listen("0.0.0.0")
-                    server_v6 = await _listen("::")
+                    server_v4, server_v6 = await _listen_dual()
 
                     self._server_task = asyncio.gather(
                         server_v4.serve_forever(),
@@ -559,8 +573,7 @@ class P2PManager:
                 logger.info("Linux/macOS detected - creating separate IPv4 and IPv6 listeners")
 
                 try:
-                    server_v4 = await _listen("0.0.0.0")
-                    server_v6 = await _listen("::")
+                    server_v4, server_v6 = await _listen_dual()
 
                     self._server_task = asyncio.gather(
                         server_v4.serve_forever(),
@@ -581,12 +594,15 @@ class P2PManager:
             logger.info("P2PManager Direct TLS server listening on %s:%d for node %s",
                       formatted_host, port, self.node_id)
 
-        # Learned before the DHT block, not inside it: the peer-cache check
+        self._listen_port = port  # the port our local_addresses name
+
+        # Learned here and not with the DHT: the peer-cache check
         # consults this set on every dial, and a node with the DHT switched
         # off knew one address instead of eighteen.
         self.own_addresses.learn_local_interfaces()
 
-        # Initialize DHT (Distributed Hash Table) for peer discovery
+    async def start_dht(self):
+        """Create the DHT manager and bind its UDP port; `dht_manager` is None when it is off or failed."""
         if self.settings.get_dht_enabled():
             try:
                 from .dht import DHTConfig
@@ -624,8 +640,16 @@ class P2PManager:
                 # Start DHT UDP server
                 await self.dht_manager.start(host="0.0.0.0", port=dht_port)
                 logger.info("DHT started on UDP port %d for node %s", dht_port, self.node_id)
+            except Exception as e:
+                logger.error("Failed to initialize DHT: %s", e, exc_info=True)
+                self.dht_manager = None
+        else:
+            logger.info("DHT disabled in configuration")
 
-                # Bootstrap DHT from seed nodes if available
+    async def bootstrap_dht(self):
+        """Join the DHT through the seed nodes and announce this node; needs the network."""
+        if self.dht_manager:
+            try:
                 seed_nodes = self.settings.get_dht_seed_nodes()
                 mine = self.own_addresses.self_seeds(seed_nodes)
                 if mine:
@@ -651,10 +675,7 @@ class P2PManager:
                         # under the correct answer.
                         logger.info("DHT did not bootstrap — see the reason above")
             except Exception as e:
-                logger.error("Failed to initialize DHT: %s", e, exc_info=True)
-                self.dht_manager = None
-        else:
-            logger.info("DHT disabled in configuration")
+                logger.error("DHT bootstrap failed: %s", e, exc_info=True)
 
     # --- DHT Peer Discovery Methods ---
 

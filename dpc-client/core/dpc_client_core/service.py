@@ -2219,16 +2219,12 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         self._background_tasks.add(sweep_task)
         sweep_task.add_done_callback(self._background_tasks.discard)
 
-        # Start all background tasks
-        listen_host = self.settings.get_p2p_listen_host()
-        listen_port = self.settings.get_p2p_listen_port()
-        p2p_task = asyncio.create_task(self.p2p_manager.start_server(host=listen_host, port=listen_port))
-        p2p_task.set_name("p2p_server")
-        self._background_tasks.add(p2p_task)
-
-        api_task = asyncio.create_task(self.local_api.start())
-        api_task.set_name("local_api")
-        self._background_tasks.add(api_task)
+        try:
+            await self._start_local_api()
+        except OSError:
+            await self.shutdown()
+            raise
+        await self._start_p2p_listener()
 
         # Awaited rather than tracked: `start()` returns once bound, like
         # `websockets.serve`, and a refusal has to be logged where it happens.
@@ -2243,16 +2239,8 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         stun_task.set_name("stun_discovery")
         self._background_tasks.add(stun_task)
 
-        # Wait a moment for P2P server to start
-        await asyncio.sleep(0.5)
-
-        # Update Direct TLS status (always available if P2P server running)
-        p2p_port = self.settings.get_p2p_listen_port()
-        self.connection_status.update_direct_tls_status(available=True, port=p2p_port)
-        logger.info(f"Direct TLS server started on port {p2p_port}")
-
         # Initialize Phase 6 managers (after P2PManager has created DHT Manager)
-        # DHT Manager is created and started by P2PManager.start_server()
+        # DHT Manager is created and started by _start_p2p_listener()
         dht_manager = self.p2p_manager.dht_manager
         if dht_manager:
             logger.info("DHT Manager available from P2PManager")
@@ -2760,6 +2748,36 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         except GatewayConfigError as e:
             logger.error("OpenAI- and Anthropic-compatible gateway refused to start: %s", e)
             return None
+
+    async def _start_local_api(self) -> None:
+        """Bind the local API. Without it neither the window nor a bridge can reach
+        this backend, so a port that cannot be bound ends the start."""
+        try:
+            await self.local_api.start()
+        except OSError as e:
+            logger.error("The local API could not listen on %s:%d: %s. The backend stops. Is another "
+                         "D-PC Messenger running? The port is [api] port in config.ini.",
+                         self.local_api.host, self.local_api.port, e)
+            raise
+
+    async def _start_p2p_listener(self) -> None:
+        """Bind the P2P port, then start the DHT. A port that cannot be bound leaves the
+        messenger running without incoming direct connections, with the reason logged."""
+        host, port = self.settings.get_p2p_listen_host(), self.settings.get_p2p_listen_port()
+        try:
+            await self.p2p_manager.listen(host=host, port=port)
+        except Exception as e:
+            self.connection_status.update_direct_tls_status(available=False, port=port)
+            logger.error("The P2P server could not listen on port %d (%s): %s. No peer can connect "
+                         "to this node directly until the port is free and the backend is "
+                         "restarted. The port is [p2p] listen_port in config.ini.", port, host, e)
+            return
+        self.connection_status.update_direct_tls_status(available=True, port=port)
+        logger.info("Direct TLS server started on port %d", port)
+        await self.p2p_manager.start_dht()
+        bootstrap_task = asyncio.create_task(self.p2p_manager.bootstrap_dht())
+        bootstrap_task.set_name("dht_bootstrap")
+        self._background_tasks.add(bootstrap_task)
 
     async def _start_gateway(self) -> None:
         """Open the gateway if there is one; a refused list or a taken port
