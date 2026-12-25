@@ -263,7 +263,10 @@ class TestResearchLimitGuardProgress:
         assert HookAction.STOP_LOOP in verdicts
 
     @pytest.mark.asyncio
-    async def test_run_shell_is_never_progress(self):
+    async def test_run_shell_with_new_commands_but_the_same_output_trips(self):
+        # run_shell is progress only when the command AND its output are new
+        # (Mike, 2026-12-15); new commands answering the same thing still trip.
+        # The rest of the rule: test_an_agent_measuring_through_the_shell_...
         r = _Rounds(ResearchLimitGuard(max_consecutive=3))
         verdicts = [
             await r.silent("run_shell", {"command": f"echo {i}"}, "ok") for i in range(5)

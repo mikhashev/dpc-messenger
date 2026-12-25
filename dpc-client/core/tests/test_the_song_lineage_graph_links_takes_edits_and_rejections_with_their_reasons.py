@@ -810,3 +810,66 @@ async def test_music_commands_pass_dpc_home_dir_to_build_lineage_and_redact_writ
     disk_json = Path(written["files"]["json"]).read_text(encoding="utf-8")
     for forbidden in ("Private lyric line", conv_id, "Studio Room", "turn-88", "msg-88", "Private chat prompt text"):
         assert forbidden not in disk_json
+
+
+def test_acestep_intent_node_uses_take_engine_or_defaults_to_audio_cpp():
+    J_NEW_EMPTY = "job_" + "a" * 16
+    J_NEW_TAKE = "job_" + "b" * 16
+    J_OLD_TAKE = "job_" + "c" * 16
+    J_COVER_EMPTY = "job_" + "d" * 16
+    T_NEW = "tak_" + "b" * 16
+    T_OLD = "tak_" + "c" * 16
+
+    jobs = [
+        job(J_NEW_EMPTY, takes=[], params={"lyrics": None, "style": "ambient", "engine": "acestep"}),
+        job(J_NEW_TAKE, takes=[T_NEW], params={"lyrics": None, "style": "synth", "engine": "acestep"}),
+        job(J_OLD_TAKE, takes=[T_OLD], params={"lyrics": None, "style": "rock", "engine": "acestep"}),
+        {
+            **job(J_COVER_EMPTY, takes=[], params={
+                "caption": "jazz cover", "engine": "acestep",
+                "source_track_id": "trk_src", "keep": ["melody"], "lyrics_mode": "none",
+            }),
+            "type": "cover", "track_id": "trk_src",
+        },
+    ]
+    takes = [
+        take(T_NEW, J_NEW_TAKE, 1, lib="trk_new", engine="audio.cpp"),
+        take(T_OLD, J_OLD_TAKE, 1, lib="trk_old", engine="acestep.cpp"),
+    ]
+
+    for jid, expected in [
+        (J_NEW_EMPTY, "audio.cpp"),
+        (J_NEW_TAKE, "audio.cpp"),
+        (J_OLD_TAKE, "acestep.cpp"),
+        (J_COVER_EMPTY, "audio.cpp"),
+    ]:
+        doc = lineage.build_lineage(jobs, takes, entry_of=lambda _lid: None, job_id=jid)
+        intent = by_id(doc)[f"intent:{jid}"]
+        assert intent["engine"] == expected, (jid, intent["engine"])
+
+
+def test_yue2_intent_node_uses_take_engine_or_defaults_to_audio_cpp():
+    J_NEW_EMPTY = "job_" + "1" * 16
+    J_NEW_TAKE = "job_" + "2" * 16
+    J_OLD_TAKE = "job_" + "3" * 16
+    T_NEW = "tak_" + "2" * 16
+    T_OLD = "tak_" + "3" * 16
+
+    jobs = [
+        job(J_NEW_EMPTY, takes=[], params={"lyrics": "la", "style": "folk", "engine": "yue2"}),
+        job(J_NEW_TAKE, takes=[T_NEW], params={"lyrics": "la", "style": "folk", "engine": "yue2"}),
+        job(J_OLD_TAKE, takes=[T_OLD], params={"lyrics": "la", "style": "folk", "engine": "yue2"}),
+    ]
+    takes = [
+        take(T_NEW, J_NEW_TAKE, 1, lib="trk_new_y2", engine="audio.cpp"),
+        take(T_OLD, J_OLD_TAKE, 1, lib="trk_old_y2", engine="yue2.cpp"),
+    ]
+
+    for jid, expected in [
+        (J_NEW_EMPTY, "audio.cpp"),
+        (J_NEW_TAKE, "audio.cpp"),
+        (J_OLD_TAKE, "yue2.cpp"),
+    ]:
+        doc = lineage.build_lineage(jobs, takes, entry_of=lambda _lid: None, job_id=jid)
+        intent = by_id(doc)[f"intent:{jid}"]
+        assert intent["engine"] == expected, (jid, intent["engine"])

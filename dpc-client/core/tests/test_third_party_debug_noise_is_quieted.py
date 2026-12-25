@@ -70,20 +70,20 @@ class TestTheQuietList:
             )
 
     def test_a_child_of_a_quieted_logger_is_quieted_too(self, tmp_path, clean_logging_state):
-        # This is the exact shape of the incident: numba.core.byteflow has no
-        # level of its own and must inherit numba's WARNING.
+        # This is the exact shape of the incident: urllib3.connectionpool has no
+        # level of its own and must inherit urllib3's WARNING.
         settings = _settings(tmp_path)
         run_service.setup_logging(settings)
 
-        child = logging.getLogger("numba.core.byteflow")
+        child = logging.getLogger("urllib3.connectionpool")
         assert child.level == logging.NOTSET, "test assumes the child has no explicit level"
         assert child.getEffectiveLevel() >= logging.WARNING
 
     def test_a_user_override_in_config_ini_still_wins(self, tmp_path, clean_logging_state):
-        settings = _settings(tmp_path, extra_logging_modules="numba = DEBUG\n")
+        settings = _settings(tmp_path, extra_logging_modules="urllib3 = DEBUG\n")
         run_service.setup_logging(settings)
 
-        assert logging.getLogger("numba").getEffectiveLevel() == logging.DEBUG
+        assert logging.getLogger("urllib3").getEffectiveLevel() == logging.DEBUG
 
     def test_project_loggers_are_not_touched_by_the_quiet_list(self, tmp_path, clean_logging_state):
         settings = _settings(tmp_path)

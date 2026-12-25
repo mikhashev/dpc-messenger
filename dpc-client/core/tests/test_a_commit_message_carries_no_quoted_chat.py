@@ -192,3 +192,60 @@ class TestASignOffIsNotALeak:
         path = tmp_path / "msg"
         path.write_text(GOOD + f"\nSigned-off-by: Alice A <alice{AT}gmail.com>\n", encoding="utf-8")
         assert hook.main(["commit-msg", str(path)]) == 0
+
+
+class TestTheCommittersOwnSignOffPasses:
+    """`git commit -s` writes the committer's own name, and a denylist that holds that
+    name refused every signed commit (2026-12-15). Exactly the committer's own trailer
+    passes; the name anywhere else, another name, or a tail after the address does not
+    (Mike's call, team chat 218)."""
+
+    NAME = "Secret Name"
+    DENY = ["Secret Name", "Hidden Word"]
+
+    def _findings(self, line, committer=NAME):
+        return hook.private_findings(GOOD + "\n" + line + "\n", self.DENY, committer)
+
+    def test_the_committers_exact_sign_off_passes(self):
+        assert self._findings(f"Signed-off-by: Secret Name <s{AT}example.org>") == []
+
+    def test_a_co_author_trailer_in_any_key_case_passes_too(self):
+        assert self._findings(f"Co-Authored-By: Secret Name <s{AT}example.org>") == []
+        assert self._findings(f"co-authored-by: Secret Name <s{AT}example.org>") == []
+
+    def test_the_same_name_in_the_body_is_still_refused(self):
+        assert len(self._findings("as Secret Name said in the room")) == 1
+
+    def test_a_tail_after_the_address_is_still_checked(self):
+        # The whole line is checked then, the name in front included.
+        tail = self._findings(f"Signed-off-by: Secret Name <s{AT}example.org> Hidden Word")
+        assert any("Hid***rd" in f for f in tail)
+        assert self._findings(f"Signed-off-by: Secret Name <s{AT}example.org> Secret Name")
+
+    def test_another_denylisted_name_in_a_trailer_is_still_refused(self):
+        assert len(self._findings(f"Signed-off-by: Hidden Word <h{AT}example.org>")) == 1
+
+    def test_the_name_in_another_case_is_not_the_committers(self):
+        assert len(self._findings(f"Signed-off-by: secret name <s{AT}example.org>")) == 1
+
+    def test_without_a_committer_name_nothing_is_excused(self):
+        for committer in (None, "", "   "):
+            assert len(self._findings(f"Signed-off-by: Secret Name <s{AT}example.org>", committer)) == 1
+
+    def test_a_trailer_without_an_address_is_not_excused(self):
+        assert len(self._findings("Signed-off-by: Secret Name")) == 1
+
+    def test_the_hook_reads_the_committer_from_git_end_to_end(self, tmp_path, monkeypatch):
+        deny = tmp_path / "deny.txt"
+        deny.write_text("Secret Name\n", encoding="utf-8")
+        monkeypatch.setenv("DPC_COMMIT_DENYLIST", str(deny))
+        monkeypatch.setenv("GIT_COMMITTER_NAME", "Secret Name")
+        monkeypatch.setenv("GIT_COMMITTER_EMAIL", f"s{AT}example.org")
+        signed = tmp_path / "signed"
+        signed.write_text(GOOD + f"\nSigned-off-by: Secret Name <s{AT}example.org>\n", encoding="utf-8")
+        assert hook.main(["commit-msg", str(signed)]) == 0
+        quoted = tmp_path / "quoted"
+        quoted.write_text(GOOD + "\nSecret Name asked for this\n", encoding="utf-8")
+        assert hook.main(["commit-msg", str(quoted)]) == 1
+        monkeypatch.setenv("GIT_COMMITTER_NAME", "Someone Else")
+        assert hook.main(["commit-msg", str(signed)]) == 1

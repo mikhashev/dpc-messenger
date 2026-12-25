@@ -11,15 +11,24 @@ export interface ModelDownloadFailedToast {
 }
 
 export const OFF_BY_EXTRA: Record<string, string> = {
-    'voice-memory': 'Agent memory search and local voice transcription are off',
+    'voice-memory': 'Agent memory search is off',
     'graph-ner': 'Graph entity extraction (GLiNER) is off',
 };
 
-export function modelDownloadFailedToast(payload: ModelDownloadFailedEvent): ModelDownloadFailedToast {
+// `shownName`: the download's display_name when the panel knows it; else the model_name is shown.
+export function modelDownloadFailedToast(payload: ModelDownloadFailedEvent, shownName?: string | null): ModelDownloadFailedToast {
+    if (payload.cancelled) {
+        // Not an error: the person asked for it, and the next Download continues from the kept part.
+        return {
+            message: `${shownName || payload.model_name} download cancelled; the next Download continues from what arrived`,
+            type: 'info',
+            command: null,
+        };
+    }
     const off = payload.extra ? OFF_BY_EXTRA[payload.extra] : undefined;
     if (!payload.extra || !payload.command || !off) {
         return {
-            message: `❌ ${payload.model_name} download failed: ${payload.error}`,
+            message: `❌ ${shownName || payload.model_name} download failed: ${payload.error}`,
             type: 'error',
             command: null,
         };

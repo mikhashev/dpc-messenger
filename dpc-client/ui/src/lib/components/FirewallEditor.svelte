@@ -1689,7 +1689,7 @@
                         name="transcription-allowed-models"
                         class="edit-textarea"
                         rows="3"
-                        placeholder="Enter model names (one per line, e.g., openai/whisper-large-v3)"
+                        placeholder="Enter model names (one per line, e.g., openai/whisper-large-v3-turbo)"
                         bind:value={transcriptionAllowedModelsText}
                         on:blur={() => {
                           if (editedRules?.transcription) {

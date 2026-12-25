@@ -216,7 +216,7 @@ drop_pending_updates = false      # Drop pending updates on startup
 1. Check Whisper provider is configured in `~/.dpc/providers.json`
 2. Verify `transcription_enabled = true` in `config.ini`
 3. Check logs for Whisper errors
-4. Ensure enough VRAM/RAM for Whisper model
+4. For local Whisper, check that the audio.cpp server and its Whisper package are downloaded and ffmpeg is on `PATH`
 
 ### ImportError: telegram
 
@@ -397,5 +397,5 @@ Potential features for future versions:
 For issues or questions:
 1. Check logs: `~/.dpc/logs/dpc-client.log`
 2. Verify configuration in `~/.dpc/config.ini`
-3. Check [GitHub Issues](https://github.com/your-repo/issues)
+3. Check [GitHub Issues](https://github.com/mikhashev/dpc-messenger/issues)
 4. Review [ARCHITECTURE.md](ARCHITECTURE.md) for architecture details

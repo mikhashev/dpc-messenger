@@ -24,7 +24,6 @@ checked here:
 
 import hashlib
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
@@ -87,8 +86,8 @@ async def _send_one_to_one(net, a, c, path):
     """A sends a plain file to C, and C's person presses Accept."""
     transfer_id = await a.manager.send_file(c.me, path, sign_description=True)
     await net.settle()
-    coordinator = SimpleNamespace(service=c.service, p2p_manager=c.service.p2p_manager)
-    await P2PCoordinator.accept_file_transfer(coordinator, transfer_id)
+    c.service.hub_client = None
+    await P2PCoordinator(c.service).accept_file_transfer(transfer_id)
     await net.settle()
     assert not net.errors, net.errors
     return transfer_id

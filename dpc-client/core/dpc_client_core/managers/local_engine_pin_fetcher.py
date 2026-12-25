@@ -19,6 +19,7 @@ import tempfile
 import threading
 import urllib.request
 import zipfile
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional
@@ -98,6 +99,15 @@ def refusal_text(
     return head + tail
 
 
+def _open(url: str, timeout: float) -> Any:
+    """Open `url` through `music_model_fetcher.urlopen`, which moves on from an address that does not
+    answer (AN-ENGINE-PIN-OR-OPTIONAL-EXTRA-FETCH-STILL-WAITS-A-MINUTE-ON-AN-ADDRESS-THAT-DOES-NOT-ANSWER).
+    Imported here because that module imports this one. Tests patch this seam."""
+    from .music_model_fetcher import urlopen
+
+    return urlopen(urllib.request.Request(url), timeout)
+
+
 def download_asset(
     url: str,
     asset: Dict[str, Any],
@@ -109,7 +119,7 @@ def download_asset(
     digest = hashlib.sha256()
     received = 0
     try:
-        with urllib.request.urlopen(url, timeout=60) as resp, open(part, "wb") as out:
+        with _open(url, 60) as resp, open(part, "wb") as out:
             while True:
                 chunk = resp.read(1 << 20)
                 if not chunk:
@@ -130,6 +140,120 @@ def download_asset(
         part.unlink(missing_ok=True)
 
 
+@dataclass(frozen=True)
+class _PinnedArchive:
+    """One release archive as `music_model_fetcher.fetch_file` reads a pinned file."""
+    name: str
+    size: int
+    sha256: str
+    address: str
+
+    def url(self) -> str:
+        return self.address
+
+
+def _archive_bytes_here(archive: Path, pinned: _PinnedArchive) -> int:
+    """What an earlier try left of `archive`: its size when it is whole, else its .part's."""
+    from .music_model_fetcher import _part_of
+
+    for path in (archive, _part_of(archive, pinned)):
+        try:
+            return min(path.stat().st_size, pinned.size)
+        except OSError:
+            continue
+    return 0
+
+
+def _pinned_archives(assets: List[Dict[str, Any]], url_base: str) -> List[_PinnedArchive]:
+    return [_PinnedArchive(a["name"], int(a["size"]), a["sha256"], f"{url_base}/{a['name']}") for a in assets]
+
+
+def bytes_left(root: Path, assets: List[Dict[str, Any]], url_base: str) -> int:
+    """What a resumable install at `root` still has to fetch: the archives less what a cancelled or
+    dropped download kept in `<root>.download`."""
+    downloads = root.with_name(root.name + ".download")
+    return sum(p.size - _archive_bytes_here(downloads / p.name, p) for p in _pinned_archives(assets, url_base))
+
+
+def _fetch_archives(downloads: Path, archives: List[_PinnedArchive], progress: Any) -> None:
+    """Bring every archive into `downloads`, continuing what is there. `progress` is the download service's
+    reporter: `progress(done, total)`, and when it has them `detail(...)` and `cancelled()`."""
+    from .music_model_fetcher import fetch_file
+
+    detail = getattr(progress, "detail", None)
+    cancelled = getattr(progress, "cancelled", None)
+    total = sum(p.size for p in archives)
+    done = 0
+    seen = [0]
+    for index, pinned in enumerate(archives, 1):
+        dest = downloads / pinned.name
+
+        def _report(got: int, base: int = done) -> None:
+            seen[0] = base + got
+            if progress:
+                progress(seen[0], total)
+
+        def _stage(name: str, pinned: _PinnedArchive = pinned, index: int = index, **extra: Any) -> None:
+            if detail:
+                detail(seen[0], total, stage=name, file=pinned.name, file_index=index, file_count=len(archives),
+                       **extra)
+
+        if dest.is_file():   # whole from an earlier try: read once more before it is trusted
+            _stage("verifying")
+            with open(dest, "rb") as src:
+                whole = hashlib.file_digest(src, "sha256").hexdigest() == pinned.sha256
+            if not whole:
+                dest.unlink()
+        if dest.is_file():
+            _report(pinned.size)
+        else:
+            logger.info("Fetching %s (%d bytes)", pinned.name, pinned.size)
+            fetch_file(pinned, dest, _report, stage=_stage, cancelled=cancelled)
+        done += pinned.size
+        seen[0] = done
+    if detail:
+        detail(total, total, stage="unpacking")
+
+
+def install_resumable(
+    root: Path,
+    assets: List[Dict[str, Any]],
+    url_base: str,
+    marker: Dict[str, Any],
+    check: Optional[Callable[[Path], Optional[Dict[str, Any]]]] = None,
+    progress: Optional[Callable[[int, int], None]] = None,
+) -> None:
+    """`install_with_staging_swap` whose download can be cancelled and continued.
+
+    A cancel (`music_model_fetcher.DownloadCancelled`), a failed connection and a failed write
+    (`DownloadError`, OSError: a disk that fills up while unpacking included) keep what arrived in
+    `<root>.download`, as does a restart of DPC; the next install continues from it with a Range
+    request. Any other failure leaves nothing behind. The archives are unpacked only when all are
+    here and deleted only when the install is in place, so none that arrived is fetched twice.
+    """
+    from .music_model_fetcher import DownloadCancelled, DownloadError
+
+    downloads = root.with_name(root.name + ".download")
+    staging = root.with_name(root.name + ".staging")
+    downloads.mkdir(parents=True, exist_ok=True)
+    shutil.rmtree(staging, ignore_errors=True)
+    archives = _pinned_archives(assets, url_base)
+    keep = False
+    try:
+        _fetch_archives(downloads, archives, progress)
+        staging.mkdir(parents=True)
+        for pinned in archives:
+            extract_archive(downloads / pinned.name, staging)
+        _swap_in(root, staging, marker, check)
+    except (DownloadCancelled, DownloadError, OSError):
+        keep = True
+        raise
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+        if not keep:
+            shutil.rmtree(downloads, ignore_errors=True)
+
+
 def extract_archive(archive: Path, dest: Path) -> None:
     """Extract with zip-slip / tar-slip refused, not just hoped away."""
     if archive.suffix == ".zip":
@@ -142,6 +266,37 @@ def extract_archive(archive: Path, dest: Path) -> None:
     else:
         with tarfile.open(archive) as tf:
             tf.extractall(dest, filter="data")
+
+
+def _swap_in(
+    root: Path,
+    staging: Path,
+    marker: Dict[str, Any],
+    check: Optional[Callable[[Path], Optional[Dict[str, Any]]]],
+) -> None:
+    """Check the unpacked `staging`, write its marker and put it in the place of `root`."""
+    extra = check(staging) if check else None
+    marker_path(staging).write_text(
+        json.dumps({**marker, **(extra or {})}, indent=2), encoding="utf-8"
+    )
+    # Never pass through "no install": the old root is renamed aside, not deleted,
+    # until the new one is in place (the rename can fail on Windows, e.g. antivirus).
+    old = root.with_name(root.name + ".old")
+    shutil.rmtree(old, ignore_errors=True)
+    had_old = root.exists()
+    if had_old:
+        root.replace(old)
+    try:
+        staging.replace(root)
+    except BaseException:
+        if had_old:
+            try:
+                old.replace(root)
+            except OSError:
+                logger.error("Could not restore %s from %s", root, old)
+        raise
+    if had_old:
+        shutil.rmtree(old, ignore_errors=True)
 
 
 def install_with_staging_swap(
@@ -186,28 +341,7 @@ def install_with_staging_swap(
             done += landed[0]
             extract_archive(archive, staging)
             archive.unlink()
-        extra = check(staging) if check else None
-        marker_path(staging).write_text(
-            json.dumps({**marker, **(extra or {})}, indent=2), encoding="utf-8"
-        )
-        # Never pass through "no install": the old root is renamed aside, not deleted,
-        # until the new one is in place (the rename can fail on Windows, e.g. antivirus).
-        old = root.with_name(root.name + ".old")
-        shutil.rmtree(old, ignore_errors=True)
-        had_old = root.exists()
-        if had_old:
-            root.replace(old)
-        try:
-            staging.replace(root)
-        except BaseException:
-            if had_old:
-                try:
-                    old.replace(root)
-                except OSError:
-                    logger.error("Could not restore %s from %s", root, old)
-            raise
-        if had_old:
-            shutil.rmtree(old, ignore_errors=True)
+        _swap_in(root, staging, marker, check)
     finally:
         shutil.rmtree(staging, ignore_errors=True)
         shutil.rmtree(downloads, ignore_errors=True)

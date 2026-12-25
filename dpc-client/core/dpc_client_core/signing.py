@@ -300,3 +300,100 @@ def sign_file_description(
         logger.warning("Could not sign the description of %s: %s", filename, e)
         return {}
     return {"file_preimage_version": FILE_PREIMAGE_VERSION, **fields, "file_signature": signature}
+
+# --- The author-signed image description for agents (VL) ----------------------
+
+# Every key of a signed image description, in the order the author writes them.
+# It rides a group image's `image_metadata.vision_signed`; a relay forwards it
+# as it came, and a receiver shows and hands its agents only a verified one.
+VISION_DESCRIPTION_FIELDS = (
+    "vision_preimage_version", "message_id", "sender_node_id", "hash", "filename",
+    "vision_result", "vision_signature",
+)
+
+# A description longer than this is not one this node signs or accepts: the
+# senders cap it at service.MAX_VL_DESCRIPTION_CHARS before signing.
+MAX_SIGNED_VISION_CHARS = 4000
+
+
+def sign_vision_description(
+    *,
+    conversation_id: str,
+    message_id: str,
+    sender_node_id: str,
+    hash: str,
+    filename: str,
+    vision_result: str,
+) -> dict:
+    """The author's signed description of one image, or {} when this node cannot sign.
+
+    Empty, as `sign_file_description`, when there is no key or the key on disk
+    is not `sender_node_id`'s, and when the description or the hash is not one
+    a receiver would accept: an unsigned description is dropped on receipt,
+    which is safe.
+    """
+    from dpc_protocol.message_signing import VISION_PREIMAGE_VERSION, vision_content_hash
+
+    if not (_is_digest(hash) and isinstance(vision_result, str) and vision_result.strip()
+            and len(vision_result) <= MAX_SIGNED_VISION_CHARS):
+        return {}
+    signer = node_signer()
+    if signer is None or signer.node_id != sender_node_id:
+        return {}
+    fields = {
+        "message_id": message_id,
+        "sender_node_id": sender_node_id,
+        "hash": hash,
+        "filename": filename,
+        "vision_result": vision_result,
+    }
+    try:
+        signature = signer.sign_commit(vision_content_hash(conversation_id=conversation_id, **fields))
+    except Exception as e:  # noqa: BLE001
+        logger.warning("Could not sign the image description of %s: %s", filename, e)
+        return {}
+    return {"vision_preimage_version": VISION_PREIMAGE_VERSION, **fields, "vision_signature": signature}
+
+
+def vision_description_verdict(signed, conversation_id: Optional[str], *, message_id: Optional[str],
+                               sender_node_id: Optional[str], hash: Optional[str],
+                               filename: Optional[str]) -> str:
+    """FILE_VERIFIED / _UNVERIFIED / _LEGACY / _REJECTED for one signed image description.
+
+    The caller passes what it already trusts about the image: the message id,
+    author, hash and name of its verified file description. A signed
+    description for another image, message or author is rejected even when
+    its own signature is good, so a description cannot be moved onto a file
+    it was not written for.
+    """
+    from dpc_protocol.commit_integrity import CommitSigner
+    from dpc_protocol.crypto import is_valid_node_id
+    from dpc_protocol.message_signing import VISION_PREIMAGE_VERSION, vision_content_hash
+
+    if not isinstance(signed, dict) or signed.get("vision_preimage_version") != VISION_PREIMAGE_VERSION:
+        return FILE_LEGACY
+    author = signed.get("sender_node_id")
+    text = signed.get("vision_result")
+    signature = signed.get("vision_signature")
+    if not (is_valid_node_id(author) and isinstance(text, str) and text.strip()
+            and len(text) <= MAX_SIGNED_VISION_CHARS
+            and isinstance(signature, str) and signature and conversation_id):
+        return FILE_REJECTED
+    if (signed.get("message_id") != message_id or author != sender_node_id
+            or signed.get("hash") != hash or signed.get("filename") != filename
+            or not message_id or not _is_digest(hash)):
+        return FILE_REJECTED
+    content_hash = vision_content_hash(
+        conversation_id=conversation_id, message_id=message_id, sender_node_id=author,
+        hash=hash, filename=filename, vision_result=text,
+    )
+    try:
+        result = CommitSigner.verify_signature(author, content_hash, signature)
+    except Exception as e:  # noqa: BLE001 - bad base64, unreadable certificate
+        logger.warning("Image description check failed for %s: %s", author[:20], e)
+        return FILE_REJECTED
+    if result is True:
+        return FILE_VERIFIED
+    if result is None:
+        return FILE_UNVERIFIED
+    return FILE_REJECTED

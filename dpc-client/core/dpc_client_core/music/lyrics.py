@@ -137,6 +137,14 @@ CACHEABLE_RESULTS = FOUND_RESULTS + NEGATIVE_RESULTS
 
 # The stored source of transcribed lyrics: SPEC §4's word, already in schemas.LYRICS_SOURCES.
 TRANSCRIBE_SOURCE = "transcribe"
+
+# `[music] lyrics_transcriber`: which speech-recognition model the lyrics' Transcribe runs
+# (docs/GLOSSARY.md, "Speech-recognition model word"): `whisper` is the voice provider, today's
+# path; `qwen3_asr` and `gigaam_asr` are audio.cpp's families, run on the track's separated vocals
+# (`MusicCommandsMixin._music_transcribe_on_audiocpp`). Mike's call, team chat 850-858, 2026-12-19:
+# `whisper` for now; moving the default to `qwen3_asr` was put off past v0.32.0 (team chat 1283, 2026-12-25).
+LYRICS_TRANSCRIBERS = ("whisper", "qwen3_asr", "gigaam_asr")
+DEFAULT_LYRICS_TRANSCRIBER = "whisper"
 # The stored source of forced-aligned lyrics (verbatim known lines aligned to Whisper word timestamps).
 ALIGNED_SOURCE = "aligned"
 # Existing synced lyrics sources protected from silent overwrite without `overwrite_manual=True` (ADR-051).
@@ -343,6 +351,126 @@ def _finite(value: Any) -> Optional[float]:
     return v if math.isfinite(v) else None
 
 
+def _sample_rate_of(result: dict, rate: int) -> float:
+    sample_rate = result.get("sample_rate")
+    return sample_rate if isinstance(sample_rate, (int, float)) and not isinstance(sample_rate, bool) \
+        and math.isfinite(sample_rate) and sample_rate > 0 else rate
+
+
+def _timed_words(result: Any, rate: int) -> List[Tuple[str, float, float]]:
+    """`[(word, start_s, end_s)]` from an audio.cpp `asr` result's `words` (`{word, start_sample, end_sample}`), at the
+    result's `sample_rate` (else `rate`); a word without text or a whole-number start is left out."""
+    if not isinstance(result, dict):
+        return []
+    sample_rate = _sample_rate_of(result, rate)
+    words: List[Tuple[str, float, float]] = []
+    for item in result.get("words") if isinstance(result.get("words"), list) else []:
+        if not isinstance(item, dict):
+            continue
+        text = str(item.get("word") or "").strip()
+        start, end = _finite(item.get("start_sample")), _finite(item.get("end_sample"))
+        if text and start is not None:
+            words.append((text, start / sample_rate, (end if end is not None and end >= start else start) / sample_rate))
+    return words
+
+
+def words_from_audiocpp(result: Any, rate: int) -> List[dict]:
+    """`[{word, start, end}]` (seconds): the shape of the words Whisper answers with (`lyrics_align`,
+    `similar.heard_words`), from an audio.cpp `asr` result's `words`. The one place that adapts the answer for Align,
+    Auto-align and same-style's section words; `[]` when the model gave no word times."""
+    return [{"word": w, "start": round(a, 3), "end": round(b, 3)} for w, a, b in _timed_words(result, rate)]
+
+
+def segments_from_audiocpp(result: Any, rate: int) -> List[dict]:
+    """`[{start, end, text}]` (seconds) from an audio.cpp `asr` result, at the result's `sample_rate` (else `rate`,
+    the rate the audio was sent at). With `words` (`{word, start_sample, end_sample}`: GigaAM v4 asked for
+    `return_timestamps`, docs/models/gigaam_asr.md) the lines are cut from the words (`lines_from_words`); else
+    from `segments` (`{start_sample, end_sample, text}`, several sung lines each). A result with neither (Qwen3-ASR
+    without its forced aligner answers the text alone) gives `[]`, and the lyrics become unsynced lines. A segment
+    or word without a whole-number start, or with no text, is left out."""
+    if not isinstance(result, dict):
+        return []
+    sample_rate = _sample_rate_of(result, rate)
+    words = _timed_words(result, rate)
+    if words:
+        return lines_from_words(words)
+    if not isinstance(result.get("segments"), list):
+        return []
+    out: List[dict] = []
+    for seg in result["segments"]:
+        if not isinstance(seg, dict):
+            continue
+        text = str(seg.get("text") or "").strip()
+        start, end = _finite(seg.get("start_sample")), _finite(seg.get("end_sample"))
+        if not text or start is None:
+            continue
+        out.append({"start": start / sample_rate, "end": None if end is None else end / sample_rate, "text": text})
+    return out
+
+
+# Where a sung line ends, read from the gaps between recognised words (Mike, team chat 890 and 896, 2026-12-19:
+# lyrics lines come from the words' times and their punctuation, not from a voice-activity detector). Tried on
+# one 5:17 Russian vocal stem: 60 lines, none longer than `lyrics_filter.MAX_LINE_S`, against 64 from VAD phrases.
+LINE_GAP_S = 0.8        # a pause this long ends a line whatever the punctuation
+SENTENCE_GAP_S = 0.15   # after . ! ? a shorter pause is enough
+CLAUSE_GAP_S = 0.5      # after , ; : a middling one
+LINE_MIN_WORDS = 2      # a line is never one word cut off at its start ("I" / "am dying ...")
+_SENTENCE_END = ".!?…"
+_CLAUSE_END = ",;:"
+_CLOSERS = "\"'\u00bb\u201d\u2019\u203a)]}"   # closing quotes and brackets that follow a sentence's mark
+
+
+def _mark_of(word: str) -> str:
+    """The punctuation mark a word ends with, looking past closing quotes and brackets."""
+    return word.rstrip(_CLOSERS)[-1:]
+
+
+def _too_long(line: List[Tuple[str, float, float]]) -> bool:
+    return (line[-1][2] - line[0][1] > lyrics_filter.MAX_LINE_S
+            or sum(len(w[0]) for w in line) + len(line) - 1 > lyrics_filter.MAX_LINE_CHARS)
+
+
+def _cut_of(line: List[Tuple[str, float, float]]) -> int:
+    """The index after which a too long line is cut: the widest pause (punctuation counts 0.3 s more), both
+    parts keeping `LINE_MIN_WORDS` where the line allows it, the cut nearest the middle on a tie."""
+    n = len(line)
+    first, last = (LINE_MIN_WORDS - 1, n - LINE_MIN_WORDS - 1) if n >= 2 * LINE_MIN_WORDS else (0, n - 2)
+    return max(range(first, last + 1), key=lambda i: (
+        round(line[i + 1][1] - line[i][2] + (0.3 if _mark_of(line[i][0]) in _SENTENCE_END + _CLAUSE_END else 0.0), 3),
+        -abs(i + 1 - n / 2)))
+
+
+def lines_from_words(words: List[Tuple[str, float, float]]) -> List[dict]:
+    """`[{start, end, text}]` from `(word, start_s, end_s)` (put in order of start): a line ends at a pause of
+    `LINE_GAP_S`, or after a sentence's end at `SENTENCE_GAP_S`, or after a clause's at `CLAUSE_GAP_S`, once it
+    holds `LINE_MIN_WORDS`; a line still longer than `lyrics_filter.MAX_LINE_S` seconds or `MAX_LINE_CHARS`
+    characters (the filter would cut it by characters and lose the times) is cut at its widest pause
+    (punctuation counts 0.3 s more), again until each part fits."""
+    if not words:
+        return []
+    words = sorted(((w, s, max(s, e)) for w, s, e in words), key=lambda x: x[1])
+    lines: List[List[Tuple[str, float, float]]] = [[words[0]]]
+    for before, word in zip(words, words[1:]):
+        gap = word[1] - before[2]
+        mark = _mark_of(before[0])
+        ends = (gap >= LINE_GAP_S or (mark in _SENTENCE_END and gap >= SENTENCE_GAP_S)
+                or (mark in _CLAUSE_END and gap >= CLAUSE_GAP_S))
+        if ends and len(lines[-1]) >= LINE_MIN_WORDS:
+            lines.append([word])
+        else:
+            lines[-1].append(word)
+    fitted: List[List[Tuple[str, float, float]]] = []
+    todo = lines[::-1]
+    while todo:
+        line = todo.pop()
+        if len(line) < 2 or not _too_long(line):
+            fitted.append(line)
+            continue
+        cut = _cut_of(line) + 1
+        todo.extend((line[cut:], line[:cut]))   # the left part is popped first
+    return [{"start": line[0][1], "end": line[-1][2], "text": " ".join(w[0] for w in line)} for line in fitted]
+
+
 def lines_from_segments(segments: Any) -> List[dict]:
     """Timed `mp.lyrics/1` lines from `[{start, end, text}]` segments: one line per
     segment with text, whitespace collapsed, sorted by start; `t_end` kept when it is
@@ -370,9 +498,20 @@ def lines_from_segments(segments: Any) -> List[dict]:
 def _filter_plain_lines(lines: List[dict], report: Dict[str, Any]) -> Dict[str, Any]:
     """The text rules on lines that carry no times (a text-only provider), in place; every
     line gone keeps them all, as for timed ones. Returns the report with the count."""
-    kept = [line for line in lines if not lyrics_filter.is_hallucination_text(line["text"])]
+    kept: List[dict] = []
+    trimmed = 0
+    for line in lines:
+        if not lyrics_filter.is_hallucination_text(line["text"]):
+            kept.append(line)
+        elif lyrics_filter.drop_reason({"text": line["text"]}) == "phrase":
+            # A credit appended to sung words: the words before it stay.
+            before = lyrics_filter.trim_credit_text(line["text"])
+            if before is not None and not lyrics_filter.is_hallucination_text(before):
+                kept.append({**line, "text": before})
+                trimmed += 1
     if kept:
-        report = {**report, "dropped": report["dropped"] + len(lines) - len(kept)}
+        report = {**report, "dropped": report["dropped"] + len(lines) - len(kept),
+                  "trimmed": report.get("trimmed", 0) + trimmed}
         lines[:] = kept
     elif lines:
         report = {**report, "kept_raw": True}
@@ -401,7 +540,7 @@ def transcript_lyrics(track_hash: str, result: Any) -> Tuple[dict, Dict[str, Any
     model = str(result["model"]) if result.get("model") else None
     stored_filter = {"version": report["version"], "dropped": report["dropped"], "kept_raw": report["kept_raw"],
                      "split_by_words": report["split_by_words"], "split_proportional": report["split_proportional"],
-                     "words": report["words"]}
+                     "words": report["words"], "trimmed": report.get("trimmed", 0)}
     if report.get("words_unavailable"):
         # The model refused word timestamps and the provider fell back to segments: the lines' times
         # are the segments', not the words'. Stored only when true.

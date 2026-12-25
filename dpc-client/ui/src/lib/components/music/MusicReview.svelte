@@ -20,7 +20,9 @@
   scores and issues once a judge has run. **Judge** (only when the core has a judge alias configured,
   `get_music_job_qc.judge_alias`) asks the audio judge on demand; **Measure QA** measures stage 1 for a
   take that is "not measured" (a take made before QA). Takes are shown in the core's display order only
-  when ranking is on, otherwise in variant order. QC is advice: it never blocks Keep or Discard.
+  when ranking is on, otherwise in variant order; a same-style take on yue2 shows the share of the lyrics'
+  words Whisper heard in it (`qc.lyrics_heard`), and that job's takes are ranked by it. QC is advice: it
+  never blocks Keep or Discard.
 
   Keep marks the take accepted, with an optional add-to-playlist (there is no track rename
   in the library yet). Discard and "None of these" need a reason (MusicReasonBox).
@@ -51,6 +53,7 @@
     jobSourceTrackId,
     ORIGINAL_NAME,
     REGION_CONTEXT_S,
+    jobAttribution,
     jobStateText,
     levelMatch,
     reasonPayload,
@@ -94,7 +97,7 @@
     musicTrackLoudness,
     rejectAllTakes,
   } from '$lib/services/musicJobs';
-  import { judgeOffered, lastAttemptLine, measureQaOffered, orderTakes, qcIssueCount, qcLine, qcUnavailableText } from '$lib/utils/musicQc';
+  import { judgeOffered, lastAttemptLine, lyricsHeardLine, measureQaOffered, orderTakes, qcIssueCount, qcLine, qcUnavailableText } from '$lib/utils/musicQc';
   import MusicReasonBox from './MusicReasonBox.svelte';
   import MusicComments from './MusicComments.svelte';
   import MusicWaveform from './MusicWaveform.svelte';
@@ -591,6 +594,7 @@
           <div class="take-head">
             <span class="take-letter">{takeLetter(i)}</span>
             <span class="track-title">{t.title}</span>
+            {#if t.stem}<span class="tag stem">{t.stem === 'vocal' ? 'Vocal' : t.stem === 'accompaniment' ? 'Accompaniment' : t.stem}</span>{/if}
             {#if t.decision !== 'pending'}<span class="tag" class:warn={t.decision === 'rejected'}>{takeDecisionText(t)}</span>{/if}
             {#if lm.matched && (lm.db[i] ?? 0) <= -0.05}<span class="tag">{formatDb(lm.db[i])} dB</span>{/if}
             <span class="tag qa" class:ok={qa.kind === 'passed'} class:warn={qa.kind === 'failed'} title={qa.details.join(' | ')}>{qa.label}</span>
@@ -610,7 +614,14 @@
             {#if ql.kind === 'done' && t.qc?.reasons}<p class="muted tiny qc-reasons">{t.qc.reasons}</p>{/if}
             {#if lastAttemptLine(t.qc)}<p class="muted tiny qc-attempt">{lastAttemptLine(t.qc)}</p>{/if}
           {/if}
+          {#if lyricsHeardLine(t.qc)}<p class="muted tiny" title={t.qc?.lyrics_heard?.reason ?? ''}>{lyricsHeardLine(t.qc)}</p>{/if}
           <p class="muted tiny">{takeInfo(t)}</p>
+          {#if jobAttribution(job)}
+            {@const credit = jobAttribution(job)!}
+            <!-- ACE Music's licence, section 3: a visible, clickable credit where its music is played. -->
+            <p class="tiny take-credit" data-ace-music-credit>Made with
+              <a href={credit.url} target="_blank" rel="noopener noreferrer">{credit.text}</a></p>
+          {/if}
           {#if judgeOffered(jobQc) || measureQaOffered(qa.kind)}
             <div class="take-actions qc-actions">
               {#if measureQaOffered(qa.kind)}
@@ -689,6 +700,8 @@
 </section>
 
 <style>
+  .take-credit { margin: 0; color: #c9d1d9; }
+  .take-credit a { color: #58a6ff; text-decoration: underline; }
   /* The judge line under a take's QA badge (the other review classes live in MusicCreate.svelte). */
   .qc-line { display: flex; flex-wrap: wrap; gap: 4px 8px; align-items: baseline; margin: 2px 0 0; font-size: 12px; color: #c9d1d9; }
   .qc-line.fail { color: #f0c674; }

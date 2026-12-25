@@ -190,11 +190,15 @@ async def test_the_runner_stores_each_takes_loudness(home, monkeypatch):
     measured = []
 
     def meter(flac):
+        if flac.name.endswith(".wav.part"):   # the engine's WAV, measured once before it is levelled (take_level.py)
+            quiet = "_v2" in flac.name        # v1 is at the target and left alone; v2 is quiet and gets a gain
+            return {"lufs_i": -20.0 if quiet else -14.0, "lra": 2.0, "true_peak_dbtp": -10.0 if quiet else -2.0,
+                    "measured_by": MEASURED_BY, "measured_at": "2026-11-21T20:00:00Z"}
         measured.append(flac.name.removesuffix(".part"))
         # The staged FLAC: measured before the file is final so the provenance record, written into
         # the file once, can hold the loudness (PROVENANCE §2 phenotype).
         assert flac.is_file() and flac.name.endswith(".flac.part")
-        return {"lufs_i": -12.0 - len(measured), "lra": 2.0, "true_peak_dbtp": -1.0,
+        return {"lufs_i": -14.1, "lra": 2.0, "true_peak_dbtp": -4.1,
                 "measured_by": MEASURED_BY, "measured_at": "2026-11-21T20:00:00Z"}
     async with Rig(home, loudness_meter=meter) as rig:
         job = rig.store.create_job("generate_from_text", from_text(variants=2))
@@ -202,8 +206,9 @@ async def test_the_runner_stores_each_takes_loudness(home, monkeypatch):
         job = await rig.wait_for(job["id"], DONE)
         assert job["state"] == js.REVIEW, job["state_reason"]
         takes = rig.store.list_takes(job["id"])
-        assert measured == ["indie-rock-warm-guitars_v1.flac", "indie-rock-warm-guitars_v2.flac"]
-        assert [t["loudness"]["lufs_i"] for t in takes] == [-13.0, -14.0]
+        # An unlevelled take holds the PCM measured before, so only the levelled one is measured again (team chat 887).
+        assert measured == ["indie-rock-warm-guitars_v2.flac"]
+        assert [t["loudness"]["lufs_i"] for t in takes] == [-14.0, -14.1]
 
 
 @pytest.mark.asyncio
@@ -234,11 +239,10 @@ async def test_the_real_ffmpeg_measures_the_real_flac(home, monkeypatch):
         job = await rig.wait_for(job["id"], DONE)
         assert job["state"] == js.REVIEW, job["state_reason"]
         loud = rig.store.list_takes(job["id"])[0]["loudness"]
-        # The fake engine's audio is 50 ms of a 0.3 sine: shorter than one gating block,
-        # so ebur128 reports its -70 LUFS floor; the true peak is the sine's.
+        # The fake audio.cpp engine emits a quiet constant WAV (sample = seed % 1000 / 32768 ≈ -57.8 dBTP).
         assert loud["measured_by"] == "ffmpeg ebur128"
-        assert loud["lufs_i"] == -70.0
-        assert -11.5 < loud["true_peak_dbtp"] < -9.5
+        assert loud["lufs_i"] is not None
+        assert loud["true_peak_dbtp"] is not None and -60.0 < loud["true_peak_dbtp"] < -55.0
 
 
 # -- the command --------------------------------------------------------------------

@@ -2,11 +2,10 @@ import { describe, it, expect } from 'vitest';
 import {
     allowedValue,
     EMBEDDING_DEVICES,
-    formatWhisperIdleSeconds,
+    formatIdleSeconds,
     GLINER_DEVICES,
     KG_BACKENDS,
     parseIdleSeconds,
-    parseWhisperIdleSeconds,
 } from './backgroundModels';
 
 describe('the option lists', () => {
@@ -37,37 +36,37 @@ describe('allowedValue', () => {
     });
 });
 
-describe('whisper_idle_s helpers', () => {
+describe('the idle seconds helpers', () => {
     it('formats valid finite numbers and falls back cleanly', () => {
-        expect(formatWhisperIdleSeconds(30)).toBe('30');
-        expect(formatWhisperIdleSeconds(0)).toBe('0');
-        expect(formatWhisperIdleSeconds(12.5)).toBe('12.5');
-        expect(formatWhisperIdleSeconds(' 45 ')).toBe('45');
-        expect(formatWhisperIdleSeconds('')).toBe('30');
-        expect(formatWhisperIdleSeconds(-5)).toBe('30');
-        expect(formatWhisperIdleSeconds('bad')).toBe('30');
-        expect(formatWhisperIdleSeconds(null)).toBe('30');
+        expect(formatIdleSeconds(30)).toBe('30');
+        expect(formatIdleSeconds(0)).toBe('0');
+        expect(formatIdleSeconds(12.5)).toBe('12.5');
+        expect(formatIdleSeconds(' 45 ')).toBe('45');
+        expect(formatIdleSeconds('')).toBe('30');
+        expect(formatIdleSeconds(-5)).toBe('30');
+        expect(formatIdleSeconds('bad')).toBe('30');
+        expect(formatIdleSeconds(null)).toBe('30');
     });
 
     it('accepts non-negative numbers and refuses empty, non-numeric, or negative values', () => {
-        expect(parseWhisperIdleSeconds('30')).toEqual({ ok: true, value: 30 });
-        expect(parseWhisperIdleSeconds('0')).toEqual({ ok: true, value: 0 });
-        expect(parseWhisperIdleSeconds(' 12.5 ')).toEqual({ ok: true, value: 12.5 });
-        expect(parseWhisperIdleSeconds(45)).toEqual({ ok: true, value: 45 });
+        expect(parseIdleSeconds('30', 'gliner_idle_s')).toEqual({ ok: true, value: 30 });
+        expect(parseIdleSeconds('0', 'gliner_idle_s')).toEqual({ ok: true, value: 0 });
+        expect(parseIdleSeconds(' 12.5 ', 'gliner_idle_s')).toEqual({ ok: true, value: 12.5 });
+        expect(parseIdleSeconds(45, 'gliner_idle_s')).toEqual({ ok: true, value: 45 });
 
-        expect(parseWhisperIdleSeconds('')).toEqual({
+        expect(parseIdleSeconds('', 'gliner_idle_s')).toEqual({
             ok: false,
-            error: 'whisper_idle_s cannot be empty (enter 0 or a positive number of seconds).',
+            error: 'gliner_idle_s cannot be empty (enter 0 or a positive number of seconds).',
         });
-        expect(parseWhisperIdleSeconds('   ').ok).toBe(false);
-        expect(parseWhisperIdleSeconds('abc').ok).toBe(false);
-        expect(parseWhisperIdleSeconds('-1').ok).toBe(false);
-        expect(parseWhisperIdleSeconds(Number.NaN).ok).toBe(false);
-        expect(parseWhisperIdleSeconds(Number.POSITIVE_INFINITY).ok).toBe(false);
+        expect(parseIdleSeconds('   ', 'gliner_idle_s').ok).toBe(false);
+        expect(parseIdleSeconds('abc', 'gliner_idle_s').ok).toBe(false);
+        expect(parseIdleSeconds('-1', 'gliner_idle_s').ok).toBe(false);
+        expect(parseIdleSeconds(Number.NaN, 'gliner_idle_s').ok).toBe(false);
+        expect(parseIdleSeconds(Number.POSITIVE_INFINITY, 'gliner_idle_s').ok).toBe(false);
     });
 });
 
-describe('parseIdleSeconds names the key it checks (gliner_idle_s beside whisper_idle_s)', () => {
+describe('parseIdleSeconds names the key it checks (gliner_idle_s beside embedding_idle_s)', () => {
     it('accepts the same values for gliner_idle_s and names that key when it refuses', () => {
         expect(parseIdleSeconds(' 30 ', 'gliner_idle_s')).toEqual({ ok: true, value: 30 });
         expect(parseIdleSeconds(0, 'gliner_idle_s')).toEqual({ ok: true, value: 0 });
@@ -79,9 +78,9 @@ describe('parseIdleSeconds names the key it checks (gliner_idle_s beside whisper
             ok: false,
             error: 'gliner_idle_s must be a non-negative number (0 = never).',
         });
-        expect(parseWhisperIdleSeconds('-1')).toEqual({
+        expect(parseIdleSeconds('-1', 'embedding_idle_s')).toEqual({
             ok: false,
-            error: 'whisper_idle_s must be a non-negative number (0 = never).',
+            error: 'embedding_idle_s must be a non-negative number (0 = never).',
         });
     });
 

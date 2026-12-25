@@ -37,11 +37,15 @@ export interface TakeQc {
     issues?: TakeQcIssue[];
     reasons?: string;
     confidence?: number | null;
+    /** A same-style take on yue2: the share of the lyrics' distinct words Whisper heard in it (core
+     *  similar.py); the job's takes are ranked by it. */
+    lyrics_heard?: { status: 'measured' | 'not_measured' | string; value?: number | null; heard?: number;
+                     total?: number; reason?: string } | null;
 }
 
 /** `get_music_job_qc`: the ranking state, the configured judge alias (null: none) and the display order. */
 export interface JobQc {
-    ranking: { status: 'on' | 'off' | string; reason?: string };
+    ranking: { status: 'on' | 'off' | string; by?: 'lyrics_heard' | 'judge' | string; reason?: string };
     judge_alias: string | null;
     order: string[];
     caveat?: string;
@@ -113,6 +117,19 @@ export function lastAttemptLine(qc: TakeQc | null | undefined): string | null {
     const when = (att.at ?? '').trim();
     const who = [when, (att.alias ?? '').trim()].filter(Boolean).join(', ');
     return `Latest judge attempt failed${who ? ` (${who})` : ''}: ${reason}`;
+}
+
+/** A same-style take's share of the lyrics' words Whisper heard (`qc.lyrics_heard`) as one line, or null when the
+ *  take has none: `Lyrics heard 97% (44 of 45 words)`, the percent never rounded up. */
+export function lyricsHeardLine(qc: TakeQc | null | undefined): string | null {
+    const h = qc?.lyrics_heard;
+    if (!h) return null;
+    if (h.status === 'measured' && num(h.value)) {
+        const counts = num(h.heard) && num(h.total) ? ` (${h.heard} of ${h.total} words)` : '';
+        return `Lyrics heard ${Math.floor(h.value * 100)}%${counts}`;
+    }
+    const reason = (h.reason ?? '').trim();
+    return `Lyrics heard: not measured${reason ? ` (${reason})` : ''}`;
 }
 
 /** The small error line when `get_music_job_qc` failed: the Judge button and the ranked order depend on it. */

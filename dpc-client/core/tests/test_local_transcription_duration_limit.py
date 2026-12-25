@@ -85,7 +85,7 @@ class _FakeLocalWhisper:
     def is_model_loaded(self) -> bool:
         return True
 
-    def expected_seconds(self, audio_s):
+    def expected_seconds(self, audio_s, song=False):
         return None if audio_s is None else float(audio_s) / 10.0
 
     async def transcribe(self, path, release_if_loaded_here=False, **kwargs):

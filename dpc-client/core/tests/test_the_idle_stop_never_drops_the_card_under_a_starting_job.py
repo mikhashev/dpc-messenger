@@ -21,7 +21,6 @@ from dpc_client_core.music import job_schemas as js
 
 from tests._acestep_helpers import Rig, free_env, from_text, install_fake_engine, make_engine, wait_until
 from tests._card_lease_helpers import BOUND, fast, holding, nothing_left, until, whisper  # noqa: F401
-from tests._yue2_helpers import install_fake_yue2, make_yue2, yue2_env
 
 
 @pytest.fixture
@@ -64,7 +63,7 @@ def _gate_stop_wait(monkeypatch, engine, proc):
 
 @pytest.mark.asyncio
 async def test_idle_unload_waiting_in_proc_wait_keeps_the_card_when_in_use_enters_and_starts(ace, monkeypatch):
-    engine = make_engine(ace, settings={"acestep_idle_stop_s": "0.1"})
+    engine = make_engine(ace, settings={"audiocpp_idle_stop_s": "0.1"})
     allow_exit = asyncio.Event()
     try:
         await asyncio.wait_for(engine.start(), 30)
@@ -92,7 +91,7 @@ async def test_idle_unload_waiting_in_proc_wait_keeps_the_card_when_in_use_enter
         await asyncio.wait_for(job, 30)
         assert started_ok is True
         assert engine.alive() and engine.state == "running"
-        assert holding() == ["music:acestep"]
+        assert holding() == ["music:audiocpp"]
 
         # The new child also gets a working idle timer that unloads once idle again.
         await wait_until(lambda: not engine.alive(), timeout=10)
@@ -106,7 +105,7 @@ async def test_idle_unload_waiting_in_proc_wait_keeps_the_card_when_in_use_enter
 
 @pytest.mark.asyncio
 async def test_idle_loop_rechecks_busy_under_the_lock_before_stopping(ace, monkeypatch):
-    engine = make_engine(ace, settings={"acestep_idle_stop_s": "0.1"})
+    engine = make_engine(ace, settings={"audiocpp_idle_stop_s": "0.1"})
     try:
         await asyncio.wait_for(engine.start(), 30)
         proc = engine._proc
@@ -143,7 +142,7 @@ async def test_idle_loop_rechecks_busy_under_the_lock_before_stopping(ace, monke
 
 @pytest.mark.asyncio
 async def test_idle_loop_stands_down_when_draining_starts_before_lock(ace, monkeypatch):
-    engine = make_engine(ace, settings={"acestep_idle_stop_s": "0.1"})
+    engine = make_engine(ace, settings={"audiocpp_idle_stop_s": "0.1"})
     try:
         await asyncio.wait_for(engine.start(), 30)
         lock = engine._the_lock()
@@ -179,7 +178,7 @@ async def test_idle_loop_stands_down_when_draining_starts_before_lock(ace, monke
 @pytest.mark.asyncio
 async def test_runner_job_completes_when_arriving_during_idle_unload_proc_wait(ace, monkeypatch):
     allow_exit = asyncio.Event()
-    async with Rig(ace, start_runner=False, engine_settings={"acestep_idle_stop_s": "0.1"}) as rig:
+    async with Rig(ace, start_runner=False, engine_settings={"audiocpp_idle_stop_s": "0.1"}) as rig:
         try:
             await asyncio.wait_for(rig.engine.start(), 30)
             in_wait, allow_exit = _gate_stop_wait(monkeypatch, rig.engine, rig.engine._proc)
@@ -202,7 +201,7 @@ async def test_runner_job_completes_when_arriving_during_idle_unload_proc_wait(a
 
 @pytest.mark.asyncio
 async def test_contender_waiting_during_idle_unload_proc_wait_still_gets_the_released_card(ace, monkeypatch, fast):
-    engine = make_engine(ace, settings={"acestep_idle_stop_s": "0.1"})
+    engine = make_engine(ace, settings={"audiocpp_idle_stop_s": "0.1"})
     allow_exit = asyncio.Event()
     try:
         await asyncio.wait_for(engine.start(), 30)
@@ -219,31 +218,6 @@ async def test_contender_waiting_during_idle_unload_proc_wait_still_gets_the_rel
         assert holding() == ["whisper:turbo"]
         assert not engine.alive() and not engine.card_lease.granted
         w.lease.release("test")
-    finally:
-        allow_exit.set()
-        await engine.shutdown()
-    await nothing_left()
-
-
-@pytest.mark.asyncio
-async def test_yue2_backbone_restart_during_idle_unload_proc_wait_keeps_the_card(tmp_path, monkeypatch):
-    yue2_env(monkeypatch)
-    home = tmp_path / "dpc"
-    install_fake_yue2(home, backbones=("stock", "rs-tw"))
-    engine = make_yue2(home, settings={"yue2_idle_stop_s": "0.1"})
-    allow_exit = asyncio.Event()
-    try:
-        await asyncio.wait_for(engine.start(backbone="stock"), 30)
-        in_wait, allow_exit = _gate_stop_wait(monkeypatch, engine, engine._proc)
-        await asyncio.wait_for(in_wait.wait(), 10)
-
-        restart = asyncio.create_task(engine.start(backbone="rs-tw"))
-        await until(lambda: engine.card_lease._starting)
-        await asyncio.sleep(0.05)
-        allow_exit.set()
-
-        await asyncio.wait_for(restart, 30)
-        assert engine.alive() and engine.running_backbone == "rs-tw" and engine.card_lease.granted
     finally:
         allow_exit.set()
         await engine.shutdown()

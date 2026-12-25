@@ -8,7 +8,7 @@ Ruach voice adapters, an engine this code has not heard of) is `unknown`.
 """
 
 from dpc_client_core.music import provenance as prov
-from dpc_client_core.music.yue2 import DEFAULT_INSTRUMENTAL_ADAPTER
+from dpc_client_core.music.yue2_adapters import DEFAULT_INSTRUMENTAL_ADAPTER
 
 INSTRUMENTAL = {"name": "YuE2-instrumental-cot-full-loras",
                 "source": {"file": "ar_lora_inst_v3abc.bf16.safetensors", "bytes": 1, "sha256": "sha256:" + "0" * 64}}
@@ -74,3 +74,17 @@ def test_the_licence_changes_no_id_and_the_library_summary_carries_the_key():
     assert "licence_key" not in prov.summarize(rec)
     rec["licence"] = {"key": "mit", "non_commercial": "yes"}
     assert prov.summarize(rec)["non_commercial"] is None
+
+
+def test_music_flamingos_nvidia_licence_reads_as_non_commercial_and_a_neighbouring_licence_does_not():
+    nvidia = prov.licence_record("audio.cpp", models={
+        "describer": {"name": "Music Flamingo 2601", "file": "music-flamingo-2601-q8_0.gguf",
+                      "licence": "nvidia-oneway-noncommercial"}})
+    assert nvidia["non_commercial"] is True and "nvidia-oneway-noncommercial" in nvidia["key"]
+    assert "nvidia-oneway-noncommercial" in prov.NON_COMMERCIAL_LICENCES
+    mit = prov.licence_record("audio.cpp", models={
+        "separator": {"name": "Mel-Band RoFormer", "file": "mel-band-roformer-f16.gguf", "licence": "mit"}})
+    assert mit["non_commercial"] is False
+    # A derived take keeps it: a parent under the NVIDIA licence makes its child non-commercial too.
+    child = prov._with_parent_licence(mit, "nvidia-oneway-noncommercial", parent_name="Music Flamingo")
+    assert child["non_commercial"] is True

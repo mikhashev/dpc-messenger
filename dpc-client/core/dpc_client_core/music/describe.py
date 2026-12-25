@@ -7,10 +7,21 @@ takes sensible and its scores flat (10 of 10 on every take, ai-studio `measureme
 so nothing here scores, orders or judges. The answer fills what the person did not type: the style when the caption
 is empty, and each Keep box checked with no value (`params.keep_from_source`). A typed value always wins.
 
-**The describer** is the alias `[music] describe_alias` names (`DPC_MUSIC_DESCRIBE_ALIAS`): by default
-`music_flamingo` when that alias is a loaded provider, else none; `none` (or `off`) turns it off. It must be an
-audio-capable llama-server alias (`supports_audio`, `generate_with_audio`), the judge's engine (`qc.py`); its first
-call starts the child through the card lease like any local engine, so it waits for a card a running engine holds.
+**The describer** runs solely on Music Flamingo 2601 on audio.cpp (ADR-058; the llama-server describer path has been
+retired). `[music] describe_alias` (`DPC_MUSIC_DESCRIBE_ALIAS`) chooses: `auto` (the default; `audiocpp` is accepted as
+an alias for `auto`) to describe with Music Flamingo 2601 on audio.cpp, or `none` (`""`, `off`, `false`, `0` also turn
+it off). A legacy or custom provider alias in `config.ini` (such as `music_flamingo`) is never rewritten and never
+silently replaced with `auto`: Describe stays disabled (`no_describer`) with a reason instructing the person to set
+`auto`.
+
+**On audio.cpp** (ADR-058): the describer is Music Flamingo 2601, the audio.cpp
+package `music_flamingo_2601` (`audiocpp.py`), asked through `POST /v1/tasks/run` with a 16 kHz mono WAV and
+`options.instruct` (the question) and `options.max_tokens`; it answers `text`. `AudioCppDescriber` quacks as the
+provider `describe_audio` reads, so the windows, the two turns, the parse and the cache are the same. What audio.cpp
+lacks is a conversation and a grammar: the earlier turn goes into the instruction as text (`audiocpp_instruction`),
+and the JSON is asked for in words, held only by `parse_describe_answer` (a code fence is stripped there, the
+answer that is not the schema's fails with the reason). Whether the folded turn keeps the 9 of 9 the real earlier turn
+had is not measured. The source is heard whole up to the model's 20 minutes (`AUDIOCPP_CONTEXT`), else in windows.
 
 **Two turns, held to a schema.** The first turn is the model card's own free description (`describe_free_prompt`),
 the second the fixed prompt (no text of the person's or of the track's goes into either) with `response_format`
@@ -29,7 +40,7 @@ not parse is a failed description with the reason, never a guess.
 **The answer is data.** It is the model's text about a recording anyone could have made, so it is treated like the
 person's own caption: every string is cleaned before it is stored or sent (`clean_text`: no control characters, no
 line breaks, no brackets of any kind, no marker brackets, white space made single, cut to its bound). It reaches
-yue2.cpp only as the `style` line (a tag list, never an instruction), and a judge that later reads the job's style
+YuE2 only as the `style` line (a tag list, never an instruction), and a judge that later reads the job's style
 fences it as data (`qc._quoted`).
 
 **How much audio fits.** Music Flamingo costs about 25 prompt tokens per audio second (measured 2026-11-26: 1915
@@ -49,6 +60,7 @@ description asked for alone (`free_answer_blank`) is not kept either, for a read
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import logging
@@ -63,6 +75,7 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from . import job_schemas as js
+from .audiocpp import MUSIC_FLAMINGO_MAX_AUDIO_S, _without_paths
 from .store import music_dir_of
 
 logger = logging.getLogger(__name__)
@@ -70,7 +83,6 @@ logger = logging.getLogger(__name__)
 DESCRIBE_SCHEMA = "dpc.music-describe/2"
 DESCRIBE_PAYLOAD = "describe.result.json"
 DESCRIBE_DIR_NAME = "describe"
-DEFAULT_DESCRIBE_ALIAS = "music_flamingo"
 DESCRIBE_OFF_WORDS = ("", "none", "off", "false", "0")
 DESCRIBE_SCHEMA_NAME = "music_source_description"
 DONE, FAILED, SKIPPED = "done", "failed", "skipped"
@@ -97,6 +109,23 @@ DEFAULT_CONTEXT = 16384
 WINDOW_S = 120.0
 MAX_WINDOWS = 3
 DECODE_RATE = 16000                # what the audio encoder hears (a Whisper-type encoder at 16 kHz mono)
+# The describer on audio.cpp (module docstring). `describe_alias audiocpp` is accepted as an alias for `auto`, and a record's `alias` says it (the report's `alias` is None).
+AUDIOCPP_ALIAS = "audiocpp"
+DESCRIBE_AUTO_WORDS = ("auto", AUDIOCPP_ALIAS)
+# What the package's file is called in a record's `model` (`audiocpp.MUSIC_FLAMINGO_PACKAGE`).
+AUDIOCPP_MODEL = "music-flamingo-2601-q8_0"
+# The model's audio limit is 20 minutes (`audiocpp.MUSIC_FLAMINGO_MAX_AUDIO_S`, 1200 * 16000 samples) and its text
+# context 32768 positions (the checkpoint's `max_position_embeddings`). `plan_windows` hears a source whole while its
+# audio, the prompts and the two answers fit the window it is told: the 20 minutes' tokens less `AUDIOCPP_MARGIN_S`
+# plus the same reserves, inside 32768. The margin keeps a source that sits on the limit (an MP3 whose decode carries
+# encoder padding past its probed length) in windows rather than refused by the server.
+AUDIOCPP_MARGIN_S = 1.0
+AUDIOCPP_CONTEXT = (int((MUSIC_FLAMINGO_MAX_AUDIO_S - AUDIOCPP_MARGIN_S) * AUDIO_TOKENS_PER_S) + PROMPT_RESERVE_TOKENS
+                    + DESCRIBE_FREE_MAX_TOKENS + DESCRIBE_MAX_TOKENS)
+# The longest answer text parsed at all: every string and list of the schema is bounded (a few KiB at most), so more
+# than this is not an answer of the schema's, and `ast.literal_eval` is not asked to chew it.
+ANSWER_MAX_CHARS = 64 * 1024
+AUDIOCPP_RUN_TIMEOUT_S = 900.0     # one call's bound: the audio's prefill, the answer, and (first call) the load is added
 DECODE_TIMEOUT_S = 300.0
 
 _SAFE_HASH = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
@@ -189,17 +218,40 @@ def _clean_list(value: Any) -> List[str]:
     return out[:TAGS_MAX]
 
 
+_FENCE = re.compile(r"```(?:(?:json|python|py)\b)?\s*(.*?)\s*```", re.DOTALL | re.IGNORECASE)
+
+
 def _whole_object(text: str) -> Any:
     inner = (text or "").strip()
-    fence = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", inner, re.DOTALL)
+    fence = _FENCE.fullmatch(inner)
     if fence:
         inner = fence.group(1).strip()
     if not inner:
         raise DescribeError("failed", "the describer's answer is empty")
+    if len(inner) > ANSWER_MAX_CHARS:
+        raise DescribeError("failed", f"the describer's answer is {len(inner)} characters, more than the "
+                                      f"{ANSWER_MAX_CHARS} a description of the schema's size takes")
     try:
         return json.loads(inner)
-    except json.JSONDecodeError as exc:
-        raise DescribeError("failed", f"the describer's JSON does not parse: {exc.msg} at char {exc.pos}") from None
+    except (ValueError, RecursionError) as exc:
+        # Not only `JSONDecodeError`: a number of more than 4300 digits is a plain ValueError, and a deep nesting a
+        # RecursionError, both within the size bound above; every one of them ends in `DescribeError`.
+        # A model with no grammar (Music Flamingo on audio.cpp) may answer the object in Python's own spelling
+        # (single quotes): read as literals only, never evaluated as code. A literal that is no dict of text keys
+        # (`{[]: 1}` is a TypeError, `{1: 2}` has a number for a key) is no answer either.
+        try:
+            obj = ast.literal_eval(inner)
+        except (ValueError, SyntaxError, TypeError, MemoryError, RecursionError):
+            obj = None
+        if isinstance(obj, dict) and all(isinstance(k, str) for k in obj):
+            return obj
+        if isinstance(exc, json.JSONDecodeError):
+            why = f"{exc.msg} at char {exc.pos}"
+        elif isinstance(exc, RecursionError):
+            why = "it is nested too deeply"
+        else:
+            why = "a number in it is too long"
+        raise DescribeError("failed", f"the describer's JSON does not parse: {why}") from None
 
 
 def parse_describe_answer(text: str) -> Dict[str, Any]:
@@ -208,7 +260,7 @@ def parse_describe_answer(text: str) -> Dict[str, Any]:
     obj = _whole_object(text)
     want = set(describe_schema()["required"])
     if not isinstance(obj, dict) or set(obj) != want:
-        got = sorted(obj) if isinstance(obj, dict) else type(obj).__name__
+        got = sorted(map(str, obj)) if isinstance(obj, dict) else type(obj).__name__
         raise DescribeError("failed", f"the describer's answer has keys {got}, not {sorted(want)}")
     for k in ("genre", "key", "time_signature", "mood", "style"):
         if not isinstance(obj[k], str):
@@ -459,7 +511,7 @@ def _already_mentioned(caption_text: str, parts: Sequence[str], key: str, value:
 
 
 def merged_style(params: Mapping[str, Any], answer: Optional[Mapping[str, Any]]) -> Tuple[str, Dict[str, Any]]:
-    """The style a same-style song on yue2.cpp sends, and what was done: the person's caption when typed, else
+    """The style a same-style song on YuE2 sends, and what was done: the person's caption when typed, else
     the description's style line; then typed `params.keep` values (winning over the describer and
     `keep_from_source`, updating conflicting tags and avoiding duplicates); then each remaining
     `keep_from_source` value the description gives, as the form's Keep words, unless the style already names it.
@@ -609,9 +661,13 @@ def ffmpeg_window_decoder(ffmpeg: Optional[str] = None) -> Decoder:
         except subprocess.TimeoutExpired:
             raise DescribeError("decode_failed", f"decoding the source took longer than {DECODE_TIMEOUT_S:g} s")
         except OSError as exc:
-            raise DescribeError("decode_failed", f"ffmpeg could not be run: {exc}")
+            # The error names the executable and may name the files: cleaned as the stderr is.
+            raise DescribeError("decode_failed", "ffmpeg could not be run: "
+                                                 + _without_paths(f"{type(exc).__name__}: {exc}", src, dest, exe))
         if result.returncode != 0 or not dest.is_file():
-            err = (result.stderr or b"").decode("utf-8", errors="replace").strip()[-300:]
+            # Cleaned whole, then cut: a cut first could leave the tail of a path the cleaning no longer knows.
+            err = _without_paths((result.stderr or b"").decode("utf-8", errors="replace"), src, dest,
+                                 exe).strip()[-300:]
             raise DescribeError("decode_failed", f"ffmpeg could not decode the source (rc {result.returncode}): {err}")
     return decode
 
@@ -660,8 +716,7 @@ async def describe_audio(provider: Any, alias: str, source: Path, *, source_s: f
     supports = getattr(provider, "supports_audio", None)
     generate = getattr(provider, "generate_with_audio", None)
     if not callable(supports) or not callable(generate) or not supports():
-        raise DescribeError("no_audio", f"alias {alias!r} takes no audio (a llama-server alias with mmproj_kind audio "
-                                        "is the describer's engine)")
+        raise DescribeError("no_audio", f"describer {alias!r} does not accept audio")
     decode = decode or ffmpeg_window_decoder()
     windows = plan_windows(float(source_s), _context_of(provider))
     whole = len(windows) == 1 and windows[0][0] == 0.0
@@ -693,7 +748,8 @@ async def describe_audio(provider: Any, alias: str, source: Path, *, source_s: f
                 text = await generate(json_prompt, wav, max_tokens=DESCRIBE_MAX_TOKENS, temperature=0.0,
                                       response_format=describe_response_format(), **extra)
             except Exception as exc:
-                raise DescribeError("failed", f"{type(exc).__name__}: {exc}"[:500]) from exc
+                # The reason reaches a peer and the log: an engine's or ffmpeg's message may quote the files it was given.
+                raise DescribeError("failed", _without_paths(f"{type(exc).__name__}: {exc}", source, wav, work_dir)[:500]) from exc
         finally:
             try:
                 wav.unlink()
@@ -712,6 +768,96 @@ async def describe_audio(provider: Any, alias: str, source: Path, *, source_s: f
     if free_answer_blank:
         record["free_answer_blank"] = True
     return record
+
+
+# -- the describer on audio.cpp -------------------------------------------------------------------
+
+
+def audiocpp_instruction(prompt: str, *, response_format: Optional[Mapping[str, Any]] = None,
+                         earlier_turn: Optional[Mapping[str, Any]] = None) -> str:
+    """The one instruction audio.cpp's Music Flamingo takes (`options.instruct`) for what the llama-server provider
+    takes as a conversation: the earlier turn (the free description and the question it answered) is written into the
+    instruction, and a `response_format` becomes words, for audio.cpp has no grammar (module docstring). Nothing here
+    comes from the person or the track but the model's own earlier answer."""
+    text = prompt
+    if earlier_turn and str(earlier_turn.get("answer") or "").strip():
+        text = (f"Earlier you were asked: {earlier_turn.get('prompt') or ''}\nYou described this recording like "
+                f"this:\n{str(earlier_turn['answer']).strip()}\n\nNow, about the same recording. {prompt}")
+    if response_format:
+        text += (" Answer with the JSON object only: no code fence, and no text before or after it, with double quotes"
+                 " as JSON has them. " + _schema_in_words())
+    return text
+
+
+def _schema_in_words() -> str:
+    """`describe_schema` as words, for a model with no grammar: the keys, what each holds, and the one closed list."""
+    schema = describe_schema()
+    parts = []
+    for key in schema["required"]:
+        spec = schema["properties"][key]
+        if "enum" in spec:
+            parts.append(f"{key} (exactly one of: {', '.join(spec['enum'])})")
+        elif spec["type"] == "array":
+            parts.append(f"{key} (a list of short texts)")
+        elif spec["type"] == "integer":
+            parts.append(f"{key} (a whole number from {spec['minimum']} to {spec['maximum']})")
+        else:
+            parts.append(f"{key} (text)")
+    return "Its keys, all of them and no others: " + "; ".join(parts) + "."
+
+
+def audiocpp_request(prompt: str, *, max_tokens: int, temperature: float = 0.0,
+                     response_format: Optional[Mapping[str, Any]] = None,
+                     earlier_turn: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
+    """The `request` of `POST /v1/tasks/run` (app/cli/request.cpp `build_request_from_json`) for one call: the
+    instruction and the answer's ceiling as `options` (audio.cpp's `instruct` and `max_tokens`,
+    src/models/audio_flamingo/session.cpp). Greedy decoding is the model's default (`do_sample` false), so a
+    temperature of 0 sends none; above 0 it samples at that temperature (audio.cpp refuses one it cannot use)."""
+    options: Dict[str, Any] = {"instruct": audiocpp_instruction(prompt, response_format=response_format,
+                                                                earlier_turn=earlier_turn),
+                               "max_tokens": int(max_tokens)}
+    if temperature and temperature > 0:
+        options["do_sample"] = True
+        options["temperature"] = float(temperature)
+    return {"options": options}
+
+
+class AudioCppDescriber:
+    """Music Flamingo 2601 on audio.cpp, as `describe_audio` reads a provider (`supports_audio`,
+    `generate_with_audio`, `server_window`, `get_last_usage`, `model`). `ask(wav, request)` runs one request on the
+    server, already started and under the card (`MusicCommandsMixin._music_describe_on_audiocpp` holds both for the
+    whole description), and answers the server's result."""
+
+    def __init__(self, ask: Callable[[Path, Dict[str, Any]], Awaitable[Mapping[str, Any]]],
+                 model: str = AUDIOCPP_MODEL):
+        self._ask = ask
+        self.model = model
+        self._usage: Dict[str, Any] = {}
+
+    def supports_audio(self) -> bool:
+        return True
+
+    def server_window(self) -> int:
+        return AUDIOCPP_CONTEXT
+
+    def get_last_usage(self) -> Dict[str, Any]:
+        return dict(self._usage)
+
+    async def generate_with_audio(self, prompt: str, audio: Path, *, max_tokens: int = DESCRIBE_MAX_TOKENS,
+                                  temperature: float = 0.0, response_format: Optional[Mapping[str, Any]] = None,
+                                  earlier_turn: Optional[Mapping[str, Any]] = None) -> str:
+        self._usage = {}
+        result = await self._ask(Path(audio), audiocpp_request(
+            prompt, max_tokens=max_tokens, temperature=temperature, response_format=response_format,
+            earlier_turn=earlier_turn))
+        text = result.get("text")
+        if not isinstance(text, str):
+            raise ValueError("audio.cpp's answer has no text")
+        timing = result.get("timing")
+        wall = timing.get("wall_ms") if isinstance(timing, Mapping) else None
+        if isinstance(wall, (int, float)) and not isinstance(wall, bool) and wall >= 0:
+            self._usage = {"elapsed_s": round(wall / 1000.0, 3)}     # the server counts no tokens
+        return text
 
 
 def skipped(reason: str, content_hash: Optional[str] = None) -> Dict[str, Any]:

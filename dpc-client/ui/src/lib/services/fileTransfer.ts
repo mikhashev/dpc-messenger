@@ -3,6 +3,7 @@
 
 import { writable } from 'svelte/store';
 import type { AttachmentRequest } from '$lib/utils/attachmentRequest';
+import type { AttachmentStatusEvent } from '$lib/utils/sentFileStatus';
 import type {
     FileTransfer,
     FileTransferOfferEvent,
@@ -26,6 +27,8 @@ export const activeFileTransfers = writable<Map<string, FileTransfer>>(new Map()
 // Requests for files this node has a record of and not the bytes ("Request file"):
 // requestKey(conversation, message, filename) -> state, from `file_request_status`.
 export const attachmentRequests = writable<Map<string, AttachmentRequest>>(new Map());
+// The last `attachment_status` event: what became of a file of a message this node sent.
+export const attachmentStatus = writable<AttachmentStatusEvent | null>(null);
 // The last `file_request_status` event, for the panel that completes the bubble.
 export const fileRequestStatus = writable<any | null>(null);
 
@@ -33,6 +36,58 @@ export const fileRequestStatus = writable<any | null>(null);
 export const filePreparationStarted = writable<FilePreparationStartedEvent | null>(null);
 export const filePreparationProgress = writable<FilePreparationProgressEvent | null>(null);
 export const filePreparationCompleted = writable<FilePreparationCompletedEvent | null>(null);
+
+export interface FilePreparationState {
+    started: FilePreparationStartedEvent | null;
+    progress: FilePreparationProgressEvent | null;
+    completed: FilePreparationCompletedEvent | null;
+}
+
+export function applyFilePreparationEvent(
+    current: Map<string, FilePreparationState>,
+    kind: 'started' | 'progress' | 'completed',
+    payload: any,
+    fallbackChatId?: string | null,
+): Map<string, FilePreparationState> {
+    const chatId = (typeof payload?.conversation_id === 'string' && payload.conversation_id)
+        ? payload.conversation_id
+        : (fallbackChatId || '');
+    if (!chatId) return current;
+    const prev = current.get(chatId) ?? { started: null, progress: null, completed: null };
+    const nextEntry: FilePreparationState =
+        kind === 'started'
+            ? { started: payload, progress: null, completed: null }
+            : kind === 'progress'
+                ? { ...prev, progress: payload }
+                : { ...prev, completed: payload };
+    const next = new Map(current);
+    next.set(chatId, nextEntry);
+    return next;
+}
+
+export function clearFilePreparationEntry(
+    current: Map<string, FilePreparationState>,
+    chatId: string | null | undefined,
+): Map<string, FilePreparationState> {
+    if (!chatId || !current.has(chatId)) return current;
+    const next = new Map(current);
+    next.delete(chatId);
+    return next;
+}
+
+export const filePreparationByChat = writable<Map<string, FilePreparationState>>(new Map());
+
+export function recordFilePreparationEvent(
+    kind: 'started' | 'progress' | 'completed',
+    payload: any,
+    fallbackChatId?: string | null,
+): void {
+    filePreparationByChat.update((m) => applyFilePreparationEvent(m, kind, payload, fallbackChatId));
+}
+
+export function clearFilePreparationForChat(chatId: string | null | undefined): void {
+    filePreparationByChat.update((m) => clearFilePreparationEntry(m, chatId));
+}
 
 // --- Command functions ---
 // sendCommand is passed in as a parameter to avoid circular imports.

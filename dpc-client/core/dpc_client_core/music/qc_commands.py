@@ -13,8 +13,9 @@ with the person; QC is advice for that decision).
   again beside it, with the lyrics WER when a transcription is stored); a failed judge leaves
   stage 1 as it was. Never accepts, rejects or blocks Keep / Discard.
 - `get_music_job_qc {job_id, refresh?}`: each take's `qc`, the ranking state and the display
-  order (`qc.ranking_state`, `qc.rank_takes`). Ranking is `on` only with a judge alias and
-  `[music] qc_ranking` true (default false, SPEC §12 decision 26). `refresh` assembles stage 1
+  order (`qc.ranking_state_for`, `qc.rank_takes`). Ranking is `on` with a judge alias and
+  `[music] qc_ranking` true (default false, SPEC §12 decision 26), or, for a same-style job on YuE2,
+  by the share of the lyrics' words Whisper heard in each take (`qc.lyrics_heard`). `refresh` assembles stage 1
   again for every take (it reads a stored transcription for the WER, never starts Whisper) and
   keeps each take's judge result. `judge_alias` is the configured alias or null: the UI shows a
   Judge button only when it is set.
@@ -160,7 +161,7 @@ class MusicQcCommandsMixin:
             takes: List[Dict[str, Any]] = await asyncio.to_thread(store.list_takes, jid)
             if refresh and qc_.FLOW_OF_JOB_TYPE.get(job.get("type")) is not None:
                 takes = [await self._music_qc_store(t, job) for t in takes]
-            ranking = self._music_qc_ranking()
+            ranking = qc_.ranking_state_for(takes, self._music_qc_judge_alias(), self._music_qc_ranking_enabled())
             return {"status": "ok", "job_id": jid,
                     "takes": [{"take_id": t["id"], "variant": t.get("variant"), "qc": t.get("qc")} for t in takes],
                     "ranking": ranking, "judge_alias": self._music_qc_judge_alias(),
@@ -197,7 +198,7 @@ class MusicQcCommandsMixin:
             requested = params.get("duration_s")
         if not isinstance(requested, (int, float)) or isinstance(requested, bool):
             requested = None
-        mode = LENGTH_CAP if str(take.get("engine") or "").startswith("yue2") else LENGTH_EXACT
+        mode = LENGTH_CAP if js.duration_is_cap(take, params) else LENGTH_EXACT
         return {"requested_s": float(requested) if requested is not None else None, "length_mode": mode}
 
     async def _backfill_one(self, store: Any, take: Dict[str, Any], job: Dict[str, Any],

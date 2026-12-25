@@ -5,7 +5,7 @@ Extracted from service.py as part of the Grand Refactoring (Phase 1a).
 See docs/decisions/001-service-split.md for rationale.
 
 Responsibilities:
-- Whisper model preloading and downloading
+- Whisper readiness check ahead of the first call, and the download of what it lacks
 - Voice transcription provider selection
 - Per-conversation transcription settings (persist to disk)
 - Transcription capability checking
@@ -173,9 +173,11 @@ class VoiceService:
 
     async def preload_whisper_model(self, provider_alias: str | None = None) -> dict:
         """
-        Pre-load Whisper model into memory/GPU for faster first transcription.
+        Check that local Whisper can hear a call, ahead of the first voice message.
 
-        Called by UI when user enables auto-transcribe to avoid delays on first voice message.
+        Called by UI when user enables auto-transcribe. Nothing is started: the audio.cpp server comes
+        up in a few seconds on the first call. When the server or its Whisper package is not downloaded
+        yet, the app's download dialog opens, as it would at that call.
 
         Args:
             provider_alias: Optional provider alias (default: first local_whisper provider)
@@ -224,21 +226,19 @@ class VoiceService:
                 "provider": provider_alias
             })
 
-            # Unload any other loaded Whisper providers to free VRAM before loading
+            # Stop any other Whisper alias's server: one is enough for the voice messages to come
             for alias, p in self.llm_manager.providers.items():
                 if alias != provider_alias and p.config.get("type") == "local_whisper":
                     if hasattr(p, 'is_model_loaded') and p.is_model_loaded():
-                        logger.info(f"Unloading Whisper provider '{alias}' before loading '{provider_alias}'")
+                        logger.info(f"Unloading Whisper provider '{alias}' in favour of '{provider_alias}'")
                         await p.unload_model_async(reason="switched_provider")
 
-            # Load model (this runs in thread pool, so it won't block)
-            logger.info(f"Pre-loading Whisper model for provider '{provider_alias}'...")
+            logger.info(f"Checking that Whisper can hear for provider '{provider_alias}'...")
 
             if hasattr(provider_obj, 'ensure_model_loaded'):
                 await provider_obj.ensure_model_loaded()
             else:
-                # Fallback: trigger loading via a dummy transcription (silent audio)
-                logger.warning(f"Provider '{provider_alias}' doesn't support ensure_model_loaded(), using fallback")
+                logger.warning(f"Provider '{provider_alias}' doesn't support ensure_model_loaded()")
                 return {
                     "status": "error",
                     "error": "Provider doesn't support pre-loading"
@@ -249,7 +249,7 @@ class VoiceService:
                 "provider": provider_alias
             })
 
-            logger.info(f"Successfully pre-loaded Whisper model for provider '{provider_alias}'")
+            logger.info(f"Whisper is ready for provider '{provider_alias}'")
 
             return {
                 "status": "success",
@@ -258,12 +258,19 @@ class VoiceService:
             }
 
         except Exception as e:
-            from .managers.card_lease import LeaseSkipped
-            if isinstance(e, LeaseSkipped):
-                # ADR-052 3.1: the preload never waits for the card; the model stays lazy.
-                logger.info("Whisper preload skipped for '%s': %s", provider_alias, e)
+            from .providers.base import ModelNotCachedError
+            if isinstance(e, ModelNotCachedError):
+                logger.info("Whisper '%s' is not ready: %s", provider_alias, e)
+                if self.model_download_service:
+                    try:
+                        await self.model_download_service.maybe_emit_required(
+                            e.model_name, revision=e.revision, purpose="Voice transcription",
+                            consequence_if_declined="Voice messages will not be transcribed.",
+                            provider_alias=provider_alias)
+                    except Exception:
+                        logger.warning("Offering the download of %s failed", e.model_name, exc_info=True)
             else:
-                logger.error(f"Failed to pre-load Whisper model: {e}", exc_info=True)
+                logger.error(f"Whisper is not ready for provider '{provider_alias}': {e}", exc_info=True)
 
             # Broadcast loading failed event
             await self.local_api.broadcast_event("whisper_model_loading_failed", {
@@ -278,9 +285,9 @@ class VoiceService:
 
     async def download_whisper_model(self, provider_alias: str | None = None) -> dict:
         """
-        Download Whisper model from HuggingFace to local cache.
+        Download what local Whisper lacks: the audio.cpp server, then its Whisper package.
 
-        Called by UI when user confirms download in the dialog.
+        Each goes through `model_download_service.download_model`, the one the dialog's confirm runs.
 
         Args:
             provider_alias: Optional provider alias (default: first local_whisper provider)
@@ -288,7 +295,6 @@ class VoiceService:
         Returns:
             dict with status and info
         """
-        claimed = None
         try:
             # Find Whisper provider
             provider_obj = None
@@ -314,71 +320,34 @@ class VoiceService:
                         "error": "No local Whisper provider configured"
                     }
 
-            # Check if provider supports download
-            if not hasattr(provider_obj, 'download_model_async'):
-                return {
-                    "status": "error",
-                    "error": f"Provider '{provider_alias}' doesn't support model download"
-                }
-
-            model_name = provider_obj.config.get("model", "unknown")
-
-            # The same one-at-a-time guard `download_model` uses, so the two
-            # commands cannot fetch one model twice side by side.
-            if self.model_download_service:
-                if not self.model_download_service.claim(model_name):
-                    return self.model_download_service.already_downloading(model_name)
-                claimed = model_name
-
-            # Broadcast download started event — model_download_* family (2026-09-24),
-            # shared with the embedding model rather than a Whisper-only name.
-            if self.model_download_service:
-                await self.model_download_service.emit_started(model_name)
-
-            logger.info(f"Starting Whisper model download for provider '{provider_alias}'...")
-
-            if self.model_download_service:
-                async with self.model_download_service.hf_progress(model_name):
-                    result = await provider_obj.download_model_async()
-            else:
-                result = await provider_obj.download_model_async()
-
-            if result.get("success"):
-                if self.model_download_service:
-                    await self.model_download_service.emit_completed(model_name)
-
-                logger.info(f"Successfully downloaded Whisper model for provider '{provider_alias}'")
-
-                return {
-                    "status": "success",
-                    "provider": provider_alias,
-                    "model_name": result.get("model_name"),
-                    "message": result.get("message")
-                }
-            else:
-                if self.model_download_service:
-                    await self.model_download_service.emit_failed(model_name, result.get("message", "download failed"))
-
-                return {
-                    "status": "error",
-                    "error": result.get("message")
-                }
+            from .providers.base import ModelNotCachedError
+            if not self.model_download_service:
+                return {"status": "error", "error": "Downloads are not available here"}
+            downloaded: list = []
+            while True:
+                try:
+                    await provider_obj.ensure_model_loaded()
+                    break
+                except ModelNotCachedError as missing:
+                    if missing.model_name in downloaded:   # downloaded, and still not seen: said, never fetched again
+                        return {"status": "error", "error": str(missing)}
+                    result = await self.model_download_service.download_model(missing.model_name, provider_alias)
+                    if result.get("status") != "success" or result.get("cancelled"):
+                        return result
+                    downloaded.append(missing.model_name)
+            return {
+                "status": "success",
+                "provider": provider_alias,
+                "model_name": downloaded[-1] if downloaded else None,
+                "message": ("Downloaded " + ", ".join(downloaded)) if downloaded else "Everything is here already"
+            }
 
         except Exception as e:
-            logger.error(f"Failed to download Whisper model: {e}", exc_info=True)
-
-            if self.model_download_service and provider_obj is not None:
-                await self.model_download_service.emit_failed(
-                    provider_obj.config.get("model", "unknown"), str(e)
-                )
-
+            logger.error(f"Failed to download what Whisper needs: {e}", exc_info=True)
             return {
                 "status": "error",
                 "error": str(e)
             }
-        finally:
-            if claimed is not None:
-                self.model_download_service.release(claimed)
 
     def _load_voice_transcription_settings(self) -> None:
         """
@@ -444,15 +413,15 @@ class VoiceService:
         Check if this node has transcription capability (provider available AND ready).
 
         Args:
-            check_model_loaded: If True, check if local_whisper model is loaded in memory.
-                               If False, only check if provider exists (allow lazy loading).
+            check_model_loaded: If True, a local_whisper alias counts when its server is up, or when the
+                               audio.cpp server and its Whisper package are on disk (it starts in seconds).
+                               If False, only check if provider exists.
                                Use False for senders, True for receivers.
 
-        For local_whisper providers, optionally checks if model is actually loaded in memory.
-        This prevents failed transcription attempts when model is not ready.
+        This keeps a receiver that would first have to download something waiting for the sender's text.
 
         Returns:
-            True if at least one transcription provider is available (and loaded if check_model_loaded=True)
+            True if at least one transcription provider is available (and ready if check_model_loaded=True)
         """
         provider_priority = self.settings.get_voice_transcription_provider_priority()
         logger.debug(f"Checking transcription capability with provider priority: {provider_priority} (check_loaded={check_model_loaded})")
@@ -467,10 +436,13 @@ class VoiceService:
                 logger.debug(f"Provider '{provider_alias}' has type '{provider_type}'")
 
                 if provider_type in ["local_whisper", "openai", "openai_compatible"]:
-                    # For local_whisper, optionally check if model is actually loaded
+                    # For local_whisper, optionally check that it could hear a call now
                     if check_model_loaded and provider_type == "local_whisper":
-                        if hasattr(provider, 'is_model_loaded') and not provider.is_model_loaded():
-                            logger.info(f"Provider '{provider_alias}' exists but model not loaded yet, skipping")
+                        from .providers.whisper_provider import audiocpp_whisper_is_here
+                        if (hasattr(provider, 'is_model_loaded') and not provider.is_model_loaded()
+                                and not await asyncio.to_thread(audiocpp_whisper_is_here)):
+                            logger.info(f"Provider '{provider_alias}' exists but audio.cpp or its Whisper package "
+                                        f"is not downloaded, skipping")
                             continue  # Try next provider
 
                     logger.info(f"Found transcription capability: {provider_alias} ({provider_type})")
@@ -480,6 +452,17 @@ class VoiceService:
 
         logger.warning(f"No transcription providers found in priority list: {provider_priority}")
         return False
+
+    def _local_whisper_notes(self) -> list:
+        """Each local Whisper alias whose settings say something other than what hears it (`local_whisper_notes`:
+        another model than large-v3-turbo, or a translation); the voice settings show it. Never fails the
+        settings read."""
+        try:
+            from .providers.whisper_provider import local_whisper_notes
+            return local_whisper_notes(dict(self.llm_manager.providers))
+        except Exception:
+            logger.warning("Reading the notes on the local Whisper providers failed", exc_info=True)
+            return []
 
     async def get_voice_transcription_config(self) -> Dict[str, Any]:
         """
@@ -493,6 +476,7 @@ class VoiceService:
         try:
             return {
                 "status": "success",
+                "local_whisper_notes": self._local_whisper_notes(),
                 "enabled": self.settings.get_voice_transcription_enabled(),
                 "sender_transcribes": self.settings.get_voice_transcription_sender_transcribes(),
                 "recipient_delay_seconds": self.settings.get_voice_transcription_recipient_delay_seconds(),

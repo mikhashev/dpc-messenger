@@ -19,10 +19,10 @@ from dpc_client_core.managers import card_lease
 from dpc_client_core.managers import llama_server_supervisor as base_mod
 from dpc_client_core.music import commands
 from dpc_client_core.music.engine_base import STOP_GRACE_S, card_wait_words_for_a_start
-from tests._acestep_helpers import FakeAceStepServer
+from tests._acestep_helpers import FakeAudioCppAceStepServer
 from tests._card_lease_helpers import BOUND, fast, music, nothing_left, until, whisper  # noqa: F401
 from tests._music_job_commands_helpers import Service, without_tools
-from tests._yue2_helpers import FakeYue2Server, install_both, yue2_env
+from tests._yue2_helpers import install_both, yue2_env
 from tests.test_one_local_engine_holds_the_card import card  # noqa: F401
 
 pytestmark = pytest.mark.usefixtures("fast", "card")
@@ -34,10 +34,9 @@ def _row(alias):
 
 def _service(home, monkeypatch):
     without_tools(monkeypatch)
-    monkeypatch.setattr(commands, "AceStepServer", FakeAceStepServer)
-    monkeypatch.setattr(commands, "Yue2Server", FakeYue2Server)
+    monkeypatch.setattr(commands, "AudioCppServer", FakeAudioCppAceStepServer)
     service = Service(home)
-    service.settings.get = lambda section, key, fallback=None: "0" if key in ("acestep_port", "yue2_port") else fallback
+    service.settings.get = lambda section, key, fallback=None: "0" if key == "audiocpp_port" else fallback
     events = []
     service._music_broadcast = lambda event, payload: events.append((event, payload))
     return service, events
@@ -118,7 +117,7 @@ async def test_a_start_by_hand_that_waits_for_a_whisper_model_shows_its_wait_and
         shown = yue2.details()["card_wait"]
         assert shown["behind"] == ["Whisper (turbo)"] and shown["known"] is True and shown["wait_s"] == 1.0
         assert shown["upper_bound"] is False
-        assert shown["text"] == "yue2.cpp is waiting for the card: Whisper (turbo) is letting go, about 1 s"
+        assert shown["text"] == "audio.cpp is waiting for the card: Whisper (turbo) is letting go, about 1 s"
         assert yue2.details()["state"] == "stopped", "no child yet: the state is not touched by the wait"
         assert not starting.done(), "the click is still waiting for the holder"
 
@@ -131,33 +130,6 @@ async def test_a_start_by_hand_that_waits_for_a_whisper_model_shows_its_wait_and
         # would leave the row up.
         assert waits[-1] is None and yue2.details()["card_wait"] is None
         assert all("card_wait" in payload["engine"] for event, payload in events if event == "music_engine_status")
-    finally:
-        await svc.stop_music_jobs()
-        await svc.stop_music_library()
-
-
-@pytest.mark.asyncio
-async def test_a_start_by_hand_behind_the_other_music_engine_says_at_most_thirty_seconds(service):
-    svc, events = service
-    try:
-        assert (await svc.start_music_engine(engine="acestep"))["status"] == "ok"
-        ace = svc._music_engine("acestep")
-        gate = asyncio.Event()
-        real_yield = ace.card_lease._on_yield
-
-        async def slow_yield(why):
-            await gate.wait()
-            return await real_yield(why)
-        ace.card_lease._on_yield = slow_yield
-        del events[:]
-        starting = asyncio.create_task(svc.start_music_engine(engine="yue2"))
-        await until(lambda: any(_waits(events)))
-        shown = next(w for w in _waits(events) if w)
-        assert shown["behind"] == ["acestep.cpp"] and shown["wait_s"] == 30.0 and shown["upper_bound"] is True
-        assert shown["text"].endswith("acestep.cpp is letting go, at most about 30 s"), shown["text"]
-        gate.set()
-        started = await asyncio.wait_for(starting, 30)
-        assert started["status"] == "ok" and _waits(events)[-1] is None
     finally:
         await svc.stop_music_jobs()
         await svc.stop_music_library()

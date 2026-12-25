@@ -47,7 +47,10 @@ def test_wall_time_is_an_overhead_plus_audio_over_a_rate_and_a_longer_song_is_fa
 def test_a_queued_jobs_estimate_is_the_wall_time_of_the_text_estimate_times_the_variants():
     lyrics = "[verse]\n" + "\n".join(f"line {i}" for i in range(6)) + "\n"
     params = {"engine": "yue2", "lyrics": lyrics, "duration_s": 360, "variants": 2}
-    # 20 s intro + 6 sung lines x 10 s = 80 s of song: 10.76 + 80 / 5.13 = 26.354 s per variant, two variants.
+    # Short-cap warning keeps the measured (8, 25) pair: 25 + 6 x 8 = 73 s.
+    assert js.estimate_yue2_seconds(lyrics) == 73.0
+    # Upper-bound GPU ETA uses the conservative (10, 20) pair: 20 + 6 x 10 = 80 s -> 10.76 + 80 / 5.13 = 26.35 s per variant.
+    assert js.estimate_yue2_eta_seconds(lyrics) == 80.0
     assert js.music_expected_s(params) == pytest.approx(52.71, abs=0.01)
     # The cap bounds the song: a 30 s cap never reads as a longer one (16.608 s, two variants).
     capped = {**params, "duration_s": 30}
@@ -61,6 +64,7 @@ def test_a_queued_jobs_estimate_is_the_wall_time_of_the_text_estimate_times_the_
     assert js.music_expected_s({"engine": "yue2", "lyrics": None, "variants": 1}) == pytest.approx(45.85, abs=0.01)
     assert js.music_expected_s({**params, "lyrics": None, "variants": 2, "duration_s": 180}) == pytest.approx(91.70, abs=0.01)
     assert js.estimate_yue2_seconds(None) == js.YUE2_INTRO_S
+    assert js.estimate_yue2_eta_seconds(None) == js.YUE2_ETA_INTRO_S
     assert js.music_expected_s({"engine": "acestep", "lyrics": lyrics, "duration_s": 30, "variants": 2}) is None
 
 
@@ -84,8 +88,8 @@ async def test_a_waiting_job_is_counted_by_the_waiter_behind_it_and_a_running_on
     await until(lambda: first.lease.granted)
     params = yue2_params(variants=2)
     expected = js.music_expected_s({**params, "engine": "yue2"})
-    # Two sung lines: 20 s intro + 20 s = 40 s of song: 10.76 + 40 / 5.13 = 18.56 s per variant, two variants.
-    assert expected == pytest.approx(37.12, abs=0.01)
+    # Two sung lines (upper-bound ETA pair): 20 s intro + 20 s = 40 s of song: 10.76 + 40 / 5.13 = 18.56 s per variant, two variants.
+    assert expected == pytest.approx(37.11, abs=0.01)
     async with DualRig(home) as rig:
         job = rig.propose(params)
         await wait_until(lambda: rig.store.get_job(job["id"]).get("card_wait") is not None)
@@ -96,12 +100,12 @@ async def test_a_waiting_job_is_counted_by_the_waiter_behind_it_and_a_running_on
         # The busy holder's 10 s, then the waiting job's own time: known, an estimate.
         assert row["wait"]["known"] is True
         assert row["wait"]["wait_s"] == pytest.approx(10.0 + expected)
-        assert row["wait"]["behind"][-1] == f"yue2.cpp (music job {job['id']})"
+        assert row["wait"]["behind"][-1] == f"audio.cpp (music job {job['id']})"
 
         over.set()
         await asyncio.wait_for(holding_it, BOUND)
         await wait_until(lambda: rig.store.get_job(job["id"])["state"] == "running" and rig.yue2.busy, timeout=30)
-        music_row = next(r for r in base_mod.card_holders() if r["alias"] == "music:yue2")
+        music_row = next(r for r in base_mod.card_holders() if r["alias"] == "music:audiocpp")
         assert music_row["busy"] is True and music_row["eta_s"] is None, "running: unknown, never 0"
         rig.store.cancel_job(job["id"])
         rig.runner.wake()

@@ -73,8 +73,8 @@ _YIELD_COSTS = ("cheap", "engine")
 _LEASE_POLL_S = 0.1
 # How soon a waiter asks a holder again after `refused` or `could_not_let_go` is the supervisors'
 # `_LEASE_ASK_AGAIN_S`, read where used; at most `_MAX_SWAP_ROUNDS` asks per holder and waiter.
-# The wait estimate's figure for a cheap holder letting go (Whisper unloads in 0.35-0.61 s, ADR-052
-# "GPU figures on speech"). A music engine's stop has no measured figure, but a bound: the client
+# The wait estimate's figure for a cheap holder letting go (a model unloaded inside its process or child,
+# measured at 0.35-0.61 s in ADR-052 "GPU figures on speech"). An audio.cpp server's stop, music or Whisper, has no measured figure, but a bound: the client
 # declares `yield_bound_s` (the longest its stop can take: two `STOP_GRACE_S`, the signal wait and the
 # wait after the kill), and the estimate counts that bound and says so (`upper_bound`). A supervisor
 # that is going counts its own `_expected_stop_s()` (`_supervisor_stop_estimate`).
@@ -139,8 +139,8 @@ class LeaseWouldWaitOnItself(LeaseRefusal):
 
 class LeaseSkipped(LeaseRefusal):
     """`background=True` (the glossary's **background call**, its lease carrier) and the card is not
-    free right now: nothing waited, nothing yielded. What follows is the client's (ADR-052 L4): the
-    Whisper preload stays lazy, a background transcription would take the CPU twin when L12 passes it (the
+    free right now: nothing waited, nothing yielded. What follows is the client's (ADR-052 L4):
+    a background transcription would take the CPU twin when L12 passes it (the
     twin is built; no door sends a background transcription into L12 yet), the embedder's steady-state
     query its CPU model. Music engines have no CPU twin and never ask with
     `background`: a job waits in the line."""
@@ -219,8 +219,8 @@ def _positive(value: Any) -> Optional[float]:
 def seconds_from_ratio(audio_s: Any, audio_s_per_wall_s: Any) -> Optional[float]:
     """Wall-clock seconds a piece of audio takes at a measured real-time ratio, or None for unknown.
 
-    The ratio's orientation (ADR-052 L10) is **audio seconds per wall second**, the number
-    `whisper_provider._realtime_ratio` prints (`duration / elapsed`): 20 means 20 s of audio per
+    The ratio's orientation (ADR-052 L10) is **audio seconds per wall second**
+    (`duration / elapsed`): 20 means 20 s of audio per
     second of work. So the time is a DIVISION, `audio_s / ratio`: 30 s of audio at 20x is 1.5 s (a
     multiplication would say 600 s). A missing, zero, negative or NaN figure on either side is
     unknown, never 0 (L10): the estimate then stays unknown and a peer is refused. The provider
@@ -266,14 +266,16 @@ class _Use:
     """One open use of a granted lease: what it is for, since when (wall clock), its arrival on the
     card's one clock, and the `_CARD_HOLD` it was opened under (None outside a request)."""
 
-    __slots__ = ("what", "since", "arrival", "hold", "peer_id")
+    __slots__ = ("what", "since", "arrival", "hold", "peer_id", "vram_mib")
 
-    def __init__(self, what: str, arrival: int, hold: Any, peer_id: Optional[str] = None):
+    def __init__(self, what: str, arrival: int, hold: Any, peer_id: Optional[str] = None,
+                 vram_mib: Optional[int] = None):
         self.what = what
         self.since = time.time()
         self.arrival = arrival
         self.hold = hold
         self.peer_id = peer_id
+        self.vram_mib = vram_mib
 
 
 class _Ticket:
@@ -311,7 +313,8 @@ class CardLease:
                  shares_with: Optional[Callable[["CardLease"], bool]] = None,
                  eta_s: Callable[[], Optional[float]] = lambda: None,
                  stop_hint: str = "",
-                 yield_bound_s: Optional[float] = None):
+                 yield_bound_s: Optional[float] = None,
+                 on_force_stop: Optional[Callable[[str, Optional[float]], Awaitable[bool]]] = None):
         if not holder or not isinstance(holder, str):
             raise ValueError(f"a card lease needs a holder name, not {holder!r}")
         if yield_cost not in _YIELD_COSTS:
@@ -333,6 +336,7 @@ class CardLease:
             raise ValueError(f"yield_bound_s is seconds above 0, or None for none, never {yield_bound_s!r}")
         self.yield_bound_s = None if yield_bound_s is None else float(yield_bound_s)
         self._on_yield = on_yield
+        self._on_force_stop = on_force_stop
         # Whether this lease waits for a busy supervisor and swaps an idle one out by the owner-start
         # rule, with the swap on (section 2.2 item 12; ADR-052 section 3.2 builds music engines with
         # True, Mike #70; Whisper too since S3b, item 1a decided 2026-11-23). False: it waits for a
@@ -588,7 +592,8 @@ class CardLease:
         )
         _note_changed()
 
-    def _open(self, what: str, arrival: int, hold: Any, peer_id: Optional[str] = None) -> _Use:
+    def _open(self, what: str, arrival: int, hold: Any, peer_id: Optional[str] = None,
+              vram_mib: Optional[int] = None) -> _Use:
         active_peer = peer_id or _sup.peer_being_served()
         agent_id, conversation_id = _hold_ids(hold)
         if self._grant_agent_id is None and agent_id:
@@ -597,10 +602,20 @@ class CardLease:
             self._grant_conversation_id = conversation_id
         if self._grant_peer_id is None and active_peer:
             self._grant_peer_id = active_peer
-        use = _Use(what, arrival, hold, peer_id=active_peer)
+        use = _Use(what, arrival, hold, peer_id=active_peer, vram_mib=vram_mib)
         self._uses.append(use)
         _note_changed()
         return use
+
+    def declared_vram_mib(self) -> Optional[int]:
+        """Effective declared VRAM peak: max of open uses' peaks (None if any open use is unmeasured),
+        else the lease's static `vram_mib`."""
+        if self._uses:
+            peaks = [u.vram_mib for u in self._uses]
+            if any(p is None for p in peaks):
+                return None
+            return max(p for p in peaks if p is not None)
+        return self.vram_mib
 
     def _close_now(self, use: Optional[_Use]) -> None:
         if use is not None and use in self._uses:
@@ -794,15 +809,18 @@ class CardLease:
         self._on_yield = on_yield
 
     @_sup.on_the_owner_loop
-    async def let_go_by_hand(self, why: str, bound: Optional[float] = None) -> bool:
-        """A person's Stop: an idle lease lets go now, a busy one raises `LeaseBusy` naming its uses.
-        `bound` is seconds to wait for the yield (None: until it ends). True when the card was let
-        go (or nothing was loaded); False when the client refused or could not, nothing is granted,
-        or `bound` ran out first (the yield goes on and the lease stays marked until it ends: the
-        caller may ask again or look at the state)."""
+    async def let_go_by_hand(self, why: str, bound: Optional[float] = None, *, force: bool = False) -> bool:
+        """A person's Stop: an idle lease lets go now; a busy one invokes `on_force_stop` when
+        `force=True` (if provided) or raises `LeaseBusy` naming its uses. `bound` is seconds to wait
+        for the yield (None: until it ends). True when the card was let go (or nothing was loaded);
+        False when the client refused or could not, nothing is granted, or `bound` ran out first
+        (the yield goes on and the lease stays marked until it ends: the caller may ask again or
+        look at the state)."""
         if not self._granted:
             return False
         if not self._draining and self._busy_for_the_card(self.state):
+            if force and self._on_force_stop is not None:
+                return bool(await self._on_force_stop(why, bound))
             raise LeaseBusy(f"{self.display} is busy with {self.who_uses()}", self.alias, self.ENGINE)
         deadline = None if bound is None else _clock() + bound
         try:
@@ -818,7 +836,7 @@ class CardLease:
             "alias": self.alias, "engine": self.ENGINE, "state": state, "port": None,
             "kind": self.kind, "display": self.display, "busy": self._busy_for_the_card(state),
             "uses": [{"what": use.what, "since": use.since} for use in self._uses],
-            "vram_mib": self.vram_mib, "since": self._since, "yield_cost": self.yield_cost,
+            "vram_mib": self.declared_vram_mib(), "since": self._since, "yield_cost": self.yield_cost,
             "eta_s": self._eta(), "beside": self.beside,
         }
 
@@ -924,7 +942,7 @@ class _LeaseWaiter:
     __slots__ = ("lease", "what", "arrival", "queued_at", "give_up_at", "wait_s", "for_a_peer", "peer_id", "hold",
                  "opens_a_use", "expected_s", "event", "granted", "use", "made_the_grant", "grant_no",
                  "out", "asks", "said", "ticket", "vram_mib", "fitted_for", "beside",
-                 "unloaded_holder", "swapped_supervisors")
+                 "unloaded_holder", "swapped_supervisors", "borrow_by")
 
     def __init__(self, lease: CardLease, what: str, wait_s: Optional[float], opens_a_use: bool,
                  expected_s: Optional[float], ticket: Optional[_Ticket] = None,
@@ -942,8 +960,9 @@ class _LeaseWaiter:
         # `ask_beside`: the holder this request is the work of, whose place in the order it takes.
         host = None if self.for_a_peer else asked_beside()
         self.beside: Optional[CardLease] = None if host is lease else host
-        self.arrival = (next(_sup._CARD_ARRIVAL) if self.beside is None
-                        else min(use.arrival for use in self.beside._uses))
+        # The arrival is the host's even when the host is this very lease (a re-entrant use is its own work).
+        self.arrival = (next(_sup._CARD_ARRIVAL) if host is None
+                        else min(use.arrival for use in host._uses))
         self.expected_s = _positive(expected_s)
         if self.for_a_peer:
             # What is left of the trip once its own work is counted, or its door's bound when shorter.
@@ -970,6 +989,8 @@ class _LeaseWaiter:
         self.ticket = ticket
         self.unloaded_holder = False
         self.swapped_supervisors: set = set()
+        # A card-borrow's bound (`_borrow_for`), fixed the first time the request may borrow.
+        self.borrow_by: Optional[float] = None
 
     def bound_words(self) -> str:
         return "until cancelled" if math.isinf(self.give_up_at) else f"up to {self.wait_s:g} s"
@@ -1020,7 +1041,7 @@ def _blockers(waiter: _LeaseWaiter) -> List[Tuple[str, Any, Optional[str]]]:
         # A supervisor's place that came earlier waits for this lease (every lease excludes every
         # supervisor), so a new use does not jump it either (L5, S2).
         found.extend(("place", place, None) for place in _sup._CARD_QUEUE
-                     if waiter.for_a_peer or place.arrival < waiter.arrival)
+                     if (waiter.for_a_peer or place.arrival < waiter.arrival) and not _its_own_way_back(place, waiter))
         return found
     found.extend(("holder", sup, state) for sup, state in _sup._live_claims())
     found.extend(("holder", other, other.state) for other in _granted_leases()
@@ -1030,8 +1051,17 @@ def _blockers(waiter: _LeaseWaiter) -> List[Tuple[str, Any, Optional[str]]]:
                  and _goes_before(other, waiter))
     # Every place in the card queue is an owner's, and every lease excludes every supervisor.
     found.extend(("place", place, None) for place in _sup._CARD_QUEUE
-                 if waiter.for_a_peer or place.arrival < waiter.arrival)
+                 if (waiter.for_a_peer or place.arrival < waiter.arrival) and not _its_own_way_back(place, waiter))
     return found
+
+
+def _its_own_way_back(place: Any, waiter: _LeaseWaiter) -> bool:
+    """`place` is the way back of the very request `waiter` was asked under: a turn that gave its alias
+    up for a description (`_borrow_for`) gets it back after the description, and the description
+    (another item of the same call, say) does not wait for it."""
+    hold = waiter.hold
+    first = place.requests[0] if place.requests else None
+    return hold is not None and first is not None and first.way_back and first.hold is hold
 
 
 def _mark_waiter_unloaded(waiter: _LeaseWaiter) -> None:
@@ -1062,7 +1092,8 @@ def _proceed(waiter: _LeaseWaiter) -> None:
         lease._beside_peak = max(lease._beside_peak or 0, waiter.vram_mib or 0) or None
     waiter.grant_no = lease._grant_no
     if waiter.opens_a_use:
-        waiter.use = lease._open(waiter.what, waiter.arrival, waiter.hold, peer_id=waiter.peer_id)
+        waiter.use = lease._open(waiter.what, waiter.arrival, waiter.hold, peer_id=waiter.peer_id,
+                                 vram_mib=waiter.vram_mib)
         if waiter.ticket is not None:
             waiter.ticket.use = waiter.use
     waiter.granted = True
@@ -1317,7 +1348,7 @@ def _declared_peak(holder: Any) -> Optional[int]:
     `predicted_vram_mib`. llama-server records its predicted peak; a Strata child declares the card's total
     less its `--vram-reserve-mib` (`strata_supervisor.declared_peak_of`), and still has none (None) when
     the total could not be read or its start config carries no reserve."""
-    figure = holder.vram_mib if _a_lease(holder) else getattr(holder, "predicted_vram_mib", None)
+    figure = holder.declared_vram_mib() if _a_lease(holder) else getattr(holder, "predicted_vram_mib", None)
     return figure if isinstance(figure, int) and not isinstance(figure, bool) and figure > 0 else None
 
 
@@ -1473,10 +1504,13 @@ def _refuse(waiter: _LeaseWaiter, refusal: LeaseRefusal) -> LeaseRefusal:
 
 def _holder_it_stands_on(waiter: _LeaseWaiter, blockers: List[Tuple[str, Any, Optional[str]]]) -> Any:
     """The holder in the way that the request itself stands on, or None: a supervisor's alias it
-    holds or borrowed, or a lease with an open use under the same hold."""
+    holds or borrowed, or a lease with an open use under the same hold. Its own alias given up for
+    this very lease (`_borrow_for`) is not one: the request waits for its stop."""
     hold = waiter.hold
     if hold is None or not getattr(hold, "live", False):
         return None
+    borrow = getattr(hold, "borrow", None)
+    gave_up_for_this = borrow is not None and borrow.alias == waiter.lease.alias
     for kind, what, _state in blockers:
         if kind != "holder":
             continue
@@ -1485,18 +1519,53 @@ def _holder_it_stands_on(waiter: _LeaseWaiter, blockers: List[Tuple[str, Any, Op
                 continue
         elif not _stands_on_supervisor(hold, what.alias):
             continue
+        elif gave_up_for_this and what.alias == hold.alias:
+            continue
         return what
     return None
 
 
-def _refusal_for_a_self_wait(waiter: _LeaseWaiter, blockers: List[Tuple[str, Any, Optional[str]]]
-                             ) -> Optional[LeaseRefusal]:
-    """`LeaseWouldWaitOnItself` when the request stands on a holder in its way."""
+def _borrow_for(waiter: _LeaseWaiter, holder: Any, blockers: List[Tuple[str, Any, Optional[str]]]
+                ) -> Optional[str]:
+    """The card-borrow of a lease (ADR-044, amendment 2026-11-02, the card queue, rule 9, second
+    sentence; `llama_server_supervisor.why_a_lease_may_not_borrow`): a request inside
+    `a_card_borrow()` that stands on `holder` through its own alias may give it up for this lease's
+    description, as a vision alias may, when the lease swaps engines out (`waits_for_engines`).
+    The bound is the request's one deadline, fixed here once; `holder` is stopped as soon as nobody
+    but this request keeps it busy (`lease_borrows_the_card`), and the turn's next round gets its
+    alias back from its way back. None when the borrow stands, begun now or waiting for the holder;
+    else the end of the refusal's "why" (empty for a call that was never a candidate)."""
+    if _a_lease(holder) or not waiter.lease.waits_for_engines:
+        return ""
+    others = [what.alias for kind, what, _state in blockers if kind == "holder" and what is not holder]
+    ahead = any(kind == "waiter" for kind, _what, _state in blockers)
+    why = _sup.why_a_lease_may_not_borrow(holder, others, ahead)
+    if why is not None:
+        return why
+    if waiter.borrow_by is None:
+        waiter.borrow_by = _sup.card_borrow_bound()
+        if waiter.borrow_by < waiter.give_up_at:
+            waiter.give_up_at = waiter.borrow_by
+            waiter.wait_s = max(0.0, waiter.borrow_by - _clock())
+    if _sup.lease_borrows_the_card(holder, waiter.lease, waiter.arrival, waiter.give_up_at,
+                                   on_unloaded=lambda: _mark_waiter_unloaded(waiter)) is not None:
+        waiter.swapped_supervisors.add(holder)
+    return None
+
+
+def _refusal_for_a_self_wait(waiter: _LeaseWaiter, blockers: List[Tuple[str, Any, Optional[str]]],
+                             may_borrow: bool = True) -> Optional[LeaseRefusal]:
+    """`LeaseWouldWaitOnItself` when the request stands on a holder in its way, unless it may give
+    that holder up for this lease's description (`_borrow_for`). A background call never waits, so
+    it never borrows (`may_borrow` False)."""
     what = _holder_it_stands_on(waiter, blockers)
     if what is None:
         return None
+    why = _borrow_for(waiter, what, blockers) if may_borrow else ""
+    if why is None:
+        return None
     return _refuse(waiter, LeaseWouldWaitOnItself(
-        f"{waiter.lease.display} would wait for '{what.alias}', which this very request stands on; "
+        f"{waiter.lease.display} would wait for '{what.alias}', which this very request stands on{why}; "
         "refused at once instead of waiting on itself",
         what.alias, what.ENGINE,
     ))
@@ -1722,7 +1791,7 @@ async def _enter(lease: CardLease, what: str, *, wait_s: Optional[float], backgr
     if not blockers:
         _proceed(waiter)
         return waiter.use
-    refusal = _refusal_for_a_self_wait(waiter, blockers)
+    refusal = _refusal_for_a_self_wait(waiter, blockers, may_borrow=not background)
     if refusal is not None:
         raise refusal
     if _shared_holders(waiter, blockers):
@@ -1734,7 +1803,7 @@ async def _enter(lease: CardLease, what: str, *, wait_s: Optional[float], backgr
         if not blockers:
             _proceed(waiter)
             return waiter.use
-        refusal = _refusal_for_a_self_wait(waiter, blockers)
+        refusal = _refusal_for_a_self_wait(waiter, blockers, may_borrow=not background)
         if refusal is not None:
             raise refusal
     if background:
@@ -1819,6 +1888,8 @@ def _chat_leaves_the_lease_line(conversation_id: str) -> int:
         if (waiter.granted or waiter.out is not None or hold is None
                 or getattr(hold, "conversation_id", None) != conversation_id):
             continue
+        if getattr(hold, "kind", None) == "comfyui_job":
+            continue  # a Stop leaves a queued ComfyUI job in the line; only its Cancel takes it out (Mike's call, team chat 444)
         hold.taken_out = True
         waiter.out = LeaseTakenOut(
             f"{waiter.lease.display}: a person's Stop took this request ({waiter.what}) out of the line "
@@ -2036,16 +2107,19 @@ def _holder_row(holder: Any, state: str) -> Dict[str, Any]:
                 conversation_id = conversation_id or u_conv
                 peer_id = peer_id or u_peer
                 break
-        agent_id = agent_id or holder._grant_agent_id
-        conversation_id = conversation_id or holder._grant_conversation_id
-        peer_id = peer_id or holder._grant_peer_id
+        if not holder._uses:
+            # Between uses the grant still names who asked for it; while a use runs, only that use's
+            # own names count (a render not queued through DPC opened on a warm grant is nobody's agent).
+            agent_id = agent_id or holder._grant_agent_id
+            conversation_id = conversation_id or holder._grant_conversation_id
+            peer_id = peer_id or holder._grant_peer_id
         return {
             "client": holder.alias, "display": holder.display, "kind": holder.kind,
             "engine": holder.ENGINE, "state": state, "busy": holder._busy_for_the_card(state),
             "purpose": ", ".join(uses) or holder._grant_what or None, "uses": uses,
             "agent_id": agent_id, "conversation_id": conversation_id, "peer_id": peer_id,
             "since": holder._since, "eta_s": holder._eta(), "beside": holder.beside,
-            "vram_mib": holder.vram_mib,
+            "vram_mib": holder.declared_vram_mib(),
         }
     purpose, agent_id, conversation_id, peer_id = _supervisor_purpose(holder, state)
     return {

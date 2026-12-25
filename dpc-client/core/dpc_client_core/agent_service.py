@@ -24,6 +24,13 @@ from typing import Dict, Any, Optional
 
 logger = logging.getLogger(__name__)
 
+
+def _agent_research_limit(config: Dict[str, Any]) -> int:
+    """The agent's ResearchLimitGuard limit as its next turn will use it (loop.research_limit_rounds)."""
+    from dpc_client_core.dpc_agent.loop import research_limit_rounds
+    return research_limit_rounds(config)
+
+
 # The provider types service.transcribe_audio can transcribe with.
 VOICE_PROVIDER_TYPES = ("local_whisper", "openai", "openai_compatible")
 
@@ -967,6 +974,7 @@ class AgentService:
                 "sleep_provider_alias": config.get("sleep_provider_alias"),
                 "snapshot_summarize_provider": config.get("snapshot_summarize_provider"),
                 "snapshot_summarize_threshold": config.get("snapshot_summarize_threshold"),
+                "research_limit_rounds": _agent_research_limit(config),
                 "compaction_enabled": config.get("compaction_enabled", False),
                 "compaction_provider": config.get("compaction_provider"),
                 "compaction_threshold": config.get("compaction_threshold", 0.8),
@@ -1009,6 +1017,7 @@ class AgentService:
         retrieval_text: str = None,
         reasoning_effort: str = None,
         voice_provider_alias: str = None,
+        research_limit_rounds: int = None,
         providers_getter=None,
     ) -> Dict[str, Any]:
         """Save per-agent model configuration (Main LLM + Sleep LLM +
@@ -1024,6 +1033,14 @@ class AgentService:
             refused = local_voice_alias_refusal(self, voice_provider_alias)
             if refused:
                 return {"status": "error", "message": refused}
+            if research_limit_rounds is not None:
+                from dpc_client_core.dpc_agent.loop import RESEARCH_LIMIT_ROUNDS_RANGE
+                low, high = RESEARCH_LIMIT_ROUNDS_RANGE
+                if (not isinstance(research_limit_rounds, int) or isinstance(research_limit_rounds, bool)
+                        or not low <= research_limit_rounds <= high):
+                    return {"status": "error", "message": (
+                        f"Rounds without progress must be a whole number from {low} to {high}; "
+                        f"got {research_limit_rounds!r}. Nothing was saved.")}
             if provider_alias is not None:
                 previous_alias = config.get("provider_alias")
                 previous_host = config.get("compute_host") or ""
@@ -1083,6 +1100,8 @@ class AgentService:
                 config["snapshot_summarize_provider"] = snapshot_summarize_provider
             if snapshot_summarize_threshold is not None:
                 config["snapshot_summarize_threshold"] = snapshot_summarize_threshold
+            if research_limit_rounds is not None:
+                config["research_limit_rounds"] = research_limit_rounds
             if compaction_enabled is not None:
                 config["compaction_enabled"] = bool(compaction_enabled)
             if compaction_provider is not None:
@@ -1115,6 +1134,7 @@ class AgentService:
                 "sleep_provider_alias": config.get("sleep_provider_alias"),
                 "snapshot_summarize_provider": config.get("snapshot_summarize_provider"),
                 "snapshot_summarize_threshold": config.get("snapshot_summarize_threshold"),
+                "research_limit_rounds": _agent_research_limit(config),
                 "compaction_enabled": config.get("compaction_enabled", False),
                 "compaction_provider": config.get("compaction_provider"),
                 "compaction_threshold": config.get("compaction_threshold", 0.8),

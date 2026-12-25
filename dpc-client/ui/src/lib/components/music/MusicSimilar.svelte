@@ -3,16 +3,16 @@
   Opened from "Same style…" / "Cover…" in the track header and "Similar…" in the mini-player, on the
   current track. One dialog with a mode switch:
 
-  - Same style (`generate_similar`): the engine (yue2.cpp by default, Mike 2026-11-26; acestep.cpp the second,
-    following the capability report until the person picks one), Keep checkboxes with the values the person
+  - Same style (`generate_similar`): the engine (YuE2, on the program the report names; ACE-Step's same style was
+    withdrawn, Mike 2026-12-21, so its choice is shown disabled with the core's reason), Keep checkboxes with the values the person
     types, the style description built from them until edited, lyrics none / new / reuse (the track's stored
     lyrics, the core fills them). On yue2 the opening section of the track (the first 30 s, or the waveform
     selection) is the song's prompt and is cut off each take, a checked Keep box left empty and an empty style
     are filled by the describer, and "Describe source" fills the fields first for the person to edit; on
     acestep, description or the source's audio as a reference (a timbre reference, marked unverified);
   - Cover (`cover`): "kept from the source: melody and lyrics", a required target style, the engine
-    (yue2.cpp's score chain by default, after Ruach Studio, with its caveats, the score choice;
-    acestep.cpp cover, the fallback the report names when yue2 cannot run), the cover strength
+    (YuE2's score chain by default, after Ruach Studio, with its caveats, the score choice;
+    ACE-Step cover, the fallback the report names when yue2 cannot run), the cover strength
     on acestep. A yue2 cover without lyrics offers "Use acestep cover (no lyrics needed)".
 
   Variants, and a duration for a same-style song (a cover is as long as its source). Create is off, with
@@ -32,6 +32,8 @@
     KEEP_LABELS,
     REFERENCE_NOTE,
     SECTION,
+    SECTION_WORDS_FIRST_LABEL,
+    SECTION_WORDS_FIRST_NOTE,
     YUE2_COVER_CAVEATS,
     YUE2_SAME_STYLE_NOTE,
     applyDescription,
@@ -41,6 +43,7 @@
     describerOf,
     emptySimilarForm,
     offersAcestepCover,
+    sameStyleAcestepProblem,
     sectionFromRegion,
     similarFieldOf,
     songSupport,
@@ -52,18 +55,22 @@
     type SongMode,
     type SongSource,
   } from '$lib/utils/musicSimilar';
-  import { VOCAL_LANGUAGES, VOCAL_LANGUAGE_AUTO, VOCAL_LANGUAGE_AUTO_SOURCE, vocalLanguageLabel } from '$lib/utils/musicCreate';
+  import {
+    BACKBONE_CHOICES, VOCAL_LANGUAGES, VOCAL_LANGUAGE_AUTO, VOCAL_LANGUAGE_AUTO_SOURCE, acestepProgramOf, backboneBlocked, runsOnText, vocalLanguageLabel, yue2ProgramOf,
+  } from '$lib/utils/musicCreate';
 
-  let { source, mode = 'same_style', region = null, onclose, oncreate }: {
+  let { source, mode = 'same_style', region = null, initial = null, onclose, oncreate }: {
     source: SongSource;
     mode?: SongMode;
+    /** A form to start from ("Open in form" on a cover job); nothing is sent until the person presses Create. */
+    initial?: SimilarForm | null;
     /** The waveform selection, if any: it can become the opening section of a same-style song on yue2. */
     region?: { start: number; end: number } | null;
     onclose: () => void;
     oncreate?: () => void;
   } = $props();
 
-  let form = $state<SimilarForm>(untrack(() => emptySimilarForm(source, mode)));
+  let form = $state<SimilarForm>(untrack(() => initial ?? emptySimilarForm(source, mode)));
   let errors = $state<SimilarErrors>({});
   let refusalCode = $state('');
   let busy = $state(false);
@@ -72,6 +79,16 @@
   let support = $derived(songSupport(caps, form));
   let shownCaption = $derived(form.captionEdited || form.mode === 'cover' ? form.caption : captionFromKeep(form));
   let yue2Same = $derived(form.mode === 'same_style' && form.engine === 'yue2');
+  // The line under a cover's engine: audio.cpp status for the selected backbone and SheetSage2.
+  let coverRunsOn = $derived(form.mode === 'cover' && form.engine === 'yue2'
+    ? runsOnText(caps, form.backbone, null, null, caps?.audiocpp?.packages?.find(p => p.family === 'yue2' && p.backbone === form.backbone) ?? null, false, 'cover')
+    : '');
+  // The line under a same-style song's engine: audio.cpp status for the selected backbone and audio tokenizer.
+  let sameStyleRunsOn = $derived(yue2Same
+    ? runsOnText(caps, form.backbone, null, null, caps?.audiocpp?.packages?.find(p => p.family === 'yue2' && p.backbone === (form.backbone || 'stock')) ?? null, false, 'same_style')
+    : '');
+  // ACE-Step makes no same-style song (Mike's call, 2026-12-21): its choice is shown disabled, with the core's reason.
+  let acestepSameStyleProblem = $derived(sameStyleAcestepProblem(caps));
   let describer = $derived(describerOf(caps));
   let selection = $derived(sectionFromRegion(region));
   let describing = $state(false);
@@ -119,6 +136,7 @@
     form.caption = '';
     form.captionEdited = false;
     form.engineChosen = false;          // each mode starts on the engine the report gives it
+    form.vocalNotes = '';               // a cover's vocal notes belong to that cover; the core's default is used again
     if (caps) form.engine = defaultEngine(caps, m);
     errors = {};
     done = '';
@@ -213,11 +231,20 @@
       <label class="field">
         <span class="field-label">Engine</span>
         <select class="list-select" value={form.engine} onchange={pickEngine}>
-          <option value="yue2">yue2.cpp · continues the track's opening</option>
-          <option value="acestep">acestep.cpp · text2music</option>
+          <option value="yue2">{yue2ProgramOf(caps, 'generate_similar')} · continues the track's opening</option>
+          <option value="acestep" disabled={acestepSameStyleProblem !== null}>{acestepSameStyleProblem !== null ? 'ACE-Step (withdrawn)' : `${acestepProgramOf(caps, 'generate_similar')} · text2music`}</option>
         </select>
       </label>
       {#if yue2Same}
+        <label class="field">
+          <span class="field-label">Backbone</span>
+          <select class="list-select" bind:value={form.backbone}>
+            {#each BACKBONE_CHOICES as b (b.key)}
+              {@const blocked = backboneBlocked(caps, b.key, null)}
+              <option value={b.key} disabled={!!blocked}>{b.label}{blocked ? ` (${blocked})` : ''}</option>
+            {/each}
+          </select>
+        </label>
         <label class="field">
           <span class="field-label">Opening from (s)</span>
           <input class="text-input num" type="text" inputmode="decimal" bind:value={form.sectionStart} />
@@ -231,10 +258,18 @@
                            : `Select ${SECTION.min}–${SECTION.max} s on the waveform to use it`}>Use selection</button>
       {/if}
     </div>
-    {#if yue2Same}<p class="muted tiny">{YUE2_SAME_STYLE_NOTE}</p>{/if}
+    {#if acestepSameStyleProblem !== null}<p class="muted tiny" data-acestep-withdrawn>ACE-Step: {acestepSameStyleProblem}</p>{/if}
+    {#if yue2Same}
+      {#if sameStyleRunsOn}<p class="muted tiny" data-runs-on>{sameStyleRunsOn}</p>{/if}
+      <p class="muted tiny">{YUE2_SAME_STYLE_NOTE}</p>
+      <label class="words-first" title={SECTION_WORDS_FIRST_NOTE}>
+        <input type="checkbox" bind:checked={form.sectionWordsFirst} />
+        <span class="small">{SECTION_WORDS_FIRST_LABEL}</span>
+      </label>
+    {/if}
     <div class="form-row">
       <button type="button" class="small-btn" onclick={describe} disabled={describing || !describer.ok}
-        title={describer.ok ? `Ask ${describer.alias} to describe this track and fill the fields` : describer.reason}>
+        title={describer.ok ? `Ask ${describer.alias ?? 'audio.cpp'} to describe this track and fill the fields` : describer.reason}>
         {describing ? 'Describing…' : 'Describe source'}</button>
       <span class="muted tiny" role="status">{described
         || (!describer.ok ? `No describer: ${describer.reason}` : yue2Same ? DESCRIBE_NOTE : 'Fills the empty fields from the track; edit before Create.')}</span>
@@ -310,11 +345,20 @@
       <label class="field">
         <span class="field-label">Engine</span>
         <select class="list-select" value={form.engine} onchange={pickEngine}>
-          <option value="yue2">yue2.cpp · SheetSage2 score</option>
-          <option value="acestep">acestep.cpp · cover</option>
+          <option value="yue2">{yue2ProgramOf(caps, 'cover')} · SheetSage2 score</option>
+          <option value="acestep">{acestepProgramOf(caps, 'cover')} · cover</option>
         </select>
       </label>
       {#if form.engine === 'yue2'}
+        <label class="field">
+          <span class="field-label">Backbone</span>
+          <select class="list-select" bind:value={form.backbone}>
+            {#each BACKBONE_CHOICES as b (b.key)}
+              {@const blocked = backboneBlocked(caps, b.key, null)}
+              <option value={b.key} disabled={!!blocked}>{b.label}{blocked ? ` (${blocked})` : ''}</option>
+            {/each}
+          </select>
+        </label>
         <label class="field">
           <span class="field-label">Score</span>
           <select class="list-select" bind:value={form.coverScore}>
@@ -331,6 +375,10 @@
           <option value="none">Without lyrics</option>
         </select>
       </label>
+      <label class="field">
+        <span class="field-label">Seed (optional)</span>
+        <input class="text-input num" type="text" inputmode="numeric" placeholder="random" bind:value={form.seed} />
+      </label>
       {#if form.engine === 'acestep'}
         <label class="field">
           <span class="field-label">Cover strength</span>
@@ -340,6 +388,7 @@
       {/if}
     </div>
     {#if form.engine === 'yue2'}
+      {#if coverRunsOn}<p class="muted tiny" data-runs-on>{coverRunsOn}</p>{/if}
       <p class="muted tiny">{YUE2_COVER_CAVEATS}</p>
     {/if}
     {#if form.engine === 'acestep'}<p class="muted tiny">The cover is as long as the source; it works without lyrics.</p>{/if}
@@ -412,6 +461,7 @@
   .switch button.on { background: #1f3a5f; color: #ffffff; }
   .keep { display: flex; flex-direction: column; gap: 4px; border: 0; padding: 0; margin: 0; }
   .keep-row { display: grid; grid-template-columns: auto 140px minmax(0, 1fr); align-items: center; gap: 8px; }
+  .words-first { display: flex; align-items: center; gap: 8px; }
   .keep-name { white-space: nowrap; }
   .form-row { display: flex; flex-wrap: wrap; gap: 10px; align-items: flex-end; }
   .field { display: flex; flex-direction: column; gap: 3px; min-width: 0; }

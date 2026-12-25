@@ -24,6 +24,7 @@ from typing import Any, Callable, Dict, Optional
 
 from . import camoufox_binary
 from .managers import (
+    audiocpp_fetcher,
     llama_server_fetcher,
     music_model_fetcher,
     optional_extra_fetcher,
@@ -44,6 +45,14 @@ logger = logging.getLogger(__name__)
 # lost that socket at ~13 events a second (file_transfer_manager.py,
 # PREPARATION_PROGRESS_MIN_INTERVAL_S), so the same time limit applies here.
 PROGRESS_MIN_INTERVAL_S = 0.5
+# What a download module may add to model_download_progress beside the counts, all optional (a download
+# that states none sends the event as before): the stage (`connecting`, `receiving`, `retrying`,
+# `verifying`), the host it connects to, the try and how many there are, and the file with its place among
+# those fetched now. Mike's call, team chat 751, with Anti's points in 750.
+PROGRESS_DETAIL_KEYS = ("stage", "host", "attempt", "max_attempts", "file", "file_index", "file_count")
+
+# The error text of a download the person cancelled (`emit_failed(..., cancelled=True)`); the .part is kept.
+CANCELLED_TEXT = "Cancelled by the person"
 
 # A non-Hugging-Face download starts only with this much more free space than the
 # archives plus their unpacked tree, both on the destination's volume (team
@@ -98,8 +107,9 @@ def _stated_size_source(other: Any, config: Optional[Dict[str, Any]] = None) -> 
 
 def _needed_bytes(size_bytes: Optional[int], installed_bytes: Optional[int]) -> Optional[float]:
     """Free space a download needs; None when its size is unknown. An unstated
-    installed size adds nothing, it is not read as a known 0."""
-    if not size_bytes:
+    installed size adds nothing, it is not read as a known 0. A size of 0 is known:
+    everything has arrived, and unpacking it still needs its room."""
+    if size_bytes is None:
         return None
     return (size_bytes + (installed_bytes or 0)) * _FREE_SPACE_MARGIN
 
@@ -136,18 +146,11 @@ __all__ = ["ModelDownloadService", "hf_cache_path", "is_model_cached"]
 # the caller that first asked (agent.py, service.py's transcribe_audio) is not
 # around to ask a second time — reset_decline below builds the re-ask payload
 # from here rather than from `_last_required_payload`, which is process memory
-# and is empty on a fresh process (owner-accepted finding B, 2026-09-24). The
-# Whisper row carries no provider_alias: it is filled in per lookup, because the
-# alias is a fact about the configured provider, not about the model name.
+# and is empty on a fresh process (owner-accepted finding B, 2026-09-24).
 _KNOWN_CONSENT_MODELS: Dict[str, Dict[str, str]] = {
     "BAAI/bge-m3": {
         "purpose": "Agent memory search (Active Recall, memory_search)",
         "consequence_if_declined": "Memory search stays unavailable until downloaded.",
-        "on_decline": "degrade",
-    },
-    "openai/whisper-large-v3-turbo": {
-        "purpose": "Voice transcription",
-        "consequence_if_declined": "Voice messages will not be transcribed.",
         "on_decline": "degrade",
     },
     "urchade/gliner_multi-v2.1": {
@@ -170,6 +173,13 @@ _KNOWN_CONSENT_MODELS: Dict[str, Dict[str, str]] = {
         "purpose": strata_fetcher.PURPOSE,
         "consequence_if_declined": strata_fetcher.CONSEQUENCE_IF_DECLINED,
         "on_decline": "block",
+    },
+    # The audio.cpp server: asked for by the engine settings' Download, and by whatever hears audio with
+    # local Whisper, which runs on it alone; never by a song being made.
+    audiocpp_fetcher.DOWNLOAD_NAME: {
+        "purpose": audiocpp_fetcher.PURPOSE,
+        "consequence_if_declined": audiocpp_fetcher.CONSEQUENCE_IF_DECLINED,
+        "on_decline": "degrade",
     },
     # The music engines' model files (music_model_fetcher.py): asked for by the Create panel's
     # "Install model files", never by a job; declining leaves that engine not installed.
@@ -196,12 +206,13 @@ _KNOWN_CONSENT_MODELS: Dict[str, Dict[str, str]] = {
 # Downloads that are not Hugging Face repositories, by the name the events
 # carry. Each answers is_present(), size_bytes(), location() and download()
 # (blocking; run in a thread) in place of is_model_cached / model_size_bytes /
-# hf_cache_path and the Whisper or embedding executor. One whose size is not
+# hf_cache_path and the embedding executor. One whose size is not
 # exact states how in SIZE_SOURCE, sent as the payload's size_source.
 _OTHER_DOWNLOADS: Dict[str, Any] = {
     camoufox_binary.DOWNLOAD_NAME: camoufox_binary,
     llama_server_fetcher.DOWNLOAD_NAME: llama_server_fetcher,
     strata_fetcher.DOWNLOAD_NAME: strata_fetcher,
+    audiocpp_fetcher.DOWNLOAD_NAME: audiocpp_fetcher,
     strata_model_fetcher.DOWNLOAD_NAME: strata_model_fetcher,
     **{models.DOWNLOAD_NAME: models for models in music_model_fetcher.SETS.values()},
     **{extra.DOWNLOAD_NAME: extra for extra in optional_extra_fetcher.EXTRAS.values()},
@@ -212,7 +223,6 @@ _OTHER_DOWNLOADS: Dict[str, Any] = {
 # `voice-memory` extra. A model not listed is not checked.
 _VOICE_MEMORY_PACKAGE: Dict[str, str] = {
     "BAAI/bge-m3": "sentence_transformers",
-    "openai/whisper-large-v3-turbo": "transformers",
 }
 
 _HF_EMBEDDING_IGNORE_PATTERNS = (
@@ -308,12 +318,13 @@ class ModelDownloadService:
         # one of them is refused rather than started beside the first.
         self._in_flight: set = set()
         self._progress_futures: set = set()
+        # One flag per running download whose module can stop (`CANCELLABLE`); the download thread reads it.
+        self._cancel_flags: Dict[str, threading.Event] = {}
         self._clock = time.monotonic  # a test drives the throttle through this
 
     def _allowed_model_names(self) -> set:
         """Every model name `download_model` may fetch: the measured-size
-        table, the Whisper model of every configured `local_whisper` provider,
-        the default embedding model, every agent profile's configured
+        table, the default embedding model, every agent profile's configured
         embedding model, and — the backstop for a name this session already
         asked the user about by some other path — everything `required` has
         already been broadcast for. Anything else is refused before any
@@ -330,13 +341,6 @@ class ModelDownloadService:
         allowed |= set(_OTHER_DOWNLOADS)
         allowed |= self._emitted_this_session
 
-        if self.llm_manager is not None:
-            for p in self.llm_manager.providers.values():
-                if p.config.get("type") == "local_whisper":
-                    model = p.config.get("model")
-                    if model:
-                        allowed.add(model)
-
         if self.firewall is not None:
             try:
                 from .dpc_agent.memory_config import get_memory_config
@@ -352,15 +356,59 @@ class ModelDownloadService:
         return allowed
 
     def get_status(self, model_name: str) -> Dict[str, Any]:
-        return dict(self._status.get(model_name) or {"state": "missing"})
+        return self._with_display_name(model_name, self._status.get(model_name) or {"state": "missing"})
 
     def get_all_status(self) -> Dict[str, Dict[str, Any]]:
-        return {k: dict(v) for k, v in self._status.items()}
+        return {k: self._with_display_name(k, v) for k, v in self._status.items()}
 
-    def _set_status(self, model_name: str, state: str, error: Optional[str] = None) -> None:
+    def display_name(self, model_name: str, config: Optional[Dict[str, Any]] = None) -> Optional[str]:
+        """The name people see for a download module that states one (`display_name_of`, a music
+        engine's model files), else None and the key is shown (Mike's call, team chat 742)."""
+        read = getattr(_OTHER_DOWNLOADS.get(model_name), "display_name_of", None)
+        if read is None:
+            return None
+        try:
+            if config is None:
+                config = self._download_config(model_name, None)
+            return _for_alias(read, config) or None
+        except Exception:
+            logger.debug("Could not read the shown name of %s", model_name, exc_info=True)
+            return None
+
+    def _with_display_name(self, model_name: str, entry: Dict[str, Any]) -> Dict[str, Any]:
+        """A status entry with `display_name`, so a notice drawn from the status alone (after a reconnect)
+        shows the name and not the key; and, for a module that lists its files, `missing_files` and
+        `file_count`, so a package missing one file reads as such and not as never downloaded. A running
+        download's own `file_count` (the files fetched now, from its progress) is kept (Anti, team chat 759)."""
+        out = dict(entry)
+        shown = self.display_name(model_name)
+        if shown:
+            out["display_name"] = shown
+        for key, value in self._files_of(model_name).items():
+            out.setdefault(key, value)
+        return out
+
+    def _files_of(self, model_name: str, config: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """`{missing_files, file_count}` for a module that lists its files (a music engine's), else {}."""
+        other = _OTHER_DOWNLOADS.get(model_name)
+        missing, count = getattr(other, "missing_files", None), getattr(other, "file_count", None)
+        if missing is None or count is None:
+            return {}
+        try:
+            if config is None:
+                config = self._download_config(model_name, None)
+            return {"missing_files": _for_alias(missing, config), "file_count": _for_alias(count, config)}
+        except Exception:
+            logger.debug("Could not list the files of %s", model_name, exc_info=True)
+            return {}
+
+    def _set_status(self, model_name: str, state: str, error: Optional[str] = None,
+                    cancellable: Optional[bool] = None) -> None:
         entry: Dict[str, Any] = {"state": state}
         if error is not None:
             entry["error"] = error
+        if cancellable and state == "downloading":   # absent unless true, as the progress detail fields
+            entry["cancellable"] = True
         self._status[model_name] = entry
 
     def _missing_package(self, model_name: str) -> Optional[str]:
@@ -371,11 +419,9 @@ class ModelDownloadService:
         package = _GRAPH_NER_PACKAGE.get(model_name)
         owner = optional_extra_fetcher.GRAPH_NER
         if package is None:
-            # `transformers` is owned by voice-memory, which graph-ner includes: a cut graph-ner
-            # leaves it whole (a plan only adds), so only voice-memory's marker holds it back here.
+            # voice-memory's packages are its own though graph-ner includes it: a cut graph-ner
+            # leaves them whole (a plan only adds), so only voice-memory's marker holds it back here.
             package, owner = _VOICE_MEMORY_PACKAGE.get(model_name), optional_extra_fetcher.VOICE_MEMORY
-        if package is None and self._provider_alias_for(model_name) is not None:
-            package = "transformers"
         if package is None:
             return None
         if owner.unfinished_install() or optional_extra_fetcher.package_missing(package):
@@ -425,6 +471,10 @@ class ModelDownloadService:
             # would fetch: a network read, kept off the event loop.
             # The alias that asked carries its own sizes (Strata's chosen engine).
             config = self._download_config(model_name, provider_alias, strata_model)
+            # A module whose download depends on a choice names it (an audio.cpp package's precision).
+            stated_purpose = getattr(other, "purpose_of", None)
+            if stated_purpose is not None:
+                purpose = _for_alias(stated_purpose, config) or purpose
             try:
                 size_bytes, installed_bytes, (size_min, installed_min), size_source = await asyncio.to_thread(
                     lambda: (_for_alias(other.size_bytes, config), _stated_installed_bytes(other, config),
@@ -476,6 +526,17 @@ class ModelDownloadService:
             "installed_bytes_min": installed_min,
             "provider_alias": provider_alias,
         }
+        if other is not None:
+            # The name people see instead of the key, and where the files come from (Mike's call,
+            # team chat 742): stated by a music engine's model files; absent otherwise.
+            shown = self.display_name(model_name, config)
+            if shown:
+                payload["display_name"] = shown
+            read_source = getattr(other, "source_of", None)
+            source = _for_alias(read_source, config) if read_source is not None else None
+            if source:
+                payload["source"] = source
+            payload.update(self._files_of(model_name, config))
         licence = getattr(other, "LICENCE", None) if other is not None else None
         if licence:
             # The weights' licence ({key, url, note}), shown before the person agrees; a download
@@ -508,16 +569,6 @@ class ModelDownloadService:
         if remember:
             self.settings.set_model_download_declined(model_name)
         self._set_status(model_name, "declined")
-
-    def _provider_alias_for(self, model_name: str) -> Optional[str]:
-        """The alias of the configured `local_whisper` provider serving
-        `model_name`, or None — mirrors the lookup `download_model` does."""
-        if self.llm_manager is None:
-            return None
-        for alias, p in self.llm_manager.providers.items():
-            if p.config.get("type") == "local_whisper" and p.config.get("model") == model_name:
-                return alias
-        return None
 
     async def _refuse_alias(self, model_name: str, reason: str) -> None:
         logger.warning("Not offering the %s download: %s", model_name, reason)
@@ -562,7 +613,7 @@ class ModelDownloadService:
             "purpose": entry["purpose"],
             "consequence_if_declined": entry["consequence_if_declined"],
             "on_decline": entry.get("on_decline", "degrade"),
-            "provider_alias": self._provider_alias_for(model_name),
+            "provider_alias": None,
         }
 
     async def reset_decline(self, model_name: str) -> bool:
@@ -601,7 +652,7 @@ class ModelDownloadService:
         plus the call that reaches the total. Create it on the event loop."""
         loop = asyncio.get_running_loop()
         lock = threading.Lock()
-        last: Dict[str, Any] = {"at": None, "sent": None}
+        last: Dict[str, Any] = {"at": None, "sent": None, "detail": {}}
 
         def report(bytes_done: int, total_bytes: Optional[int]) -> None:
             now = self._clock()
@@ -615,27 +666,61 @@ class ModelDownloadService:
                 if last["at"] is not None and now - last["at"] < PROGRESS_MIN_INTERVAL_S and not final:
                     return
                 last["at"], last["sent"] = now, (bytes_done, total_bytes)
+                shown = dict(last["detail"])
+            send(bytes_done, total_bytes, shown)
+
+        def detail(bytes_done: int, total_bytes: Optional[int], **what: Any) -> None:
+            """What the download is doing (`PROGRESS_DETAIL_KEYS`), sent at once: a new file or stage is
+            never held back by the interval. It stays on every report until the next call replaces it."""
+            with lock:
+                last["detail"] = {k: v for k, v in what.items() if k in PROGRESS_DETAIL_KEYS}
+                last["at"], last["sent"] = self._clock(), (bytes_done, total_bytes)
+                shown = dict(last["detail"])
+            send(bytes_done, total_bytes, shown)
+
+        def send(bytes_done: int, total_bytes: Optional[int], shown: Dict[str, Any]) -> None:
             fut = asyncio.run_coroutine_threadsafe(
-                self.emit_progress(model_name, bytes_done, total_bytes), loop
+                self.emit_progress(model_name, bytes_done, total_bytes, shown), loop
             )
             self._progress_futures.add(fut)
             fut.add_done_callback(self._progress_futures.discard)
 
+        report.detail = detail  # type: ignore[attr-defined]
+        flag = self._cancel_flags.get(model_name)
+        if flag is not None:
+            report.cancelled = flag.is_set  # type: ignore[attr-defined]
         return report
 
-    async def emit_progress(self, model_name: str, bytes_done: int, total_bytes: Optional[int]) -> None:
+    async def cancel_download(self, model_name: str) -> Dict[str, Any]:
+        """Ask the running download of `model_name` to stop at its next chunk; the .part stays for the next
+        Download. The outcome arrives as `model_download_failed` with `cancelled: true` when the thread stops.
+        Nothing running, or a download that cannot stop (Hugging Face), says so and does nothing."""
+        flag = self._cancel_flags.get(model_name)
+        if flag is None:
+            running = model_name in self._in_flight
+            reason = "this download cannot be cancelled" if running else "nothing is downloading under that name"
+            return {"status": "success", "cancelled": False, "reason": reason}
+        flag.set()
+        return {"status": "success", "cancelled": True}
+
+    async def emit_progress(self, model_name: str, bytes_done: int, total_bytes: Optional[int],
+                            detail: Optional[Dict[str, Any]] = None) -> None:
         entry = self._status.get(model_name)
         # A late report after completed/failed must not turn the state back.
         if not entry or entry.get("state") != "downloading":
             return
         percent = min(100.0, round(bytes_done * 100 / total_bytes, 1)) if total_bytes else None
-        entry.update(bytes_done=bytes_done, total_bytes=total_bytes, progress_percent=percent)
+        shown = {k: v for k, v in (detail or {}).items() if k in PROGRESS_DETAIL_KEYS}
+        for key in PROGRESS_DETAIL_KEYS:
+            entry.pop(key, None)
+        entry.update(bytes_done=bytes_done, total_bytes=total_bytes, progress_percent=percent, **shown)
         try:
             await self.local_api.broadcast_event("model_download_progress", {
                 "model_name": model_name,
                 "bytes_done": bytes_done,
                 "total_bytes": total_bytes,
                 "progress_percent": percent,
+                **shown,
             })
         except Exception:
             logger.debug("broadcast_event(model_download_progress) failed", exc_info=True)
@@ -686,6 +771,10 @@ class ModelDownloadService:
             size, installed = asked.get("size_bytes"), asked.get("installed_bytes")
             size_min, installed_min = asked.get("size_bytes_min"), asked.get("installed_bytes_min")
             free = await asyncio.to_thread(_free_bytes, _for_alias(other.location, config))
+            if getattr(other, "missing_files", None) is not None or getattr(other, "CANCELLABLE", False):
+                # A module that keeps a .part reads its size from the folder (no network), and the .part has
+                # grown, or been left, since the ask: the free space is read now, so is what is still to fetch.
+                size = await asyncio.to_thread(_for_alias, other.size_bytes, config)
         else:
             try:
                 size, installed, (size_min, installed_min), free = await asyncio.to_thread(
@@ -709,25 +798,37 @@ class ModelDownloadService:
             await self.emit_failed(model_name, error, command=getattr(other, "COMMAND", None))
             return {"status": "error", "error": error}
         logger.info("Download of %s confirmed by the owner, starting", model_name)
-        await self.emit_started(model_name)
+        cancellable = bool(getattr(other, "CANCELLABLE", False))
+        if cancellable:
+            self._cancel_flags[model_name] = threading.Event()
+        await self.emit_started(model_name, cancellable=cancellable)
         try:
             fetch = functools.partial(other.download, self.progress_reporter(model_name))
             result = await asyncio.to_thread(_for_alias, fetch, config)
+        except music_model_fetcher.DownloadCancelled:
+            logger.info("Download of %s cancelled by the person; its .part is kept", model_name)
+            await self.emit_failed(model_name, CANCELLED_TEXT, cancelled=True)
+            return {"status": "success", "cancelled": True, "model_name": model_name}
         except Exception as e:
             logger.error("Download of %s failed: %s", model_name, e, exc_info=True)
             # An optional extra names the terminal command that adds it, for the notice that offers it again.
             await self.emit_failed(model_name, str(e), command=getattr(other, "COMMAND", None))
             return {"status": "error", "error": str(e)}
+        finally:
+            self._cancel_flags.pop(model_name, None)
         if model_name == strata_model_fetcher.DOWNLOAD_NAME:
             await self.emit_completed(model_name, run_config=result)
         else:
             await self.emit_completed(model_name)
         return {"status": "success", "model_name": model_name}
 
-    async def emit_started(self, model_name: str) -> None:
-        self._set_status(model_name, "downloading")
+    async def emit_started(self, model_name: str, cancellable: bool = False) -> None:
+        self._set_status(model_name, "downloading", cancellable=cancellable)
         try:
-            await self.local_api.broadcast_event("model_download_started", {"model_name": model_name})
+            payload: Dict[str, Any] = {"model_name": model_name}
+            if cancellable:
+                payload["cancellable"] = True
+            await self.local_api.broadcast_event("model_download_started", payload)
         except Exception:
             logger.debug("broadcast_event(model_download_started) failed", exc_info=True)
 
@@ -739,13 +840,20 @@ class ModelDownloadService:
             logger.debug("broadcast_event(model_download_completed) failed", exc_info=True)
 
     async def emit_failed(
-        self, model_name: str, error: str, *, extra: Optional[str] = None, command: Optional[str] = None
+        self, model_name: str, error: str, *, extra: Optional[str] = None, command: Optional[str] = None,
+        cancelled: bool = False,
     ) -> None:
         # `extra` and `command` say "nothing failed, an optional extra is not installed":
         # the UI shows a notice with the command instead of the red error. `command` alone is
         # an optional extra's own install that failed: the notice offers it again.
-        self._set_status(model_name, "failed", error=error)
+        # A cancel is no failure: the status goes back to `missing`, so the ask-again notice shows.
+        if cancelled:
+            self._set_status(model_name, "missing")
+        else:
+            self._set_status(model_name, "failed", error=error)
         payload: Dict[str, Any] = {"model_name": model_name, "error": error}
+        if cancelled:
+            payload["cancelled"] = True
         if extra is not None:
             payload["extra"] = extra
         if command is not None:
@@ -756,7 +864,7 @@ class ModelDownloadService:
             logger.debug("broadcast_event(model_download_failed) failed", exc_info=True)
 
     async def download_embedding_model(self, model_name: Optional[str] = None) -> Dict[str, Any]:
-        """Mirrors voice_service.download_whisper_model: download in a thread.
+        """Download in a thread.
         The live provider keeps its instance and loads on its next call — a
         reset would leave agents holding the old one and load the model twice."""
         from .dpc_agent.memory import DEFAULT_EMBEDDING_MODEL
@@ -853,8 +961,8 @@ class ModelDownloadService:
         return {"status": "success", "model_name": model_name}
 
     async def download_model(self, model_name: str, provider_alias: Optional[str] = None) -> Dict[str, Any]:
-        """Dispatch: a named Whisper provider downloads through itself,
-        anything else goes through the embedding executor.
+        """Dispatch: a download module by its name, GLiNER, and anything else through the
+        embedding executor.
 
         Refuses first, before any network call, for a name that is not on the
         allow-list (finding A, 2026-09-24): this method used to fall through to
@@ -874,10 +982,8 @@ class ModelDownloadService:
             self.release(model_name)
 
     def claim(self, model_name: str) -> bool:
-        """Mark `model_name` as downloading; False when it already is. Every
-        door that downloads — `download_model` and the older
-        `download_whisper_model` — goes through here, so one name is fetched
-        once at a time whichever command the UI sent."""
+        """Mark `model_name` as downloading; False when it already is: one name is
+        fetched once at a time whichever command the UI sent."""
         if model_name in self._in_flight:
             logger.info("Download of %s is already running, not starting a second", model_name)
             return False
@@ -898,26 +1004,5 @@ class ModelDownloadService:
         from .dpc_agent.knowledge_graph import GLINER_MODEL_NAME
         if model_name == GLINER_MODEL_NAME or model_name in _GRAPH_NER_PACKAGE:
             return await self.download_gliner_model(model_name)
-
-        target_provider = None
-        if provider_alias and self.llm_manager and provider_alias in self.llm_manager.providers:
-            target_provider = self.llm_manager.providers[provider_alias]
-        elif self.llm_manager:
-            for p in self.llm_manager.providers.values():
-                if p.config.get("type") == "local_whisper" and p.config.get("model") == model_name:
-                    target_provider = p
-                    break
-
-        if target_provider is not None and target_provider.config.get("type") == "local_whisper":
-            if not hasattr(target_provider, "download_model_async"):
-                return {"status": "error", "error": f"Provider '{target_provider.alias}' doesn't support model download"}
-            await self.emit_started(model_name)
-            async with self.hf_progress(model_name):
-                result = await target_provider.download_model_async()
-            if result.get("success"):
-                await self.emit_completed(model_name)
-                return {"status": "success", "model_name": model_name}
-            await self.emit_failed(model_name, result.get("message", "download failed"))
-            return {"status": "error", "error": result.get("message")}
 
         return await self.download_embedding_model(model_name)

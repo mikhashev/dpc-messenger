@@ -5,6 +5,8 @@
 **Session:** S82
 **Authors:** Mike (direction, roadmap scope), Ark (analysis, task inventory), CC (implementation analysis, ONNX debugging experience)
 
+> *2026-12-25: Whisper no longer runs on PyTorch; it runs on audio.cpp ([ADR-058](058-dpcs-audio-models-run-on-one-engine-audio-cpp.md)). The embedding model still does.*
+
 ## Context
 
 S82 attempted ARCH-29 (Whisper ONNX migration) and uncovered fundamental problems with ONNX Runtime as the ML execution layer:

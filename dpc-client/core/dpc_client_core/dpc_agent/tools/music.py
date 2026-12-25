@@ -59,9 +59,10 @@ import re
 import time
 from typing import Any, Dict, Iterable, List, Optional
 
-from ...managers.llama_server_supervisor import current_card_hold
+from ...managers.llama_server_supervisor import MAX_CARD_BORROWS_PER_TURN, current_card_hold
 from ...music import job_schemas as js
 from ...music import region_edit as re_
+from ...music.lyrics_align import is_section_header, trailing_unsung_lines
 from ...process_registry import SPAWN_ORIGIN, get_registry
 from .registry import ToolContext, ToolEntry
 
@@ -405,6 +406,8 @@ def _take_line(take: Dict[str, Any], source_lufs: Optional[float] = None) -> str
     parts = [f"take {take.get('take_id')}"]
     if take.get("variant") is not None:
         parts.append(f"variant {take['variant']}")
+    if take.get("stem"):
+        parts.append(f"stem {take['stem']}")
     if take.get("duration_s") is not None:
         parts.append(f"{float(take['duration_s']):.1f} s of audio")
     loud = take.get("loudness") or {}
@@ -437,7 +440,7 @@ def _takes_lines(ctx: ToolContext, take_ids: Iterable[str], source_lufs: Optiona
 
 # The job types whose takes were made from a library track: the A/B review's "Source" (the UI's
 # `jobSourceTrackId`, musicCreate.ts).
-_SOURCE_JOB_TYPES = frozenset({"edit", *js.SONG_TYPES})
+_SOURCE_JOB_TYPES = frozenset({"edit", js.SEPARATE_VOCALS, *js.SONG_TYPES})
 
 
 def _source_track_id(job: Dict[str, Any]) -> Optional[str]:
@@ -552,6 +555,7 @@ def music_capabilities(ctx: ToolContext) -> str:
         "edit_limits": (report.get("limits") or {}).get("edit"),
         "song_jobs": {t: (report.get("job_types") or {}).get(t) for t in js.SONG_TYPES},
         "song_limits": (report.get("limits") or {}).get("song"),
+        "separate_vocals": (report.get("job_types") or {}).get(js.SEPARATE_VOCALS),
     }
     return json.dumps(view, ensure_ascii=False, default=str)
 
@@ -569,6 +573,23 @@ def _eta_is_upper_bound(params: Dict[str, Any]) -> bool:
         return False
 
 
+def _short_cap_card_text(job_type: str, params: Dict[str, Any]) -> str:
+    """The short form of the agent's cut-song warning (`_short_cap_text`), for the approval card, or "": the
+    person sees it before the job is made and can refuse a song that will be cut off. Same figures
+    (`job_schemas.yue2_cap_warning`)."""
+    try:
+        warn = js.yue2_cap_warning(job_type, params)
+    except Exception:
+        return ""
+    if not warn:
+        return ""
+    fits = warn["cap_that_fits_s"]
+    hold = f"; a cap of {fits:g} s would hold it" if fits is not None else ""
+    return (f"The lyrics are longer than the cap: {warn['sung_lines']} sung lines need about "
+            f"{warn['estimate_s']:g} s by DPC's estimate and the cap is {warn['cap_s']:g} s, so the song will be "
+            f"cut off and its end not sung{hold}.")
+
+
 def _approval_about(job_type: str, params: Dict[str, Any]) -> str:
     """What the approval card asks (D47), in the person's terms: run one job on the GPU, its type,
     style, number of takes, sung or instrumental, engine, and about how long it takes on the card."""
@@ -581,6 +602,8 @@ def _approval_about(job_type: str, params: Dict[str, Any]) -> str:
     duration = _duration_s(params)
     long = f", {duration:g} s long" if duration else ""
     engine = params.get("engine") or "default engine"
+    if engine == js.ENGINE_ACEMUSIC:   # its licence asks for the credit wherever music is made (section 3)
+        engine = "ACE Music V1 Flash on audio.cpp (ACE Music: https://acemusic.ai)"
     try:
         eta = js.music_expected_s(params)
     except Exception:
@@ -589,8 +612,10 @@ def _approval_about(job_type: str, params: Dict[str, Any]) -> str:
     # reads it as an upper bound; no other engine has an estimate (follow-up 13, Zcode P3).
     on_card = (f"up to {int(round(eta))} s on the GPU" if eta and _eta_is_upper_bound(params)
                else f"about {int(round(eta))} s on the GPU" if eta else "time on the GPU not known")
-    return (f"Run a music job on the GPU: {job_type}, \"{style or '(no style)'}\", {takes}, {sung}{long}, "
+    line = (f"Run a music job on the GPU: {job_type}, \"{style or '(no style)'}\", {takes}, {sung}{long}, "
             f"{engine}, {on_card}")
+    short = _short_cap_card_text(job_type, params)
+    return f"{line}. {short}" if short else line
 
 
 # The lyrics as the approval card quotes them: their start, so the person sees what is sung.
@@ -629,7 +654,7 @@ def _split_edit(params: Dict[str, Any]) -> tuple:
 def _edit_about(args: Dict[str, Any], params: Dict[str, Any]) -> str:
     words = re_.region_words(args["action"], args["region"])
     takes = re_.takes_for(args["action"])
-    gpu = "on the GPU (acestep.cpp repaint)" if args["action"] in re_.REPAINT_ACTIONS else "no GPU (DPC fades it out)"
+    gpu = "on the GPU (ACE-Step 1.5 repaint on audio.cpp)" if args["action"] in re_.REPAINT_ACTIONS else "no GPU (DPC fades it out)"
     return f"Edit library track {args['track_id']}: {words}, {takes} take{'s' if takes != 1 else ''}, {gpu}"
 
 
@@ -646,7 +671,7 @@ def _edit_parts(args: Dict[str, Any], params: Dict[str, Any]) -> Dict[str, Any]:
 SONG_MODE_WORDS = {js.GENERATE_SIMILAR: "a new song in the same style as",
                    js.COVER: "a cover (same melody, new arrangement) of",
                    js.GENERATE_FROM_LYRICS: "a new song from the lyrics of"}
-_ENGINE_WORDS = {js.ENGINE_ACESTEP: "acestep.cpp", js.ENGINE_YUE2: "yue2.cpp"}
+_ENGINE_WORDS = {js.ENGINE_ACESTEP: "ACE-Step 1.5 (audio.cpp)", js.ENGINE_YUE2: "YuE2 (audio.cpp)"}
 
 
 def _song_split(params: Dict[str, Any]) -> tuple:
@@ -657,6 +682,37 @@ def _song_split(params: Dict[str, Any]) -> tuple:
     if not isinstance(tid, str) or not tid:
         return {}, rest, "params.track_id (the source: a library track id, see music_list_library) is required"
     return {"track_id": tid}, rest, None
+
+
+def _separate_split(params: Dict[str, Any]) -> tuple:
+    if "variants" in params:
+        return {}, dict(params), "separate_vocals takes no variants (it always outputs vocal and accompaniment stems)"
+    rest = {k: v for k, v in params.items() if k != "track_id"}
+    tid = params.get("track_id")
+    if not isinstance(tid, str) or not tid:
+        return {}, rest, "params.track_id (a local library track id, see music_list_library) is required"
+    return {"track_id": tid}, rest, None
+
+
+def _separate_about(params: Dict[str, Any], *, on_gpu: bool = True) -> str:
+    title = params.get("source_title") or params.get("source_track_id")
+    tid = params.get("source_track_id")
+    where = "on the GPU" if on_gpu else "on the CPU (no GPU card lease)"
+    return (f"Run vocal separation {where}: separate \"{title}\" (library track {tid}) into "
+            "2 lossless FLAC takes (vocal + accompaniment, Mel-Band RoFormer, MIT)")
+
+
+def _separate_parts(params: Dict[str, Any], *, on_gpu: bool = True,
+                    engine: str = "audio.cpp") -> Dict[str, Any]:
+    return {
+        "type": js.SEPARATE_VOCALS,
+        "source_track_id": params.get("source_track_id"),
+        "source_title": params.get("source_title"),
+        "variants": 2,
+        "stems": list(js.STEMS),
+        "engine": engine,
+        "uses_gpu": on_gpu,
+    }
 
 
 def _song_about(job_type: str, params: Dict[str, Any]) -> str:
@@ -673,6 +729,8 @@ def _song_about(job_type: str, params: Dict[str, Any]) -> str:
         sec = params.get("source_section") or {}
         uses.append(f"its audio codes from {sec.get('start_s', 0):g} to {sec.get('end_s', 0):g} s as the opening "
                     "(cut off each take)")
+        if params.get(js.SECTION_WORDS_FIRST) is True and params.get("lyrics"):
+            uses.append("the words Whisper hears in that opening, sung before the lyrics")
         if not (params.get("caption") or "").strip() or params.get("keep_from_source"):
             uses.append("a description of it by the audio describer")
     elif params.get("reference") == "audio":
@@ -681,9 +739,11 @@ def _song_about(job_type: str, params: Dict[str, Any]) -> str:
         uses.append("its lyrics")
     used = f", using {' and '.join(uses)}" if uses else ""
     engine = _ENGINE_WORDS.get(params.get("engine"), params.get("engine") or "default engine")
-    return (f"Run a music job on the GPU: {SONG_MODE_WORDS.get(job_type, job_type)} \"{params.get('source_title')}\" "
+    line = (f"Run a music job on the GPU: {SONG_MODE_WORDS.get(job_type, job_type)} \"{params.get('source_title')}\" "
             f"(library track {params.get('source_track_id')}){used}; style \"{style or '(none)'}\", "
             f"{variants} take{'' if variants == 1 else 's'}, {engine}")
+    short = _short_cap_card_text(job_type, params)
+    return f"{line}. {short}" if short else line
 
 
 def _song_parts(job_type: str, params: Dict[str, Any]) -> Dict[str, Any]:
@@ -700,7 +760,9 @@ def _song_parts(job_type: str, params: Dict[str, Any]) -> Dict[str, Any]:
 def _approval_parts(job_type: str, params: Dict[str, Any]) -> Dict[str, Any]:
     """The same request in parts, for the interface's card (`music` on schedule_approval_request):
     type, style, variants, instrumental and its twin has_lyrics, engine, duration_s, eta_seconds,
-    eta_is_upper_bound (YuE2: the time is a cap-based estimate, "up to"), and lyrics_excerpt (the lyrics' first APPROVAL_LYRICS_CHARS characters, only when there are
+    eta_is_upper_bound (YuE2: the time is a cap-based estimate, "up to"), short_cap_warning (one sentence, only
+    when a YuE2 song's lyrics need more than its cap: the person can refuse a song that will be cut off) and
+    lyrics_excerpt (the lyrics' first APPROVAL_LYRICS_CHARS characters, only when there are
     lyrics)."""
     try:
         eta = js.music_expected_s(params)
@@ -722,6 +784,9 @@ def _approval_parts(job_type: str, params: Dict[str, Any]) -> Dict[str, Any]:
     if lyrics:
         parts["lyrics_excerpt"] = (lyrics if len(lyrics) <= APPROVAL_LYRICS_CHARS
                                    else lyrics[:APPROVAL_LYRICS_CHARS - 1].rstrip() + "…")
+    short = _short_cap_card_text(job_type, params)
+    if short:
+        parts["short_cap_warning"] = short
     return parts
 
 
@@ -757,22 +822,63 @@ def _after_propose_hint(job: Dict[str, Any]) -> str:
         return ""
     if alias:
         return (f"This turn runs on the local model '{alias}' and holds the card, so the job starts "
-                f"after this turn ends. Do not wait for it now: schedule a check_back "
+                f"after this turn ends, and not before: music_wait and music_check would only say queued. "
+                f"End this turn now. A check_back is how you see the job: schedule one "
                 f"(schedule_task, task_type check_back, task_data with \"music_job_id\": "
-                f"\"{job.get('id')}\") in about {delay} s.")
+                f"\"{job.get('id')}\") in about {delay} s, then end the turn.")
     return (f"Use music_wait to wait for it, or schedule a check_back (task_data with "
             f"\"music_job_id\": \"{job.get('id')}\") in about {delay} s.")
 
 
+def _short_cap_text(job: Dict[str, Any]) -> str:
+    """The warning an agent reads when the job's lyrics need more than its `duration_s` cap, or "".
+    YuE2 sings until the text ends or the cap comes, whichever is first, so the lines past the cap
+    are never sung (a take that stops at the cap with the last chorus unsung). Said in the propose
+    answer, at the moment the agent decides; the figures are `job_schemas.yue2_cap_warning`'s."""
+    warn = js.yue2_cap_warning(job.get("type") or js.GENERATE_FROM_TEXT, job.get("params"))
+    if not warn:
+        return ""
+    fits = warn["cap_that_fits_s"]
+    if fits is not None:
+        advice = f"A duration_s of {fits:g} would fit the text."
+    else:
+        advice = (f"Even the longest cap, {js.YUE2_DURATION_MAX_S:g} s, is below the estimate, which runs long on "
+                  f"short lines: ask for {js.YUE2_DURATION_MAX_S:g} s and read the take's QC line (it says when the "
+                  "cap was reached), or shorten the lyrics or split the song into two jobs.")
+    return (f"⚠️ The lyrics are longer than the cap. {warn['sung_lines']} sung lines are about "
+            f"{warn['estimate_s']:g} s by DPC's estimate ({js.YUE2_INTRO_S:g} s intro plus "
+            f"{js.YUE2_SECONDS_PER_LINE:g} s a line; it may run long), and this job's duration_s cap is "
+            f"{warn['cap_s']:g} s. YuE2 stops at the cap, so the lines past it are not sung: the song is cut "
+            f"off, and its ending is lost. {advice} A higher cap costs nothing when the text is shorter: "
+            f"YuE2 ends the song when the text ends. To change it, cancel this job (music_cancel_job "
+            f"{job.get('id')}) and propose it again in your next turn (a turn proposes one job) with the new "
+            "duration_s.")
+
+
 @_guarded("music_propose_job")
-def music_propose_job(ctx: ToolContext, type: str = js.GENERATE_FROM_TEXT, params: Any = None,
+def music_propose_job(ctx: ToolContext, type: Optional[str] = None, params: Any = None,
                       idempotency_key: Optional[str] = None, request: Any = None,
                       title: Optional[str] = None, compute: Any = None) -> str:
-    """Propose one music job, after the person approves it. `compute` runs it on an engine another
+    """Propose one music job, after the person approves it. `type` is required: a call that leaves it
+    out is refused, not read as generate_from_text. `compute` runs it on an engine another
     node shares (a `compute_sources` entry, ADR-054 Amendment 1): the same card asks the person."""
-    if type not in (js.GENERATE_FROM_TEXT, EDIT) + js.SONG_TYPES:
-        return (f"⚠️ music_propose_job: type must be one of {', '.join((js.GENERATE_FROM_TEXT, EDIT) + js.SONG_TYPES)}; "
-                "nothing was proposed.")
+    kinds = ', '.join((js.GENERATE_FROM_TEXT, EDIT, js.SEPARATE_VOCALS) + js.SONG_TYPES)
+    # A `type` written inside params is the common slip (the schema shows `type` beside params): said
+    # in those words, whether or not the right one is also given.
+    peek = params
+    if isinstance(peek, str):
+        try:
+            peek = json.loads(peek)
+        except ValueError:
+            peek = None
+    if isinstance(peek, dict) and "type" in peek:
+        return (f"⚠️ music_propose_job: type is an argument beside params, not inside it: call it with "
+                f"type (one of {kinds}) and params as two arguments. Nothing was proposed.")
+    if type is None:
+        return (f"⚠️ music_propose_job: type is required, an argument beside params: one of {kinds}. "
+                "Nothing was proposed.")
+    if type not in (js.GENERATE_FROM_TEXT, EDIT, js.SEPARATE_VOCALS) + js.SONG_TYPES:
+        return f"⚠️ music_propose_job: type must be one of {kinds}; nothing was proposed."
     if isinstance(compute, str):
         try:
             compute = json.loads(compute)
@@ -831,6 +937,10 @@ def music_propose_job(ctx: ToolContext, type: str = js.GENERATE_FROM_TEXT, param
             return f"⚠️ music_propose_job: {problem}; nothing was proposed."
     elif type in js.SONG_TYPES:
         edit_args, params, problem = _song_split(params)
+        if problem:
+            return f"⚠️ music_propose_job: {problem}; nothing was proposed."
+    elif type == js.SEPARATE_VOCALS:
+        edit_args, params, problem = _separate_split(params)
         if problem:
             return f"⚠️ music_propose_job: {problem}; nothing was proposed."
     who = _requested_by(ctx)
@@ -920,6 +1030,16 @@ def music_propose_job(ctx: ToolContext, type: str = js.GENERATE_FROM_TEXT, param
         card = {"cost": GPU_CARD_COST_LINE} if edit_args["action"] in re_.REPAINT_ACTIONS else {}
     elif type in js.SONG_TYPES:
         about, parts, card = _song_about(type, final), _song_parts(type, final), {"cost": GPU_CARD_COST_LINE}
+    elif type == js.SEPARATE_VOCALS:
+        # Vocal separation runs on audio.cpp (Mel-Band RoFormer, ADR-058): on the card when a usable GPU is
+        # present, or on the CPU otherwise (reported as `uses_card`).
+        caps = _service_call(ctx, "get_music_capabilities")
+        report = (caps.get("capabilities") if isinstance(caps, dict) else None) or {}
+        sv = (report.get("job_types") or {}).get(js.SEPARATE_VOCALS) if isinstance(report, dict) else None
+        on_gpu = bool(sv.get("uses_card", True)) if isinstance(sv, dict) else True
+        about = _separate_about(final, on_gpu=on_gpu)
+        parts = _separate_parts(final, on_gpu=on_gpu, engine="audio.cpp")
+        card = {"cost": GPU_CARD_COST_LINE} if on_gpu else {}
     else:
         about, parts, card = _approval_about(type, final), _approval_parts(type, final), {"cost": GPU_CARD_COST_LINE}
     if compute is not None:
@@ -972,6 +1092,9 @@ def music_propose_job(ctx: ToolContext, type: str = js.GENERATE_FROM_TEXT, param
     if eta is not None:
         bound = "up to" if _eta_is_upper_bound(job.get("params") or {}) else "about"
         lines.append(f"expected time on the card: {bound} {int(round(eta))} s once it starts")
+    short = _short_cap_text(job)
+    if short:
+        lines.append(short)
     hint = _after_propose_hint(job)
     if hint:
         lines.append(hint)
@@ -1163,7 +1286,8 @@ def music_list_library(ctx: ToolContext, query: Optional[str] = None,
 
 @_guarded("music_get_lyrics")
 def music_get_lyrics(ctx: ToolContext, track_id: str) -> str:
-    """A library track's stored or local lyrics (no LRCLIB request, D50)."""
+    """A library track's stored or local lyrics (no LRCLIB request, D50); synced lines come with their
+    `[mm:ss]` start, and the lines squeezed together at the very end are flagged as not sung."""
     if _chat_scoped_music(ctx):
         refused = _verify_track_in_this_chat(ctx, track_id, f"reading the lyrics of {track_id}")
         if refused:
@@ -1175,11 +1299,28 @@ def music_get_lyrics(ctx: ToolContext, track_id: str) -> str:
     lyrics = answer.get("lyrics")
     if not lyrics:
         return f"track {track_id} has no lyrics."
-    lines = [str(line.get("text", "")) for line in lyrics.get("lines") or []]
+    stored = [line for line in lyrics.get("lines") or [] if isinstance(line, dict)]
     head = f"lyrics of {track_id} (source {lyrics.get('source')}"
     if lyrics.get("language"):
         head += f", language {lyrics['language']}"
-    return head + "):\n" + "\n".join(lines)
+    # Synced lines come with the second each one starts at; the lines squeezed together at the very end
+    # are the ones the take never sang (`trailing_unsung_lines`, the rule the QC line uses too).
+    unsung = set(trailing_unsung_lines(stored))
+    shown = []
+    for i, line in enumerate(stored):
+        text = str(line.get("text", ""))
+        start = line.get("t_start")
+        if isinstance(start, (int, float)) and not isinstance(start, bool):
+            minutes, seconds = divmod(int(max(0.0, start)), 60)
+            text = f"[{minutes:02d}:{seconds:02d}] {text}" + ("  <- not sung" if i in unsung else "")
+        shown.append(text)
+    body = head + "):\n" + "\n".join(shown)
+    if unsung:
+        first = stored[min(unsung)]
+        count = len([i for i in unsung if not is_section_header(str(stored[i].get("text", "")))])
+        body += (f"\n⚠️ {count} line(s) from \"{first.get('text', '')}\" on start within the last second of the "
+                 "take: the take ended before them, so they were not sung (or only their first words were).")
+    return body
 
 
 _DESCRIBE_BATCH_MAX = 20
@@ -1862,23 +2003,31 @@ def get_tools() -> List[ToolEntry]:
                {}, [], music_capabilities),
         _entry("music_propose_job",
                "Propose ONE music job: a new song (type generate_from_text), a region edit of a library "
-               "track (type edit), or a new song from a library track: same style (generate_similar), a cover "
-               "(cover) or a song from its lyrics (generate_from_lyrics). The person is asked to "
+               "track (type edit), vocal/accompaniment stem separation of a local library track (type "
+               "separate_vocals), or a new song from a library track: same style (generate_similar), a "
+               "cover (cover) or a song from its lyrics (generate_from_lyrics). The person is asked to "
                "approve it first; refused, no job is made. One job per turn: a repeat in the same turn "
                "returns the turn's job. On a local model the job starts only after this turn ends: do "
                "not wait for it, schedule a check_back with task_data {\"music_job_id\": ...}." + CHECK_BACK_ONLY_LINE
                + " How-to: docs/agent/DPC_AGENT_MUSIC.md.",
-               {"type": {"type": "string", "enum": [js.GENERATE_FROM_TEXT, EDIT, *js.SONG_TYPES],
+               {"type": {"type": "string", "enum": [js.GENERATE_FROM_TEXT, EDIT, js.SEPARATE_VOCALS, *js.SONG_TYPES],
                          "description": "generate_from_text (a new song), edit (a region of a library track), "
+                                        "separate_vocals (split a local library track into vocal and accompaniment FLAC stems), "
                                         "generate_similar, cover or generate_from_lyrics (a new song from a "
                                         "library track)."},
                 "params": {"type": "object",
                            "description": "generate_from_text: style (text, required), lyrics (text with "
                                           "[verse]/[chorus] tags; null for an instrumental), variants (1-4), "
-                                          "duration_s, engine (see music_capabilities), seed, vocal_language (below); on yue2 also "
+                                          "duration_s, engine (yue2, acestep, or acemusic: ACE Music V1 Flash on audio.cpp, new songs "
+                                          "from text only; see music_capabilities), seed, vocal_language (below); on yue2 also "
                                           "backbone (stock by default, or another one music_capabilities "
-                                          "lists under engines.yue2.backbones as present), cot (full, melody "
-                                          "or off) and adapters ([{name, music, sound}], at most 4, names from "
+                                          "lists under engines.yue2.backbones as present; rs-ftw-4.6b-v2 and "
+                                          "rs-ftw-4.6b take no adapters; every backbone runs on audio.cpp, where a cover "
+                                          "also needs the SheetSage2 package and a same-style song the YuE2 audio "
+                                          "tokenizer package), "
+                                          "cot (full, melody "
+                                          "or off) and adapters (stock only: [{name, music, sound}], at most 2: 1 with a music half and "
+                                          "1 with a sound half, names from "
                                           "engines.yue2.adapters; a voice adapter is for local listening only). "
                                           "edit: track_id "
                                           "(from music_list_library), action (regenerate_region, fix_seam or "
@@ -1892,26 +2041,35 @@ def get_tools() -> List[ToolEntry]:
                                           "required), keep {genre, bpm, key, timesig, mood, structure, vocals} "
                                           "(the kept attributes with their values), lyrics_mode (none, new, "
                                           "reuse; reuse fills the track's stored lyrics), lyrics_theme, "
-                                          "reference (description or audio: the source as a timbre "
-                                          "reference, unverified), engine (acestep or yue2, see "
-                                          "music_capabilities song_jobs), variants, duration_s, seed, "
-                                          "vocal_language; same "
-                                          "style runs on yue2 by default: a section of the source's own codes "
+                                          "reference (leave it out: a same-style song always opens on "
+                                          "the source's own audio, a song from lyrics takes no reference "
+                                          "audio), engine (yue2; a cover may "
+                                          "name acestep, see music_capabilities song_jobs; ACE-Step makes "
+                                          "no same-style song and no song from a track's lyrics, their "
+                                          "quality is poor, and the core refuses them), variants, "
+                                          "duration_s, seed, vocal_language; same "
+                                          "style runs on yue2: a section of the source's own codes "
                                           "opens the song (source_section {start_s, end_s}, 10-60 s, the first "
                                           "30 s by default) and is cut off each take, duration_s is the new "
                                           "part, an empty caption leaves the style to the audio describer and "
                                           "keep_from_source [genre, bpm, key, timesig, mood, vocals] asks it "
-                                          "for those values; a cover "
+                                          "for those values; section_words_first (true by default; false sends "
+                                          "the lyrics as they are) puts the words DPC's Whisper hears in the "
+                                          "section before the lyrics, and each take is cut where the lyrics' "
+                                          "first line begins and ranked by how many of their words are heard; "
+                                          "a cover "
                                           "runs on yue2 by default (it needs the lyrics; acestep needs none), "
                                           "is as long as its source, and takes cover_strength (acestep, 0-1) or "
                                           "cot (melody, the default, or full) and vocal_only (yue2). "
-                                          "vocal_language (acestep only, sung lyrics and repaints; refused on yue2 "
+                                          "vocal_language (acestep and acemusic, sung lyrics and repaints; refused on yue2 "
                                           "and on an instrumental): the language sung, a code such as en or ru; "
                                           "left out, DPC reads it from the lyrics text and names none when it "
                                           "cannot tell. When there is no text to read it from (lyrics_mode new "
                                           "with no lyrics: the engine writes them) and the person did not say a "
                                           "language, ask them which one before proposing; left out there, DPC "
                                           "takes the source track's language if it knows it. "
+                                          "separate_vocals: track_id (required, a local library track id); takes no "
+                                          "variants (always outputs vocal and accompaniment FLAC stems via Mel-Band RoFormer). "
                                           "Params core would refuse are refused before the person is asked."},
                 "idempotency_key": {"type": "string",
                                     "description": "Optional; the default comes from the turn."},
@@ -1954,7 +2112,7 @@ def get_tools() -> List[ToolEntry]:
                     "properties": {"kind": {"type": "string", "enum": [js.COMPUTE_REMOTE_NODE]},
                                    "node_id": {"type": "string"}},
                 }},
-               ["params"], music_propose_job, timeout_sec=PROPOSE_TOOL_TIMEOUT_S),
+               ["type", "params"], music_propose_job, timeout_sec=PROPOSE_TOOL_TIMEOUT_S),
         _entry("music_check",
                "One look at a music job: its state, what holds the GPU it waits for, and its takes "
                "(take_id, file) when it is done. To come back to a job later, use check_back." + CHECK_BACK_ONLY_LINE,
@@ -1986,7 +2144,9 @@ def get_tools() -> List[ToolEntry]:
                                          f"at most {LIBRARY_LIMIT_MAX})."}},
                [], music_list_library),
         _entry("music_get_lyrics",
-               "A library track's lyrics, from what DPC has stored or found locally. Never asks the internet.",
+               "A library track's lyrics, from what DPC has stored or found locally. Never asks the internet. "
+               "Synced lyrics come with the [mm:ss] each line starts at, and lines squeezed into the "
+               "take's last second are flagged as not sung (a take cut at its duration cap).",
                {"track_id": {"type": "string", "description": "A library track id."}},
                ["track_id"], music_get_lyrics),
         _entry("music_describe_track",
@@ -1995,8 +2155,12 @@ def get_tools() -> List[ToolEntry]:
                "instruments, mood, BPM, key, time signature, and style. Description only — never a quality "
                "score or ranking. Prefer passing a list (track_ids / take_ids) when inspecting several "
                "items so they run in a single GPU swap. On a cache miss this borrows the GPU (~9.5 GB VRAM) "
-               "and restores the turn's model afterwards (cached descriptions return immediately without "
-               "using the GPU).",
+               "from your turn's local model, which stops for the description and comes back for your next "
+               "step (cached descriptions return immediately without using the GPU). A turn borrows at most "
+               f"{MAX_CARD_BORROWS_PER_TURN} times. When the card cannot be borrowed (that limit, the turn's "
+               "time for the card, or another request on the card) the answer is card_busy: ask the person to "
+               "describe it from the Music Player, whose kept description then returns here at once, or ask "
+               "again in a later turn.",
                {"track_id": {"type": "string",
                              "description": "A single library track id (give track_id or take_id, not both)."},
                 "take_id": {"type": "string",

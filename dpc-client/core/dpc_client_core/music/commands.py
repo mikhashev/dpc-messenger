@@ -23,11 +23,11 @@ existing transcription the way a voice message does, with the same provider choi
   `[local_transcription] enabled` (default on);
 - a `local_whisper` provider is called as `provider.transcribe(path, release_if_loaded_here=True)`, the call
   `service.transcribe_audio` and the agent's `transcribe_audio_file` make: the provider
-  loads its own model under its own lock, and its result carries Whisper's segment
-  timestamps (`return_timestamps=True`, a9e2c8c3). When `[local_transcription] max_duration_seconds`
+  asks its own audio.cpp server (`audiocpp.AudioCppTranscriber`), and its result carries the time of each
+  line and word. When `[local_transcription] max_duration_seconds`
   is set (> 0), tracks are checked by probed duration instead of file size (0 = unlimited);
   when empty/unset, the legacy `[local_transcription] max_file_size_mb` (default 25) cap
-  applies. A model
+  applies. An audio.cpp server or Whisper package
   that is not downloaded yet raises the same download-consent dialog
   (`model_download_service.maybe_emit_required`) and the click answers
   `model_not_downloaded`. A local failure is reported, not retried elsewhere: the
@@ -38,36 +38,37 @@ existing transcription the way a voice message does, with the same provider choi
   limits (`[voice_messages] max_size_mb`, default 10) and fallbacks. That path answers
   text only, so the lyrics come back unsynced (`synced: false`).
 
-Whisper is an in-process model, not a local engine, so the ADR-044 card queue does not
-gate it; the provider's lock and its CUDA out-of-memory message are the gates it has.
+Whisper's server stands in the card queue as `whisper:<alias>:audio.cpp`, apart from the music engine
+(`music:audiocpp`), so the two may share the card (ADR-052 L11).
 
 **Unload after the run** (Mike, 2026-11-20): the person picks CPU or GPU in the provider's
-`device`; whichever it is, a Transcribe run that loaded the model unloads it when the run
-ends, with success or an error (`provider.transcribe(..., release_if_loaded_here=True)`,
-which decides "loaded here" under its own lock and then calls `unload_if_idle()`: on CUDA the weights go to the
-CPU, are dropped and `torch.cuda.empty_cache()` frees the ~3 GB; on CPU the pipeline is
-dropped; on MLX mlx_whisper's cached model is dropped). A model that was already loaded
-when the run started (voice auto-transcribe keeps it warm; `[local_transcription]
-idle_unload_s` frees it later) stays loaded, and so does one
-another transcription is using at that moment: the provider counts its running
-transcriptions under its load lock and refuses the unload while any is running.
+`device`; whichever it is, a Transcribe run that started the server stops it when the run
+ends, with success or an error (`provider.transcribe(..., release_if_loaded_here=True)`). A server that was already
+running when the run started (voice auto-transcribe keeps it warm; `[local_transcription]
+idle_unload_s` stops it later) stays, and so does one another transcription is using at that moment.
+
+**The lyrics transcriber** (`[music] lyrics_transcriber`, `whisper` by default; Mike's call, team chat 850-858,
+2026-12-19): `whisper` is the path above. `qwen3_asr` and `gigaam_asr` run on audio.cpp
+(`_music_transcribe_on_audiocpp`): the track's vocals are separated first by Mel-Band RoFormer, as `separate_vocals`
+runs it, and the vocal stem is recognised by that model, all in one use of audio.cpp's lease `music:audiocpp`; the
+lines take their times from the model's segments (`lyrics.segments_from_audiocpp`). The key is read at every
+Transcribe and governs only the player's lyrics. When the server or a package is missing, Transcribe answers
+`transcription_unavailable`, naming what is missing and saying where to download it or that Whisper can be chosen;
+Whisper never starts behind the person's back. The default becomes `qwen3_asr` when DPC installs the audio.cpp server
+itself.
 
 **The track stream** (`get_music_stream_info`, ADR-051 N8 decided as option (i), D28):
 `start_music_stream` opens `music/stream.py`'s loopback listener on `[music] stream_port`
 (default 9996), which serves a library track's bytes by `track_id` with HTTP `Range`, a
 per-process token and an `Origin` allowlist. The command hands the UI `{base_url, token, ranges_linux}`.
 
-**The engines and the runner** (ADR-051 D30, D35; SPEC §12 decisions 31-34, 40): two
-supervisors, `music/yue2.py` for yue2.cpp, the default engine (Mike #198; settings
-`[music] yue2_binary`, `yue2_models_dir`, `yue2_backbone`, `yue2_port`, `yue2_idle_stop_s`,
-`yue2_adapters_dir`, `yue2_device`, `yue2_max_seq`), and `music/acestep.py` for acestep.cpp
-(`acestep_binary`, `acestep_models_dir`, `acestep_port`, `acestep_idle_stop_s`,
-`acestep_device`), held by `music/engines.py` (`MusicEngines`), which keeps one music engine
-on the card at a time. Their `status()` are the job store's engine probes, so the
-capabilities report the real state and a `generate_from_text` job is queued only when the
-engine it names is installed. `music/runner.py` runs queued jobs one at a time;
-`start_music_jobs` starts it at service start (resuming queued jobs) and `stop_music_jobs`
-stops it and both servers at shutdown. Each change the runner makes is broadcast as
+**The engine and the runner** (ADR-058; `yue2.cpp` and `acestep.cpp` are retired): one
+supervisor, `music/audiocpp.py` (`AudioCppServer`), held by `music/engines.py` (`MusicEngines`),
+serving YuE2 (default), ACE-Step 1.5 Turbo, and ACE Music V1 Flash. YuE2 still keeps
+`[music] yue2_models_dir`, `yue2_adapters_dir`, `yue2_instrumental_adapter`, and
+`audiocpp_yue2_precision` for local adapters and pinned tokenizer/MERT reuse. Its `status()`
+drives the capabilities report; `music/runner.py` runs queued jobs one at a time;
+`start_music_jobs` starts it at service start and `stop_music_jobs` stops it at shutdown. Each change the runner makes is broadcast as
 `music_job_updated` `{job}`, and each engine state change as `music_engine_status`
 `{engine}` (with `engine.key`); `get_music_job` answers the same state for a UI that polls.
 The engine commands (`get_music_engine_status`, `start_music_engine`, `stop_music_engine`)
@@ -102,13 +103,16 @@ resolves a take to its file path and facts without the job's request. A caller t
 "Stop X" on a job waiting for the card is the existing `stop_local_engine` command with the
 holder's alias from `job.card_wait.holders`; nothing here stops another engine.
 
-**The describer of a same-style song** (`music/describe.py`, Mike 2026-11-26 option 3 "both"): the audio alias
-`[music] describe_alias` names (`DPC_MUSIC_DESCRIBE_ALIAS`; unset means `music_flamingo` when that alias is a loaded
-provider, `none` turns it off) describes a source for Same style. `describe_music_track {track_id, refresh?}` is the
-form's "Describe source": it decodes the track's file, asks the describer once (or answers the description kept for
-the same audio hash, unless `refresh`), keeps it by the hash and answers `{description, suggestion}` (the style line
-and the Keep values the form fills, for the person to edit before Create). A same-style job on yue2.cpp asks the same
-function through the runner and reuses that kept description. Never a rank: it describes.
+**The describer of a same-style song** (`music/describe.py`, Mike 2026-11-26 option 3 "both", ADR-058): Music Flamingo
+2601 on audio.cpp describes a source for Same style (`[music] describe_alias` / `DPC_MUSIC_DESCRIBE_ALIAS`: `auto`, the
+default, with `audiocpp` accepted as an alias for `auto`; `none`, `""`, `off`, `false` or `0` turns it off). The
+llama-server describer path has been retired: a legacy or custom provider alias in `config.ini` is left untouched and
+keeps Describe disabled (`no_describer`) with a reason instructing the person to set `auto`.
+`describe_music_track {track_id, refresh?}` is the form's "Describe source": it decodes the track's file, asks the
+describer once (or answers the description kept for the same audio hash, unless `refresh`), keeps it by the hash and
+answers `{description, suggestion}` (the style line and the Keep values the form fills, for the person to edit before
+Create). A same-style job on YuE2 asks the same function through the runner and reuses that kept description.
+Never a rank: it describes.
 
 **Lyrics preparation** (`prepare_music_lyrics {text, language?, choices?, engine?}`, music/lyrics_prep.py): read-only,
 changes nothing, stores nothing. It answers `{report}`: syllables per line, a meter check per section, the
@@ -123,9 +127,11 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import functools
 import logging
 import math
 import os
+import re
 import wave
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
@@ -134,7 +140,8 @@ from urllib.request import url2pathname
 
 from ..local_api import slow_command
 from . import job_schemas as js
-from .acestep import AceStepServer, read_config
+from . import audiocpp as ac
+from .audiocpp import KEY as AUDIOCPP_KEY, AudioCppServer, read_config as read_audiocpp_config
 from .comments import ORIGINAL_VERSION_ID, MusicComments
 from .capabilities import EngineStatus, MusicCapabilities, merge_peer_reports
 from .engine_base import MusicEngineError
@@ -149,18 +156,38 @@ from .loudness import LoudnessError, measure_loudness, track_loudness
 from .qa import qa_summary
 from .lineage import LineageError, build_lineage, write_lineage_files
 from .store import music_dir_of
-from .lyrics import MusicLyrics
+from .lyrics import (
+    DEFAULT_LYRICS_TRANSCRIBER, LYRICS_TRANSCRIBERS, MusicLyrics, segments_from_audiocpp, words_from_audiocpp,
+)
 from . import lyrics_align
 from . import lyrics_prep
+from . import vocal_language
 from . import provenance as mp_provenance
 from .peaks import PeaksError, get_peak_window, get_peaks
 from .spectrogram import check_window, get_spectrogram, grid_report, load_grid
 from .runner import MusicJobRunner
 from . import describe as mp_describe
 from .stream import DEFAULT_STREAM_PORT, MusicStreamServer
-from .yue2 import Yue2Server, read_config as read_yue2_config, scan_adapters
+from .yue2_adapters import scan_adapters
 
 LOCAL_WHISPER_TYPE = "local_whisper"
+# The rate audio.cpp's speech-recognition models take (docs/models/qwen3_asr.md and gigaam_asr.md: 16 kHz mono WAV).
+ASR_RATE = 16000
+# The languages GigaAM v4 hears (Russian and English); another one goes to Whisper for Align and same-style.
+GIGAAM_LANGUAGES = frozenset({"ru", "en"})
+# What a record carries when no language is told (`unknown`, a detector's `auto`, ISO 639's `und`, `mul`, `zxx`, `xx`).
+NO_LANGUAGE = frozenset({"unknown", "auto", "und", "mul", "zxx", "xx", "none"})
+
+
+def _primary_language(language: Any) -> Optional[str]:
+    """A language as its lower-case primary code (`ru-RU` and `RU` -> `ru`, `rus` -> `ru`), or None when none is
+    named (not a string, empty or blank, or a word that says no language is known: `NO_LANGUAGE`)."""
+    if not isinstance(language, str):
+        return None
+    primary = re.split(r"[-_]", language.strip().lower(), maxsplit=1)[0]
+    if primary in NO_LANGUAGE:
+        return None
+    return vocal_language.code_of(language) or primary or None
 DEFAULT_LOCAL_TRANSCRIPTION_MAX_MB = 25
 
 
@@ -387,6 +414,15 @@ def _error(exc: Exception) -> Dict[str, Any]:
     return {"status": "error", "code": "internal", "message": str(exc)}
 
 
+def _card_busy_for_a_description(refusal: Exception) -> str:
+    """`card_busy`'s words for a description the card was not borrowed for: the refusal, and what to do instead.
+    The Music Player's describe waits for the card outside the turn, and the description it keeps is read here at
+    once, with no card."""
+    return (f"the card was not borrowed from this turn's model for the description: {refusal}. Ask the person to "
+            "describe it from the Music Player, which waits for the card, and the description it keeps returns here "
+            "at once; or ask for it again in a later turn")
+
+
 _UNSET: Any = object()
 
 
@@ -558,6 +594,291 @@ class MusicCommandsMixin:
                     return provider, None
         return None, None
 
+    def _music_lyrics_transcriber(self) -> str:
+        """`[music] lyrics_transcriber`: `whisper`, `qwen3_asr` or `gigaam_asr`, case ignored; an unknown or
+        unreadable value is `whisper`, with a warning."""
+        raw = self._music_config_value("lyrics_transcriber", DEFAULT_LYRICS_TRANSCRIBER)
+        text = str(raw if raw is not None else "").strip().lower()
+        if not text:
+            return DEFAULT_LYRICS_TRANSCRIBER
+        if text in LYRICS_TRANSCRIBERS:
+            return text
+        logger.warning("[music] lyrics_transcriber %r is not one of %s; using %s", raw,
+                       ", ".join(LYRICS_TRANSCRIBERS), DEFAULT_LYRICS_TRANSCRIBER)
+        return DEFAULT_LYRICS_TRANSCRIBER
+
+    def _music_audiocpp_problem(self, which: str, engine: Any) -> Optional[str]:
+        """What keeps `which` (`qwen3_asr` or `gigaam_asr`) from running on `engine` (the vocal separator's and the
+        model's missing package, or a package that is not the pinned file), or None. Blocking (`stat`s and hashes)."""
+        asr_problem = engine.qwen3_asr_problem if which == "qwen3_asr" else engine.gigaam_asr_problem
+        problems: List[str] = []
+        for problem in (engine.vocal_separation_problem(), asr_problem()):
+            if problem and problem not in problems:
+                problems.append(problem)
+        if problems:
+            return "; ".join(problems)
+        sep_precision = engine.mel_band_roformer_precision()
+        asr_precision = engine.qwen3_asr_precision() if which == "qwen3_asr" else engine.gigaam_asr_precision()
+        family = ac.QWEN3_ASR_FAMILY if which == "qwen3_asr" else ac.GIGAAM_ASR_FAMILY
+        for fam, precision in ((ac.MEL_BAND_ROFORMER_FAMILY, sep_precision), (family, asr_precision)):
+            mismatch = engine.package_pin_problem(fam, precision)
+            if mismatch:
+                return mismatch
+        return None
+
+    def _music_audiocpp_words_check(self, language: Optional[str] = None) -> Tuple[Optional[str], Optional[str]]:
+        """`(which, why_not)` for Align, Auto-align and same-style's section words: `which` is `gigaam_asr` when it is
+        chosen and they are to use audio.cpp, else None (Whisper, as before); `why_not` says why audio.cpp cannot hear
+        when `gigaam_asr` is chosen and it cannot (a missing package, a language), else None. `[music] lyrics_transcriber`
+        names it, the build has audio.cpp, and the checks Transcribe makes pass. GigaAM v4 hears Russian and English
+        only (`GIGAAM_LANGUAGES`): a call that names another language gets None. Qwen3-ASR is never used here (its word
+        times need a forced aligner DPC does not register; Transcribe still uses it). Blocking."""
+        which = self._music_lyrics_transcriber()
+        if which != "gigaam_asr":
+            return None, None   # whisper chosen; Qwen3-ASR's word times need a forced aligner DPC does not register
+        spoken = _primary_language(language)
+        if spoken and spoken not in GIGAAM_LANGUAGES:
+            return None, f"GigaAM v4 hears Russian and English only, not {spoken}"
+        try:
+            engine = self._music_engine_set().find(AUDIOCPP_KEY)
+        except Exception:
+            engine = None
+        if engine is None:
+            return None, "audio.cpp is not available in this build"
+        try:
+            problem = self._music_audiocpp_problem(which, engine)
+        except Exception:
+            logger.debug("music: checking audio.cpp for %s failed", which, exc_info=True)
+            return None, "audio.cpp could not be checked"
+        return (None, problem) if problem else (which, None)
+
+    def _music_audiocpp_for_words(self, language: Optional[str] = None) -> Optional[str]:
+        """`gigaam_asr` when Align, Auto-align and same-style's section words are to use audio.cpp, else None
+        (`_music_audiocpp_words_check`). Blocking."""
+        return self._music_audiocpp_words_check(language)[0]
+
+    @staticmethod
+    def _music_audiocpp_refusal_tail(why: Optional[str]) -> str:
+        """What a refusal for want of a local Whisper adds when audio.cpp was the chosen transcriber and could not hear
+        either: its reason (`_music_audiocpp_words_check`'s second item), else an empty string."""
+        return f"; audio.cpp could not hear it either: {why}" if why else ""
+
+    def _music_audiocpp_warm_for_asr_only(self, engine: Any) -> bool:
+        """A live audio.cpp that nobody uses and that is warm only from hearing the words (separation and GigaAM,
+        `[music] lyrics_transcriber` on `gigaam_asr`): what an earlier take of the same batch leaves behind. A
+        generator someone may use next (ACE Music, YuE2's rescoring) or a server in the middle of a start, a stop or a
+        yield is not. The checks read one state with no `await` between them and the stop's take of the engine's
+        lock; the stop (`only_if_idle`) looks again under the lock and after the unload."""
+        lease = engine.card_lease
+        if self._music_lyrics_transcriber() != "gigaam_asr":
+            return False
+        loaded = set(engine.status_models())
+        if not loaded or not loaded <= {ac.GIGAAM_ASR_MODEL_ID, ac.MEL_BAND_ROFORMER_MODEL_ID}:
+            return False
+        return not (engine.busy or lease._uses or lease._starting or lease._draining or engine._the_lock().locked())
+
+    async def _music_audiocpp_off_the_card_for_whisper(self, wait_s: Optional[float] = None) -> None:
+        """Before a take goes to Whisper after others were heard on audio.cpp: a live audio.cpp is off the card, so
+        Whisper does not load on top of it, or this raises `engine_busy` (`card_busy` for a call that never waits)
+        when it will not stop. Inside the job's own use of audio.cpp's lease (`card_lease.ask_beside`) its grant
+        stays. Anywhere else only a call that never waits or evicts (`wait_s == 0`, Auto-align: a warm engine
+        would make Whisper's check answer `card_busy` and end the batch) stops it, and only a server that is warm
+        for the words alone (`_music_audiocpp_warm_for_asr_only`), also beside a job on another engine whose own
+        stop did not take it off; a waiting call leaves it to the lease, which asks the idle engine to yield."""
+        from ..managers import card_lease
+
+        try:
+            engine = self._music_engine_set().find(AUDIOCPP_KEY)
+        except Exception:
+            return
+        if engine is None or not engine.alive():
+            return
+        inside = card_lease.asked_beside() is engine.card_lease
+        if not inside and not (wait_s == 0 and self._music_audiocpp_warm_for_asr_only(engine)):
+            return
+        try:
+            # Outside the job's use the stop stands down if a use arrives while it waits or unloads.
+            await engine.stop("swap", keep_the_card=inside, only_if_idle=not inside)
+        except Exception:
+            logger.warning("music: stopping audio.cpp before Whisper failed", exc_info=True)
+        if engine.alive():
+            raise MusicLibraryError("card_busy" if wait_s == 0 else "engine_busy",
+                                    "audio.cpp did not stop, so Whisper is not loaded on top of it")
+
+    async def _music_transcribe_on_audiocpp(self, which: str, path: Path, *, purpose: str = "music Transcribe",
+                                            wait_s: Optional[float] = None, words: bool = False,
+                                            duration_s: Optional[float] = None) -> Dict[str, Any]:
+        """The lyrics' Transcribe on audio.cpp (`which`: `qwen3_asr` or `gigaam_asr`): the track is separated by
+        Mel-Band RoFormer (a 44.1 kHz stereo WAV in, the named output `vocals` back, as `runner._separate_on_audiocpp`),
+        and that vocal stem goes to the speech-recognition model as a 16 kHz mono WAV, all inside one use of the
+        engine's lease. GigaAM v4 gets no language (Russian and English, docs/models/gigaam_asr.md: the language hint
+        belongs to Multilingual-v2); both models get `return_timestamps`. GigaAM v4 answers each word's times, and
+        the lines are cut from them (`lyrics.lines_from_words`; no voice-activity detector for lyrics, Mike, team
+        chat 896); Qwen3-ASR answers `language` and the text, with segments only where the server can give them
+        (its timestamps need a forced aligner DPC does not register). A server that refuses the option is asked
+        again without it. The refusals (`transcription_unavailable`) name what is missing; Whisper is never
+        started here.
+
+        Align, Auto-align and same-style's section words call it with `words=True` (the answer also carries
+        `words`, `[{word, start, end}]`, the shape Whisper's gives: `lyrics.words_from_audiocpp`), their own `purpose`
+        for the lease line, and `wait_s` for the lease (0: a background call that never waits or evicts, refused as
+        `card_busy`). Inside a job's own use of the card (`card_lease.ask_beside`, the job's engine stopped with the
+        grant kept) the other music engines are not waited for (the job's own engine is the one that would be waited
+        on), and an engine that is not the job's own is stopped when the run ends, so the card goes back to the job
+        as Whisper's release does; a job already on audio.cpp opens one more use of its own lease (re-entrant)."""
+        if which == "qwen3_asr":
+            name, family, model_id = ac.QWEN3_ASR_NAME, ac.QWEN3_ASR_FAMILY, ac.QWEN3_ASR_MODEL_ID
+        else:
+            name, family, model_id = ac.GIGAAM_ASR_NAME, ac.GIGAAM_ASR_FAMILY, ac.GIGAAM_ASR_MODEL_ID
+        label = f"{name} (audio.cpp)"
+
+        def refuse(why: str) -> MusicLibraryError:
+            return MusicLibraryError(
+                "transcription_unavailable",
+                f"Lyrics transcription is set to {label}, which cannot run: {why.rstrip('.')}. Download what is "
+                "missing in the Music Player's engine settings, or switch Lyrics transcription to Whisper there.")
+
+        try:
+            engine = self._music_engine_set().find(AUDIOCPP_KEY)
+        except Exception:
+            engine = None
+        if engine is None:
+            raise refuse("audio.cpp is not available in this build")
+        problem = await asyncio.to_thread(self._music_audiocpp_problem, which, engine)
+        if problem:
+            raise refuse(problem)
+        sep_precision = engine.mel_band_roformer_precision()
+        asr_precision = engine.qwen3_asr_precision() if which == "qwen3_asr" else engine.gigaam_asr_precision()
+        sep_registration = engine.mel_band_roformer_registration(sep_precision)
+        asr_registration = (engine.qwen3_asr_registration(asr_precision) if which == "qwen3_asr"
+                            else engine.gigaam_asr_registration(asr_precision))
+        from ..providers.whisper_provider import card_wait_words
+        from .lyrics import show_card_wait
+
+        def on_wait(estimate: Dict[str, Any]) -> None:
+            show_card_wait({"text": card_wait_words(estimate), "behind": list(estimate.get("behind") or []),
+                            "wait_s": estimate.get("wait_s"), "known": bool(estimate.get("known"))})
+
+        models = [sep_registration, asr_registration]
+        used = [sep_precision, asr_precision]
+        # ADR-052 L11: the lease names a size only when every model of this run has been measured, else unknown.
+        vram_mib = max(p.vram_mib for p in used) if all(p.vram_mib for p in used) else None
+        work_dir: Optional[Path] = None
+        from ..managers import card_lease
+        from ..managers.card_lease import LeaseRefusal
+
+        holder = card_lease.asked_beside()   # the job whose use of the card this call is part of, if any
+        # The job's own use, when it is the only one open now: a cancel unwinds the job's `in_use` before this
+        # call's `finally` runs, so a count of uses cannot tell whether it is still among them.
+        uses = engine.card_lease._uses
+        own_use = uses[0] if holder is engine.card_lease and len(uses) == 1 else None
+        stop_why = "swap"
+        on_the_server = False   # a request of this call is being run by the server: only then does a cancel leave a run
+
+        async def run(model: str, request: Dict[str, Any], **kw: Any) -> Dict[str, Any]:
+            nonlocal on_the_server, stop_why
+
+            def request_goes_out() -> None:
+                nonlocal on_the_server
+                on_the_server = True
+            try:
+                result = await engine.run_task(model, request, on_sent=request_goes_out, **kw)
+            except asyncio.CancelledError:
+                raise   # the run may still be there
+            except Exception as exc:
+                if on_the_server and isinstance(exc, MusicEngineError) and ac._timed_out(exc):
+                    # The request gave up waiting and the server runs it on: stopped as a cancel's run is.
+                    stop_why = ac.CANCEL_STOP
+                    raise
+                on_the_server = False   # refused or failed: the server is not running it
+                raise
+            on_the_server = False
+            return result
+
+        try:
+            try:
+                async with engine.in_use(purpose, wait_s=wait_s, on_wait=on_wait, vram_mib=vram_mib):
+                    if holder is not None:
+                        await engine.start(models=models)   # the job's engine is stopped; waiting for it is waiting on itself
+                    else:
+                        async with self._music_engine_set().exclusive(AUDIOCPP_KEY, wait=wait_s != 0):
+                            await engine.start(models=models)
+                    work_dir = await asyncio.to_thread(engine.work_dir)
+                    # When duration_s is None, AudioCppServer.run_task sizes the CPU timeout from the decoded WAV.
+                    sep_kw: Dict[str, Any] = {}
+                    if (isinstance(duration_s, (int, float)) and not isinstance(duration_s, bool) and duration_s > 0
+                            and callable(getattr(engine, "separation_timeout_s", None))):
+                        sep_timeout = engine.separation_timeout_s(duration_s)
+                        if sep_timeout is not None:
+                            sep_kw["timeout_s"] = sep_timeout
+                    separated = await run(
+                        ac.MEL_BAND_ROFORMER_MODEL_ID, {}, source=path, rate=ac.MEL_BAND_ROFORMER_RATE,
+                        channels=ac.MEL_BAND_ROFORMER_CHANNELS, named_dir=work_dir, **sep_kw)
+                    vocals = next((Path(item["audio_file"]) for item in separated.get("named_audio_outputs") or []
+                                   if isinstance(item, dict) and item.get("id") == ac.MEL_BAND_ROFORMER_VOCALS
+                                   and isinstance(item.get("audio_file"), str)), None)
+                    if vocals is None or not vocals.is_file():
+                        raise MusicLibraryError("transcription_failed",
+                                                "audio.cpp's vocal separation answered no vocals to transcribe")
+                    try:
+                        result = await run(model_id, {"return_timestamps": True}, source=vocals,
+                                           rate=ASR_RATE, channels=1)
+                    except MusicEngineError as exc:
+                        if exc.code != "engine_refused":
+                            raise
+                        logger.info("music: %s refused return_timestamps (%s); asking for the text alone", name,
+                                    exc.message)
+                        result = await run(model_id, {}, source=vocals, rate=ASR_RATE, channels=1)
+            except LeaseRefusal as exc:
+                if wait_s != 0:
+                    raise
+                raise MusicLibraryError("card_busy", f"{label} skipped: {exc}") from exc
+            except asyncio.CancelledError:
+                stop_why = ac.CANCEL_STOP   # a cancel's run is still on the server: stop without waiting for the unload
+                raise
+        except MusicEngineError as exc:
+            if wait_s == 0 and exc.code in ("card_busy", "engine_busy"):
+                raise MusicLibraryError("card_busy", f"{label} skipped: {exc.message}") from exc
+            raise MusicLibraryError("transcription_failed", f"{label}: {exc.message}") from exc
+        finally:
+            # Each step runs though the one before it was cancelled again (the work folder's removal is a thread's
+            # and goes on): the stop and the grant's return are what free the card.
+            try:
+                if work_dir is not None:
+                    await asyncio.to_thread(engine.release_work_dir, work_dir)
+            finally:
+                try:
+                    # A cancel again during the stop does not cut it short (`ac.stop_shielded_from_a_cancel`).
+                    if holder is not None and holder is not engine.card_lease and engine.alive():
+                        # Beside a job on another engine: the card goes back to that job, not to a warm audio.cpp.
+                        await ac.stop_shielded_from_a_cancel(engine, stop_why, keep_the_card=False, what=purpose)
+                    elif (stop_why == ac.CANCEL_STOP and on_the_server and engine.alive()
+                          and not any(use is not own_use for use in uses)):
+                        # A run is still on the server (a cancelled call's, or one that timed out; this call's request
+                        # reached it) and nothing else uses it (the job's own use does not count, open or already
+                        # closed): no orphan inference on the card. The job's grant stays while its use is open; a
+                        # grant this call opened goes with the stop.
+                        await ac.stop_shielded_from_a_cancel(
+                            engine, stop_why, keep_the_card=own_use is not None and own_use in uses,
+                            what=f"an abandoned {purpose}")
+                finally:
+                    # A grant this call opened that brought no server up (refused, or failed before the spawn) goes
+                    # back; a running server keeps it for the idle stop, and the job's own open use keeps its grant.
+                    engine.card_lease.release_when_empty("music: audio.cpp's run ended with no engine running",
+                                                         holds=engine.alive)
+        segments = segments_from_audiocpp(result, ASR_RATE)
+        text = str(result.get("text") or "").strip() or " ".join(seg["text"] for seg in segments)
+        language = result.get("language")
+        timing = result.get("timing") if isinstance(result.get("timing"), dict) else {}
+        duration_ms = timing.get("audio_duration_ms")
+        answer = {"text": text, "language": language if isinstance(language, str) else None,
+                  "duration": duration_ms / 1000.0 if isinstance(duration_ms, (int, float))
+                  and not isinstance(duration_ms, bool) else None,
+                  "provider": ac.ENGINE_ID, "model": name, "segments": segments}
+        if words:
+            answer["words"] = words_from_audiocpp(result, ASR_RATE)
+        return answer
+
     def _music_pick_local_whisper(self) -> Any:
         """Pick a configured `local_whisper` provider for alignment: prefer `voice_provider`
         when it names one, otherwise search all configured providers in `llm_manager.providers`.
@@ -585,6 +906,9 @@ class MusicCommandsMixin:
 
     async def _music_transcribe_audio(self, path: Path) -> Dict[str, Any]:
         """One transcription of a track's file, for `MusicLyrics.transcribe`."""
+        chosen = self._music_lyrics_transcriber()
+        if chosen != DEFAULT_LYRICS_TRANSCRIBER:
+            return await self._music_transcribe_on_audiocpp(chosen, path)
         whisper, alias = self._music_pick_transcriber()
         if whisper is not None:
             return await self._music_transcribe_with_whisper(whisper, path)
@@ -615,6 +939,7 @@ class MusicCommandsMixin:
         respect_size_limit: bool = True,
         non_evicting: bool = False,
         declared_s: Optional[float] = None,
+        language: Optional[str] = None,
     ) -> Dict[str, Any]:
         alias = getattr(provider, "alias", None) or LOCAL_WHISPER_TYPE
         try:
@@ -640,24 +965,21 @@ class MusicCommandsMixin:
         from ..providers.whisper_provider import (
             LocalWhisperProvider,
             asks_for_the_card,
+            audiocpp_whisper_is_here,
             card_ask,
             card_wait_words,
             transcribe_with_route,
         )
+        from .audiocpp import transcriber_lease_name
         from .lyrics import show_card_wait
 
         if (
             not trigger_download
             and isinstance(provider, LocalWhisperProvider)
-            and not getattr(provider, "model_loaded", False)
+            and not await asyncio.to_thread(audiocpp_whisper_is_here)
         ):
-            from ..providers.model_sizes import is_model_cached
-
-            if not await asyncio.to_thread(is_model_cached, getattr(provider, "model_name", "")):
-                raise MusicLibraryError(
-                    "model_not_downloaded",
-                    f"Model '{provider.model_name}' is not downloaded yet.",
-                )
+            raise MusicLibraryError(
+                "model_not_downloaded", "audio.cpp or its Whisper package is not downloaded yet.")
 
         if non_evicting:
             from ..managers import card_lease
@@ -666,7 +988,7 @@ class MusicCommandsMixin:
             if (card_lease.asked_beside() is None and isinstance(provider, LocalWhisperProvider)
                     and await asyncio.to_thread(asks_for_the_card, provider)):
                 snap = card_lease.queue_snapshot()
-                self_client = f"whisper:{alias}"
+                self_client = transcriber_lease_name(alias)
                 holders = snap.get("holders") or []
                 other_or_busy = any(
                     h.get("client") != self_client or h.get("busy")
@@ -682,15 +1004,17 @@ class MusicCommandsMixin:
 
         # ADR-052 L4: explicit click (`bound_s=None`) waits until cancelled; background auto-align uses zero wait.
         ask = await asyncio.to_thread(
-            card_ask, provider, purpose, str(path), bound_s=bound_s, audio_s=ask_audio_s, declared_s=declared_s
+            card_ask, provider, purpose, str(path), bound_s=bound_s, audio_s=ask_audio_s, declared_s=declared_s,
+            song=True,
         )
         ask["on_wait"] = lambda estimate: show_card_wait({
             "text": card_wait_words(estimate), "behind": list(estimate.get("behind") or []),
             "wait_s": estimate.get("wait_s"), "known": bool(estimate.get("known"))})
-        ask["with_detail"] = True  # word timestamps and the backend's hallucination options; see lyrics_filter
+        ask["with_detail"] = True  # a song: heard in windows, with the time of each word; see lyrics_filter
+        if language:
+            ask["language"] = language   # this call only (`transcribe`); None keeps the provider's own
         try:
-            # A model this run loads is released when the run ends (decided under the
-            # provider's lock); a warm one stays, and the idle timer frees it in time.
+            # A server this run starts is stopped when the run ends; a warm one stays until its idle time.
             result = await transcribe_with_route(provider, str(path), release_if_loaded_here=True, **ask)
         except Exception as exc:
             from ..providers.base import ModelNotCachedError
@@ -708,26 +1032,73 @@ class MusicCommandsMixin:
                             logger.exception("music: asking for the Whisper download failed")
                 raise MusicLibraryError(
                     "model_not_downloaded",
-                    f"Model '{missing.model_name}' is not downloaded yet. Confirm the download in the "
-                    f"D-PC Messenger app, then press Transcribe again.") from exc
+                    f"{getattr(missing, 'display_name', None) or missing.model_name} is not downloaded yet. Confirm "
+                    f"the download in the D-PC Messenger app, then press Transcribe again.") from exc
             raise MusicLibraryError("transcription_failed", f"local Whisper ({alias}): {exc}") from exc
         if not isinstance(result, dict):
             raise MusicLibraryError("transcription_failed", f"local Whisper ({alias}) gave no result")
         return {**result, "provider": result.get("provider") or LOCAL_WHISPER_TYPE,
-                "model": getattr(provider, "model_name", None) or result.get("model")}
+                "model": result.get("model") or getattr(provider, "model_name", None)}
 
     async def _music_transcribe_with_whisper(self, provider: Any, path: Path) -> Dict[str, Any]:
         return await self._music_run_local_whisper(provider, path)
 
-    async def _music_transcribe_for_align(self, path: Path) -> Dict[str, Any]:
-        """Local-Whisper-only transcription for manual `align_music_lyrics`: never uploads to a
+    async def _music_words_on_audiocpp(self, path: Path, *, purpose: str, language: Optional[str] = None,
+                                       wait_s: Optional[float] = None, declared_s: Optional[float] = None,
+                                       whisper_here: bool = True,
+                                       checked: Optional[Tuple[Optional[str], Optional[str]]] = None
+                                       ) -> Optional[Dict[str, Any]]:
+        """The words of Align, Auto-align and same-style's section words from audio.cpp, or None when they come from
+        Whisper as before: `[music] lyrics_transcriber` is whisper, audio.cpp cannot run the chosen model (the checks
+        Transcribe makes), the chosen GigaAM v4 is asked for a language it does not hear (`GIGAAM_LANGUAGES`), or the
+        model gave no times at all (Qwen3-ASR without its forced aligner) while a local Whisper is here
+        (`whisper_here`). The result is `_music_transcribe_on_audiocpp(..., words=True)`'s: `words`, `segments`,
+        `text`, `language`, `duration`, the vocals separated first. An explicit positive `[local_transcription]
+        max_duration_seconds` applies here as it does to the Whisper path (the file-size gate does not). `checked` is
+        `_music_audiocpp_words_check(language)`'s answer when the caller has it. Every None with a Whisper here first
+        takes a live audio.cpp off the card (`_music_audiocpp_off_the_card_for_whisper`): an earlier take of the same
+        batch may have left it there."""
+        which = (checked if checked is not None else
+                 await asyncio.to_thread(self._music_audiocpp_words_check, language))[0]
+        if which is None:
+            if whisper_here:
+                await self._music_audiocpp_off_the_card_for_whisper(wait_s)
+            return None
+        try:
+            size_mb = path.stat().st_size / (1024 * 1024)
+        except OSError as exc:
+            raise MusicLibraryError("no_file", f"the track's file cannot be read: {exc}") from exc
+        decision = await asyncio.to_thread(evaluate_local_transcription_limit, self.settings, path, size_mb,
+                                           declared_s=declared_s, respect_size_limit=False)
+        if not decision["allowed"]:
+            raise MusicLibraryError(decision["code"], decision["message"])
+        result = await self._music_transcribe_on_audiocpp(which, path, purpose=purpose, wait_s=wait_s, words=True)
+        if result.get("words") or not whisper_here:
+            return result
+        if not (result.get("segments") or result.get("text")):
+            return result   # the model heard no speech: that is the answer (`no_speech`), Whisper is not loaded for it
+        logger.info("music: %s gave no word times for %s; Whisper is asked instead", which, purpose)
+        await self._music_audiocpp_off_the_card_for_whisper(wait_s)
+        return None
+
+    async def _music_transcribe_for_align(self, path: Path, language: Optional[str] = None) -> Dict[str, Any]:
+        """Transcription with word times for manual `align_music_lyrics`: with `[music] lyrics_transcriber` on
+        audio.cpp and runnable, the vocals are separated and heard there (`_music_words_on_audiocpp`); else
+        local-Whisper-only, as before: never uploads to a
         remote or cloud provider, and bypasses the 25 MB cloud-API file size gate while still
-        enforcing an explicit positive `[local_transcription] max_duration_seconds`."""
+        enforcing an explicit positive `[local_transcription] max_duration_seconds`. `language` is the stored
+        lyrics' (`align_music_lyrics`): it keeps GigaAM off a language it does not hear, and Whisper is told it."""
         whisper = self._music_pick_local_whisper()
+        checked = await asyncio.to_thread(self._music_audiocpp_words_check, language)
+        heard = await self._music_words_on_audiocpp(path, purpose="music Align", language=language,
+                                                    whisper_here=whisper is not None, checked=checked)
+        if heard is not None:
+            return heard
         if whisper is None:
             raise MusicLibraryError(
                 "transcription_unavailable",
-                "alignment requires a local Whisper provider (remote or cloud providers are not used)",
+                "alignment requires a local Whisper provider (remote or cloud providers are not used)"
+                + self._music_audiocpp_refusal_tail(checked[1]),
             )
         return await self._music_run_local_whisper(
             whisper,
@@ -736,7 +1107,43 @@ class MusicCommandsMixin:
             bound_s=None,
             trigger_download=True,
             respect_size_limit=False,
+            language=language,
         )
+
+    async def _music_transcribe_for_same_style(self, path: Path, language: Optional[str] = None) -> Dict[str, Any]:
+        """The runner's Whisper for a same-style job on YuE2 (`similar.py`: the section's windows and each take
+        after its section): DPC's local Whisper only, never a remote or cloud provider (the source's audio stays on
+        this machine), with word times, the way Transcribe calls it (it starts, holds the card and stops); a model
+        not downloaded yet asks for the download and this call fails, which the job records. Inside the job's own
+        use of the card (`runner._transcribe_in_the_jobs_use`). With `[music] lyrics_transcriber` on audio.cpp and
+        runnable, the words come from there instead, vocals separated first (`_music_words_on_audiocpp`); a
+        `language` GigaAM v4 does not hear (anything but Russian and English) goes to Whisper."""
+        whisper = self._music_pick_local_whisper()
+        checked = await asyncio.to_thread(self._music_audiocpp_words_check, language)
+        heard = await self._music_words_on_audiocpp(path, purpose="music Same style", language=language,
+                                                    whisper_here=whisper is not None, checked=checked)
+        if heard is not None:
+            return heard
+        if whisper is None:
+            raise MusicLibraryError("transcription_unavailable",
+                                    "same style hears its section and takes with a local Whisper provider only"
+                                    + self._music_audiocpp_refusal_tail(checked[1]))
+        return await self._music_run_local_whisper(whisper, path, purpose="music Same style", bound_s=None,
+                                                   trigger_download=True, respect_size_limit=False,
+                                                   language=language)
+
+    def _music_transcribe_needs_card(self) -> bool:
+        """True when the runner's transcription (`_music_transcribe_for_same_style`) would ask for the GPU card: audio.cpp
+        when it is chosen and runnable (the language is not known here: a call that falls back to Whisper then asks
+        for the card beside the stopped engine too), else Whisper. Blocking."""
+        if self._music_audiocpp_for_words() is not None:
+            return True
+        whisper = self._music_pick_local_whisper()
+        if whisper is None:
+            return False
+        from ..providers.whisper_provider import LocalWhisperProvider, asks_for_the_card
+
+        return isinstance(whisper, LocalWhisperProvider) and asks_for_the_card(whisper)
 
     def _music_auto_align_enabled(self) -> bool:
         fn = getattr(self.settings, "get_music_auto_align_lyrics", None)
@@ -753,18 +1160,17 @@ class MusicCommandsMixin:
         """True when auto-align is enabled and would require the GPU card lease. Blocking."""
         if not self._music_auto_align_enabled():
             return False
+        if self._music_audiocpp_for_words() is not None:
+            return True
         whisper = self._music_pick_local_whisper()
         if whisper is None:
             return False
-        from ..providers.whisper_provider import LocalWhisperProvider, asks_for_the_card
+        from ..providers.whisper_provider import LocalWhisperProvider, asks_for_the_card, audiocpp_whisper_is_here
 
         if not isinstance(whisper, LocalWhisperProvider):
             return False
-        if not getattr(whisper, "model_loaded", False):
-            from ..providers.model_sizes import is_model_cached
-
-            if not is_model_cached(getattr(whisper, "model_name", "")):
-                return False  # auto-align downloads nothing, so it will not run
+        if not audiocpp_whisper_is_here():
+            return False  # auto-align downloads nothing, so it will not run
         return asks_for_the_card(whisper)
 
     async def _music_auto_align_take(
@@ -794,12 +1200,24 @@ class MusicCommandsMixin:
             if not lyrics_align.has_alignable_words(lines):
                 return
             whisper = self._music_pick_local_whisper()
-            if whisper is None:
+            # GigaAM v4 hears Russian and English: the lyrics' own language keeps it off any other (none read: it stays)
+            language = vocal_language.of_text("\n".join(lines))
+            checked = await asyncio.to_thread(self._music_audiocpp_words_check, language)
+            on_audiocpp = checked[0] is not None
+            if whisper is None and not on_audiocpp:
                 logger.debug("music: auto-align skipped for %s (no local Whisper provider)", track_id)
                 return
             anchors = lyrics_align.anchors_from_yue2_result(replay) if isinstance(replay, Mapping) else None
 
             async def _run_whisper(audio_path: Path) -> Dict[str, Any]:
+                # audio.cpp when chosen and runnable: no wait and no eviction (`wait_s=0`), as the Whisper call below
+                heard = await self._music_words_on_audiocpp(
+                    audio_path, purpose="music Auto-align", language=language, wait_s=0.0, declared_s=duration_s,
+                    whisper_here=whisper is not None, checked=checked)
+                if heard is not None:
+                    return heard
+                if whisper is None:
+                    raise MusicLibraryError("transcription_unavailable", "auto-align has no local Whisper provider")
                 return await self._music_run_local_whisper(
                     whisper,
                     audio_path,
@@ -809,6 +1227,7 @@ class MusicCommandsMixin:
                     respect_size_limit=False,
                     non_evicting=True,
                     declared_s=duration_s,
+                    language=language,
                 )
 
             lyr = await self._music_lyrics()
@@ -1003,18 +1422,18 @@ class MusicCommandsMixin:
     # -- jobs and takes (no agent tool: ADR-051 Q1) ----------------------------------
 
     def _music_default_engine(self) -> str:
-        """Configured `[music] default_engine`, validated against `FROM_TEXT_ENGINES`."""
+        """Configured `[music] default_engine`, validated against `DEFAULT_ENGINE_CHOICES`."""
         getter = getattr(self.settings, "get_music_default_engine", None)
         if callable(getter):
             try:
                 val = getter()
-                if val in js.FROM_TEXT_ENGINES:
+                if val in js.DEFAULT_ENGINE_CHOICES:
                     return val
             except Exception:
                 logger.warning("music: reading get_music_default_engine failed; using %s", js.DEFAULT_FROM_TEXT_ENGINE)
                 return js.DEFAULT_FROM_TEXT_ENGINE
         raw = str(self._music_config_value("default_engine", js.DEFAULT_FROM_TEXT_ENGINE)).strip().lower()
-        if raw in js.FROM_TEXT_ENGINES:
+        if raw in js.DEFAULT_ENGINE_CHOICES:
             return raw
         logger.warning("[music] default_engine %r is unknown; using %s", raw, js.DEFAULT_FROM_TEXT_ENGINE)
         return js.DEFAULT_FROM_TEXT_ENGINE
@@ -1053,30 +1472,30 @@ class MusicCommandsMixin:
     # -- the engine and the runner (ADR-051 D30) --------------------------------------
 
     def _music_engine_set(self) -> MusicEngines:
-        """Both music engine supervisors, built on first use; each re-reads its settings
-        before each start."""
+        """The music engine supervisor, built on first use; it re-reads its settings before
+        each start. audio.cpp (ADR-058) runs YuE2 packages, ACE-Step 1.5 Turbo, ACE Music V1
+        Flash, vocal separation, and Music Flamingo 2601."""
         if self._music_engines_instance is None:
             home = self.settings.dpc_home_dir
 
-            def ace_config():
-                return read_config(self.settings.get, home)
-
-            def yue2_config():
-                return read_yue2_config(self.settings.get, home)
+            def audiocpp_config():
+                return read_audiocpp_config(self.settings.get, home)
             self._music_engines_instance = MusicEngines({
-                js.ENGINE_YUE2: Yue2Server(yue2_config(), dpc_home=home, config_source=yue2_config,
-                                           on_change=self._music_engine_changed),
-                js.ENGINE_ACESTEP: AceStepServer(ace_config(), dpc_home=home, config_source=ace_config,
-                                                 on_change=self._music_engine_changed),
+                AUDIOCPP_KEY: AudioCppServer(audiocpp_config(), dpc_home=home, config_source=audiocpp_config,
+                                             on_change=self._music_engine_changed),
             }, default=self._music_default_engine())
         return self._music_engines_instance
 
     def _music_engine(self, engine: Any = None) -> Any:
-        """One engine's supervisor: `engine` is `yue2` or `acestep`, None the default
-        (`invalid_engine` for anything else)."""
+        """One engine's supervisor: `engine` is `yue2`, `acestep` (both mapped to `audiocpp`) or `audiocpp`,
+        None the default (`invalid_engine` for anything else)."""
         if engine is not None and not isinstance(engine, str):
-            raise MusicEngineError("invalid_engine", "engine must be a string: yue2 or acestep")
-        return self._music_engine_set().get(engine)
+            raise MusicEngineError("invalid_engine", "engine must be a string: yue2, acestep or audiocpp")
+        engines = self._music_engine_set()
+        key = engine if engine is not None else engines.default
+        if key in (js.ENGINE_ACESTEP, js.ENGINE_YUE2):
+            key = AUDIOCPP_KEY
+        return engines.get(key)
 
     def _music_broadcast(self, event: str, payload: Dict[str, Any]) -> None:
         """Send an event to the UI when one is connected; never raises."""
@@ -1126,6 +1545,8 @@ class MusicCommandsMixin:
                     lyrics_save=self._music_save_take_lyrics, describer=self._music_describe_for_job,
                     auto_align=self._music_auto_align_take,
                     auto_align_needs_card=self._music_auto_align_needs_card,
+                    transcribe=self._music_transcribe_for_same_style,
+                    transcribe_needs_card=self._music_transcribe_needs_card,
                     remote_engine=self._music_remote_engine)
             self._music_runner_instance.start()
         except Exception:
@@ -1189,7 +1610,7 @@ class MusicCommandsMixin:
         return job.get("state") != js.QUEUED and not job.get("card_wait")
 
     async def get_music_engine_status(self, engine: Any = None) -> Dict[str, Any]:
-        """An engine's state (`engine`: yue2 or acestep; the default when omitted), where its
+        """An engine's state (`engine`: yue2, acestep or audiocpp; the default when omitted), where its
         files are, every engine's state under `engines`, and the job the runner holds. Who
         holds the GPU card is the local-engine status command's (owner-only) answer, and a
         waiting job's `card_wait` names the holder."""
@@ -1215,7 +1636,7 @@ class MusicCommandsMixin:
             if not isinstance(engine, str):
                 raise MusicJobError(
                     "invalid_params",
-                    f"engine must be one of {', '.join(js.FROM_TEXT_ENGINES)}",
+                    f"engine must be one of {', '.join(js.DEFAULT_ENGINE_CHOICES)}",
                     field="engine",
                 )
             setter = getattr(self.settings, "set_music_default_engine", None)
@@ -1226,10 +1647,10 @@ class MusicCommandsMixin:
                     raise MusicJobError("invalid_params", str(exc), field="engine") from exc
             else:
                 chosen = engine.strip().lower()
-                if chosen not in js.FROM_TEXT_ENGINES:
+                if chosen not in js.DEFAULT_ENGINE_CHOICES:
                     raise MusicJobError(
                         "invalid_params",
-                        f"engine must be one of {', '.join(js.FROM_TEXT_ENGINES)}, got {engine!r}",
+                        f"engine must be one of {', '.join(js.DEFAULT_ENGINE_CHOICES)}, got {engine!r}",
                         field="engine",
                     )
                 if hasattr(self.settings, "set"):
@@ -1254,37 +1675,30 @@ class MusicCommandsMixin:
     # panel's engine-start keys, job limits, describer alias and live lyrics keys, and the
     # player's export/stream/poll keys. `default_engine` keeps its own command above (its
     # answer carries the capability report). Two checks only this layer can do run before the
-    # settings writer: `describe_alias` against the loaded providers, and
+    # settings writer: `describe_alias` (`auto`, `audiocpp`, or off words), and
     # `yue2_instrumental_adapter` against the adapters folders the reader scans.
 
-    def _music_settings_describe_providers(self) -> Dict[str, Any]:
-        """The loaded providers, as `_music_describe_alias` reads them ({} when none)."""
-        return dict(getattr(getattr(self, "llm_manager", None), "providers", None) or {})
-
     def _music_settings_check_describe_alias(self, config: Mapping[str, Any]) -> None:
-        """Refuse a `describe_alias` no loaded provider answers to. The reader treats an
-        unknown alias as "no describer" and Same style skips the description, so the form
-        stops the typo here instead; `auto` and the off words pass (they name no alias)."""
+        """Refuse a `describe_alias` other than `auto` (or its alias `audiocpp`) or an
+        off word (`none`, `off`, `false`, `0`). The llama-server describer path has been
+        retired; legacy aliases stay readable in `config.ini` with Describe disabled,
+        but cannot be saved from the form."""
         if "describe_alias" not in config:
             return
-        text = str(config.get("describe_alias") or "").strip()
-        if text.lower() in mp_describe.DESCRIBE_OFF_WORDS or text.lower() == "auto":
+        raw = config.get("describe_alias")
+        low = raw.strip().lower() if isinstance(raw, str) else ""
+        if low in mp_describe.DESCRIBE_AUTO_WORDS or (low and low in mp_describe.DESCRIBE_OFF_WORDS):
             return
-        providers = self._music_settings_describe_providers()
-        if text not in providers:
-            raise MusicJobError(
-                "invalid_params",
-                f"music.describe_alias names {text!r}, which is not a loaded provider "
-                f"(loaded: {', '.join(sorted(providers)) or 'none'}); use auto or none.",
-                field="describe_alias")
+        raise MusicJobError(
+            "invalid_params",
+            f"music.describe_alias cannot be {raw!r}: the llama-server describer has been retired; "
+            f"use 'auto' ({ac.MUSIC_FLAMINGO_NAME} on audio.cpp) or 'none' (off).",
+            field="describe_alias")
 
     def _music_settings_check_instrumental_adapter(self, config: Mapping[str, Any]) -> None:
-        """Refuse a `yue2_instrumental_adapter` the adapters folders do not hold. The reader
-        takes any name — an absent one means the engine's `missing` state and Instrumental
-        jobs fall back to acestep.cpp — so the form stops a typo here; empty (the default
-        adapter) and `none` (no adapter) pass. The folders are read the way
-        `Yue2Server.adapter_dirs` reads them (yue2.py): `yue2_adapters_dir`, then the loras
-        folder of the models folder."""
+        """Refuse a `yue2_instrumental_adapter` the adapters folders do not hold. Empty (the
+        default adapter) and `none` (no adapter) pass. Scans `yue2_adapters_dir` and
+        `<yue2_models_dir>/loras`, matching `AudioCppServer.yue2_adapter_dirs`."""
         if "yue2_instrumental_adapter" not in config:
             return
         text = str(config.get("yue2_instrumental_adapter") or "").strip()
@@ -1337,8 +1751,8 @@ class MusicCommandsMixin:
         `get_music_settings` answers; a key left out keeps its stored value. A key this form
         does not own, or a value its reader would silently replace, is refused with the key
         named and nothing is written — the two checks this layer can do (`describe_alias`
-        against the loaded providers, `yue2_instrumental_adapter` against the adapters
-        folders) run before `settings.set_music_settings` validates the rest."""
+        against the allowed audio.cpp/off values, `yue2_instrumental_adapter` against the
+        adapters folders) run before `settings.set_music_settings` validates the rest."""
         try:
             if not isinstance(config, dict):
                 raise _bad("invalid_params", "config", "an object of [music] keys")
@@ -1357,57 +1771,37 @@ class MusicCommandsMixin:
                     **{k: v for k, v in config.items() if k != "status"})
             except (ValueError, TypeError) as exc:
                 raise MusicJobError("invalid_params", str(exc), field="config") from exc
-            return {"status": "ok", "message": "Music settings saved.",
-                    **await asyncio.to_thread(getter)}
+            return {"status": "ok", "message": "Music settings saved.", **await asyncio.to_thread(getter)}
         except Exception as exc:
             return _error(exc)
 
     @slow_command
     async def start_music_engine(self, engine: Any = None, backbone: Any = None) -> Dict[str, Any]:
-        """Start an engine by hand (`engine`: yue2 or acestep; the default when omitted;
-        also the way out of an `error` state). For yue2, `backbone` (`stock` or `rs-tw`)
-        picks the backbone; without it the running one, else `[music] yue2_backbone`. Only
-        one music engine is on the card at a time: the other is stopped when idle, and the
-        start is refused (`engine_busy`) while it runs a job. Anything idle with no queue behind
-        it may be unloaded for the start, on the terms a queued music job gets from the card
-        lease (ADR-052 S4, Mike's call 2026-11-24): an idle Whisper model, an idle local LLM
-        engine when swapping is on. A busy holder, or one with a queue, refuses it at once,
-        named (`card_busy`); the person stops that holder first. A refusal before the grant
-        (`engine_busy` from the first check, `card_busy`) stops nothing; once the lease has let an
-        idle holder go, a later refusal (the switch lock taken, or the other engine made busy, in
-        the short window before `exclusive`) leaves that holder unloaded. Slow: it waits for the
-        holders to let go and for /health."""
+        """Start audio.cpp by hand (`engine`: `yue2`, `acestep` or `audiocpp`, all mapped to audio.cpp;
+        `backbone` is rejected with `invalid_params` because jobs select their own YuE2 backbone).
+        Idle holders with no queue behind them (idle Whisper, idle local LLM when `swap_when_idle`
+        is on) are unloaded for the manual start on the card lease's terms; a busy holder or one
+        with a queue refuses immediately with `card_busy` naming the holder. Slow: waits for
+        holders to let go and for `/health`."""
         try:
             chosen = self._music_engine(engine)
-            if backbone is not None and chosen.KEY != js.ENGINE_YUE2:
-                raise MusicEngineError("invalid_params", "backbone is a yue2 option")
+            if backbone is not None:
+                raise MusicEngineError(
+                    "invalid_params",
+                    "backbone is no longer accepted when starting audio.cpp; jobs select their YuE2 backbone",
+                )
             busy = self._music_engine_job(chosen.KEY)
-            running_backbone = getattr(chosen, "running_backbone", None)
-            if busy and backbone is not None and running_backbone and backbone != running_backbone:
-                raise MusicEngineError("engine_busy", f"music job {busy} is using {chosen.DISPLAY} with the "
-                                                      f"{running_backbone} backbone; cancel it first")
             if getattr(self._music_runner_instance, "aligning_engine", None) == chosen.KEY:
                 # The job keeps this engine's grant for Whisper: a start now would load beside it.
-                raise MusicEngineError("engine_busy", f"lyrics are being aligned on {chosen.DISPLAY}'s card; "
-                                                      "start it when that is done")
+                raise MusicEngineError("engine_busy", f"Whisper is hearing a music job's takes on {chosen.DISPLAY}'s "
+                                                      "card (lyrics aligned, or a same-style job's words); start it "
+                                                      "when that is done")
             engines = self._music_engine_set()
-            # The other music engine first, as a check only: a busy one refuses (`engine_busy`); an
-            # idle one is left running, and stopped below once the card is granted, so a start refused
-            # here or at the card step has stopped nothing. (A refusal from `exclusive` below, in the
-            # window after the grant, can follow an idle holder the lease already let go.)
             engines.refuse_while_switching(chosen.KEY)
-            # Then the card (ADR-052 section 3.2): asked for before any lock. It is refused at once,
-            # naming the holder (`card_busy`), when a holder is busy or has a queue behind it; when
-            # every holder is idle with no queue the lease lets them go (an idle Whisper model, the
-            # other music engine, a local LLM engine with swapping on) and waits for that, bounded.
-            # A grant the runner's job holds on this engine is its own and is granted again.
             await chosen._card_for_a_start("start by hand", yields_idle=True)
             try:
                 async with engines.exclusive(chosen.KEY, wait=False):
-                    if chosen.KEY == js.ENGINE_YUE2:
-                        await chosen.start(backbone=backbone)
-                    else:
-                        await chosen.start()
+                    await chosen.start()
             finally:
                 # A start by hand that brought no child up keeps no grant.
                 chosen.card_lease.release_when_empty("a start by hand that did not start", holds=chosen.alive)
@@ -1417,7 +1811,7 @@ class MusicCommandsMixin:
 
     @slow_command
     async def stop_music_engine(self, engine: Any = None, force: Any = False) -> Dict[str, Any]:
-        """Stop an engine by hand to free the card (`engine`: yue2 or acestep; the default
+        """Stop an engine by hand to free the card (`engine`: yue2, acestep or audiocpp; the default
         when omitted). Refused (`engine_busy`) while a job runs on it, unless `force` (the
         job then fails). A job that only waits for the card holds nothing on the engine, so it
         does not block the stop (the idle engine it waits behind is what the person stops)."""
@@ -1434,18 +1828,34 @@ class MusicCommandsMixin:
 
     @slow_command
     async def install_music_model_files(self, engine: Any = None) -> Dict[str, Any]:
-        """Ask the owner to download an engine's model files (`engine`: yue2 or acestep; the default
-        when omitted): the Create panel's "Install model files". It raises the model download consent
-        dialog (`model_download_required` for `yue2-models` or `acestep-models`, with the weights'
-        `licence`); the confirm (`download_model`) fetches the pinned files with progress, resuming a
-        cut file (`managers/music_model_fetcher.py`). The press is the owner's own request, so it is
-        asked again each time and clears an earlier "don't remind me" (`reset_decline`). Files already
-        present are answered at once with no dialog; a second press while the download runs gets the
-        "already downloading" answer. The engine program itself is not downloaded here."""
+        """Ask the owner to download an audio.cpp package (`ace_step`, `mel_band_roformer`, `acemusic`,
+        `yue2-stock`, `yue2-rs-ftw-4.6b-v2`, `yue2-rs-ftw-4.6b`, ...) or the audio.cpp server itself
+        (`audiocpp`). Omitted `engine` resolves the default engine (`acestep` -> `ace_step`, `yue2` ->
+        `yue2-stock`); explicit `engine="acestep"` or `engine="yue2"` returns `retired_engine`."""
         from ..managers import music_model_fetcher
         try:
-            chosen = self._music_engine(engine)
-            models = music_model_fetcher.for_engine(chosen.KEY)
+            if engine == AUDIOCPP_KEY:
+                return await self._music_install_audiocpp_server()
+            if engine == js.ENGINE_ACESTEP:
+                return {"status": "error", "code": "retired_engine",
+                        "message": "acestep.cpp has been retired; ACE-Step 1.5 Turbo runs on audio.cpp "
+                                   "(download package key 'ace_step' instead)"}
+            if engine == js.ENGINE_YUE2:
+                return {"status": "error", "code": "retired_engine",
+                        "message": "yue2.cpp has been retired; YuE2 runs on audio.cpp "
+                                   "(download package key 'yue2-stock' or 'yue2-rs-ftw-4.6b-v2' instead)"}
+            if isinstance(engine, str) and engine in music_model_fetcher.AUDIOCPP_PACKAGE_SETS:
+                chosen = self._music_engine("audiocpp")
+                models = music_model_fetcher.AUDIOCPP_PACKAGE_SETS[engine]
+            elif engine is None and self._music_engine_set().default == js.ENGINE_ACESTEP:
+                chosen = self._music_engine(AUDIOCPP_KEY)
+                models = music_model_fetcher.AUDIOCPP_ACE_STEP_MODELS
+            elif engine is None and self._music_engine_set().default == js.ENGINE_YUE2:
+                chosen = self._music_engine(AUDIOCPP_KEY)
+                models = music_model_fetcher.AUDIOCPP_YUE2_STOCK_MODELS
+            else:
+                chosen = self._music_engine(engine)
+                models = music_model_fetcher.for_engine(chosen.KEY)
             name = models.DOWNLOAD_NAME
             service = self.model_download_service
             if not service.claim(name):
@@ -1454,9 +1864,11 @@ class MusicCommandsMixin:
             service.release(name)
             if not (await asyncio.to_thread(chosen.install_info)).get("binary_present"):
                 # Model files with nothing to run them: the program comes first (Zcode #177, 5).
+                on_audiocpp = chosen.KEY == AUDIOCPP_KEY
                 return {"status": "error", "code": "program_missing", "download_name": name,
-                        "message": f"the {chosen.DISPLAY} program is not installed here, so its model "
-                                   "files are not offered; DPC cannot install the program yet"}
+                        "message": (await asyncio.to_thread(chosen.installed_problem) if on_audiocpp else
+                                    f"the {chosen.DISPLAY} program is not installed here, so its model "
+                                    "files are not offered; DPC cannot install the program yet")}
             config = models.download_config(self.settings)
             if await asyncio.to_thread(models.is_present, config):
                 await asyncio.to_thread(models.drop_parts_of_present, config)   # Zcode #195
@@ -1466,6 +1878,27 @@ class MusicCommandsMixin:
             return {"status": "ok", "download_name": name, "asked": asked}
         except Exception as exc:
             return _error(exc)
+
+    async def _music_install_audiocpp_server(self) -> Dict[str, Any]:
+        """Ask the owner to download DPC's pinned audio.cpp server (`install_music_model_files("audiocpp")`).
+        Refused with the reason when `[music] audiocpp_binary` names another server (the pin would not be the
+        one started) or DPC has no build for this machine."""
+        from ..managers import audiocpp_fetcher
+        chosen = self._music_engine(AUDIOCPP_KEY)
+        name = audiocpp_fetcher.DOWNLOAD_NAME
+        service = self.model_download_service
+        if not service.claim(name):
+            return {"status": "error", "code": "already_downloading",
+                    "message": service.already_downloading(name)["error"], "download_name": name}
+        service.release(name)
+        info = await asyncio.to_thread(chosen.install_info)
+        if info["binary_present"]:
+            return {"status": "ok", "download_name": name, "asked": False,
+                    "message": "the audio.cpp server is already here"}
+        if info["download_name"] is None:
+            return {"status": "error", "code": "not_offered", "download_name": name,
+                    "message": await asyncio.to_thread(chosen.installed_problem)}
+        return {"status": "ok", "download_name": name, "asked": await service.reset_decline(name)}
 
     async def _music_hide_for_discard(self, take: Dict[str, Any]) -> Dict[str, Any]:
         """Decision 35: Discard removes the library entry (hides it); the file stays. A
@@ -1524,53 +1957,59 @@ class MusicCommandsMixin:
     # -- the describer of a same-style song (music/describe.py) -------------------------------
 
     def _music_describe_alias(self) -> Tuple[Optional[str], str]:
-        """`(alias, reason)`: the alias `[music] describe_alias` names, or `music_flamingo` when unset and loaded;
-        `(None, why)` when there is none, it is turned off, or the named alias is not a loaded provider."""
+        """`(alias, reason)` of the describer `[music] describe_alias` chooses: `mp_describe.AUDIOCPP_ALIAS` when
+        Music Flamingo 2601 on audio.cpp is enabled and usable, or `(None, why)` when turned off, missing, or set to
+        a retired llama-server provider alias. `auto` (the default) and `audiocpp` mean the same thing. A legacy or
+        custom alias in `config.ini` is never rewritten and never silently substituted with `auto`."""
         raw = self._music_config_value("describe_alias", "auto")
         text = str(raw).strip() if raw is not None else "auto"
-        providers = dict(getattr(getattr(self, "llm_manager", None), "providers", None) or {})
-        if text.lower() in mp_describe.DESCRIBE_OFF_WORDS:
+        low = text.lower()
+        if low in mp_describe.DESCRIBE_OFF_WORDS:
             return None, "the describer is turned off ([music] describe_alias none)"
-        if text.lower() == "auto":
-            if mp_describe.DEFAULT_DESCRIBE_ALIAS in providers:
-                return mp_describe.DEFAULT_DESCRIBE_ALIAS, f"{mp_describe.DEFAULT_DESCRIBE_ALIAS} (the default)"
-            return None, (f"no describer: [music] describe_alias is unset and no {mp_describe.DEFAULT_DESCRIBE_ALIAS} "
-                          "provider is loaded")
-        if text not in providers:
-            return None, f"the describe alias {text!r} is not a loaded provider"
-        return text, f"{text} ([music] describe_alias)"
+        if low in mp_describe.DESCRIBE_AUTO_WORDS:
+            problem = self._music_describe_audiocpp_problem()
+            if problem:
+                return None, (f"the describer needs {ac.MUSIC_FLAMINGO_NAME} on audio.cpp "
+                              f"([music] describe_alias {low}), which cannot run: {problem}")
+            return mp_describe.AUDIOCPP_ALIAS, (f"{ac.MUSIC_FLAMINGO_NAME} on audio.cpp "
+                                                f"([music] describe_alias {low})")
+        return None, (f"[music] describe_alias is {text!r}, but the llama-server describer has been retired; "
+                      f"Describe now runs only on {ac.MUSIC_FLAMINGO_NAME} on audio.cpp — "
+                      f"set describe_alias to 'auto' to use it (or 'none' to turn it off)")
 
-    def _music_describer(self) -> Tuple[Any, str]:
-        """The describer's provider and alias, or `DescribeError` naming why there is none."""
-        alias, reason = self._music_describe_alias()
-        if alias is None:
-            raise mp_describe.DescribeError("no_describer", reason)
-        provider = dict(getattr(getattr(self, "llm_manager", None), "providers", None) or {}).get(alias)
-        supports = getattr(provider, "supports_audio", None)
+    def _music_describe_audiocpp_problem(self) -> Optional[str]:
+        """Why the describer cannot run on audio.cpp here, without paths, or None when the server and Music Flamingo
+        2601's package are both here (`AudioCppServer.music_flamingo_problem`). The pinned file's hash is checked at
+        the run, not here, because hashing the package would block the capability report."""
         try:
-            ok = bool(callable(supports) and supports())
+            engine = self._music_engine_set().find(AUDIOCPP_KEY)
         except Exception:
-            ok = False
-        if not ok:
-            raise mp_describe.DescribeError("no_audio", f"the describe alias {alias!r} takes no audio (a llama-server "
-                                                        "alias with mmproj_kind audio is the describer's engine)")
-        return provider, alias
+            engine = None
+        if engine is None:
+            return "audio.cpp is not available in this build"
+        try:
+            problem = engine.music_flamingo_problem()
+        except Exception:
+            logger.debug("music: checking audio.cpp for the describer failed", exc_info=True)
+            return "audio.cpp could not be checked"
+        return problem or None
 
     def _music_describer_status(self) -> Dict[str, Any]:
-        """The capability report's `features.describe` (`MusicCapabilities.describer_status`)."""
-        try:
-            _provider, alias = self._music_describer()
-        except mp_describe.DescribeError as exc:
-            return {"status": "unsupported", "alias": None, "reason": exc.message}
-        return {"status": "supported", "alias": alias,
-                "reason": f"{alias} describes the source (genre, tags, instruments, vocals, tempo, key, time "
-                          "signature, mood); it never ranks a take"}
+        """The capability report's `features.describe` (`MusicCapabilities.describer_status`). On audio.cpp `alias` is
+        None (it is no provider's alias) and `runs_on` says `audio.cpp`."""
+        said = ("describes the source (genre, tags, instruments, vocals, tempo, key, time signature, mood); it never "
+                "ranks a take")
+        alias, reason = self._music_describe_alias()
+        if alias == mp_describe.AUDIOCPP_ALIAS:
+            return {"status": "supported", "alias": None, "runs_on": js.RUNS_ON_AUDIOCPP,
+                    "reason": f"{ac.MUSIC_FLAMINGO_NAME} on audio.cpp {said}"}
+        return {"status": "unsupported", "alias": None, "runs_on": None, "reason": reason}
 
     async def _music_describe_source(self, path: Path, content_hash: Optional[str], source_s: float, work_dir: Path,
                                      *, refresh: bool = False) -> Dict[str, Any]:
         """A `done` description of the audio at `path` (`describe.describe_audio`): the one kept for its hash unless
-        `refresh`, else asked of the describer and kept (a description whose free answer came back blank is not
-        kept, `describe.free_answer_blank`). One at a time. `DescribeError` when it cannot be made."""
+        `refresh`, else asked of Music Flamingo 2601 on audio.cpp and kept (a description whose free answer came back
+        blank is not kept, `describe.free_answer_blank`). One at a time. `DescribeError` when it cannot be made."""
         home = self.settings.dpc_home_dir
         lock = self.__dict__.setdefault("_music_describe_lock", asyncio.Lock())
         async with lock:
@@ -1578,15 +2017,124 @@ class MusicCommandsMixin:
                 kept = await asyncio.to_thread(mp_describe.read_cached, home, content_hash)
                 if kept is not None:
                     return {**kept, "cached": True}
-            provider, alias = self._music_describer()
-            doc = await mp_describe.describe_audio(provider, alias, Path(path), source_s=source_s,
-                                                   content_hash=content_hash, work_dir=work_dir)
+            alias, reason = self._music_describe_alias()
+            if alias is None:
+                raise mp_describe.DescribeError("no_describer", reason)
+            doc = await self._music_describe_on_audiocpp(Path(path), content_hash, source_s, work_dir)
             if content_hash:
                 try:
                     await asyncio.to_thread(mp_describe.write_cached, home, doc)
                 except OSError:
                     logger.warning("music: the description of %s was not kept", content_hash, exc_info=True)
             return {**doc, "cached": False}
+
+    async def _music_describe_on_audiocpp(self, path: Path, content_hash: Optional[str], source_s: float,
+                                          work_dir: Path) -> Dict[str, Any]:
+        """The description of the audio at `path` by Music Flamingo 2601 on audio.cpp (`[music] describe_alias auto`
+        or `audiocpp`): `describe.describe_audio` over an `AudioCppDescriber`, all inside one use of audio.cpp's lease
+        `music:audiocpp` and one start of the server, so the model is loaded once for every window and both turns.
+        The package's sha256 is checked against its pin first (hashed once per size and mtime). It follows
+        `_music_transcribe_on_audiocpp`'s way with the card: a job's own use of it (`card_lease.asked_beside`) is
+        joined, another music engine is waited for and stopped, a cancel or a timed-out request stops the server
+        without the unload, and beside a job on another engine the server is stopped when the run ends. Inside a turn's
+        `a_card_borrow()` the lease borrows the card from the turn's own alias (`card_lease._borrow_for`). `DescribeError`:
+        `no_describer` when the server or the package is missing or is not the pinned file, `card_busy` when the card
+        was not borrowed (the turn's limit, its deadline, another holder or a request waiting), `failed` for the rest."""
+        from ..managers import card_lease
+
+        try:
+            engine = self._music_engine_set().find(AUDIOCPP_KEY)
+        except Exception:
+            engine = None
+        if engine is None:
+            raise mp_describe.DescribeError("no_describer", "audio.cpp is not available in this build")
+        precision = ac.MUSIC_FLAMINGO_PRECISIONS[ac.MUSIC_FLAMINGO_PRECISION]
+        problem = await asyncio.to_thread(engine.music_flamingo_problem)
+        if not problem:
+            problem = await asyncio.to_thread(engine.package_pin_problem, ac.MUSIC_FLAMINGO_PACKAGE_KEY, precision)
+        if problem:
+            raise mp_describe.DescribeError(
+                "no_describer", f"the describer needs {ac.MUSIC_FLAMINGO_NAME} on audio.cpp, which cannot run: "
+                                f"{problem.rstrip('.')}")
+        registration = engine.music_flamingo_registration()
+        purpose = "music Describe source"
+        holder = card_lease.asked_beside()   # the job whose use of the card this call is part of, if any
+        uses = engine.card_lease._uses
+        own_use = uses[0] if holder is engine.card_lease and len(uses) == 1 else None
+        stop_why = "swap"
+        on_the_server = False   # a request of this call is being run by the server: only then does a cancel leave a run
+
+        async def ask(wav: Path, request: Dict[str, Any]) -> Dict[str, Any]:
+            nonlocal on_the_server, stop_why
+
+            def request_goes_out() -> None:
+                nonlocal on_the_server
+                on_the_server = True
+            try:
+                result = await engine.run_task(
+                    ac.MUSIC_FLAMINGO_MODEL_ID, request, source=wav, rate=ac.MUSIC_FLAMINGO_INPUT_RATE, channels=1,
+                    timeout_s=mp_describe.AUDIOCPP_RUN_TIMEOUT_S, on_sent=request_goes_out)
+            except asyncio.CancelledError:
+                raise   # the run may still be there
+            except Exception as exc:
+                if on_the_server and isinstance(exc, MusicEngineError) and ac._timed_out(exc):
+                    stop_why = ac.CANCEL_STOP   # the request gave up waiting and the server runs it on
+                    raise
+                on_the_server = False
+                raise
+            on_the_server = False
+            return result
+
+        describer = mp_describe.AudioCppDescriber(ask, model=ac.MUSIC_FLAMINGO_PACKAGE.stem)
+        mine: Any = None   # this call's own use of the lease, once it is open
+
+        async def stop_before_the_use_ends() -> None:
+            # Inside the use, as `AudioCppTranscriber` stops inside its own: a contender waiting in the lease line
+            # is granted the card the moment the use ends, and must not find a server still running our abandoned
+            # request. The grant stays (`keep_the_card`) until `release_when_empty` below returns it with the stop.
+            # A cancel again during the stop does not cut it short (`ac.stop_shielded_from_a_cancel`).
+            if holder is not None and holder is not engine.card_lease and engine.alive():
+                # Beside a job on another engine: the card goes back to that job, not to a warm audio.cpp.
+                await ac.stop_shielded_from_a_cancel(engine, stop_why, keep_the_card=True, what=purpose)
+            elif (stop_why == ac.CANCEL_STOP and on_the_server and engine.alive()
+                  and not any(use is not own_use and use is not mine for use in uses)):
+                await ac.stop_shielded_from_a_cancel(engine, stop_why, keep_the_card=True,
+                                                     what=f"an abandoned {purpose}")
+
+        try:
+            # The lease names a size only when it was measured (ADR-052 L11); Music Flamingo's is not.
+            async with engine.in_use(purpose, vram_mib=precision.vram_mib):
+                mine = uses[-1] if uses else None
+                try:
+                    if holder is not None:
+                        await engine.start(models=[registration])   # the job's engine is stopped: waiting for it is waiting on itself
+                    else:
+                        async with self._music_engine_set().exclusive(AUDIOCPP_KEY):
+                            await engine.start(models=[registration])
+                    doc = await mp_describe.describe_audio(
+                        describer, mp_describe.AUDIOCPP_ALIAS, Path(path), source_s=source_s,
+                        content_hash=content_hash, work_dir=work_dir)
+                except asyncio.CancelledError:
+                    stop_why = ac.CANCEL_STOP   # a cancel's run is still on the server: stop without waiting for the unload
+                    raise
+                finally:
+                    await stop_before_the_use_ends()
+        except (card_lease.LeaseWouldWaitOnItself, card_lease.LeaseWaitedTooLong) as exc:
+            # A turn's description borrows the card from the turn's own alias (rule 9, `card_lease._borrow_for`);
+            # translate to turn-borrow `card_busy` only inside an active turn borrow (`_CARD_BORROW` + live
+            # `_CARD_HOLD`). Calls from the Music Player or `_music_describe_for_job` outside a turn let the
+            # refusal propagate without turn-borrow wording.
+            if card_lease._sup.in_card_borrow():
+                raise mp_describe.DescribeError("card_busy", _card_busy_for_a_description(exc)) from exc
+            raise
+        except MusicEngineError as exc:
+            raise mp_describe.DescribeError("failed", f"audio.cpp: {exc.message}") from exc
+        finally:
+            # A grant this call opened that brought no server up goes back; a running server keeps it for the idle
+            # stop, and the job's own open use keeps its grant.
+            engine.card_lease.release_when_empty("music: audio.cpp's run ended with no engine running",
+                                                 holds=engine.alive)
+        return doc
 
     async def _music_describe_for_job(self, path: Path, content_hash: Optional[str], source_s: float,
                                       work_dir: Path) -> Dict[str, Any]:
@@ -1614,7 +2162,8 @@ class MusicCommandsMixin:
         is the describer's record (`describe.py`: `answer`, `alias`, `model`, `windows`, `cached`) and `suggestion`
         what the form fills (the style line, and each Keep value the description gives). Errors: `invalid_params`,
         `invalid_source` (no such track, its file missing), `track_not_ready` (still being hashed),
-        `no_describer`, `no_audio`, `decode_failed`, `failed` (the answer was not the schema's)."""
+        `no_describer`, `no_audio`, `decode_failed`, `failed` (the answer was not the schema's), `card_busy` (asked in
+        a turn whose card was not borrowed for it)."""
         try:
             tid = _need_str(track_id, "track_id", "invalid_params")
             if not isinstance(refresh, bool):
@@ -1731,7 +2280,7 @@ class MusicCommandsMixin:
             file = take.get("file") or {}
             path = path_of_file_uri(file.get("uri"))
             out: Dict[str, Any] = {"status": "ok", "take_id": tid, "loudness_scope": "whole",
-                                   "qa_summary": qa_summary(take),
+                                   "qa_summary": qa_summary(take, await self._lyrics_of_a_capped_take(take)),
                                    **await self._music_grid_report(path, file.get("content_hash"), start_s, end_s)}
             record = take.get("loudness")
             if isinstance(record, dict) and isinstance(record.get("lufs_i"), (int, float)):
@@ -1822,6 +2371,10 @@ class MusicCommandsMixin:
         the engine needs them). Lines given under `reuse` must be the stored ones, else
         `reuse_lyrics_differ` (Zcode #188, finding 1: the take inherits the source's licence only for its
         own lyrics); `lyrics_source` and a yue2 cover's `lyrics_times` are this door's to fill."""
+        try:
+            js.refuse_withdrawn_song(job_type, params)    # first: the engine is the answer, whatever the lyrics are
+        except js.ParamsError as exc:
+            raise MusicJobError("invalid_params", exc.message, field=exc.field)
         out = dict(params)
         out.pop("lyrics_source", None)
         out.pop("lyrics_times", None)
@@ -1986,6 +2539,9 @@ class MusicCommandsMixin:
                 source = await self._music_edit_source(strs.get("track_id"))
                 strs["base_version_id"] = strs.get("base_version_id") or ORIGINAL_VERSION_ID
                 params = await self._music_song_params(job_type, params, strs.get("track_id"))
+            elif job_type == js.SEPARATE_VOCALS:
+                source = await self._music_edit_source(strs.get("track_id"))
+                strs["base_version_id"] = strs.get("base_version_id") or ORIGINAL_VERSION_ID
             remote = {"compute": compute, "compute_check": self._music_compute_check(compute)} if compute is not None else {}
             job = await asyncio.to_thread(lambda: store.create_job(
                 job_type, params, region=region, requested_by=requested_by, request=request, source=source,
@@ -2047,6 +2603,10 @@ class MusicCommandsMixin:
                 edit = {"track_id": tid, "base_version_id": ORIGINAL_VERSION_ID,
                         "source": await self._music_edit_source(tid)}
                 params = await self._music_song_params(job_type, params, tid)
+            elif job_type == js.SEPARATE_VOCALS:
+                tid = _opt_str(track_id, "track_id", "invalid_params")
+                edit = {"track_id": tid, "base_version_id": ORIGINAL_VERSION_ID,
+                        "source": await self._music_edit_source(tid)}
             answer = await asyncio.to_thread(lambda: store.check_job(
                 job_type, params, idempotency_key=key, requested_by=requested_by, request=request,
                 agent_queue_max=queue_max, turn_jobs_max=turn_max, **edit))
@@ -2151,15 +2711,28 @@ class MusicCommandsMixin:
             return {"status": "ok", "take": {
                 "take_id": take["id"], "job_id": take["job_id"], "track_id": take.get("track_id"),
                 "library_track_id": take.get("library_track_id"), "library_hidden": library_hidden,
-                "kind": take["kind"],
+                "kind": take["kind"], "stem": take.get("stem"),
                 "variant": take.get("variant"), "state": take["decision"], "job_state": job_state,
                 "path": str(path) if path is not None else None, "file_exists": exists,
                 "duration_s": file.get("duration_s"), "sample_rate": file.get("sample_rate"),
                 "channels": file.get("channels"), "content_hash": file.get("content_hash"),
                 "loudness": take.get("loudness"), "qa": take.get("qa"), "qa_report": take.get("qa_report"),
-                "qa_summary": qa_summary(take)}}
+                "qa_summary": qa_summary(take, await self._lyrics_of_a_capped_take(take))}}
         except Exception as exc:
             return _error(exc)
+
+    async def _lyrics_of_a_capped_take(self, take: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """The stored timed lyrics of a take whose length gate says it reached its cap (`qa.qa_summary` names the
+        first line it did not sing from them), else None. Stored only: nothing is requested or transcribed."""
+        gate = ((take.get("qa_report") or {}).get("gates") or {}).get("length") or {}
+        track_id = take.get("library_track_id")
+        if gate.get("cap_reached") is not True or not track_id:
+            return None
+        try:
+            return await (await self._music_lyrics()).load_stored(track_id)
+        except Exception:
+            logger.debug("music: the stored lyrics of %s were not read for the QA summary", track_id, exc_info=True)
+            return None
 
     @slow_command
     async def list_music_takes(self, job_id: Any = None) -> Dict[str, Any]:
@@ -2613,6 +3186,11 @@ class MusicCommandsMixin:
                 if getattr(lyrics.transcriber, "__func__", None) is MusicCommandsMixin._music_transcribe_audio
                 else lyrics.transcriber
             )
+            if use_transcriber == self._music_transcribe_for_align:
+                # the stored lyrics' language, told to Whisper; a language GigaAM does not hear goes to Whisper (none
+                # read: GigaAM stays, and Whisper detects it)
+                language = vocal_language.of_record(await self._music_lyrics_align_will_use(lyrics, track_id))
+                use_transcriber = functools.partial(self._music_transcribe_for_align, language=language)
             answer = await lyrics.align(
                 track_id,
                 overwrite_manual=overwrite_manual is True,
@@ -2621,6 +3199,21 @@ class MusicCommandsMixin:
             return {"status": "ok", **answer}
         except Exception as exc:
             return _error(exc)
+
+    async def _music_lyrics_align_will_use(self, lyrics: Any, track_id: str) -> Optional[dict]:
+        """The record `lyrics.align` takes its lines from when none are passed: the stored one, else what the local
+        chain finds (the `.lrc` sidecar, the embedded tags, the LRCLIB cache; nothing is sent), else None."""
+        stored = await lyrics.load_stored(track_id)
+        if stored is not None:
+            return stored
+        try:
+            entry = lyrics.library.get_entry(track_id)
+            found, _chain, _lrclib = await lyrics._run_chain(entry, lyrics.lrclib_enabled(), stored=None,
+                                                            run=lyrics.transcribe_run(track_id))
+            return found
+        except Exception:
+            logger.debug("music: reading the lyrics Align would use for %s failed", track_id, exc_info=True)
+            return None
 
     # -- MP3 export (music/export.py, Mike #210) -----------------------------------------
 

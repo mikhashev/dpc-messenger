@@ -73,7 +73,7 @@ async def test_the_job_waits_running_names_the_holder_and_starts_when_it_lets_go
         assert done["state"] == js.REVIEW, done["state_reason"]
         assert done["card_wait"] is None
         assert w.yields and not w.lease.granted and rig.engine.alive()
-        assert holding() == ["music:acestep"]
+        assert holding() == ["music:audiocpp"]
 
 
 @pytest.mark.asyncio

@@ -203,11 +203,8 @@ def _check_model_files_dir(raw: str) -> Path:
 # ADR-052, item 7's carrier (Mike, 2026-11-23). {(section, key): (default, comment)}
 _SEEDED_KEYS: Dict[tuple, tuple] = {
     ('background_models', 'model_child'): (
-        'false', 'Run background models (Whisper, GLiNER and bge-m3) in an isolated child process '
+        'false', 'Run background models (GLiNER and bge-m3) in an isolated child process '
                  'that exits when idle to return memory (ADR-055); false keeps the in-process path'),
-    ('background_models', 'whisper_idle_s'): (
-        '30', 'Exit an idle Whisper model child (and its CPU twin unless cpu_idle_unload_s is set) '
-              'after this many seconds without calls (ADR-055 D2); 0 = never'),
     ('background_models', 'gliner_idle_s'): (
         '30', 'Exit an idle GLiNER model child after this many seconds without calls (ADR-055 D2); '
               'the card child exits when its stint ends; 0 = never'),
@@ -219,7 +216,7 @@ _SEEDED_KEYS: Dict[tuple, tuple] = {
     ('knowledge_graph', 'gliner_idle_unload_s'): (
         '300', 'Unload the GLiNER entity model (frees RAM/VRAM) after this many idle seconds; 0 = never'),
     ('local_transcription', 'idle_unload_s'): (
-        '300', 'Unload the model (frees VRAM) after this many idle seconds; 0 = never'),
+        '300', 'Stop the audio.cpp server of local Whisper (frees VRAM) after this many idle seconds; 0 = never'),
     ('local_transcription', 'queue_wait_s'): (
         '600', "How long a person's transcription may wait in line for the GPU; 0 = do not wait"),
     # ADR-052 L12 (S3d): item 9 (cpu_max_s, cpu_contention_factor) and Mike #71 (cpu_max_audio_s).
@@ -236,7 +233,8 @@ _SEEDED_KEYS: Dict[tuple, tuple] = {
     ('local_transcription', 'max_duration_seconds'): (
         '', 'Max audio duration in seconds for local Whisper; 0 = unlimited, empty = legacy max_file_size_mb'),
     ('music', 'auto_align_lyrics'): (
-        'true', 'Align generated vocal takes\' known lyrics to audio with local Whisper to create timed .lrc lyrics'),
+        'true', 'Align generated vocal takes\' known lyrics to audio, on GigaAM (audio.cpp) when [music] lyrics_transcriber '
+        'names it and it can serve, else local Whisper, to create timed .lrc lyrics'),
     ('music', 'default_engine'): (
         'yue2', 'Default music generation engine for new jobs (yue2 or acestep)'),
     ('comfyui', 'idle_unload_s'): (
@@ -299,13 +297,11 @@ _PERCENT_LITERAL_KEYS: FrozenSet[tuple] = frozenset({
     ('telegram', 'bot_token'),             # set_telegram_discord_settings
     ('discord', 'bot_token'),              # set_telegram_discord_settings
     ('local_engines', 'model_files_dir'),  # set_model_files_dir
-    ('music', 'acestep_binary'),           # set_music_settings (the path parameters)
-    ('music', 'acestep_models_dir'),       # set_music_settings (the path parameters)
-    ('music', 'yue2_binary'),              # set_music_settings (the path parameters)
     ('music', 'yue2_models_dir'),          # set_music_settings (the path parameters)
     ('music', 'yue2_adapters_dir'),        # set_music_settings (the path parameters)
     ('music', 'yue2_instrumental_adapter'),  # set_music_settings
-    ('music', 'describe_alias'),           # set_music_settings
+    ('music', 'audiocpp_binary'),          # set_music_settings (the path parameters)
+    ('music', 'audiocpp_models_dir'),      # set_music_settings (the path parameters)
     ('music', 'export_dir'),               # set_music_settings
     ('knowledge', 'cold_fallback_provider'),  # set_knowledge_extraction_settings
     ('voice_messages', 'mime_types'),      # set_voice_messages_settings
@@ -704,8 +700,7 @@ class Settings:
         }
 
         self._config['background_models'] = {
-            'model_child': _SEEDED_KEYS[('background_models', 'model_child')][0],  # Run background models (Whisper, GLiNER and bge-m3) in an isolated child process that exits when idle to return memory (ADR-055); false keeps the in-process path
-            'whisper_idle_s': _SEEDED_KEYS[('background_models', 'whisper_idle_s')][0],  # Exit an idle Whisper model child (and its CPU twin unless cpu_idle_unload_s is set) after this many seconds without calls (ADR-055 D2); 0 = never
+            'model_child': _SEEDED_KEYS[('background_models', 'model_child')][0],  # Run background models (GLiNER and bge-m3) in an isolated child process that exits when idle to return memory (ADR-055); false keeps the in-process path
             'gliner_idle_s': _SEEDED_KEYS[('background_models', 'gliner_idle_s')][0],  # Exit an idle GLiNER model child after this many seconds without calls (ADR-055 D2); the card child exits when its stint ends; 0 = never
             'embedding_idle_s': _SEEDED_KEYS[('background_models', 'embedding_idle_s')][0]  # Exit an idle embedding model (bge-m3) child after this many seconds without calls (ADR-055 D2); the card child exits when its stint ends; 0 = never
         }
@@ -746,24 +741,24 @@ class Settings:
             'peer_result_hold_h': '24',  # Hours a peer's music call stays held on this node once it is no longer running (ADR-054 D5, D7): an output the peer did not take, or a failure, so the same request is answered again and never run twice. A positive number; a bad value falls back to 24 with a warning
             'lrclib_enabled': 'true',  # Allow the explicit "Find on LRCLIB" lookup (sends artist, title, album and duration to lrclib.net); false hides it. The automatic lyrics chain never goes online
             'default_engine': _SEEDED_KEYS[('music', 'default_engine')][0],  # Default music generation engine for new jobs (yue2 or acestep)
-            'auto_align_lyrics': _SEEDED_KEYS[('music', 'auto_align_lyrics')][0],  # Align generated vocal takes' known lyrics to audio with local Whisper when available (writes synced .lrc + library lyrics)
-            'acestep_binary': '',  # The acestep.cpp server DPC starts for music jobs (ADR-051 D30). Empty = <DPC home>/engines/acestep.cpp/build/ace-server(.exe), or the first one found a few folders down in that build folder
-            'acestep_models_dir': '',  # The ACE-Step GGUF folder. Empty = <DPC home>/models/music/ace-step. Needs acestep-5Hz-lm-4B-Q8_0, acestep-v15-turbo-Q8_0, Qwen3-Embedding-0.6B-Q8_0 and vae-BF16 (.gguf)
-            'acestep_port': '9995',  # The loopback port of the acestep.cpp server (always 127.0.0.1). 0 = a free port at each start
-            'acestep_idle_stop_s': '300',  # Stop the acestep.cpp server after this many idle seconds to free the GPU card; 0 = as soon as a job ends
-            'acestep_device': '',  # Passed to acestep.cpp as --device (CUDA0, Vulkan0, MTL0, CPU). Empty = the engine picks the best device
-            'yue2_binary': '',  # The yue2.cpp server DPC starts for music jobs, the default engine (ADR-051 D35). Empty = <DPC home>/engines/yue2.cpp/build/yue-server(.exe), or the first one found a few folders down
-            'yue2_models_dir': '',  # The YuE2 weights folder. Empty = <DPC home>/models/music/yue2. Needs serveurperso/YuE2-3B-Q8_0.gguf (or rs-tw/YuE2-3B-RS-TW-2.0x0.75-Q8_0.gguf) and serveurperso/YuE2-Vae-F32.gguf
-            'yue2_backbone': 'stock',  # The backbone a start by hand loads: stock or rs-tw. A job names its own
-            'yue2_port': '9994',  # The loopback port of the yue2.cpp server (always 127.0.0.1). 0 = a free port at each start
-            'yue2_idle_stop_s': '300',  # Stop the yue2.cpp server after this many idle seconds to free the GPU card; 0 = as soon as a job ends
-            'yue2_adapters_dir': '',  # The LoRA adapters folder (one level: .safetensors files, or folders holding one). Empty = <yue2_models_dir>/loras/ruach-voices/voices. DPC splits each into music and sound halves under <yue2_models_dir>/loras/.split
-            'yue2_instrumental_adapter': '',  # The adapter an Instrumental job on YuE2 runs with (a name in the adapters folder or <yue2_models_dir>/loras, read after it). Empty = YuE2-instrumental-cot-full-loras; none = no adapter. Without it Instrumental jobs go to acestep.cpp
-            'yue2_device': '',  # Passed to yue2.cpp as --device (CUDA0, Vulkan0, MTL0, CPU). Empty = the engine picks the best device
-            'yue2_max_seq': '0',  # Passed as --max-seq when above 0 (KV cache size; less VRAM, shorter songs). 0 = the model context
+            'auto_align_lyrics': _SEEDED_KEYS[('music', 'auto_align_lyrics')][0],  # Align generated vocal takes' known lyrics to audio, on the transcriber [music] lyrics_transcriber names: GigaAM v4 on audio.cpp when chosen and able (Russian and English lyrics), else local Whisper when its audio.cpp package is here (writes synced .lrc + library lyrics)
+            'lyrics_transcriber': 'whisper',  # What the music player's lyrics Transcribe recognises the words with: whisper (the voice provider; a local one is Whisper on audio.cpp), qwen3_asr (Qwen3-ASR on audio.cpp) or gigaam_asr (GigaAM v4 on audio.cpp, Russian and English). With qwen3_asr or gigaam_asr the track's vocals are separated first (Mel-Band RoFormer on audio.cpp), and a missing server or package is a refusal, never a Whisper run behind your back. With gigaam_asr, Align, Auto-align and same-style's section words and takes also hear on GigaAM (word times, Russian and English lyrics only; another language, a missing package, or a model that answers a text with no word times goes to Whisper as before, and a silent answer is `no_speech`); qwen3_asr never serves them (its word times need a forced aligner). Read at every call; it governs only the player's lyrics, not chat or voice transcription.
+            'yue2_models_dir': '',  # Legacy YuE2 folder kept for in-place reuse of pinned audio tokenizer / MERT files, default loras/ parent, and audio.cpp adapter split cache (.split-audiocpp). Empty = <DPC home>/models/music/yue2
+            'yue2_adapters_dir': '',  # The LoRA adapters folder (one level: .safetensors files, or folders holding one). Empty = <yue2_models_dir>/loras/ruach-voices/voices. DPC splits each into music and sound halves under <yue2_models_dir>/loras/.split-audiocpp (audio.cpp)
+            'yue2_instrumental_adapter': '',  # The adapter an Instrumental job on YuE2 runs with (a name in the adapters folder or <yue2_models_dir>/loras, read after it). Empty = YuE2-instrumental-cot-full-loras; none = no adapter. Without it Instrumental jobs go to ACE-Step 1.5 on audio.cpp
+            'audiocpp_binary': '',  # The audio.cpp server (audiocpp_server) DPC starts (ADR-058), with model management off (its packages are registered at each start). Empty = the build DPC downloads after consent, <DPC home>/bin/audio.cpp/<tag>/<platform>/audiocpp_server(.exe); another path is an override, logged once and never replaced
+            'audiocpp_port': '9993',  # The loopback port of the audio.cpp server (always 127.0.0.1). 0 = a free port at each start
+            'audiocpp_idle_stop_s': '300',  # Stop the audio.cpp server after this many idle seconds; letting go of the card unloads its model earlier. 0 = as soon as a job ends
+            'audiocpp_models_dir': '',  # The audio.cpp model packages folder, one folder per package (the server's models_root). Empty = <DPC home>/models/audio-cpp. Vocal separation runs on audio.cpp when the chosen Mel-Band RoFormer package is in it; the song engine acemusic is offered when the chosen ACE Music package is
+            'audiocpp_mel_band_roformer_precision': 'f16',  # The Mel-Band RoFormer package audio.cpp separates vocals with: f16 (456.5 MB, peak VRAM 1.75 GiB measured) or q8_0 (251.7 MB, VRAM unmeasured). Read at every job; downloaded with its Download button in the Music Player's engine settings
+            'audiocpp_ace_music_precision': 'q8_0',  # The ACE Music V1 Flash package audio.cpp makes songs with: q4_0 (4.89 GB, VRAM unmeasured), q8_0 (6.77 GB, peak VRAM 9.3 GiB for 60 s) or f16 (10.30 GB, VRAM unmeasured). Read at every job; downloaded with its Download button in the Music Player's engine settings
+            'audiocpp_ace_step_precision': 'bf16',  # The ACE-Step 1.5 Turbo package audio.cpp makes songs, covers and region edits with: bf16 (10.09 GB, VRAM unmeasured) or q8_0 (6.19 GB, VRAM unmeasured; audio.cpp grades its Q8_0 planner as one whose sampling can fail). Read at every job; downloaded with its Download button in the Music Player's engine settings
+            'audiocpp_qwen3_asr_precision': 'q8_0',  # The Qwen3-ASR 1.7B package audio.cpp recognises speech with: q8_0 (2.47 GB, VRAM unmeasured) or f16 (4.09 GB, VRAM unmeasured). Downloaded with its Download button in the Music Player's engine settings; the lyrics' Transcribe runs on it when [music] lyrics_transcriber says so
+            'audiocpp_gigaam_asr_precision': 'f16',  # The GigaAM v4 package audio.cpp recognises speech with: f16 (489.3 MB, VRAM unmeasured) or q8_0 (270.9 MB, VRAM unmeasured). Downloaded with its Download button in the Music Player's engine settings; the lyrics' Transcribe runs on it when [music] lyrics_transcriber says so
+            'audiocpp_yue2_precision': 'q8_0',  # The precision of the YuE2 packages audio.cpp makes songs with (backbones stock, rs-ftw-4.6b-v2 and rs-ftw-4.6b): q8_0 (stock 4.53 GB, peak VRAM 4.7 GiB for 60 s; an rs-ftw one 5.60 GB, 6.3 GiB for 60 s with v2) or bf16 (stock 7.53 GB, an rs-ftw one 9.54 GB, VRAM unmeasured). Read at every job; downloaded with its Download button in the Music Player's engine settings
             'agent_queue_max': '2',  # An agent's music jobs queued or running at once, read at every propose
             'turn_jobs_max': '1',  # An agent's music jobs per turn, read at every propose
-            'describe_alias': 'auto',  # The provider that describes a same-style song's source (auto = music_flamingo when loaded; none = off)
+            'describe_alias': 'auto',  # Whether to describe a same-style song's source with Music Flamingo 2601 on audio.cpp: auto (on; audiocpp is accepted as an alias for auto) or none (off; "", off, false, 0 also turn it off). The llama-server describer has been retired; any legacy provider alias leaves Describe disabled until set to auto
             'export_dir': ''  # The MP3/Opus export root. Empty = <DPC home>/exports/music; an absolute path, never a filesystem root
         }
 
@@ -801,7 +796,7 @@ class Settings:
             'fallback_to_openai': 'true',  # Fallback to OpenAI API if local fails
             'max_file_size_mb': '25',  # Deprecated fallback when max_duration_seconds is empty: max audio file size in MB for local transcription
             'max_duration_seconds': _SEEDED_KEYS[('local_transcription', 'max_duration_seconds')][0],  # Max audio duration in seconds for local Whisper; 0 = unlimited, empty = legacy max_file_size_mb
-            'idle_unload_s': _SEEDED_KEYS[('local_transcription', 'idle_unload_s')][0],  # Unload the model (frees VRAM) after this many idle seconds; 0 = never
+            'idle_unload_s': _SEEDED_KEYS[('local_transcription', 'idle_unload_s')][0],  # Stop the audio.cpp server of local Whisper (frees VRAM) after this many idle seconds; 0 = never
             'queue_wait_s': _SEEDED_KEYS[('local_transcription', 'queue_wait_s')][0],  # How long a person's transcription may wait in line for the GPU; 0 = do not wait
             'cpu_max_s': _SEEDED_KEYS[('local_transcription', 'cpu_max_s')][0],  # The CPU takes a transcription only when its estimate is within this many seconds; 0 = never use the CPU
             'cpu_max_audio_s': _SEEDED_KEYS[('local_transcription', 'cpu_max_audio_s')][0],  # Audio longer than this never goes to the CPU; 0 = never use the CPU
@@ -1166,21 +1161,19 @@ class Settings:
         shows them (A-NODE-HAS-NO-ONE-SWITCH-THAT-KEEPS-ITS-BACKGROUND-MODELS-OFF-THE-GPU):
         where the embedding model runs, where the GLiNER entity model runs, which
         store the agent graphs use, plus ADR-055 `[background_models]` `model_child`,
-        `whisper_idle_s`, `gliner_idle_s` and `embedding_idle_s`. `embedding_device` is handed to the
+        `gliner_idle_s` and `embedding_idle_s`. `embedding_device` is handed to the
         memory module once
         at service start, so a written value is in force at the next start; the two
         `[knowledge_graph]` keys are read at each graph open, and the GLiNER model, once
         loaded, stays where it is for the process (`_get_gliner_model` warns and ignores
-        a later device); `model_child` takes effect on the next Whisper load, the next
-        GLiNER pass and the next embedding call, `whisper_idle_s` on the next idle schedule,
-        `gliner_idle_s` on the next GLiNER pass and `embedding_idle_s` on the next embedding
+        a later device); `model_child` takes effect on the next
+        GLiNER pass and the next embedding call, `gliner_idle_s` on the next GLiNER pass and `embedding_idle_s` on the next embedding
         call — the form says so per key."""
         return {
             "embedding_device": self.get_embedding_device(),
             "gliner_device": self.get_gliner_device(),
             "backend": self.get_kg_backend(),
             "model_child": self.get_background_models_model_child(),
-            "whisper_idle_s": self.get_background_models_whisper_idle_s(),
             "gliner_idle_s": self.get_background_models_gliner_idle_s(),
             "embedding_idle_s": self.get_background_models_embedding_idle_s(),
         }
@@ -1211,15 +1204,14 @@ class Settings:
     def set_background_model_settings(
         self, embedding_device: Optional[str] = None, gliner_device: Optional[str] = None,
         backend: Optional[str] = None, model_child: Any = _UNSET,
-        whisper_idle_s: Any = _UNSET, gliner_idle_s: Any = _UNSET,
-        embedding_idle_s: Any = _UNSET,
+        gliner_idle_s: Any = _UNSET, embedding_idle_s: Any = _UNSET,
     ) -> None:
         """Write the node-level background-model keys; a left-out key keeps its stored value.
 
         ValueError, one sentence, and nothing written, unless each given value is one its
         reader knows: `embedding_device` auto, cpu, cuda or mps; `gliner_device` auto, cpu
         or cuda (no mps — the reader's set, not a guess); `backend` sqlite or grafeo;
-        `model_child` bool; `whisper_idle_s`, `gliner_idle_s` and `embedding_idle_s` finite
+        `model_child` bool; `gliner_idle_s` and `embedding_idle_s` finite
         numbers >= 0 (0 = never).
         The readers fall back silently on an unknown stored value, so the writer is where a typo
         is stopped."""
@@ -1242,9 +1234,6 @@ class Settings:
             if not isinstance(model_child, bool):
                 raise ValueError("model_child must be true or false.")
             writes.append(('background_models', 'model_child', 'true' if model_child else 'false'))
-        if whisper_idle_s is not _UNSET:
-            writes.append(('background_models', 'whisper_idle_s',
-                           self._idle_seconds_text('whisper_idle_s', whisper_idle_s)))
         if gliner_idle_s is not _UNSET:
             writes.append(('background_models', 'gliner_idle_s',
                            self._idle_seconds_text('gliner_idle_s', gliner_idle_s)))
@@ -1936,7 +1925,7 @@ class Settings:
         """`[music] default_engine`: configured default engine for new music jobs
         (``'yue2'`` or ``'acestep'``). Invalid or unreadable values fall back to
         ``'yue2'`` with a logged warning."""
-        from .music.job_schemas import DEFAULT_FROM_TEXT_ENGINE, FROM_TEXT_ENGINES
+        from .music.job_schemas import DEFAULT_ENGINE_CHOICES, DEFAULT_FROM_TEXT_ENGINE
         default = _SEEDED_KEYS[('music', 'default_engine')][0]
         try:
             raw = self.get('music', 'default_engine', default)
@@ -1944,22 +1933,23 @@ class Settings:
             logger.warning("[music] default_engine is unreadable (%s); using %s", e, default)
             return DEFAULT_FROM_TEXT_ENGINE
         text = str(raw).strip().lower() if raw is not None else default
-        if text in FROM_TEXT_ENGINES:
+        if text in DEFAULT_ENGINE_CHOICES:
             return text
         logger.warning("[music] default_engine %r is unknown (expected one of %s); using %s",
-                       raw, ", ".join(FROM_TEXT_ENGINES), DEFAULT_FROM_TEXT_ENGINE)
+                       raw, ", ".join(DEFAULT_ENGINE_CHOICES), DEFAULT_FROM_TEXT_ENGINE)
         return DEFAULT_FROM_TEXT_ENGINE
 
     def set_music_default_engine(self, engine: str) -> str:
-        """Write `[music] default_engine` after validating against `FROM_TEXT_ENGINES`.
-        Raises ValueError on an invalid value without modifying config.ini."""
-        from .music.job_schemas import FROM_TEXT_ENGINES
+        """Write `[music] default_engine` after validating against `DEFAULT_ENGINE_CHOICES` (the from-text
+        engines every song job runs on too: not acemusic). Raises ValueError on an invalid value without
+        modifying config.ini."""
+        from .music.job_schemas import DEFAULT_ENGINE_CHOICES
         if not isinstance(engine, str):
-            raise ValueError(f"default_engine must be one of {', '.join(FROM_TEXT_ENGINES)}.")
+            raise ValueError(f"default_engine must be one of {', '.join(DEFAULT_ENGINE_CHOICES)}.")
         chosen = engine.strip().lower()
-        if chosen not in FROM_TEXT_ENGINES:
+        if chosen not in DEFAULT_ENGINE_CHOICES:
             raise ValueError(
-                f"default_engine must be one of {', '.join(FROM_TEXT_ENGINES)}, got {engine!r}."
+                f"default_engine must be one of {', '.join(DEFAULT_ENGINE_CHOICES)}, got {engine!r}."
             )
         self.set('music', 'default_engine', chosen)
         return chosen
@@ -2005,6 +1995,12 @@ class Settings:
             return default
         return value if value >= 0 else default
 
+    def _music_form_choice(self, key: str, offered: Any, default: str) -> str:
+        """`[music] key` lower-cased when it is one of `offered`, else `default` (the rule
+        `music/audiocpp.py` `_precision` reads an audio.cpp package's precision with)."""
+        text = self._music_form_text(key).lower()
+        return text if text in offered else default
+
     def _music_form_flag(self, key: str, default: bool) -> bool:
         """`[music] key` as a boolean, else `default` (the `_music_lrclib_enabled` /
         `_music_stream_ranges_linux` rule: 1/true/yes/on are true, the rest false)."""
@@ -2027,39 +2023,60 @@ class Settings:
         Empty strings are the readers' defaults (the built-in binary and model folders, the
         default instrumental adapter, the default export folder); the numbers are the values
         a start, a job or a request would use. When a written value is in force, per key:
-        the engine keys are re-read at every engine start (`read_config`, music/acestep.py,
-        music/yue2.py) — a resident engine keeps its current value until it is stopped;
+        the engine keys are re-read at every engine start (`read_config`, music/audiocpp.py) —
+        a resident engine keeps its current value until it is stopped;
         `agent_queue_max` and `turn_jobs_max` are read at every propose; `describe_alias`
         at every describe; `auto_align_lyrics` at every take; `lrclib_enabled` per lyrics
         chain run; `export_dir` and `stream_ranges_linux` per export / stream-info request;
         `stream_port` and `poll_interval_s` only at backend start (the stream server is a
         singleton that early-returns while running, the library holds its poll figure)."""
-        from .music.job_schemas import YUE2_BACKBONES, YUE2_BACKBONE_DEFAULT
-        backbone = self._music_form_text('yue2_backbone') or YUE2_BACKBONE_DEFAULT
+        from .music.audiocpp import (
+            ACE_MUSIC_DEFAULT_PRECISION, ACE_MUSIC_PRECISIONS, ACE_STEP_DEFAULT_PRECISION, ACE_STEP_PRECISIONS,
+            GIGAAM_ASR_DEFAULT_PRECISION, GIGAAM_ASR_PRECISIONS, MEL_BAND_ROFORMER_DEFAULT_PRECISION,
+            MEL_BAND_ROFORMER_PRECISIONS, QWEN3_ASR_DEFAULT_PRECISION, QWEN3_ASR_PRECISIONS, YUE2_DEFAULT_PRECISION,
+            YUE2_PRECISION_WORDS,
+        )
+        from .music.describe import DESCRIBE_AUTO_WORDS, DESCRIBE_OFF_WORDS
+        from .music.lyrics import DEFAULT_LYRICS_TRANSCRIBER, LYRICS_TRANSCRIBERS
+        raw_describe = self.get('music', 'describe_alias', 'auto')
+        trimmed_describe = str(raw_describe).strip()
+        low_describe = trimmed_describe.lower()
+        if low_describe in DESCRIBE_AUTO_WORDS:
+            describe_alias = 'auto'
+        elif low_describe in DESCRIBE_OFF_WORDS:
+            describe_alias = 'none'
+        else:
+            describe_alias = trimmed_describe
         return {
-            # acestep.cpp (read at each start of that engine)
-            "acestep_binary": self._music_form_text('acestep_binary'),
-            "acestep_models_dir": self._music_form_text('acestep_models_dir'),
-            "acestep_port": self._music_form_port('acestep_port', 9995),
-            "acestep_idle_stop_s": self._music_form_seconds('acestep_idle_stop_s', 300.0),
-            "acestep_device": self._music_form_text('acestep_device'),
-            # yue2.cpp (read at each start of that engine)
-            "yue2_binary": self._music_form_text('yue2_binary'),
+            # YuE2 folders/adapters reused by audio.cpp (read at each start of audio.cpp)
             "yue2_models_dir": self._music_form_text('yue2_models_dir'),
-            "yue2_backbone": backbone if backbone in YUE2_BACKBONES else YUE2_BACKBONE_DEFAULT,
-            "yue2_port": self._music_form_port('yue2_port', 9994),
-            "yue2_idle_stop_s": self._music_form_seconds('yue2_idle_stop_s', 300.0),
             "yue2_adapters_dir": self._music_form_text('yue2_adapters_dir'),
             "yue2_instrumental_adapter": self._music_form_text('yue2_instrumental_adapter'),
-            "yue2_device": self._music_form_text('yue2_device'),
-            "yue2_max_seq": self._music_form_whole('yue2_max_seq', 0),
+            # audio.cpp (read at each start of that engine, ADR-058)
+            "audiocpp_binary": self._music_form_text('audiocpp_binary'),
+            "audiocpp_port": self._music_form_port('audiocpp_port', 9993),
+            "audiocpp_idle_stop_s": self._music_form_seconds('audiocpp_idle_stop_s', 300.0),
+            "audiocpp_models_dir": self._music_form_text('audiocpp_models_dir'),
+            "audiocpp_mel_band_roformer_precision": self._music_form_choice(
+                'audiocpp_mel_band_roformer_precision', MEL_BAND_ROFORMER_PRECISIONS, MEL_BAND_ROFORMER_DEFAULT_PRECISION),
+            "audiocpp_ace_music_precision": self._music_form_choice(
+                'audiocpp_ace_music_precision', ACE_MUSIC_PRECISIONS, ACE_MUSIC_DEFAULT_PRECISION),
+            "audiocpp_ace_step_precision": self._music_form_choice(
+                'audiocpp_ace_step_precision', ACE_STEP_PRECISIONS, ACE_STEP_DEFAULT_PRECISION),
+            "audiocpp_qwen3_asr_precision": self._music_form_choice(
+                'audiocpp_qwen3_asr_precision', QWEN3_ASR_PRECISIONS, QWEN3_ASR_DEFAULT_PRECISION),
+            "audiocpp_gigaam_asr_precision": self._music_form_choice(
+                'audiocpp_gigaam_asr_precision', GIGAAM_ASR_PRECISIONS, GIGAAM_ASR_DEFAULT_PRECISION),
+            "audiocpp_yue2_precision": self._music_form_choice(
+                'audiocpp_yue2_precision', YUE2_PRECISION_WORDS, YUE2_DEFAULT_PRECISION),
             # the agent job limits (read at every propose; `_music_positive_int`: at least 1)
             "agent_queue_max": self._music_form_positive('agent_queue_max', 2),
             "turn_jobs_max": self._music_form_positive('turn_jobs_max', 1),
-            # the describer of a same-style song ('auto', 'none', or a loaded provider alias)
-            "describe_alias": self._music_form_text('describe_alias') or 'auto',
+            # the describer of a same-style song ('auto', 'none', or a legacy alias kept verbatim)
+            "describe_alias": describe_alias,
             # live lyrics keys
             "auto_align_lyrics": self._music_form_flag('auto_align_lyrics', True),
+            "lyrics_transcriber": self._music_form_choice('lyrics_transcriber', LYRICS_TRANSCRIBERS, DEFAULT_LYRICS_TRANSCRIBER),
             "lrclib_enabled": self._music_form_flag('lrclib_enabled', True),
             # the player's keys
             "export_dir": self._music_form_text('export_dir'),
@@ -2069,54 +2086,44 @@ class Settings:
         }
 
     def set_music_settings(
-        self, acestep_binary: Optional[str] = None, acestep_models_dir: Optional[str] = None,
-        acestep_port: Optional[int] = None, acestep_idle_stop_s: Optional[float] = None,
-        acestep_device: Optional[str] = None, yue2_binary: Optional[str] = None,
-        yue2_models_dir: Optional[str] = None, yue2_backbone: Optional[str] = None,
-        yue2_port: Optional[int] = None, yue2_idle_stop_s: Optional[float] = None,
+        self, yue2_models_dir: Optional[str] = None,
         yue2_adapters_dir: Optional[str] = None, yue2_instrumental_adapter: Optional[str] = None,
-        yue2_device: Optional[str] = None, yue2_max_seq: Optional[int] = None,
         agent_queue_max: Optional[int] = None, turn_jobs_max: Optional[int] = None,
         describe_alias: Optional[str] = None, auto_align_lyrics: Optional[bool] = None,
-        lrclib_enabled: Optional[bool] = None, export_dir: Optional[str] = None,
+        lrclib_enabled: Optional[bool] = None, lyrics_transcriber: Optional[str] = None,
+        export_dir: Optional[str] = None,
         stream_ranges_linux: Optional[bool] = None, stream_port: Optional[int] = None,
         poll_interval_s: Optional[float] = None,
+        audiocpp_binary: Optional[str] = None, audiocpp_port: Optional[int] = None,
+        audiocpp_idle_stop_s: Optional[float] = None, audiocpp_models_dir: Optional[str] = None,
+        audiocpp_mel_band_roformer_precision: Optional[str] = None,
+        audiocpp_ace_music_precision: Optional[str] = None,
+        audiocpp_ace_step_precision: Optional[str] = None,
+        audiocpp_qwen3_asr_precision: Optional[str] = None,
+        audiocpp_gigaam_asr_precision: Optional[str] = None,
+        audiocpp_yue2_precision: Optional[str] = None,
     ) -> None:
-        """Write the `[music]` keys the two music forms cover; a left-out key keeps its
-        stored value.
-
-        ValueError, one sentence naming `music.key`, and nothing written, unless each given
-        value is one its reader takes: the ports whole numbers 0..65535, 0 being a free port
-        at each start (the engine readers take it, and the stream server binds 0 and then
-        keeps the port it was given); the idle/poll figures numbers of at least 0 (the poll
-        figure above 0: the reader takes any number, but a poll of 0 or less is a busy
-        loop); `yue2_backbone` stock or rs-tw and the
-        devices CUDA0, Vulkan0, MTL0 or CPU (the readers' own sets — empty lets the engine
-        pick); `yue2_max_seq` a whole number of at least 0; the queue limits at least 1
-        (`_music_positive_int` replaces a smaller figure with the default, so 0 is refused
-        here rather than silently undone); the booleans booleans; `export_dir` empty (the
-        default export folder) or an absolute path that is not a filesystem root — the two
-        checks `_music_export_root` applies at each export, applied at save instead. The
-        alias checks the command that calls this does (it can see the loaded providers and
-        the adapters folders)."""
-        from .music.job_schemas import YUE2_BACKBONES
+        """Write `[music]` keys covered by the music forms; omitted keys keep stored values."""
+        from .music.audiocpp import (
+            ACE_MUSIC_PRECISIONS, ACE_STEP_PRECISIONS, GIGAAM_ASR_PRECISIONS, MEL_BAND_ROFORMER_PRECISIONS,
+            QWEN3_ASR_PRECISIONS, YUE2_PRECISION_WORDS,
+        )
         values: Dict[str, str] = {}
-        for key, given in (('acestep_binary', acestep_binary), ('acestep_models_dir', acestep_models_dir),
-                           ('yue2_binary', yue2_binary), ('yue2_models_dir', yue2_models_dir),
-                           ('yue2_adapters_dir', yue2_adapters_dir)):
+        for key, given in (('yue2_models_dir', yue2_models_dir),
+                           ('yue2_adapters_dir', yue2_adapters_dir),
+                           ('audiocpp_binary', audiocpp_binary),
+                           ('audiocpp_models_dir', audiocpp_models_dir)):
             if given is not None:
                 if not isinstance(given, str):
                     raise ValueError(f"music.{key} must be a path (empty = the default).")
                 values[key] = given.strip()
-        for key, given in (('acestep_port', acestep_port), ('yue2_port', yue2_port),
-                           ('stream_port', stream_port)):
+        for key, given in (('stream_port', stream_port), ('audiocpp_port', audiocpp_port)):
             if given is not None:
                 if isinstance(given, bool) or not isinstance(given, int) or not 0 <= given <= 65535:
                     raise ValueError(f"music.{key} must be a whole number from 0 to 65535 "
                                      f"(0 = a free port at each start).")
                 values[key] = str(given)
-        for key, given in (('acestep_idle_stop_s', acestep_idle_stop_s),
-                           ('yue2_idle_stop_s', yue2_idle_stop_s)):
+        for key, given in (('audiocpp_idle_stop_s', audiocpp_idle_stop_s),):
             if given is not None:
                 if (isinstance(given, bool) or not isinstance(given, (int, float))
                         or not math.isfinite(given) or given < 0):
@@ -2127,41 +2134,55 @@ class Settings:
                     or not math.isfinite(poll_interval_s) or poll_interval_s <= 0):
                 raise ValueError("music.poll_interval_s must be a number of seconds above 0.")
             values['poll_interval_s'] = _figure_text(poll_interval_s)
-        for key, given in (('acestep_device', acestep_device), ('yue2_device', yue2_device)):
+        for key, given, offered in (('audiocpp_mel_band_roformer_precision', audiocpp_mel_band_roformer_precision,
+                                     MEL_BAND_ROFORMER_PRECISIONS),
+                                    ('audiocpp_ace_music_precision', audiocpp_ace_music_precision,
+                                     ACE_MUSIC_PRECISIONS),
+                                    ('audiocpp_ace_step_precision', audiocpp_ace_step_precision,
+                                     ACE_STEP_PRECISIONS),
+                                    ('audiocpp_qwen3_asr_precision', audiocpp_qwen3_asr_precision,
+                                     QWEN3_ASR_PRECISIONS),
+                                    ('audiocpp_gigaam_asr_precision', audiocpp_gigaam_asr_precision,
+                                     GIGAAM_ASR_PRECISIONS),
+                                    ('audiocpp_yue2_precision', audiocpp_yue2_precision, YUE2_PRECISION_WORDS)):
             if given is not None:
-                if not isinstance(given, str) or given.strip() not in ('', 'CUDA0', 'Vulkan0', 'MTL0', 'CPU'):
-                    raise ValueError(f"music.{key} must be one of CUDA0, Vulkan0, MTL0, CPU, or empty "
-                                     "(the engine picks).")
-                values[key] = given.strip()
-        if yue2_backbone is not None:
-            if not isinstance(yue2_backbone, str) or yue2_backbone.strip() not in YUE2_BACKBONES:
-                raise ValueError(f"music.yue2_backbone must be one of {', '.join(YUE2_BACKBONES)}.")
-            values['yue2_backbone'] = yue2_backbone.strip()
+                if not isinstance(given, str) or given.strip().lower() not in offered:
+                    raise ValueError(f"music.{key} must be one of {', '.join(offered)}.")
+                values[key] = given.strip().lower()
         if yue2_instrumental_adapter is not None:
             if not isinstance(yue2_instrumental_adapter, str):
                 raise ValueError("music.yue2_instrumental_adapter must be an adapter name, 'none', or empty "
                                  "(the default adapter).")
             values['yue2_instrumental_adapter'] = yue2_instrumental_adapter.strip()
-        if yue2_max_seq is not None:
-            if isinstance(yue2_max_seq, bool) or not isinstance(yue2_max_seq, int) or yue2_max_seq < 0:
-                raise ValueError("music.yue2_max_seq must be a whole number of at least 0 (0 = the model "
-                                 "context).")
-            values['yue2_max_seq'] = str(yue2_max_seq)
         for key, given in (('agent_queue_max', agent_queue_max), ('turn_jobs_max', turn_jobs_max)):
             if given is not None:
                 if isinstance(given, bool) or not isinstance(given, int) or given < 1:
                     raise ValueError(f"music.{key} must be a whole number of at least 1.")
                 values[key] = str(given)
         if describe_alias is not None:
-            if not isinstance(describe_alias, str) or not describe_alias.strip():
-                raise ValueError("music.describe_alias must be 'auto', 'none', or a provider alias.")
-            values['describe_alias'] = describe_alias.strip()
+            from .music.describe import DESCRIBE_AUTO_WORDS, DESCRIBE_OFF_WORDS
+            if not isinstance(describe_alias, str):
+                raise ValueError("music.describe_alias must be 'auto' or 'none' (the llama-server describer has been "
+                                 "retired; 'audiocpp' is accepted as 'auto').")
+            low = describe_alias.strip().lower()
+            if low in DESCRIBE_AUTO_WORDS:
+                values['describe_alias'] = 'auto'
+            elif low and low in DESCRIBE_OFF_WORDS:
+                values['describe_alias'] = 'none'
+            else:
+                raise ValueError("music.describe_alias must be 'auto' or 'none' (the llama-server describer has been "
+                                 "retired; 'audiocpp' is accepted as 'auto').")
         for key, given in (('auto_align_lyrics', auto_align_lyrics), ('lrclib_enabled', lrclib_enabled),
                            ('stream_ranges_linux', stream_ranges_linux)):
             if given is not None:
                 if not isinstance(given, bool):
                     raise ValueError(f"music.{key} must be true or false.")
                 values[key] = 'true' if given else 'false'
+        if lyrics_transcriber is not None:
+            from .music.lyrics import LYRICS_TRANSCRIBERS
+            if not isinstance(lyrics_transcriber, str) or lyrics_transcriber.strip().lower() not in LYRICS_TRANSCRIBERS:
+                raise ValueError(f"music.lyrics_transcriber must be one of {', '.join(LYRICS_TRANSCRIBERS)}.")
+            values['lyrics_transcriber'] = lyrics_transcriber.strip().lower()
         if export_dir is not None:
             if not isinstance(export_dir, str):
                 raise ValueError("music.export_dir must be an absolute path (empty = the default export "
@@ -2340,20 +2361,6 @@ class Settings:
             return False
         logger.warning("[background_models] model_child is unreadable (%r); using %s", raw, default)
         return default.lower() in ('true', '1', 'yes', 'on')
-
-    def get_background_models_whisper_idle_s(self) -> float:
-        """`[background_models] whisper_idle_s`: seconds after the last transcription before an
-        idle Whisper model child exits (`30` by default, 0 = never; ADR-055 D2)."""
-        default = _SEEDED_KEYS[('background_models', 'whisper_idle_s')][0]
-        raw = self.get('background_models', 'whisper_idle_s', default)
-        try:
-            value = float(str(raw).strip())
-            if not math.isfinite(value):
-                raise ValueError(raw)
-        except (TypeError, ValueError):
-            logger.warning("[background_models] whisper_idle_s is unreadable (%r); using %s", raw, default)
-            return float(default)
-        return value if value > 0 else 0.0
 
     def get_background_models_gliner_idle_s(self) -> float:
         """`[background_models] gliner_idle_s`: seconds after the last GLiNER call before an idle

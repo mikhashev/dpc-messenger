@@ -143,16 +143,23 @@ _BIG_FIELDS = (
 # -- licences (module docstring, "Licence") ------------------------------------------------------
 
 LICENCE_UNKNOWN = "unknown"
-NON_COMMERCIAL_LICENCES = frozenset({"cc-by-nc-4.0", "cc-by-nc-sa-4.0"})
+# `nvidia-oneway-noncommercial`: Music Flamingo 2601's weights, the describer on audio.cpp (the NVIDIA OneWay
+# Noncommercial License); a take never carries it today, a record that does must read as non-commercial.
+NON_COMMERCIAL_LICENCES = frozenset({"cc-by-nc-4.0", "cc-by-nc-sa-4.0", "nvidia-oneway-noncommercial"})
 # Where each figure comes from: acestep.cpp and yue2.cpp code, and acestep.cpp's GGUF weights, are MIT
 # (ai-studio experiments/music-player/engine/acestep-cpp/BUILD.md "License", yue2-cpp/BUILD.md "Repo");
 # the stock YuE2 backbone is m-a-p/YuE2-3B, cc-by-nc-4.0 (yue2-cpp/BUILD.md "Official weights"), the RS-TW
 # backbone is Ruach Studio's finetune, CC BY-NC-SA 4.0 (yue2-cpp/trial.md), the instrumental adapter
 # `ar_lora_inst_v3abc` is CC BY-NC 4.0 (its README, ADR-051 D17; `yue2.py`). Nothing else has a source here:
-# the VAE and the Ruach voice adapters are `unknown`.
-_ENGINE_CODE_LICENCE = {"acestep.cpp": "mit", "yue2.cpp": "mit"}
+# the VAE and the Ruach voice adapters are `unknown`. audio.cpp's code is Apache-2.0 (its LICENSE, ADR-058); the
+# weights it runs keep their own licences, which the record's `models` carry (`licence`, from audio.cpp's
+# docs/model_licenses.md: Mel-Band RoFormer MIT).
+_ENGINE_CODE_LICENCE = {"acestep.cpp": "mit", "yue2.cpp": "mit", "audio-separator": "mit", "audio.cpp": "apache-2.0"}
 _ACESTEP_WEIGHTS_LICENCE = "mit"
-_YUE2_BACKBONE_LICENCE = {"stock": "cc-by-nc-4.0", "rs-tw": "cc-by-nc-sa-4.0"}
+_YUE2_BACKBONE_LICENCE = {
+    "stock": "cc-by-nc-4.0",
+    "rs-tw": "cc-by-nc-sa-4.0",  # historical: rs-tw is retired for new jobs, kept for stored records
+}
 INSTRUMENTAL_ADAPTER_NAME = "YuE2-instrumental-cot-full-loras"
 INSTRUMENTAL_ADAPTER_SOURCE_PREFIX = "ar_lora_inst_v3abc"
 _LICENCE_KEY_RE = re.compile(r"^[a-z0-9.+-]{1,96}$")
@@ -167,10 +174,13 @@ def _adapter_licence(adapter: Mapping[str, Any]) -> str:
     return LICENCE_UNKNOWN
 
 
-def licence_record(engine: str, *, backbone: Optional[str] = None, adapters: Any = ()) -> Dict[str, Any]:
+def licence_record(engine: str, *, backbone: Optional[str] = None, adapters: Any = (),
+                   models: Any = None) -> Dict[str, Any]:
     """The take's `licence` (module docstring): `{key, non_commercial, components}` for what it was made
     with. `engine` is the record's engine id; `backbone` and `adapters` (the record's adapter list, each
-    `{name, source: {file}}`) apply to yue2.cpp. An engine this module does not know is `unknown`."""
+    `{name, source: {file}}`) apply to yue2.cpp; `models` (the identity's `models`, role to `{file,
+    licence}`) to audio.cpp, whose weights each carry their own. An engine this module does not know, or
+    a model without a licence, is `unknown`."""
     parts: List[Dict[str, str]] = [
         {"role": "engine", "name": engine, "licence": _ENGINE_CODE_LICENCE.get(engine, LICENCE_UNKNOWN)}]
     if engine == "acestep.cpp":
@@ -179,6 +189,25 @@ def licence_record(engine: str, *, backbone: Optional[str] = None, adapters: Any
         parts.append({"role": "backbone", "name": f"YuE2 backbone {backbone}",
                       "licence": _YUE2_BACKBONE_LICENCE.get(str(backbone), LICENCE_UNKNOWN)})
         parts.append({"role": "vae", "name": "YuE2 VAE", "licence": LICENCE_UNKNOWN})
+        for adapter in adapters or ():
+            if isinstance(adapter, Mapping):
+                parts.append({"role": "adapter", "name": str(adapter.get("name")), "licence": _adapter_licence(adapter)})
+    elif engine == "audio-separator":
+        parts.append({
+            "role": "weights",
+            "name": "Mel-Band RoFormer (KimberleyJSN/melbandroformer)",
+            "licence": "mit",
+        })
+    elif engine == "audio.cpp" and isinstance(models, Mapping) and models:
+        for role, m in models.items():
+            m = m if isinstance(m, Mapping) else {}
+            lic = m.get("licence")
+            part = {"role": "weights", "name": f"{m.get('name') or role} ({m.get('file') or 'no file'})",
+                    "licence": lic if isinstance(lic, str) and _LICENCE_KEY_RE.match(lic) else LICENCE_UNKNOWN}
+            # A licence that asks for a visible credit (ACE Music's section 3) names it beside the key.
+            if isinstance(m.get("attribution"), Mapping):
+                part["attribution"] = {k: str(m["attribution"][k]) for k in ("text", "url") if k in m["attribution"]}
+            parts.append(part)
         for adapter in adapters or ():
             if isinstance(adapter, Mapping):
                 parts.append({"role": "adapter", "name": str(adapter.get("name")), "licence": _adapter_licence(adapter)})
@@ -319,8 +348,17 @@ def _models_list(models: Optional[Mapping[str, Any]]) -> Any:
     out = []
     for role, m in models.items():
         m = m if isinstance(m, Mapping) else {}
-        out.append({"role": role, "file": m.get("file"), "sha256": _ns(m.get("sha256")), "bytes": _ns(m.get("bytes")),
-                    **({"choice": m["choice"]} if m.get("choice") else {})})
+        entry: Dict[str, Any] = {
+            "role": role,
+            "file": m.get("file"),
+            "sha256": _ns(m.get("sha256")),
+            "bytes": _ns(m.get("bytes")),
+            **({"choice": m["choice"]} if m.get("choice") else {}),
+        }
+        for extra in ("source_url", "licence_url", "licence", "size_bytes", "revision"):
+            if extra in m and m[extra] is not None:
+                entry[extra] = m[extra]
+        out.append(entry)
     return out
 
 
@@ -660,14 +698,115 @@ def build_yue2_record(*, job_id: str, variant: int, created_at: str, params: Map
 
 
 
-def _with_parent_licence(licence: Dict[str, Any], parent_key: Optional[str]) -> Dict[str, Any]:
-    """An edit inherits its base's licence: each part of the base's key becomes a `parent` component
-    (`unknown` when the base has no record), and the key and `non_commercial` are recomputed."""
+def build_yue2_audiocpp_record(*, job_id: str, variant: int, created_at: str, params: Mapping[str, Any],
+                               identity: Mapping[str, Any], sent: Mapping[str, Any], replay: Mapping[str, Any],
+                               seed: int, variant_seed: int, backbone: str, duration_received_s: Optional[float],
+                               loudness: Optional[Mapping[str, Any]], engine_output: Mapping[str, Any],
+                               postprocess: Mapping[str, Any], output: Mapping[str, Any],
+                               payloads: Optional[Mapping[str, str]] = None,
+                               device: Optional[Mapping[str, Any]] = None,
+                               engine_choice: Optional[Mapping[str, Any]] = None,
+                               requested_by: Optional[Mapping[str, Any]] = None,
+                               job_request: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
+    """The record of one YuE2 take made on audio.cpp: the `/v1/tasks/run` body as sent (`sent`, `{model, request}`),
+    and what the run gave back besides the audio (`replay`: the ABC score and the semantic codes, which make the song
+    repeatable, as yue2.cpp's replay request does). The package is named by file and sha256 with its licence. There is
+    no `lm_seed` (one seed drives the run) and no `peak_clip` (audio.cpp answers PCM16): the record says what was sent."""
+    rec = _base(engine="audio.cpp", job_id=job_id, variant=variant, created_at=created_at, identity=identity,
+                device=device, payloads=payloads)
+    _add_engine_choice(rec, engine_choice)
+    _add_request_provenance(rec, requested_by, job_request)
+    rec["licence"] = licence_record("audio.cpp", models=identity.get("models"), adapters=identity.get("adapters"))
+    req = sent.get("request") if isinstance(sent.get("request"), Mapping) else {}
+    options = req.get("options") if isinstance(req.get("options"), Mapping) else {}
+    tokens = str(replay.get("semantic_tokens") or "")
+    abc = str(replay.get("abc") or "")
+    rec.update({
+        "task_type": "text2music",
+        "caption_sent": options.get("style"),
+        "lyrics": req.get("lyrics"),
+        "instrumental": params.get("lyrics") is None,
+        "lyrics_prep": None,
+        "dpc_lyrics_prep": params.get("lyrics_prep") or {},
+        "pronunciation": stress_marks(params.get("lyrics")),
+        "score_abc": abc, "score_abc_sha256": text_sha256(abc) if abc else NOT_STORED,
+        "semantic_tokens": tokens,
+        "semantic_tokens_sha256": text_sha256(tokens) if tokens else NOT_STORED,
+        "semantic_tokens_count": count_codes(tokens) if tokens else NOT_STORED,
+        "backbone": backbone, "adapters": _adapters_list(identity.get("adapters")),
+        "seed": seed, "variant_seed": variant_seed,
+        "inference_steps": req.get("num_inference_steps", ENGINE_DEFAULT),
+        "cot": options.get("cot", ENGINE_DEFAULT),
+        "synth_batch_size": 1, "synth_batch_index": 0,
+        "duration_requested_s": params.get("duration_s"),
+        "duration_received_s": duration_received_s,
+        "loudness": dict(loudness) if loudness else NOT_STORED,
+        "relation": "song_from_own_text", "parents": [],
+        # audio.cpp answers a PCM16 WAV (api.md `TaskResult.audio`), not yue2.cpp's wav24: `bits` says which.
+        **_chain({**engine_output, "format": "wav"}, {**postprocess, "step": "wav_to_flac"}, output),
+    })
+    if not tokens:
+        rec["record_notes"] = ["the run returned no semantic codes: the song cannot be replayed from the file"]
+    return rec
+
+
+def build_ace_music_record(*, job_id: str, variant: int, created_at: str, params: Mapping[str, Any],
+                           identity: Mapping[str, Any], sent: Mapping[str, Any], seed: int, variant_seed: int,
+                           duration_received_s: Optional[float], loudness: Optional[Mapping[str, Any]],
+                           engine_output: Mapping[str, Any], postprocess: Mapping[str, Any],
+                           output: Mapping[str, Any], payloads: Optional[Mapping[str, str]] = None,
+                           device: Optional[Mapping[str, Any]] = None,
+                           engine_choice: Optional[Mapping[str, Any]] = None,
+                           requested_by: Optional[Mapping[str, Any]] = None,
+                           job_request: Optional[Mapping[str, Any]] = None,
+                           task_type: str = "text2music") -> Dict[str, Any]:
+    """The record of one ACE Music V1 Flash take, or an ACE-Step 1.5 take of `task_type` text2music or cover, made on
+    audio.cpp: the `/v1/tasks/run` body as sent (`sent`, `{model, request}`), the build, the package by name and sha256
+    with its licence and the attribution it asks for (ACE Music's; ACE-Step's MIT asks for none). The run returns no
+    codes, so the take has no genome id: the request, the seed and the build are what repeat it. A setting the body does
+    not send (ACE-Step's sampler) is `engine_default`: the engine's own."""
+    rec = _base(engine="audio.cpp", job_id=job_id, variant=variant, created_at=created_at, identity=identity,
+                device=device, payloads=payloads)
+    _add_engine_choice(rec, engine_choice)
+    _add_request_provenance(rec, requested_by, job_request)
+    rec["licence"] = licence_record("audio.cpp", models=identity.get("models"))
+    req = sent.get("request") if isinstance(sent.get("request"), Mapping) else {}
+    options = req.get("options") if isinstance(req.get("options"), Mapping) else {}
+    rec.update({
+        "task_type": task_type,
+        "caption_sent": req.get("text"),
+        "bpm_sent": options.get("bpm"), "keyscale_sent": options.get("keyscale"),
+        "timesignature_sent": options.get("timesignature"),
+        "vocal_language_sent": req.get("language"),
+        "lyrics": req.get("lyrics"),
+        "instrumental": params.get("lyrics") is None,
+        "lyrics_prep": None,
+        "dpc_lyrics_prep": params.get("lyrics_prep") or {},
+        "pronunciation": stress_marks(params.get("lyrics")),
+        "seed": seed, "variant_seed": variant_seed,
+        "inference_steps": req.get("num_inference_steps", NOT_STORED),
+        "solver": options.get("sampler_mode", ENGINE_DEFAULT),
+        "synth_batch_size": 1, "synth_batch_index": 0,
+        "duration_requested_s": params.get("duration_s"),
+        "duration_received_s": duration_received_s,
+        "loudness": dict(loudness) if loudness else NOT_STORED,
+        "relation": "song_from_own_text", "parents": [],
+        # audio.cpp answers a PCM16 WAV (api.md `TaskResult.audio`), not acestep's wav24: `bits` says which.
+        **_chain({**engine_output, "format": "wav"}, {**postprocess, "step": "wav_to_flac"}, output),
+    })
+    return rec
+
+
+def _with_parent_licence(licence: Dict[str, Any], parent_key: Optional[str],
+                         *, parent_name: str = "the edited track") -> Dict[str, Any]:
+    """An edit or derived stem inherits its base's licence: each part of the base's key becomes a
+    `parent` component (`unknown` when the base has no record), and the key and `non_commercial` are
+    recomputed."""
     parts = list(licence["components"])
     keys = [k for k in str(parent_key).split("+") if k] if isinstance(parent_key, str) and \
         _LICENCE_KEY_RE.match(parent_key) else [LICENCE_UNKNOWN]
     for k in keys:
-        parts.append({"role": "parent", "name": "the edited track", "licence": k})
+        parts.append({"role": "parent", "name": parent_name, "licence": k})
     found = {p["licence"] for p in parts}
     nc: Optional[bool] = True if found & NON_COMMERCIAL_LICENCES else (None if LICENCE_UNKNOWN in found else False)
     return {"key": "+".join(sorted(found)), "non_commercial": nc, "components": parts}
@@ -711,7 +850,8 @@ def build_edit_record(*, job_id: str, variant: int, created_at: str, action: str
                       payloads: Optional[Mapping[str, str]] = None,
                       device: Optional[Mapping[str, Any]] = None,
                       requested_by: Optional[Mapping[str, Any]] = None,
-                      job_request: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
+                      job_request: Optional[Mapping[str, Any]] = None,
+                      variant_seed: Optional[int] = None) -> Dict[str, Any]:
     """The `mp.provenance/1` record of one region-edit take (`region_edit`): what was edited (`parents`:
     the base track's library id, audio hash, version and the take it came from when it is one), how
     (`edit`: the action, the three zones, the engine window, the seams and their shapes), the repaint
@@ -721,7 +861,8 @@ def build_edit_record(*, job_id: str, variant: int, created_at: str, action: str
     rec = _base(engine=engine, job_id=job_id, variant=variant, created_at=created_at, identity=identity,
                 device=device, payloads=payloads)
     _add_request_provenance(rec, requested_by, job_request)
-    rec["licence"] = _with_parent_licence(licence_record(engine), parent.get("licence_key"))
+    rec["licence"] = _with_parent_licence(licence_record(engine, models=identity.get("models")),
+                                          parent.get("licence_key"))
     req = dict(request or {})
     rec.update({
         "task_type": task_type,
@@ -732,7 +873,8 @@ def build_edit_record(*, job_id: str, variant: int, created_at: str, action: str
         "lyrics": req.get("lyrics"),
         "instrumental": None,
         "seed": seed if seed is not None else NOT_STORED,
-        "variant_seed": (seed + (batch_index or 0)) if seed is not None else NOT_STORED,
+        "variant_seed": (variant_seed if variant_seed is not None else (seed + (batch_index or 0))
+                         if seed is not None else NOT_STORED),
         "inference_steps": _sent_or_default(req, "inference_steps") if req else NOT_STORED,
         "synth_model": req.get("synth_model") or NOT_STORED,
         "vae": req.get("vae") or NOT_STORED,
@@ -744,6 +886,54 @@ def build_edit_record(*, job_id: str, variant: int, created_at: str, action: str
         "relation": "region_edit",
         "parents": [edit_parent(parent, action, edit)],
         "edit": dict(edit),
+        **_chain(engine_output, postprocess, output),
+    })
+    return rec
+
+
+def build_vocal_separation_record(*, job_id: str, variant: int, stem: str, created_at: str,
+                                  identity: Mapping[str, Any], parent: Mapping[str, Any],
+                                  duration_received_s: Optional[float],
+                                  loudness: Optional[Mapping[str, Any]],
+                                  engine_output: Mapping[str, Any],
+                                  postprocess: Mapping[str, Any],
+                                  output: Mapping[str, Any],
+                                  payloads: Optional[Mapping[str, str]] = None,
+                                  device: Optional[Mapping[str, Any]] = None,
+                                  requested_by: Optional[Mapping[str, Any]] = None,
+                                  job_request: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
+    """The `mp.provenance/1` record of one separated vocal or accompaniment stem."""
+    engine = str(identity.get("engine") or "audio-separator")
+    rec = _base(engine=engine, job_id=job_id, variant=variant, created_at=created_at, identity=identity,
+                device=device, payloads=payloads)
+    _add_request_provenance(rec, requested_by, job_request)
+    rec["licence"] = _with_parent_licence(
+        licence_record(engine, models=identity.get("models")),
+        parent.get("licence_key"),
+        parent_name="the separated track",
+    )
+    take_id, library_id = parent.get("take_id"), parent.get("library_track_id")
+    node = take_id if isinstance(take_id, str) and take_id else (f"source:{library_id}" if library_id else NOT_STORED)
+    parent_sha = parent.get("parent_file_sha256") or parent.get("content_hash")
+    parent_entry = {
+        "id": node,
+        "edge_kind": "derive",
+        "op": "separate_vocals",
+        "library_track_id": library_id,
+        "content_hash": parent.get("content_hash"),
+        "parent_file_sha256": parent_sha,
+        "version_id": parent.get("version_id"),
+        "take_id": take_id,
+        "job_id": parent.get("job_id"),
+        "licence_key": parent.get("licence_key"),
+    }
+    rec.update({
+        "task_type": "separate_vocals",
+        "relation": "vocal_separation",
+        "stem": stem,
+        "parents": [parent_entry],
+        "duration_received_s": duration_received_s,
+        "loudness": dict(loudness) if loudness else NOT_STORED,
         **_chain(engine_output, postprocess, output),
     })
     return rec
@@ -767,6 +957,9 @@ def _genome_unit(rec: Mapping[str, Any]) -> Optional[Tuple[str, Tuple[str, ...]]
     engine = rec.get("engine")
     if engine == "yue2.cpp" and rec.get("task_type") == "cover":
         return _COVER_UNIT
+    if engine == "audio.cpp" and "semantic_tokens_sha256" in rec:
+        # YuE2 on audio.cpp: the same unit as yue2.cpp's, under audio.cpp's engine id, so the two never compare.
+        return _GENOME_UNITS["yue2.cpp"]
     return _GENOME_UNITS.get(engine) if isinstance(engine, str) else None
 
 
@@ -936,9 +1129,10 @@ def finalize(rec: Dict[str, Any], *, extra_private: Sequence[str] = ()) -> Tuple
 # What the owner's node returns with a call's output: identity and replay material from a
 # whitelist, names and hashes only. Never `form_info()` (paths) or `status()` (PID, port, holder).
 
-PASSPORT_ENGINES = ("acestep.cpp", "yue2.cpp")
+PASSPORT_ENGINES = ("acestep.cpp", "yue2.cpp", "audio.cpp")
 _PASSPORT_REPLAY = {"acestep.cpp": ("lm_request", "lm_result", "synth_request"),
-                    "yue2.cpp": ("sent", "replay", "lm_seed", "backbone")}
+                    "yue2.cpp": ("sent", "replay", "lm_seed", "backbone"),
+                    "audio.cpp": ("sent", "replay", "backbone", "precision")}
 _PASSPORT_LM_RESULT = ("audio_codes", "lm_seed", "caption", "bpm", "keyscale", "timesignature", "vocal_language",
                        "lyrics", "task_type")
 _PASSPORT_ENGINE_OUTPUT = ("format", "sample_rate", "channels", "bits", "duration_s", "sha256", "latent_sha256")
@@ -972,7 +1166,7 @@ def build_passport(*, engine: str, identity: Mapping[str, Any], engine_output: M
     if engine not in PASSPORT_ENGINES:
         raise ProvenanceError(f"no passport for engine {str(engine)[:48]!r}")
     version = identity.get("version")
-    adapters = identity.get("adapters") if engine == "yue2.cpp" else []
+    adapters = identity.get("adapters") if engine in ("yue2.cpp", "audio.cpp") else []
     passport: Dict[str, Any] = {
         "engine": engine,
         "engine_version": _ns(version),
@@ -987,7 +1181,8 @@ def build_passport(*, engine: str, identity: Mapping[str, Any], engine_output: M
     }
     # The owner's own reading of the licence, by its table: the peer keeps it as `asserted_by` and
     # computes its own from the names above (ADR-054 D8).
-    passport["licence"] = licence_record(engine, backbone=replay.get("backbone"), adapters=adapters)
+    passport["licence"] = licence_record(engine, backbone=replay.get("backbone"), adapters=adapters,
+                                         models=identity.get("models"))
     for key in _PASSPORT_REPLAY[engine]:
         if key not in replay:
             continue

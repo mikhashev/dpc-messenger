@@ -18,6 +18,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from dpc_client_core.managers.offer_answers import OfferAnswers
 from dpc_client_core.firewall import ContextFirewall
 from dpc_client_core.managers.group_manager import GroupManager
 from dpc_client_core.service import CoreService
@@ -51,6 +52,7 @@ class _P2P:
 class _Transfers:
     def __init__(self, transfers):
         self.active_transfers = dict(transfers)
+        self.offer_answers = OfferAnswers()
         self.cancelled = []
 
     async def cancel_transfer(self, transfer_id, reason="user_cancelled"):
@@ -71,8 +73,8 @@ def node(tmp_path):
     service.p2p_manager = _P2P(connected=[BLOCKED, OTHER])
     service.local_api = _Api()
     service.file_transfer_manager = _Transfers({
-        "t-blocked": SimpleNamespace(node_id=BLOCKED, filename="a.txt", direction="download"),
-        "t-other": SimpleNamespace(node_id=OTHER, filename="b.txt", direction="upload"),
+        "t-blocked": SimpleNamespace(node_id=BLOCKED, filename="a.txt", direction="download", status_noted=False),
+        "t-other": SimpleNamespace(node_id=OTHER, filename="b.txt", direction="upload", status_noted=False),
     })
     service.llm_manager = SimpleNamespace(providers={})
     service._notify_peers_of_provider_changes = AsyncMock()

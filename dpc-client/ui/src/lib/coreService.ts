@@ -131,13 +131,30 @@ import { isBlockedAuthor } from './utils/blockedRuns';
 import { mergeGroupEvent } from './utils/groupEvents';
 import { kindFieldsOf } from './utils/chatKind';
 import { showNotificationIfBackground } from './notificationService';
-import { fileSendTimeoutFor, getLocalFileSize } from './fileSendTimeout';
+import {
+    CommandTimeoutError,
+    SocketClosedError,
+    fileSendTimeoutFor,
+    getLocalFileSize,
+    isCommandTimeoutError,
+    isSocketClosedError,
+    rejectPendingOnSocketClose,
+} from './fileSendTimeout';
+export { CommandTimeoutError, SocketClosedError, isCommandTimeoutError, isSocketClosedError };
 import { fileSendFields } from './utils/pendingAttachment';
 import {
     TURN_COMMAND_CHECK_MS, chatHasTurnOrWaits, isTurnCommand, noteTurnCommandLook, turnCommandTimedOut,
     type TurnCommandWatch,
 } from './utils/turnCommandWait';
-import { fileTransferOffer, fileTransferProgress, fileTransferComplete, fileTransferCancelled, activeFileTransfers, filePreparationStarted, filePreparationProgress, filePreparationCompleted, attachmentRequests, fileRequestStatus } from './services/fileTransfer';
+import {
+    fileTransferOffer, fileTransferProgress, fileTransferComplete, fileTransferCancelled,
+    activeFileTransfers, filePreparationStarted, filePreparationProgress, filePreparationCompleted,
+    filePreparationByChat, recordFilePreparationEvent, clearFilePreparationForChat,
+    attachmentRequests, fileRequestStatus, attachmentStatus,
+} from './services/fileTransfer';
+import { closeFileOffer, noteFileOffer, setFileOffers } from './services/fileOffers';
+import { offerOpensDialog } from './fileTransferPermission';
+import type { FileOfferAnswer } from './utils/fileOfferCards';
 import { applyRequestStatus } from './utils/attachmentRequest';
 import { voiceOfferReceived, voiceTranscriptionReceived, voiceTranscriptionComplete, voiceTranscriptionConfig, whisperModelLoadingStarted, whisperModelLoaded, whisperModelLoadingFailed, whisperModelUnloaded } from './services/voice';
 import { modelDownloadRequired, modelDownloadStarted, modelDownloadCompleted, modelDownloadFailed, modelDownloadProgress } from './services/modelDownload';
@@ -176,7 +193,7 @@ export { p2pMessages, unreadMessageCounts };
 export { blockedNodeIds };
 export { availableProviders, defaultProviders, providersList, peerProviders, aiResponseWithImage, firewallRulesUpdated, providerBalance, providerBalances, providerAccounts, providerRetries, noticeToast, comfyuiJobFailedQueue, enqueueComfyUIJobFailed, dismissComfyUIJobFailed };
 export type { ComfyUIJobFailedEvent, ComfyUIJobFailedToastItem };
-export { fileTransferOffer, fileTransferProgress, fileTransferComplete, fileTransferCancelled, activeFileTransfers, filePreparationStarted, filePreparationProgress, filePreparationCompleted, attachmentRequests, fileRequestStatus };
+export { fileTransferOffer, fileTransferProgress, fileTransferComplete, fileTransferCancelled, activeFileTransfers, filePreparationStarted, filePreparationProgress, filePreparationCompleted, filePreparationByChat, clearFilePreparationForChat, attachmentRequests, fileRequestStatus, attachmentStatus };
 export { voiceOfferReceived, voiceTranscriptionReceived, voiceTranscriptionComplete, voiceTranscriptionConfig, whisperModelLoadingStarted, whisperModelLoaded, whisperModelLoadingFailed, whisperModelUnloaded };
 export { modelDownloadRequired, modelDownloadStarted, modelDownloadCompleted, modelDownloadFailed, modelDownloadProgress };
 export { groupChats, groupTextReceived, groupFileReceived, groupInviteReceived, groupUpdated, groupMemberLeft, groupDeleted, groupHistorySynced, groupAccessDenied, groupMessageDeleted, tokenUsageUpdated };
@@ -271,6 +288,8 @@ function startPolling() {
             // No backend, no closing notice: drop the rows rather than leave
             // them claiming waits that no longer exist.
             providerRetries.set(new Map());
+            filePreparationByChat.set(new Map());
+            rejectPendingOnSocketClose(pendingCommands, undefined, 'Socket polling observed closed state');
             socket = null;
 
             // Attempt reconnection
@@ -375,6 +394,7 @@ export async function connectToCoreService() {
                         sendCommand("get_providers_list");     // Fetch full provider list with vision flags
                         sendCommand("get_telegram_status");    // Fetch Telegram status including conversation links
                         loadGroups();                             // Fetch group chats (v0.19.0)
+                        loadFileOffers();                         // Questions still open from before this window
                         startBalancePolling();                    // DeepSeek balance poll + low-balance alerts (Phase 2b)
 
                         // The turns were forgotten when the socket opened and nothing else
@@ -668,20 +688,28 @@ export async function connectToCoreService() {
                 else if (message.event === "file_transfer_offered") {
                     console.log("File transfer offer received:", message.payload);
                     fileTransferOffer.set(message.payload);
-                    // Add to active transfers (receiver side)
-                    activeFileTransfers.update(map => {
-                        const newMap = new Map(map);
-                        newMap.set(message.payload.transfer_id, {
-                            ...message.payload,
-                            status: "pending",
-                            progress: 0
+                    if (offerOpensDialog(message.payload)) {
+                        // Waits for the person: a question, not a transfer. Its row
+                        // comes with file_transfer_started, once it is accepted.
+                        noteFileOffer(message.payload);
+                    } else {
+                        // Accepted by core on arrival (a group file, a requested one)
+                        activeFileTransfers.update(map => {
+                            const newMap = new Map(map);
+                            newMap.set(message.payload.transfer_id, {
+                                ...message.payload,
+                                status: "transferring",
+                                progress: 0
+                            });
+                            return newMap;
                         });
-                        return newMap;
-                    });
+                    }
                 }
                 else if (message.event === "file_transfer_started") {
                     console.log("File transfer started:", message.payload);
-                    // Add to active transfers (sender side - v0.11.1)
+                    // Taken without its own card's answer ("Always allow" on another one)
+                    closeFileOffer(message.payload.transfer_id, 'accepted');
+                    // A file the peer accepted from us, or one accepted here
                     activeFileTransfers.update(map => {
                         const newMap = new Map(map);
                         newMap.set(message.payload.transfer_id, {
@@ -725,8 +753,12 @@ export async function connectToCoreService() {
                     attachmentRequests.update(map => applyRequestStatus(map, message.payload));
                     fileRequestStatus.set(message.payload);
                 }
+                else if (message.event === "attachment_status") {
+                    attachmentStatus.set(message.payload);
+                }
                 else if (message.event === "file_transfer_cancelled") {
                     console.log("File transfer cancelled:", message.payload);
+                    closeFileOffer(message.payload.transfer_id, message.payload.reason);
                     fileTransferCancelled.set(message.payload);
                     // Remove from active transfers
                     activeFileTransfers.update(map => {
@@ -1113,7 +1145,9 @@ export async function connectToCoreService() {
                     modelDownloadProgress.set(message.payload);
                 }
                 else if (message.event === "model_download_failed") {
-                    console.error("Model download failed:", message.payload);
+                    // A cancel the person asked for is no error.
+                    if (message.payload?.cancelled) console.info("Model download cancelled:", message.payload);
+                    else console.error("Model download failed:", message.payload);
                     modelDownloadFailed.set(message.payload);
                 }
                 // Agent Telegram linking events (v0.15.0+)
@@ -1301,16 +1335,19 @@ export async function connectToCoreService() {
                         }
                     }
 
-                    // Update store for UI progress indicator
+                    // Update store for UI progress indicator (chat-scoped + legacy)
                     filePreparationProgress.set(message.payload);
+                    recordFilePreparationEvent('progress', message.payload, activeChat);
                     console.log(`File prep: ${message.payload.filename} - ${message.payload.phase} ${message.payload.percent}%`);
                 }
                 else if (message.event === "file_preparation_started") {
                     filePreparationStarted.set(message.payload);
+                    recordFilePreparationEvent('started', message.payload, activeChat);
                     console.log(`File preparation started: ${message.payload.filename} (${message.payload.size_mb} MB)`);
                 }
                 else if (message.event === "file_preparation_completed") {
                     filePreparationCompleted.set(message.payload);
+                    recordFilePreparationEvent('completed', message.payload, activeChat);
                     console.log(`File preparation completed: ${message.payload.filename} (hash: ${message.payload.hash?.substring(0, 16)}...)`);
                 }
                 else if (message.event === "history_restored") {
@@ -1404,6 +1441,8 @@ export async function connectToCoreService() {
             // No backend, no closing notice: drop the rows rather than leave
             // them claiming waits that no longer exist.
             providerRetries.set(new Map());
+            filePreparationByChat.set(new Map());
+            rejectPendingOnSocketClose(pendingCommands, event.code, event.reason);
             socket = null;
 
             // Code 1008 = policy violation. The backend uses this exclusively for
@@ -1490,6 +1529,8 @@ export function disconnectFromCoreService() {
     nodeStatus.set(null);
     // Same reason as in the close handler: no backend, no closing notice.
     providerRetries.set(new Map());
+    filePreparationByChat.set(new Map());
+    rejectPendingOnSocketClose(pendingCommands, 1000, 'Manual disconnect', true);
 }
 
 export function resetReconnection() {
@@ -1501,7 +1542,12 @@ export function resetReconnection() {
 }
 
 
-export function sendCommand(command: string, payload: any = {}, commandId?: string): Promise<any> | boolean {
+export function sendCommand(
+    command: string,
+    payload: any = {},
+    commandId?: string,
+    timeoutOverrideMs?: number,
+): Promise<any> | boolean {
     if (!socket || socket.readyState !== WebSocket.OPEN) {
         console.error(`Cannot send command '${command}': WebSocket not connected`);
         return false;
@@ -1600,7 +1646,7 @@ export function sendCommand(command: string, payload: any = {}, commandId?: stri
                 } else if (command === 'transcribe_audio') {
                     timeout = TRANSCRIBE_QUEUE_WAIT_MS + TRANSCRIBE_WORK_MARGIN_MS;
                 } else if (command === 'align_music_lyrics' || command === 'transcribe_music_lyrics') {
-                    // Same allowance as transcribe_audio: both load Whisper and read the whole
+                    // Same allowance as transcribe_audio: both start Whisper and read the whole
                     // track, and a long one takes minutes on the CPU (246 s on 2026-11-29) while
                     // the 60 s default gave up with the backend still running.
                     timeout = TRANSCRIBE_QUEUE_WAIT_MS + TRANSCRIBE_WORK_MARGIN_MS;
@@ -1627,37 +1673,46 @@ export function sendCommand(command: string, payload: any = {}, commandId?: stri
                     // Image vision analysis timeout: 240s (v0.20.0+), for the plain AI chat;
                     // in an agent chat it is a turn command and waits for the turn instead.
                     timeout = 240000;
+                } else if (timeoutOverrideMs !== undefined && (timeoutOverrideMs === Infinity || (typeof timeoutOverrideMs === 'number' && Number.isFinite(timeoutOverrideMs) && timeoutOverrideMs > 0))) {
+                    timeout = timeoutOverrideMs;
                 } else if (fileSendTimeoutFor(command, payload) !== null) {
                     // send_file / send_group_file / send_group_image: scaled by file size (v0.11.2+)
                     timeout = fileSendTimeoutFor(command, payload) as number;
-                    console.log(`File send timeout: ${Math.round(timeout/1000)}s for ${command}`);
+                    console.log(`File send timeout: ${Number.isFinite(timeout) ? `${Math.round(timeout / 1000)}s` : 'unbounded (VL active)'} for ${command}`);
                 }
 
                 const timeoutSeconds = timeout / 1000;
-                let timeoutHandle: ReturnType<typeof setTimeout>;
+                let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
 
-                // Create timeout handler
-                const createTimeout = () => {
+                // Never pass Infinity to setTimeout: JS coerces it to 0 ms.
+                const createTimeout = (): ReturnType<typeof setTimeout> | undefined => {
+                    if (!Number.isFinite(timeout)) return undefined;
                     return setTimeout(() => {
                         if (pendingCommands.has(id)) {
                             pendingCommands.delete(id);
-                            reject(new Error(`Command '${command}' timed out after ${timeoutSeconds} seconds`));
+                            reject(new CommandTimeoutError(command, timeoutSeconds));
                         }
                     }, timeout);
                 };
 
                 timeoutHandle = createTimeout();
-
-                // Store callbacks with timeout reset capability (keepalive mechanism)
-                pendingCommands.set(id, {
-                    resolve,
-                    reject,
-                    resetTimeout: () => {
-                        // Clear existing timeout and create new one (keepalive)
+                const clearTimer = () => {
+                    if (timeoutHandle !== undefined) {
                         clearTimeout(timeoutHandle);
-                        timeoutHandle = createTimeout();
-                        console.log(`Timeout reset for command ${id} (keepalive)`);
+                        timeoutHandle = undefined;
                     }
+                };
+
+                pendingCommands.set(id, {
+                    resolve: (value) => { clearTimer(); resolve(value); },
+                    reject: (reason) => { clearTimer(); reject(reason); },
+                    ...(Number.isFinite(timeout) ? {
+                        resetTimeout: () => {
+                            clearTimer();
+                            timeoutHandle = createTimeout();
+                            console.log(`Timeout reset for command ${id} (keepalive)`);
+                        },
+                    } : {}),
                 });
 
                 // Send the message
@@ -1787,6 +1842,28 @@ export function setActiveChat(chatId: string | null) {
     activeChat = chatId;
 }
 
+export interface ComposerAttachmentPayload {
+    kind: 'image' | 'file';
+    filename?: string;
+    image_base64?: string;
+    file_path?: string;
+    file_size_bytes?: number;
+    cleanup_temp?: boolean;
+    describe_for_agents?: boolean;
+}
+
+export async function sendP2pAttachments(
+    nodeId: string,
+    attachments: ComposerAttachmentPayload[],
+    text: string = '',
+): Promise<any> {
+    return sendCommand('send_p2p_attachments', {
+        node_id: nodeId,
+        attachments,
+        text,
+    });
+}
+
 // File transfer helper functions (Week 1)
 /** `text`: what the person wrote with the file; file and words are one message. */
 export async function sendFile(nodeId: string, filePath: string, text: string = ''): Promise<any> {
@@ -1804,6 +1881,27 @@ export async function acceptFileTransfer(transferId: string, remember: boolean =
     return sendCommand('accept_file_transfer', {
         transfer_id: transferId,
         ...(remember ? { remember: true } : {})
+    });
+}
+
+async function loadFileOffers(): Promise<void> {
+    try {
+        const answer = await sendCommand('get_file_offers', {});
+        if (answer?.status === 'success' && Array.isArray(answer.offers)) setFileOffers(answer.offers);
+    } catch (error) {
+        console.warn('Could not load the open file offers:', error);
+    }
+}
+
+/** One answer to the files of a message; `remember` also allows this sender's files from now on. */
+export async function answerFileOffers(answer: FileOfferAnswer, remember: boolean = false): Promise<any> {
+    return sendCommand('answer_file_offers', { ...answer, ...(remember ? { remember: true } : {}) });
+}
+
+/** Offer again the files of a sent message that were not delivered. */
+export async function sendAttachmentsAgain(conversationId: string, messageId: string, attachmentIndexes: number[]): Promise<any> {
+    return sendCommand('send_attachments_again', {
+        conversation_id: conversationId, message_id: messageId, attachment_indexes: attachmentIndexes,
     });
 }
 
@@ -2051,6 +2149,27 @@ export async function sendGroupImage(groupId: string, imageBase64: string, filen
         text,
         describe_for_agents: describeForAgents
     });
+}
+
+export async function sendGroupAttachments(
+    groupId: string,
+    attachments: ComposerAttachmentPayload[],
+    text: string = "",
+    describeForAgents: boolean = false,
+    onlineMembers?: number,
+): Promise<any> {
+    const payload = {
+        group_id: groupId,
+        attachments,
+        text,
+        describe_for_agents: describeForAgents,
+    };
+    const timeoutMs = fileSendTimeoutFor(
+        'send_group_attachments',
+        payload,
+        onlineMembers !== undefined ? { onlineMembers } : undefined,
+    ) ?? undefined;
+    return sendCommand('send_group_attachments', payload, undefined, timeoutMs);
 }
 
 export async function sendGroupVoiceMessage(groupId: string, audioBase64: string, durationSeconds: number, mimeType: string = "audio/webm"): Promise<any> {

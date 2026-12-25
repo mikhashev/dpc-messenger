@@ -2,8 +2,8 @@
 <!--
   Opened from the Create button in the player's controls row; Listen stays the default view. Four parts:
 
-  - the engine line of the engine the form has selected (yue2.cpp, the default since Mike
-    #198, or acestep.cpp; both supervised by DPC, one on the card at a time): not installed
+  - the engine line of the engine the form has selected (YuE2, the default since Mike
+    #198, or ACE-Step; both on audio.cpp, supervised by DPC, one on the card at a time): not installed
     (with the reason), stopped, starting, running or error, live from `music_engine_status`,
     with Start / Stop for that engine;
   - the form: the engine; for YuE2 the backbone and an optional voice adapter (none by
@@ -33,10 +33,18 @@
   import { connectionStatus } from '$lib/coreService';
   import {
     BACKBONE_CHOICES,
+    DEFAULT_ENGINE_CHOICES,
     ENGINE_CHOICES,
+    engineChoiceDetail,
+    engineChoiceLabel,
     VOCAL_LANGUAGES,
     VOCAL_LANGUAGE_AUTO,
     backbonePresent,
+    backboneBlocked,
+    liveEngineKeyOf,
+    runsOnAudioCpp,
+    AUDIOCPP_NO_VOICE_TEXT,
+    INSTRUMENTAL_NO_VOICE_TEXT,
     buildCreateRequest,
     cardHolders,
     configuredDefaultEngineOf,
@@ -45,6 +53,7 @@
     engineCanStart,
     engineCanStop,
     engineInstallOffer,
+    installModelFilesName,
     engineKeyOf,
     engineLicenceLabel,
     engineStatusText,
@@ -73,7 +82,12 @@
     remoteSupport,
     jobNodeText,
     remoteInstrumentalText,
-    programMissingText,
+    engineProgramMissingText,
+    engineAttribution,
+    showsAceMusicCredit,
+    takesVocalLanguage,
+    runsOnText,
+    type AudioCppPackage,
     type EngineKey,
     type FormErrors,
     type MusicEngine,
@@ -83,31 +97,36 @@
     cancelJob,
     installEngineModelFiles,
     loadMusicJobs,
-    loadMusicSettings,
     musicCreateDraft,
     musicJobs,
     musicReviewJobId,
-    musicSettings,
     noteDraftEngineChosen,
     proposeFromText,
     loadRemoteMusicSources,
-    saveMusicSettingsForm,
     setDefaultEngine,
     startEngine,
     startJobWatch,
     stopCardHolder,
     stopEngine,
   } from '$lib/services/musicJobs';
-  import {
-    ENGINE_DEVICES,
-    YUE2_BACKBONES,
-    emptyMusicSettings,
-    type MusicSettings,
-  } from '$lib/utils/musicSettings';
   import MusicReview from './MusicReview.svelte';
   import { editJobLine } from '$lib/utils/musicEdit';
+  import { musicEntriesById } from '$lib/services/music';
+  import { coverJobSourceId } from '$lib/utils/musicSimilar';
   import MusicLyricsPrep from './MusicLyricsPrep.svelte';
   import { stressMarkNote, undoInsertedMarks, type LyricsPrepState } from '$lib/utils/musicLyricsPrep';
+
+  // The player opens its settings card at a section (Create's "Engine settings…" asks for Engines).
+  // "Open in form" on a cover job asks the player for the Cover form filled with the job's parameters.
+  let { onopensettings, onopencover }: {
+    onopensettings?: (section: 'engines') => void;
+    onopencover?: (job: MusicJob) => void;
+  } = $props();
+
+  function canOpenInForm(job: MusicJob): boolean {
+    const id = coverJobSourceId(job);
+    return !!onopencover && job.type === 'cover' && !isActive(job) && !!id && $musicEntriesById.has(id);
+  }
 
   const JOB_ROWS = 20;
 
@@ -117,14 +136,23 @@
   let fallbackNotice = $derived(defaultEngineFallbackNotice(caps));
   let selectedEngine = $derived<EngineKey>($musicCreateDraft.engine ?? defaultEngineOf(caps));
   let engineChoice = $derived(ENGINE_CHOICES.find(e => e.key === selectedEngine) ?? ENGINE_CHOICES[0]);
+  let engineLabel = $derived(engineChoiceLabel(engineChoice, caps));
+  // ACE Music and YuE2 with an RS-FTW backbone have no server of their own: their live state is audio.cpp's, which
+  // Start and Stop act on (`liveEngineKeyOf`).
+  let liveEngineKey = $derived<string>(liveEngineKeyOf(selectedEngine, $musicCreateDraft.backbone, caps, $musicCreateDraft.voice, $musicCreateDraft.instrumental));
   let engine = $derived<MusicEngine | null>(
-    jobsState.engines[selectedEngine]
-      ?? (engineKeyOf(jobsState.engine) === selectedEngine ? jobsState.engine : null)
+    jobsState.engines[liveEngineKey]
+      ?? (engineKeyOf(jobsState.engine) === liveEngineKey ? jobsState.engine : null)
       ?? caps?.engines?.[selectedEngine]
       ?? null);
+  let aceMusicCredit = $derived(showsAceMusicCredit(caps, selectedEngine) ? engineAttribution(caps, 'acemusic') : null);
   let limits = $derived(limitsFrom(caps, selectedEngine));
   // The install line: the model files' download, or a plain line for a missing program.
   let installOffer = $derived(engineInstallOffer(engine, caps?.engines?.[selectedEngine]));
+  // The word the install press sends: the engine's own, or the audio.cpp package the report offers in its place.
+  let installKey = $derived<string>((installOffer?.kind === 'model_files' && installOffer.installKey) || selectedEngine);
+  // What that press downloads, by name: the engine's model files, or the audio.cpp package offered in their place.
+  let installName = $derived(installModelFilesName(engineLabel, installOffer, caps));
   // ADR-054 S2: the node whose engine runs the job (null: this node's own).
   let computeNode = $derived<string | null>($musicCreateDraft.computeNode ?? null);
   let support = $derived(computeNode ? remoteSupport(caps, computeNode, selectedEngine) : fromTextSupport(caps, selectedEngine));
@@ -141,7 +169,6 @@
   let stopWatch: (() => void) | null = null;
   onMount(() => {
     void loadMusicJobs();
-    void loadMusicSettings();
     void loadRemoteMusicSources();
     stopWatch = startJobWatch();
   });
@@ -179,8 +206,8 @@
     engineError = '';
     try {
       const a = start
-        ? await startEngine(selectedEngine, selectedEngine === 'yue2' ? $musicCreateDraft.backbone : undefined)
-        : await stopEngine(selectedEngine);
+        ? await startEngine(liveEngineKey)
+        : await stopEngine(liveEngineKey);
       // A start can outlast the call's wait; the status event says how it ends.
       if (!a.ok && !/timed out/i.test(a.message)) engineError = a.message;
     } finally {
@@ -196,49 +223,20 @@
     installBusy = true;
     engineError = '';
     try {
-      const a = await installEngineModelFiles(selectedEngine);
+      const a = await installEngineModelFiles(installKey);
       if (!a.ok) engineError = a.message;
     } finally {
       installBusy = false;
     }
   }
 
-  // -- the [music] engine settings (config-parity card, order 7) ----------------------
-  //
-  // Beside the engine line, like the default engine above it: the config.ini keys each
-  // engine start reads, the agent job limits, the describer alias and the two live lyrics
-  // keys. The draft follows the shared loaded copy (services/musicJobs.ts), and a save
-  // sends only the changed keys — a key left alone keeps its stored value.
-
-  let settingsOpen = $state(false);
-  let settingsDraft = $state<MusicSettings>(emptyMusicSettings());
-  let settingsBusy = $state(false);
-  let settingsError = $state('');
-  let settingsSaved = $state(false);
-  let settingsLoadedRef: MusicSettings | null = null;
-
-  $effect(() => {
-    const loaded = $musicSettings;
-    if (loaded !== settingsLoadedRef) {
-      settingsLoadedRef = loaded;
-      settingsDraft = { ...loaded };
-      settingsSaved = false;
-      settingsError = '';
-    }
-  });
-
-  async function saveEngineSettings() {
-    settingsBusy = true;
-    settingsError = '';
-    settingsSaved = false;
-    try {
-      const a = await saveMusicSettingsForm(settingsDraft);
-      if (!a.ok) settingsError = a.message;
-      else settingsSaved = true;
-    } finally {
-      settingsBusy = false;
-    }
-  }
+  // audio.cpp's model packages (ADR-058), for the line under the backbone; their precisions and Download are in
+  // the player's settings (MusicSettings.svelte).
+  let acPackages = $derived<AudioCppPackage[]>(caps?.audiocpp?.packages ?? []);
+  let stockPackage = $derived(acPackages.find(p => p.family === 'yue2' && p.backbone === 'stock') ?? null);
+  // The line under the backbone: which engine this song runs on, and why not audio.cpp when it could.
+  let runsOn = $derived(runsOnText(caps, $musicCreateDraft.backbone, $musicCreateDraft.voice, $musicCreateDraft.computeNode,
+                                    stockPackage, $musicCreateDraft.instrumental));
 
   // -- the form --------------------------------------------------------------------
 
@@ -385,22 +383,22 @@
       <span class="engine-line" class:warn={engine?.state === 'not_installed' || engine?.state === 'error' || engine?.state === 'not_built'} role="status" aria-live="polite">
         {engineStatusText(engine)}
       </span>
-      <span class="muted tiny">{engineChoice.label}</span>
+      <span class="muted tiny">{engineLabel}</span>
       {#if engineCanStop(engine)}
-        <button type="button" class="small-btn" onclick={() => engineAction(false)} disabled={engineBusy} aria-label="Stop the {engineChoice.label} engine">{engineBusy ? 'Stopping…' : 'Stop'}</button>
+        <button type="button" class="small-btn" onclick={() => engineAction(false)} disabled={engineBusy} aria-label="Stop the {engineLabel} engine">{engineBusy ? 'Stopping…' : 'Stop'}</button>
       {:else}
-        <button type="button" class="small-btn" onclick={() => engineAction(true)} disabled={engineBusy || !engineCanStart(engine)} aria-label="Start the {engineChoice.label} engine">{engineBusy ? 'Starting…' : 'Start'}</button>
+        <button type="button" class="small-btn" onclick={() => engineAction(true)} disabled={engineBusy || !engineCanStart(engine)} aria-label="Start the {engineLabel} engine">{engineBusy ? 'Starting…' : 'Start'}</button>
       {/if}
     </div>
     {#if engineError}<p class="field-error" role="alert">{engineError}</p>{/if}
     {#if installOffer?.kind === 'model_files'}
       <div class="form-row" data-install-model-files>
         <button type="button" class="small-btn" onclick={installModelFiles} disabled={installBusy}
-          aria-label="Install the {engineChoice.label} model files">{installBusy ? 'Asking…' : 'Install model files'}</button>
-        <span class="muted tiny">downloads the {engineChoice.label} model files after you agree; the size, free space and licence are shown first{#if selectedEngine === 'yue2'}. This is enough for songs from text; an instrumental also needs the instrumental adapter, and a cover or same style needs more parts, which this download does not bring yet{/if}</span>
+          aria-label="Install the {installName}">{installBusy ? 'Asking…' : 'Install model files'}</button>
+        <span class="muted tiny">downloads the {installName} after you agree; the size, free space and licence are shown first{#if installOffer.installKey === 'ace_step'}. ACE-Step 1.5 Turbo runs on audio.cpp for songs from text, covers and region edits{/if}{#if installOffer.installKey === 'yue2-stock' || selectedEngine === 'yue2'}. YuE2 runs on audio.cpp for songs from text; an instrumental also needs the instrumental adapter, and a cover or same style needs more parts, which this download does not bring yet{/if}</span>
       </div>
     {:else if installOffer?.kind === 'program_missing'}
-      <p class="warn-text" role="status" data-engine-program-missing>{programMissingText(engineChoice.label)}</p>
+      <p class="warn-text" role="status" data-engine-program-missing>{engineProgramMissingText(engineLabel, caps)}</p>
     {/if}
     <div class="form-row default-engine-row">
       <label class="field-label" for="mc-default-engine">Default engine</label>
@@ -412,138 +410,23 @@
         disabled={defaultEngineBusy || !caps}
         aria-describedby="mc-default-engine-licences mc-default-engine-error"
       >
-        {#each ENGINE_CHOICES as choice (choice.key)}
-          <option value={choice.key}>{choice.label} — {engineLicenceLabel(caps, choice.key)}</option>
+        {#each DEFAULT_ENGINE_CHOICES as choice (choice.key)}
+          <option value={choice.key}>{engineChoiceLabel(choice, caps)} — {engineLicenceLabel(caps, choice.key)}</option>
         {/each}
       </select>
       {#if defaultEngineBusy}<span class="muted tiny">Saving…</span>{/if}
       <span id="mc-default-engine-licences" class="muted tiny">
-        {ENGINE_CHOICES.map(c => `${c.key === 'acestep' ? 'ACE-Step 1.5' : 'YuE2'}: ${engineLicenceLabel(caps, c.key)}`).join(' · ')}
+        {DEFAULT_ENGINE_CHOICES.map(c => `${c.key === 'acestep' ? 'ACE-Step 1.5' : 'YuE2'}: ${engineLicenceLabel(caps, c.key)}`).join(' · ')}
       </span>
     </div>
     {#if fallbackNotice}<p class="warn-text" role="status">{fallbackNotice}</p>{/if}
     <p id="mc-default-engine-error" class="field-error" role="alert">{defaultEngineError}</p>
 
     <div class="form-row">
-      <button type="button" class="small-btn" onclick={() => (settingsOpen = !settingsOpen)} aria-expanded={settingsOpen}
+      <button type="button" class="small-btn" onclick={() => onopensettings?.('engines')}
         title="The [music] keys of config.ini the engine line owns">Engine settings…</button>
       <span class="muted tiny">binary, folders, port, idle stop and device of each engine — applied the next time that engine starts; a running engine keeps its current value until it is stopped</span>
     </div>
-    {#if settingsOpen}
-      <div class="form-row">
-        <div class="field">
-          <label class="field-label" for="ms-yue2-binary">YuE2 binary</label>
-          <input id="ms-yue2-binary" class="text-input" type="text" placeholder="(the build folder's yue-server)" bind:value={settingsDraft.yue2_binary} />
-        </div>
-        <div class="field">
-          <label class="field-label" for="ms-yue2-models">YuE2 weights folder</label>
-          <input id="ms-yue2-models" class="text-input" type="text" placeholder="(the models folder)" bind:value={settingsDraft.yue2_models_dir} />
-        </div>
-        <div class="field">
-          <label class="field-label" for="ms-yue2-backbone">Backbone</label>
-          <select id="ms-yue2-backbone" class="list-select" bind:value={settingsDraft.yue2_backbone}>
-            {#each YUE2_BACKBONES as b (b)}
-              <option value={b}>{b}</option>
-            {/each}
-          </select>
-        </div>
-        <div class="field">
-          <label class="field-label" for="ms-yue2-port">Port</label>
-          <input id="ms-yue2-port" class="text-input num" type="number" min="0" max="65535" step="1" bind:value={settingsDraft.yue2_port} />
-        </div>
-        <div class="field">
-          <label class="field-label" for="ms-yue2-idle">Idle stop (s)</label>
-          <input id="ms-yue2-idle" class="text-input num" type="number" min="0" step="1" bind:value={settingsDraft.yue2_idle_stop_s} />
-        </div>
-        <div class="field">
-          <label class="field-label" for="ms-yue2-device">Device</label>
-          <select id="ms-yue2-device" class="list-select" bind:value={settingsDraft.yue2_device}>
-            {#each ENGINE_DEVICES as d (d)}
-              <option value={d}>{d === '' ? '(the engine picks)' : d}</option>
-            {/each}
-          </select>
-        </div>
-        <div class="field">
-          <label class="field-label" for="ms-yue2-max-seq">Max sequence</label>
-          <input id="ms-yue2-max-seq" class="text-input num" type="number" min="0" step="1" bind:value={settingsDraft.yue2_max_seq}
-            aria-describedby="ms-yue2-max-seq-note" />
-          <span id="ms-yue2-max-seq-note" class="muted tiny">0 = the model context (24576); lower trades song length for VRAM</span>
-        </div>
-        <div class="field">
-          <label class="field-label" for="ms-yue2-adapters">Voice adapters folder</label>
-          <input id="ms-yue2-adapters" class="text-input" type="text" placeholder="(the models folder's loras)" bind:value={settingsDraft.yue2_adapters_dir} />
-        </div>
-        <div class="field">
-          <label class="field-label" for="ms-yue2-instrumental">Instrumental adapter</label>
-          <input id="ms-yue2-instrumental" class="text-input" type="text" placeholder="(YuE2-instrumental-cot-full-loras)" bind:value={settingsDraft.yue2_instrumental_adapter} />
-          <span class="muted tiny">a name in the adapters folders, or none; empty = the default adapter</span>
-        </div>
-      </div>
-      <div class="form-row">
-        <div class="field">
-          <label class="field-label" for="ms-ace-binary">ACE-Step binary</label>
-          <input id="ms-ace-binary" class="text-input" type="text" placeholder="(the build folder's ace-server)" bind:value={settingsDraft.acestep_binary} />
-        </div>
-        <div class="field">
-          <label class="field-label" for="ms-ace-models">ACE-Step GGUF folder</label>
-          <input id="ms-ace-models" class="text-input" type="text" placeholder="(the models folder)" bind:value={settingsDraft.acestep_models_dir} />
-        </div>
-        <div class="field">
-          <label class="field-label" for="ms-ace-port">Port</label>
-          <input id="ms-ace-port" class="text-input num" type="number" min="0" max="65535" step="1" bind:value={settingsDraft.acestep_port} />
-        </div>
-        <div class="field">
-          <label class="field-label" for="ms-ace-idle">Idle stop (s)</label>
-          <input id="ms-ace-idle" class="text-input num" type="number" min="0" step="1" bind:value={settingsDraft.acestep_idle_stop_s} />
-        </div>
-        <div class="field">
-          <label class="field-label" for="ms-ace-device">Device</label>
-          <select id="ms-ace-device" class="list-select" bind:value={settingsDraft.acestep_device}>
-            {#each ENGINE_DEVICES as d (d)}
-              <option value={d}>{d === '' ? '(the engine picks)' : d}</option>
-            {/each}
-          </select>
-        </div>
-      </div>
-      <div class="form-row">
-        <div class="field">
-          <label class="field-label" for="ms-agent-queue">Agent queue max</label>
-          <input id="ms-agent-queue" class="text-input num" type="number" min="1" step="1" bind:value={settingsDraft.agent_queue_max} />
-          <span class="muted tiny">an agent's jobs queued or running at once — applies to the next job</span>
-        </div>
-        <div class="field">
-          <label class="field-label" for="ms-turn-jobs">Jobs per turn max</label>
-          <input id="ms-turn-jobs" class="text-input num" type="number" min="1" step="1" bind:value={settingsDraft.turn_jobs_max} />
-          <span class="muted tiny">applies to the next job</span>
-        </div>
-        <div class="field">
-          <label class="field-label" for="ms-describe-alias">Describe provider</label>
-          <input id="ms-describe-alias" class="text-input" type="text" placeholder="auto" bind:value={settingsDraft.describe_alias} />
-          <span class="muted tiny">the alias that describes a same-style song's source: auto, none, or a loaded provider</span>
-        </div>
-        <div class="field">
-          <label class="check">
-            <input type="checkbox" bind:checked={settingsDraft.auto_align_lyrics} />
-            <span class="small">Auto-align lyrics</span>
-          </label>
-          <label class="check">
-            <input type="checkbox" bind:checked={settingsDraft.lrclib_enabled} />
-            <span class="small">LRCLIB lookup</span>
-          </label>
-          <span class="muted tiny">both apply at once</span>
-        </div>
-      </div>
-      {#if settingsError}
-        <p class="field-error" role="alert">{settingsError}</p>
-      {:else if settingsSaved}
-        <p class="muted tiny" role="status">Saved. Engine keys apply the next time each engine starts; the job limits to the next job; the lyrics keys at once.</p>
-      {/if}
-      <div class="form-row">
-        <button type="button" class="small-btn primary" onclick={saveEngineSettings} disabled={settingsBusy}>
-          {settingsBusy ? 'Saving…' : 'Save engine settings'}
-        </button>
-      </div>
-    {/if}
   </section>
 
   {#if reviewJob}
@@ -553,7 +436,7 @@
   <section class="card" aria-labelledby="mc-form-label">
     <div class="section-head">
       <span id="mc-form-label" class="section-label">NEW SONG FROM YOUR TEXT</span>
-      <span class="muted tiny">{engineChoice.detail}</span>
+      <span class="muted tiny">{engineChoiceDetail(engineChoice, caps)}</span>
     </div>
 
     <div class="form-row">
@@ -562,7 +445,7 @@
         <select id="mc-engine" class="list-select" value={engineOptionValue(selectedEngine, computeNode)} onchange={(e) => pickEngine((e.currentTarget as HTMLSelectElement).value)}
           aria-invalid={!!errors.engine} aria-describedby="mc-engine-error">
           {#each ENGINE_CHOICES as choice (choice.key)}
-            <option value={choice.key}>{choice.label} — {engineLicenceLabel(caps, choice.key)}{choice.key === defaultEngineOf(caps) ? ' (default)' : ''}</option>
+            <option value={choice.key}>{engineChoiceLabel(choice, caps)} — {engineLicenceLabel(caps, choice.key)}{choice.key === defaultEngineOf(caps) ? ' (default)' : ''}</option>
           {/each}
           <!-- ADR-054: an engine another node shares; S2 runs YuE2 there, the rest is not built yet. -->
           {#each ENGINE_CHOICES as choice (choice.key)}
@@ -572,6 +455,11 @@
           {/each}
         </select>
         <p id="mc-engine-error" class="field-error" role="alert">{errors.engine ?? ''}</p>
+        {#if aceMusicCredit}
+          <!-- ACE Music's licence, section 3: a visible, clickable credit where music is made (Mike, team chat 459). -->
+          <p class="engine-credit" data-ace-music-credit>Songs on ACE Music V1 Flash:
+            <a href={aceMusicCredit.url} target="_blank" rel="noopener noreferrer">{aceMusicCredit.text}</a></p>
+        {/if}
       </div>
       {#if selectedEngine === 'yue2'}
         <div class="field">
@@ -579,14 +467,17 @@
           <select id="mc-backbone" class="list-select" bind:value={$musicCreateDraft.backbone} onchange={() => clearError('backbone')}
             aria-invalid={!!errors.backbone} aria-describedby="mc-backbone-error">
             {#each BACKBONE_CHOICES as b (b.key)}
-              <option value={b.key} disabled={!computeNode && !backbonePresent(caps, b.key)}>{b.label}{computeNode || backbonePresent(caps, b.key) ? '' : ' (not installed)'}</option>
+              {@const blocked = backboneBlocked(caps, b.key, computeNode)}
+              <option value={b.key} disabled={!!blocked}>{b.label}{blocked ? ` (${blocked})` : ''}</option>
             {/each}
           </select>
           <p id="mc-backbone-error" class="field-error" role="alert">{errors.backbone ?? ''}</p>
+          {#if runsOn}<p class="muted tiny" data-runs-on>{runsOn}</p>{/if}
         </div>
         <div class="field">
           <label class="field-label" for="mc-voice">Voice (optional)</label>
           <select id="mc-voice" class="list-select" bind:value={$musicCreateDraft.voice} onchange={() => clearError('voice')}
+            disabled={runsOnAudioCpp($musicCreateDraft.backbone) || $musicCreateDraft.instrumental}
             aria-invalid={!!errors.voice} aria-describedby="mc-voice-note mc-voice-error">
             <option value="">None</option>
             {#each adapters as a (a.name)}
@@ -598,7 +489,7 @@
       {/if}
     </div>
     {#if selectedEngine === 'yue2'}
-      {#if $musicCreateDraft.voice}
+      {#if $musicCreateDraft.voice && !runsOnAudioCpp($musicCreateDraft.backbone) && !$musicCreateDraft.instrumental}
         <div class="form-row">
           <div class="field">
             <label class="field-label" for="mc-voice-music">Voice strength, music half</label>
@@ -612,7 +503,7 @@
           </div>
         </div>
       {/if}
-      <p id="mc-voice-note" class="muted tiny">{voiceNoteText(caps, computeNode, adapters.length)}</p>
+      <p id="mc-voice-note" class="muted tiny">{runsOnAudioCpp($musicCreateDraft.backbone) ? AUDIOCPP_NO_VOICE_TEXT : $musicCreateDraft.instrumental ? INSTRUMENTAL_NO_VOICE_TEXT : voiceNoteText(caps, computeNode, adapters.length)}</p>
     {/if}
 
     <label class="field-label" for="mc-title">Title (optional)</label>
@@ -656,7 +547,7 @@
     {/if}
     {#if instrumentalNote}<p class="muted tiny" role="status">{instrumentalNote}</p>{/if}
     <p id="mc-lyrics-error" class="field-error" role="alert">{errors.lyrics ?? ''}</p>
-    {#if selectedEngine === 'acestep' && !$musicCreateDraft.instrumental}
+    {#if takesVocalLanguage(selectedEngine) && !$musicCreateDraft.instrumental}
       <label class="field-label" for="mc-vocal-language">Vocal language</label>
       <select id="mc-vocal-language" class="list-select" bind:value={$musicCreateDraft.vocalLanguage}
         onchange={() => clearError('vocalLanguage')} aria-invalid={!!errors.vocalLanguage} aria-describedby="mc-vocal-language-error">
@@ -777,6 +668,9 @@
             {#if isActive(job)}
               <button type="button" class="small-btn" onclick={() => cancel(job)} disabled={jobBusy === `cancel:${job.id}`} aria-label="Cancel {jobTitle(job, 40)}">Cancel</button>
             {/if}
+            {#if canOpenInForm(job)}
+              <button type="button" class="small-btn" onclick={() => onopencover?.(job)}>Open in form</button>
+            {/if}
             {#if hasTakes(job)}
               <button type="button" class="small-btn primary" onclick={() => openReview(job)} aria-pressed={job.id === $musicReviewJobId}>
                 {job.state === 'review' ? 'Review' : 'Open'}
@@ -873,6 +767,8 @@
   .form-row { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
   .field { display: flex; flex-direction: column; gap: 4px; flex: 1 1 120px; min-width: 0; }
   .engine-line { font-size: 13px; color: #c9d1d9; }
+  .engine-credit { font-size: 12px; color: #c9d1d9; margin: 2px 0 0; }
+  .engine-credit a { color: #58a6ff; text-decoration: underline; }
   .engine-line.warn { color: #f0c674; }
   .warn-text { font-size: 12px; color: #f0c674; }
 

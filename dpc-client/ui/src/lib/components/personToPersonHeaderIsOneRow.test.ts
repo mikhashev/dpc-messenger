@@ -79,7 +79,7 @@ describe("the Text/Markdown switch shows in a person-to-person chat", () => {
         expect(sessionTag).toContain("bind:enableMarkdown");
         expect(listTag).toContain("bind:enableMarkdown");
         // No chat-kind test wrapped around the markdown branch.
-        expect(messageList).toMatch(/\{#if enableMarkdown\}\s*<MarkdownMessage content=\{msg\.text\} \/>/);
+        expect(messageList).toMatch(/\{#if enableMarkdown\}\s*<MarkdownMessage content=\{(?:msg\.text|visibleText)\} \/>/);
     });
 });
 
@@ -94,12 +94,10 @@ describe("a person-to-person header is one row of controls", () => {
         const snippet = leadingSnippet();
         expect(snippet).toContain('class="peer-block-btn"');
         expect(snippet).toContain('class="auto-transcribe-toggle"');
-        expect(snippet).toMatch(/\{#if voiceMemoryNote\(/);
 
         const outside = markup(page).replace(/\{#snippet leadingActions\(\)\}[\s\S]*?\{\/snippet\}/, "");
         expect(outside).not.toContain("peer-block-btn");
         expect(outside).not.toContain("auto-transcribe-toggle");
-        expect(outside).not.toContain("voice-memory-note");
     });
 
     it("the row is a wrapping, vertically centred flex line", () => {
@@ -131,11 +129,5 @@ describe("a person-to-person header is one row of controls", () => {
         const label = styleRule(page, ".auto-transcribe-toggle").match(/padding:\s*([\d.]+)rem 1rem/);
         expect(label).not.toBeNull();
         expect(Number(label![1])).toBeLessThan(0.6);
-    });
-
-    it("the voice-memory note wraps to a line of its own under the row", () => {
-        const rule = styleRule(page, ".voice-memory-note");
-        expect(rule).toMatch(/flex:\s*0 0 100%/);
-        expect(rule).toMatch(/order:\s*1/);
     });
 });

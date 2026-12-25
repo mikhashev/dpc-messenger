@@ -28,7 +28,7 @@ def test_without_an_engine_only_the_removal_runs_because_it_needs_no_model():
     assert actions["remove_region"]["status"] == "supported" and "no model" in actions["remove_region"]["reason"]
     for repaint in ("regenerate_region", "fix_seam"):
         assert actions[repaint]["status"] == "unsupported"
-        assert "acestep.cpp" in actions[repaint]["reason"] and "engine adapter not built" in actions[repaint]["reason"]
+        assert "audio.cpp" in actions[repaint]["reason"] and "engine adapter not built" in actions[repaint]["reason"]
     assert report["job_types"]["edit"]["status"] == "supported"
     assert {k for k, v in report["job_types"].items() if v["status"] == "supported"} == {"edit"}
 
@@ -46,8 +46,12 @@ def test_every_job_type_and_edit_action_is_listed_with_a_status_and_a_reason():
     for planned in ("transcribe", "qc", "generate_from_melody"):
         assert report["job_types"][planned]["status"] == "planned"
     # the song types follow their engines (similar.py): a single installed probe answers for acestep
-    for song in ("generate_similar", "generate_from_lyrics", "cover"):
+    # ... but same style is YuE2's alone now (ACE-Step's was withdrawn, 2026-12-21), and a probe that does not report
+    # yue2.cpp's audio tokenizer cannot say it is here
+    for song in ("generate_from_lyrics", "cover"):
         assert report["job_types"][song]["status"] == "supported", song
+    assert report["job_types"]["generate_similar"]["status"] == "unsupported"
+    assert "audio.cpp" in report["job_types"]["generate_similar"]["reason"]
     assert report["job_types"]["voice_clone"]["status"] == "unsupported"
     # QC is not a child job: it is folded into the take (mp.qc/1), so the job type stays planned and the
     # feature is supported, each with its own reason
@@ -78,14 +82,19 @@ def test_the_limits_are_the_slice_one_decisions_per_engine():
     g = limits["generate_from_text"]
     assert g["variants"] == {"min": 1, "max": 4, "default": 2}
     # The top-level duration is the default engine's: yue2 (decision 40), a cap.
-    assert g["engine"] == "yue2" == report["default_engine"] and g["engine_choices"] == ["yue2", "acestep"]
+    assert g["engine"] == "yue2" == report["default_engine"]
+    assert g["engine_choices"] == ["yue2", "acestep", "acemusic"]   # ACE Music on audio.cpp, ADR-058 decision 4
+    acemusic = g["engines"]["acemusic"]
+    assert acemusic["duration_s"] == {"min": 10, "max": 600, "default": 120}
+    assert (acemusic["inference_steps"], acemusic["sampler"], acemusic["job_types"]) == (15, "ab3", ["generate_from_text"])
     assert g["duration_s"] == {"min": 30, "max": 360, "default": 180}
     assert (g["seed"]["min"], g["seed"]["max"]) == (0, 2 ** 32 - 1)
     ace = g["engines"]["acestep"]
     assert ace["duration_s"] == {"min": 10, "max": 600, "default": 120}
-    assert (ace["dit_model"], ace["dit_quant"], ace["inference_steps"]) == ("turbo", "Q8", 8)
+    assert (ace["dit_model"], ace["dit_quant"], ace["inference_steps"]) == ("turbo", "BF16", 8)
     yue = g["engines"]["yue2"]
-    assert yue["duration_is_cap"] is True and yue["backbones"] == ["stock", "rs-tw"] and yue["cot_default"] == "full"
+    assert yue["audiocpp_backbones"] == ["rs-ftw-4.6b-v2", "rs-ftw-4.6b"]   # they run on audio.cpp (2026-12-18)
+    assert yue["duration_is_cap"] is True and yue["backbones"] == ["stock", "rs-ftw-4.6b-v2", "rs-ftw-4.6b"] and yue["cot_default"] == "full"
     assert yue["adapter_scale"]["music_default"] == 0.45 and yue["adapter_scale"]["sound_default"] == 0.35
     assert (g["engine_output"], g["library_format"]) == ("wav24", "flac")
 

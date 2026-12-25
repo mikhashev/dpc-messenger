@@ -24,10 +24,13 @@ class TestTheMapBesideTheConfig:
 
         assert _effort_words(config) == {}
 
-    def test_a_missing_file_is_absent_rather_than_guessed(self, tmp_path):
+    def test_a_missing_file_reports_error_rather_than_guessing(self, tmp_path):
         config = {"providers": [{"alias": "gone", "gguf_path": str(tmp_path / "no.gguf")}]}
 
-        assert _effort_words(config) == {}
+        out = _effort_words(config)
+        assert out["gone"]["words"] is None
+        assert out["gone"]["default"] is None
+        assert out["gone"]["error"]
 
     def test_the_map_never_lands_inside_the_config_the_editor_saves_back(self, tmp_path):
         config = {"providers": [{"alias": "a", "gguf_path": str(tmp_path / "x.gguf")}]}

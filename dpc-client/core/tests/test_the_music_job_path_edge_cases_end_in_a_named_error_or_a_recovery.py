@@ -79,14 +79,14 @@ async def test_a_payload_the_store_refuses_during_the_run_fails_the_job_with_its
         real = rig.store.write_payload
 
         def refuse_the_result(job_id, name, body, **kw):
-            if name == LM_RESULT_PAYLOAD:
+            if name == "run.v1.request.json":
                 raise MusicJobError("payload_too_large", f"payload {name!r} is too big: shorten the lyrics or the style")
             return real(job_id, name, body, **kw)
         monkeypatch.setattr(rig.store, "write_payload", refuse_the_result)
         job = rig.store.create_job("generate_from_text", from_text(variants=1))
         rig.runner.wake()
         job = await rig.wait_for(job["id"], DONE)
-        assert job["state"] == js.FAILED
+        assert job["state"] == js.UNSUPPORTED
         assert "shorten the lyrics" in job["state_reason"] and "internal error" not in job["state_reason"]
 
 
@@ -96,16 +96,16 @@ async def test_a_payload_the_store_refuses_during_the_run_fails_the_job_with_its
 def test_a_split_file_changed_in_place_with_the_same_size_is_split_again(tmp_path):
     home = tmp_path / "dpc"
     models = install_fake_yue2(home)
-    entries = make_yue2(home).prepare_adapters()
+    entries = make_yue2(home).prepare_yue2_adapters()
     name = VOICES[0]
-    music = models / "loras" / ".split" / f"{name}-music.safetensors"
+    music = models / "loras" / ".split-audiocpp" / f"{name}-music.safetensors"
     good = music.read_bytes()
     flipped = bytearray(good)
     flipped[-1] ^= 0xFF   # the same size, other content
     music.write_bytes(bytes(flipped))
     os.utime(music, ns=(music.stat().st_atime_ns, music.stat().st_mtime_ns + 5 * 10 ** 9))
     assert music.stat().st_size == len(good)
-    again = make_yue2(home).prepare_adapters()
+    again = make_yue2(home).prepare_yue2_adapters()
     assert music.read_bytes() == good, "a same-size file with other content is not trusted"
     assert again[name]["halves"]["music"]["sha256"] == entries[name]["halves"]["music"]["sha256"]
 
@@ -113,10 +113,10 @@ def test_a_split_file_changed_in_place_with_the_same_size_is_split_again(tmp_pat
 def test_an_intact_split_is_reused_without_writing_it_again(tmp_path):
     home = tmp_path / "dpc"
     models = install_fake_yue2(home)
-    make_yue2(home).prepare_adapters()
-    music = models / "loras" / ".split" / f"{VOICES[0]}-music.safetensors"
+    make_yue2(home).prepare_yue2_adapters()
+    music = models / "loras" / ".split-audiocpp" / f"{VOICES[0]}-music.safetensors"
     before = music.stat().st_mtime_ns
-    make_yue2(home).prepare_adapters()
+    make_yue2(home).prepare_yue2_adapters()
     assert music.stat().st_mtime_ns == before
 
 
@@ -367,7 +367,7 @@ async def test_a_generated_take_may_keep_a_relative_path_inside_generated(tmp_pa
 def _service(home, monkeypatch):
     without_tools(monkeypatch)
     service = Service(home)
-    service.settings.get = lambda section, key, fallback=None: "0" if key == "acestep_port" else fallback
+    service.settings.get = lambda section, key, fallback=None: "0" if key == "audiocpp_port" else fallback
     return service
 
 
@@ -387,7 +387,7 @@ async def test_stop_is_not_refused_for_a_job_that_only_waits_for_the_card(tmp_pa
         # running with the card: refused
         store.write_payload(job_id, "lm.request.json", b"{}")
         store.start_job(job_id)
-        service._music_runner_instance.current_engine = "acestep"
+        service._music_runner_instance.current_engine = "audiocpp"
         refused = await service.stop_music_engine(engine="acestep")
         assert refused["status"] == "error" and refused["code"] == "engine_busy" and job_id in refused["message"]
         # running but asking for the card again (its engine child ended): holds nothing

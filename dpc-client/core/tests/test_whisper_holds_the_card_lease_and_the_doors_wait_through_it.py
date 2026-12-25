@@ -2,10 +2,9 @@
 person who waits. The agent tool says it through `emit_progress`; the owner's dictation (and the
 Telegram paths, which come through `service.transcribe_audio`) through the event
 `transcription_waiting_for_card`; the player's Transcribe through its run record's `card_wait`. The
-Whisper preload is a background call: it never waits, `LeaseSkipped` when the card is not free, and
-the model stays lazy.
+Whisper preload asks whether a call can be heard and starts nothing, so it needs no card.
 
-A real Whisper provider on a fake GPU behind a busy fake music lease.
+A real Whisper provider over a stand-in for its audio.cpp server, behind a busy fake music lease.
 """
 
 import asyncio
@@ -16,10 +15,9 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 import pytest_asyncio
 
-from dpc_client_core.managers.card_lease import LeaseSkipped
 from dpc_client_core.service import CoreService
 
-from tests._card_lease_helpers import BOUND, fast, hold_open, music, nothing_left, until, waiting  # noqa: F401
+from tests._card_lease_helpers import BOUND, fast, hold_open, music, until, waiting  # noqa: F401
 from tests._whisper_lease_helpers import gpu_whisper, lease_of
 
 pytestmark = pytest.mark.usefixtures("fast")
@@ -66,11 +64,7 @@ async def test_the_agent_tool_says_its_wait_through_its_progress(tmp_path, monke
 @pytest.mark.asyncio
 async def test_the_dictation_says_its_wait_as_an_event(audio, monkeypatch, busy_music):
     p = gpu_whisper(monkeypatch, alias="w")
-
-    async def run(path, **kw):
-        return {"text": "hello", "language": "en", "duration": 3.0, "provider": "local_whisper", "segments": []}
-
-    monkeypatch.setattr(p, "_transcribe_loaded", run)
+    p.hearing.answer = "hello"
     settings = MagicMock()
     settings.get.return_value = "10"
     settings.get_local_transcription_queue_wait_s.return_value = BOUND
@@ -103,12 +97,7 @@ async def test_the_players_transcribe_shows_its_wait_in_the_run_record(tmp_path,
     track = folder / "Band - Song.mp3"
     track.write_bytes(b"ID3" + b"\x00" * 64)
     p = gpu_whisper(monkeypatch, alias="w")
-
-    async def run(path, **kw):
-        return {"text": "la la", "language": "en", "duration": 3.0,
-                "segments": [{"start": 0.0, "end": 3.0, "text": "la la"}]}
-
-    monkeypatch.setattr(p, "_transcribe_loaded", run)
+    p.hearing.answer = "la la"
     commands = MusicCommandsMixin.__new__(MusicCommandsMixin)
     commands.settings = SimpleNamespace(get=lambda section, key, fallback=None: fallback,
                                         get_local_transcription_max_file_size_mb=lambda: 25)
@@ -127,18 +116,7 @@ async def test_the_players_transcribe_shows_its_wait_in_the_run_record(tmp_path,
 
 
 @pytest.mark.asyncio
-async def test_the_preload_never_waits_and_stays_lazy_when_the_card_is_held(monkeypatch, busy_music):
-    p = gpu_whisper(monkeypatch)
-    with pytest.raises(LeaseSkipped):
-        await asyncio.wait_for(p.ensure_model_loaded(), BOUND)
-    assert p.loads == 0 and not p.model_loaded and waiting() == []
-    assert not lease_of(p).granted
-
-
-@pytest.mark.asyncio
-async def test_the_preload_on_a_free_card_leaves_a_warm_grant(monkeypatch):
+async def test_the_preload_starts_nothing_and_asks_nothing_of_a_held_card(monkeypatch, busy_music):
     p = gpu_whisper(monkeypatch)
     await asyncio.wait_for(p.ensure_model_loaded(), BOUND)
-    assert p.loads == 1 and p.model_loaded and lease_of(p).granted and lease_of(p).state == "running"
-    assert (await asyncio.wait_for(lease_of(p).give_up_for("qwen"), BOUND)) == "let_go"
-    await nothing_left()
+    assert p.loads == 0 and not p.is_model_loaded() and waiting() == [] and not lease_of(p).granted

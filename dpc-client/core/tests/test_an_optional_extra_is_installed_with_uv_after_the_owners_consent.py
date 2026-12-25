@@ -777,19 +777,10 @@ class TestEveryReaderUsesTheSameCheck:
 
         (environment / fetcher.INSTALL_MARKER).write_text("graph-ner", encoding="utf-8")
         service = self._service(tmp_path)
-        monkeypatch.setattr(service, "_provider_alias_for", lambda name: "some-alias")
         assert service._missing_package("urchade/gliner_multi-v2.1") == "gliner"
         assert service._missing_package("BAAI/bge-m3") is None
         assert service._missing_package("openai/whisper-large-v3-turbo") is None
-        assert service._missing_package("some/provider-model") is None, "a provider model needs transformers"
         assert "transformers" not in mds._GRAPH_NER_PACKAGE.values()
-
-    def test_a_cut_voice_memory_holds_back_a_provider_model_through_transformers(
-            self, all_found, environment, tmp_path, monkeypatch):
-        (environment / fetcher.INSTALL_MARKER).write_text("voice-memory", encoding="utf-8")
-        service = self._service(tmp_path)
-        monkeypatch.setattr(service, "_provider_alias_for", lambda name: "some-alias")
-        assert service._missing_package("some/provider-model") == "transformers"
 
     def test_the_notice_reader_names_a_folder_without_init(self, tmp_path, monkeypatch):
         from dpc_client_core import model_download_service as mds

@@ -160,10 +160,8 @@
     exSaved = false;
     try {
       const r = await saveKnowledgeExtractionConfig({
-        config: {
-          cultural_perspectives_enabled: culturalDraft,
-          cold_fallback_provider: coldDraft,
-        },
+        cultural_perspectives_enabled: culturalDraft,
+        cold_fallback_provider: coldDraft,
       });
       if (r?.status === 'success') {
         exSaved = true;

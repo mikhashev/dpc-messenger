@@ -18,7 +18,7 @@ import pytest
 from dpc_client_core.music import job_schemas as js
 from dpc_client_core.music.jobs import MusicJobStore
 from dpc_client_core.music.schemas import SchemaError
-from dpc_client_core.music.yue2 import (
+from dpc_client_core.music.yue2_adapters import (
     DEFAULT_INSTRUMENTAL_ADAPTER, INSTRUMENTAL_LYRICS, adapter_key_half, adapter_layout,
 )
 from tests._yue2_helpers import (
@@ -66,7 +66,7 @@ def test_a_one_half_native_adapter_in_the_loras_folder_is_offered_whole_and_copi
     models = install_fake_yue2(home)
     source = install_instrumental(home)
     engine = make_yue2(home)
-    info = engine.form_info()
+    info = engine.yue2_form_info()
     offered = {a["name"]: a for a in info["adapters"]}
     assert offered[INST]["kind"] == "instrumental" and offered[INST]["layout"] == "whole"
     assert offered[INST]["halves"] == ["music"]
@@ -74,19 +74,19 @@ def test_a_one_half_native_adapter_in_the_loras_folder_is_offered_whole_and_copi
     purpose = info["purpose_adapters"]["instrumental"]
     assert purpose["offered"] and purpose["adapter"] == INST and purpose["state"] == "offered"
 
-    entries = engine.prepare_adapters()
-    copy_path = models / "loras" / ".split" / f"{INST}-music.safetensors"
+    entries = engine.prepare_yue2_adapters()
+    copy_path = models / "loras" / ".split-audiocpp" / f"{INST}-music.safetensors"
     assert copy_path.read_bytes() == source.read_bytes()
     assert entries[INST]["layout"] == "whole" and list(entries[INST]["halves"]) == ["music"]
     assert entries[INST]["halves"]["music"]["sha256"] == entries[INST]["source_sha256"] == \
         "sha256:" + hashlib.sha256(source.read_bytes()).hexdigest()
-    assert engine.request_adapters([{"name": INST, "music": 1.0, "sound": 1.0}]) == [
-        {"name": f"{INST}-music.safetensors", "scale": 1.0}]
-    assert engine.instrumental_lyrics_for([{"name": INST}]) == "[instrumental]"
-    assert engine.instrumental_lyrics_for([{"name": VOICES[0]}]) is None
+    ar_lora, nar_lora = engine.yue2_adapter_slots([{"name": INST, "music": 1.0, "sound": 1.0}])
+    assert ar_lora[0].name == f"{INST}-music.safetensors" and ar_lora[1] == 1.0 and nar_lora is None
+    assert engine.yue2_instrumental_lyrics_for([{"name": INST}]) == "[instrumental]"
+    assert engine.yue2_instrumental_lyrics_for([{"name": VOICES[0]}]) is None
 
     (source.parent / "adapter_config.json").write_text('{"lora_alpha": 32}')
-    purpose = make_yue2(home).form_info()["purpose_adapters"]["instrumental"]
+    purpose = make_yue2(home).yue2_form_info()["purpose_adapters"]["instrumental"]
     assert not purpose["offered"] and purpose["state"] == "unusable" and "adapter_config.json" in purpose["reason"]
 
 
@@ -129,14 +129,15 @@ async def test_an_instrumental_job_runs_on_yue2_with_the_adapter_and_its_take_na
         job = rig.propose(instrumental())
         job = await rig.wait_for(job["id"], ("review", "failed"))
         assert job["state"] == "review", job["state_reason"]
-        assert not rig.ace.alive()
-        (path,) = record.glob("*-synth.json")
-        body = json.loads(path.read_bytes())
-        assert body["adapters"] == [{"name": f"{INST}-music.safetensors", "scale": 1.0}]
-        # The literal, not the constant: the adapter's README asks for exactly this bare tag, and a test that
-        # compares the constant with itself passes an empty tag (Zcode, follow-up 10 review, P2).
+        start = json.loads((record / "000-start.json").read_text(encoding="utf-8"))
+        model_cfg = next(m for m in start["config"]["models"] if m["family"] == "yue2")
+        sess = model_cfg["session_options"]
+        assert sess["yue2.ar_lora"].endswith(f"{INST}-music.safetensors")
+        assert float(sess["yue2.ar_lora_scale"]) == 1.0 and "yue2.nar_lora" not in sess
+        (path,) = record.glob("*-tasks-run.json")
+        body = json.loads(path.read_bytes())["request"]
         assert INSTRUMENTAL_LYRICS == "[instrumental]"
-        assert body["lyrics"] == "[instrumental]" and body["cot"] == "full"
+        assert body["lyrics"] == "[instrumental]" and body["options"]["cot"] == "full"
 
         out = home / "music" / "generated" / job["id"]
         sidecar = json.loads(next(out.glob("*_v1.json")).read_text(encoding="utf-8"))
@@ -146,15 +147,10 @@ async def test_an_instrumental_job_runs_on_yue2_with_the_adapter_and_its_take_na
         assert sidecar["engine_choice"]["rule"] == "instrumental" and sidecar["engine_choice"]["engine"] == "yue2"
         assert sidecar["engine_choice"]["fell_back"] is None and sidecar["instrumental"] is True
         assert str(tmp_path) not in json.dumps(sidecar)
-        # Mike, 2026-11-24 (#32): the YuE2 base and the instrumental adapter are CC BY-NC 4.0, and the take
-        # says so, so a non-commercial take can be told apart later. The VAE and anything else is `unknown`.
         licence = sidecar["licence"]
         assert licence["non_commercial"] is True
-        assert licence["key"] == "cc-by-nc-4.0+mit+unknown"
         by_role = {c["role"]: c for c in licence["components"]}
-        assert by_role["backbone"]["licence"] == "cc-by-nc-4.0" and by_role["adapter"]["licence"] == "cc-by-nc-4.0"
-        assert by_role["adapter"]["name"] == INST and by_role["engine"]["licence"] == "mit"
-        assert by_role["vae"]["licence"] == "unknown"
+        assert by_role["adapter"]["licence"] == "cc-by-nc-4.0" and by_role["adapter"]["name"] == INST
 
 
 @pytest.mark.asyncio
@@ -175,21 +171,33 @@ async def test_without_the_adapter_an_instrumental_job_goes_to_acestep_and_says_
         assert f"{INST} is not installed" in choice["reason"] and VOICES[0] in choice["reason"]
         job = await rig.wait_for(job["id"], ("review", "failed"))
         assert job["state"] == "review", job["state_reason"]
-        assert not rig.yue2.alive()
-        assert [t["engine"] for t in rig.store.list_takes(job["id"])] == ["acestep.cpp"]
+        assert [t["engine"] for t in rig.store.list_takes(job["id"])] == ["audio.cpp"]
         out = home / "music" / "generated" / job["id"]
         sidecar = json.loads(next(out.glob("*_v1.json")).read_text(encoding="utf-8"))
-        assert sidecar["engine"] == "acestep.cpp" and sidecar["engine_choice"]["engine"] == "acestep"
-        assert sidecar["licence"]["key"] == "mit" and sidecar["licence"]["non_commercial"] is False
+        assert sidecar["engine"] == "audio.cpp" and sidecar["engine_choice"]["engine"] == "acestep"
+        assert sidecar["licence"]["key"] == "apache-2.0+mit" and sidecar["licence"]["non_commercial"] is False
 
 
 @pytest.mark.asyncio
 async def test_an_adapter_that_does_not_load_moves_the_running_job_to_acestep(tmp_path, monkeypatch):
-    yue2_env(monkeypatch, "skip_instrumental")
+    from dpc_client_core.music.engine_base import MusicEngineError
+
+    yue2_env(monkeypatch)
     home = tmp_path / "dpc"
     install_both(home)
     install_instrumental(home)
     async with DualRig(home) as rig:
+        real_run_task = rig.yue2.run_task
+        failed_once = False
+
+        async def fail_yue2_lora(model, request, *a, **kw):
+            nonlocal failed_once
+            if not failed_once and model.startswith("yue2"):
+                failed_once = True
+                raise MusicEngineError("invalid_adapter", f"{INST} did not load")
+            return await real_run_task(model, request, *a, **kw)
+
+        monkeypatch.setattr(rig.yue2, "run_task", fail_yue2_lora)
         job = rig.propose(instrumental())
         assert job["params"]["engine"] == "yue2"
         job = await rig.wait_for(job["id"], ("review", "failed"))
@@ -200,19 +208,11 @@ async def test_an_adapter_that_does_not_load_moves_the_running_job_to_acestep(tm
         assert choice["fell_back"]["from"] == "yue2" and choice["fell_back"]["adapters"] == [INST]
         assert "did not load" in choice["reason"] and str(tmp_path) not in json.dumps(choice)
         assert [h["state"] for h in job["history"]] == ["queued", "running", "review"]
-        names = [p["name"] for p in job["payloads"]]
-        assert "synth.v1.request.json" in names and "lm.request.json" in names
-        assert [t["engine"] for t in rig.store.list_takes(job["id"])] == ["acestep.cpp"]
-        assert not rig.yue2.alive()
+        assert [t["engine"] for t in rig.store.list_takes(job["id"])] == ["audio.cpp"]
         out = home / "music" / "generated" / job["id"]
         sidecar = json.loads(next(out.glob("*_v1.json")).read_text(encoding="utf-8"))
         assert sidecar["engine_choice"]["fell_back"]["from"] == "yue2"
-        # The job holds the YuE2 request it wrote and never sent, but the take's record names only what
-        # acestep.cpp was sent and answered (Zcode, follow-up 10 review, P2).
-        assert set(sidecar["payloads"]) == {"lm.request.json", "lm.result.json", "synth.request.json"}
-        assert not any(name.startswith("synth.v") for name in sidecar["payloads"])
-        # The take is acestep's: MIT, not the CC BY-NC of the YuE2 parts it fell back from.
-        assert sidecar["licence"]["key"] == "mit" and sidecar["licence"]["non_commercial"] is False
+        assert sidecar["licence"]["key"] == "apache-2.0+mit" and sidecar["licence"]["non_commercial"] is False
 
 
 @pytest.mark.asyncio
@@ -230,4 +230,19 @@ async def test_an_adapter_gone_before_the_run_moves_the_queued_job_to_acestep(tm
         assert job["state"] == "review", job["state_reason"]
         assert job["engine_choice"]["fell_back"]["from"] == "yue2"
         assert "no longer offered" in job["engine_choice"]["reason"]
-        assert [t["engine"] for t in rig.store.list_takes(job["id"])] == ["acestep.cpp"]
+        assert [t["engine"] for t in rig.store.list_takes(job["id"])] == ["audio.cpp"]
+
+
+@pytest.mark.asyncio
+async def test_instrumental_with_a_voice_adapter_is_refused_at_the_door(tmp_path, monkeypatch):
+    from dpc_client_core.music.jobs import MusicJobError
+
+    yue2_env(monkeypatch)
+    home = tmp_path / "dpc"
+    install_both(home)
+    install_instrumental(home)
+    async with DualRig(home, start_runner=False) as rig:
+        with pytest.raises(MusicJobError) as err:
+            rig.propose(instrumental(adapters=[{"name": VOICES[0]}]))
+        assert err.value.code == "invalid_params"
+        assert "at most one music (AR) and one sound (NAR) adapter per job" in err.value.message

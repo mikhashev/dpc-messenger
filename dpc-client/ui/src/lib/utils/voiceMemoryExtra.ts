@@ -1,6 +1,6 @@
-// The line that sits beside a voice or memory toggle when the backend says the
-// optional `voice-memory` extra (torch, transformers, sentence-transformers, faiss,
-// librosa) is not installed. The text lives here once; every toggle reads it.
+// The line that sits beside a memory toggle when the backend says the optional
+// `voice-memory` extra (torch, transformers, sentence-transformers, faiss) is not
+// installed. Voice toggles have none: local Whisper runs on audio.cpp. The text lives here once; every toggle reads it.
 
 /** What adds the extra, run from `dpc-client/core`; the same command the backend logs. */
 export const VOICE_MEMORY_COMMAND = 'uv sync --extra voice-memory --inexact';

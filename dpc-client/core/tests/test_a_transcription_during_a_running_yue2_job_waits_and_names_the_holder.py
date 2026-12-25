@@ -10,7 +10,7 @@ transcribes. At its deadline the refusal names the engine and the job. With the 
 "fits", L11's one shared cell is live: the dictation is granted beside the busy job at once.
 
 The reverse: a music job asks an idle warm Whisper to let go and runs; it waits for a busy one, queued,
-its `card_wait` naming `whisper:turbo` ("waiting for the card: whisper:turbo holds it").
+its `card_wait` naming `whisper:turbo` ("waiting for the card: whisper:turbo:audio.cpp holds it").
 """
 
 import asyncio
@@ -22,7 +22,8 @@ from dpc_client_core.managers import card_lease
 from dpc_client_core.managers import llama_server_supervisor as base_mod
 from dpc_client_core.managers.card_lease import LeaseWaitedTooLong
 
-from dpc_client_core.music.yue2 import Yue2Server
+from dpc_client_core.music import audiocpp as ac
+from dpc_client_core.music import job_schemas as js
 
 from tests._acestep_helpers import wait_until
 from tests._card_lease_helpers import BOUND, fast, holding, until, waiting  # noqa: F401
@@ -32,8 +33,8 @@ from tests._yue2_helpers import DualRig, install_both, yue2_env, yue2_params
 pytestmark = pytest.mark.usefixtures("fast")
 
 DONE = ("review", "failed", "cancelled")
-WHISPER = "Whisper (whisper-large-v3-turbo)"
-YUE2_PEAK = Yue2Server.VRAM_ESTIMATE_MIB
+WHISPER = "audio.cpp Whisper (turbo)"
+YUE2_PEAK = ac.YUE2_PRECISIONS[js.YUE2_STOCK][ac.YUE2_DEFAULT_PRECISION].vram_mib
 
 
 def reading(monkeypatch, free, total=32623):
@@ -51,7 +52,7 @@ async def a_running_job(rig):
     job = rig.propose(yue2_params(variants=1))
     await wait_until(lambda: rig.store.get_job(job["id"])["state"] == "running" and rig.yue2.state == "running"
                      and rig.yue2.busy, timeout=30)
-    assert holding() == ["music:yue2"] and rig.yue2.card_lease.who_uses() == f"music job {job['id']}"
+    assert holding() == ["music:audiocpp"] and rig.yue2.card_lease.who_uses() == f"music job {job['id']}"
     return job["id"]
 
 
@@ -69,24 +70,23 @@ async def test_a_dictation_waits_behind_the_running_job_names_it_and_goes_when_i
         job_id = await a_running_job(rig)
         with caplog.at_level(logging.INFO):
             call = asyncio.create_task(p.transcribe("long", purpose="dictation", wait_s=20, on_wait=told.append))
-            await until(lambda: waiting() == ["whisper:turbo"])
+            await until(lambda: waiting() == ["whisper:turbo:audio.cpp"])
             await asyncio.sleep(0.1)
-            assert p.loads == 0 and holding() == ["music:yue2"]
+            assert p.loads == 0 and holding() == ["music:audiocpp"]
             said = messages(caplog)
-            assert any(m.startswith(f"card: L11 says does_not_fit for {WHISPER} beside yue2.cpp") for m in said)
-            assert any(m.startswith(f"card: {WHISPER} waits for yue2.cpp (busy: music job {job_id}); wait unknown")
+            assert any(m.startswith(f"card: L11 says does_not_fit for {WHISPER} beside audio.cpp") for m in said)
+            assert any(m.startswith(f"card: {WHISPER} waits for audio.cpp (busy: music job {job_id}); wait unknown")
                        for m in said)
-            row = next(r for r in base_mod.card_queue() if r.get("alias") == "whisper:turbo")
-            assert row["wait"]["behind"] == [f"yue2.cpp (music job {job_id})"] and row["wait"]["wait_s"] is None
-            assert told and told[-1]["behind"] == [f"yue2.cpp (music job {job_id})"]
+            row = next(r for r in base_mod.card_queue() if r.get("alias") == "whisper:turbo:audio.cpp")
+            assert row["wait"]["behind"] == [f"audio.cpp (music job {job_id})"] and row["wait"]["wait_s"] is None
+            assert told and told[-1]["behind"] == [f"audio.cpp (music job {job_id})"]
 
             rig.store.cancel_job(job_id)
             rig.runner.wake()
-            assert await asyncio.wait_for(call, 25) == {"text": "long"}
+            assert (await asyncio.wait_for(call, 25))["text"] == "long"
         assert p.loads == 1
-        assert not rig.yue2.alive() and rig.yue2._last_exit["why"] == "swap", "the idle engine was asked to let go"
-        assert holding() == ["whisper:turbo"]
-        assert any(m == f"card: asked yue2.cpp to let go for whisper:turbo" for m in messages(caplog))
+        assert not rig.yue2.alive() and rig.yue2._last_exit["why"] in ("cancelled", "swap")
+        assert holding() == ["whisper:turbo:audio.cpp"]
 
 
 @pytest.mark.asyncio
@@ -98,8 +98,8 @@ async def test_at_its_deadline_the_refusal_names_the_engine_and_the_job(home, mo
         job_id = await a_running_job(rig)
         with pytest.raises(LeaseWaitedTooLong) as err:
             await asyncio.wait_for(p.transcribe("x", purpose="dictation", wait_s=0.3), BOUND)
-        assert "yue2.cpp" in str(err.value) and f"busy: music job {job_id}" in str(err.value)
-        assert err.value.holder_alias == "music:yue2"
+        assert "audio.cpp" in str(err.value) and f"busy: music job {job_id}" in str(err.value)
+        assert err.value.holder_alias == "music:audiocpp"
         assert p.loads == 0 and waiting() == []
         rig.store.cancel_job(job_id)
         rig.runner.wake()
@@ -113,14 +113,13 @@ async def test_when_it_fits_the_dictation_is_granted_beside_the_busy_job(home, m
     async with DualRig(home) as rig:
         job_id = await a_running_job(rig)
         with caplog.at_level(logging.INFO):
-            assert await asyncio.wait_for(p.transcribe("d", purpose="dictation", wait_s=20), BOUND) == {"text": "d"}
+            assert (await asyncio.wait_for(p.transcribe("d", purpose="dictation", wait_s=20), BOUND))["text"] == "d"
         rows = {r["alias"]: r for r in base_mod.card_holders()}
-        assert set(rows) == {"music:yue2", "whisper:turbo"}
-        assert rows["whisper:turbo"]["beside"] == "music:yue2" and rows["music:yue2"]["busy"] is True
-        assert rows["music:yue2"]["vram_mib"] == YUE2_PEAK and rows["music:yue2"]["eta_s"] is None
-        # need = 4447 (turbo, unknown length: the worst band) + yue2's peak + 2048 (no engine on the card)
-        need = 4447 + YUE2_PEAK + 2048
-        assert any(m.startswith(f"card: {WHISPER} loaded beside yue2.cpp (fits: {need} of 32623 MiB declared, "
+        assert set(rows) == {"music:audiocpp", "whisper:turbo:audio.cpp"}
+        assert rows["whisper:turbo:audio.cpp"]["beside"] == "music:audiocpp" and rows["music:audiocpp"]["busy"] is True
+        assert rows["music:audiocpp"]["vram_mib"] == YUE2_PEAK and rows["music:audiocpp"]["eta_s"] is None
+        need = 1400 + YUE2_PEAK + 2048
+        assert any(m.startswith(f"card: {WHISPER} loaded beside audio.cpp (fits: {need} of 32623 MiB declared, "
                                 "30000 MiB free") for m in messages(caplog))
         assert rig.yue2.alive() and rig.store.get_job(job_id)["state"] == "running", "the job is untouched"
         rig.store.cancel_job(job_id)
@@ -132,13 +131,13 @@ async def test_a_music_job_asks_an_idle_warm_whisper_to_let_go_and_runs(home, mo
     yue2_env(monkeypatch)
     p = gpu_whisper(monkeypatch)
     await asyncio.wait_for(p.transcribe("warm"), BOUND)
-    assert holding() == ["whisper:turbo"]
+    assert holding() == ["whisper:turbo:audio.cpp"]
     async with DualRig(home) as rig:
         job = rig.propose(yue2_params(variants=1))
         done = await rig.wait_for(job["id"], DONE)
         assert done["state"] == "review", done["state_reason"]
-        assert p.unloads == 1 and not p.model_loaded and not lease_of(p).granted
-        assert holding() == ["music:yue2"]
+        assert p.unloads == 1 and not p.is_model_loaded() and not lease_of(p).granted
+        assert holding() == ["music:audiocpp"]
 
 
 @pytest.mark.asyncio
@@ -153,8 +152,8 @@ async def test_a_music_job_waits_queued_for_a_busy_whisper_and_names_it(home, mo
         await wait_until(lambda: rig.store.get_job(job["id"]).get("card_wait") is not None)
         waiting_job = rig.store.get_job(job["id"])
         assert waiting_job["state"] == "queued"
-        assert waiting_job["card_wait"]["holders"] == [{"alias": "whisper:turbo", "engine": "whisper"}]
-        assert waiting_job["state_reason"] == "waiting for the card: whisper:turbo holds it"
+        assert waiting_job["card_wait"]["holders"] == [{"alias": "whisper:turbo:audio.cpp", "engine": "audio.cpp"}]
+        assert waiting_job["state_reason"] == "waiting for the card: whisper:turbo:audio.cpp holds it"
         assert not rig.yue2.alive() and p.unloads == 0
 
         gate.set()

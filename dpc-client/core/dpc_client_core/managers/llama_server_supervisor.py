@@ -310,6 +310,12 @@ def a_card_borrow():
         _CARD_BORROW.reset(token)
 
 
+def in_card_borrow() -> bool:
+    """True when the current call runs inside `a_card_borrow()` under a live turn hold (`_CARD_HOLD`)."""
+    hold = _CARD_HOLD.get()
+    return bool(_CARD_BORROW.get() and hold is not None and hold.live)
+
+
 def _foreign_owner_loop() -> Optional[asyncio.AbstractEventLoop]:
     """The owner loop when the caller runs on another one and the owner is alive."""
     owner = _OWNER_LOOP
@@ -794,14 +800,16 @@ def card_holders() -> List[Dict[str, Any]]:
 # the alias, and a settings save replacing the supervisor changes the first and not the
 # second. A hold makes a claim busy; it creates no claim, and a dead child holds nothing.
 # Written only on the owner loop (`_now_on_the_owner_loop`).
-_CARD_HOLD_KINDS = ("accepted_request",)
+# `comfyui_job` stands on no alias: it only names a ComfyUI job's lease use (agent, chat) for the card queue.
+_CARD_HOLD_KINDS = ("accepted_request", "comfyui_job")
 _CARD_HOLDS: Dict[str, List["_CardHold"]] = {}
 # Which came first, a request or a place (rule 4); across aliases, so one counter.
 _CARD_ARRIVAL = itertools.count(1)
 
 
 class _CardHold:
-    """One stand on one alias at a time: an `accepted_request`. `alias` None stands on
+    """One stand on one alias at a time: an `accepted_request` (a `comfyui_job` hold stands on no alias:
+    it only names a ComfyUI job's lease use for the card queue). `alias` None stands on
     nothing (a peer route or a vendor alias, for now). `live` goes false when the hold ends,
     so a tool thread or a task that outlives it cannot put this hold back on an alias.
 
@@ -918,13 +926,21 @@ def _hold_borrow_ends(hold: _CardHold) -> None:
     borrow.way_back.leaves()
 
 
-def _hold_takes_the_borrow(hold: _CardHold, alias: str, behind: "_CardPlace") -> None:
+def _hold_takes_the_borrow(hold: _CardHold, alias: str, behind: Optional["_CardPlace"],
+                           arrival: Optional[int] = None) -> None:
     """The request stands on `alias`, and its way back right behind the place that acts. That place
-    stays first, so `_free_the_card`'s "nothing comes ahead of it" stays true."""
+    stays first, so `_free_the_card`'s "nothing comes ahead of it" stays true. A card lease has no
+    place (`behind` None): the way back takes the lease waiter's `arrival`, in arrival order."""
     place = _CardPlace(hold.alias)
-    place.arrival = behind.arrival
-    _CARD_QUEUE.insert(_CARD_QUEUE.index(behind) + 1, place)
+    if behind is not None:
+        place.arrival = behind.arrival
+        _CARD_QUEUE.insert(_CARD_QUEUE.index(behind) + 1, place)
+    else:
+        place.arrival = arrival
+        _CARD_QUEUE.insert(next((at for at, other in enumerate(_CARD_QUEUE) if other.arrival > arrival),
+                                len(_CARD_QUEUE)), place)
     way_back = _QueuedRequest(place, way_back=True)
+    way_back.hold = hold
     place.requests.append(way_back)
     hold.borrow = _CardBorrow(alias, way_back)
     hold.borrows_used += 1
@@ -1885,7 +1901,8 @@ def _say_swap(holder: Any, to_alias: str, to_engine: str, *, gave_up: bool = Fal
 
 def swap_out_for_a_lease(holder: "LlamaServerSupervisor", lease: Any,
                          stop_bound: Optional[float],
-                         on_unloaded: Optional[Callable[[], None]] = None) -> Optional[asyncio.Task]:
+                         on_unloaded: Optional[Callable[[], None]] = None,
+                         but_for: Optional[_CardHold] = None) -> Optional[asyncio.Task]:
     """A card lease swaps an idle supervisor out by the owner-start rule (ADR-052 section 2.2 item
     12; Mike #70 for music: "if the queue is empty and the server just idles, unload it and take the
     card"). The conditions are `_free_the_card`'s: the swap on, the holder idle by rule 1 and not
@@ -1894,13 +1911,15 @@ def swap_out_for_a_lease(holder: "LlamaServerSupervisor", lease: Any,
     synchronous stretch. The stop runs as its own task, held in `_SWAP_STOPS`, so the lease's
     deadline or cancel never cuts it in half; the owner's live conversation is saved before it,
     Strata's parked count is read first and said (section 2.4). The lease is granted on its line's
-    next round, when the claim is gone. Returns the stop's task, or None when nothing was marked."""
+    next round, when the claim is gone. Returns the stop's task, or None when nothing was marked.
+    `but_for` is a card-borrow's own request (`lease_borrows_the_card`): its stand is no reason
+    for busy, as in `_busy_for_the_card`."""
     if _a_lease(holder) or not swap_policy()[0]:
         return None
     state = next((found for sup, found in _live_claims() if sup is holder), None)
     if state != "running" or holder._draining:  # starting is busy by rule 1; stopping is waited for
         return None
-    if holder._busy_for_the_card(state):
+    if holder._busy_for_the_card(state, but_for=but_for):
         return None
     holder._begin_swap_drain(lease)  # no await since the busy test above
     logger.info("%s[%s]: idle; stopping it to free the card for %s ('%s')",
@@ -1923,6 +1942,86 @@ async def _stop_for_a_lease(holder: "LlamaServerSupervisor", lease: Any, stop_bo
         on_unloaded()
     _say_swap(holder, lease.alias, lease.ENGINE, gave_up=lease.state == "free", parked=parked,
               live_saved=live_saved)
+
+
+def _why_no_card_borrow_of(holder: Any, others: Callable[[], List[str]]) -> Optional[str]:
+    """`_why_no_card_borrow` for whoever would take the card from `holder`, a vision alias or
+    a card lease: None when the request in `_CARD_HOLD` may give `holder`, its own alias, up for a
+    description; else the end of the refusal's "why", empty for a call that was never a candidate.
+    `others` names who else is on the card, asked only when it comes to that."""
+    hold = _CARD_HOLD.get()
+    if not _CARD_BORROW.get() or hold is None:
+        return ""
+    if hold.borrow is not None:
+        return ", and it has already given up its own alias for a description"
+    if hold.alias != holder.alias or holder._draining:
+        return ""
+    if hold.borrows_used >= MAX_CARD_BORROWS_PER_TURN:
+        return (
+            f", and this turn has reached the limit of {MAX_CARD_BORROWS_PER_TURN} card borrow(s) "
+            "(batch multiple items in one call)"
+        )
+    on_the_card = others()
+    if on_the_card:
+        return f", and '{on_the_card[0]}' is on the card too"
+    if _CARD_QUEUE:
+        return ", and a request in the queue for the card is waiting for it"
+    if hold.accepted_at + hold.wait_s <= _swap_clock():
+        return f", and this request's time for the card has run out ({hold.wait_s} s from its acceptance)"
+    return None
+
+
+def why_a_lease_may_not_borrow(holder: Any, others: List[str], waiter_ahead: bool) -> Optional[str]:
+    """Rule 9's second sentence for a card lease (ADR-052) asked inside `a_card_borrow()`: Music
+    Flamingo's description on audio.cpp takes the card from the request's own alias under the same
+    per-turn limit and deadline (`_why_no_card_borrow_of`). `others`: who
+    else holds the card; `waiter_ahead`: an earlier waiter in the lease line, which waits for this
+    very hold as a place in the card queue does. With the swap off no engine is stopped for a lease
+    (section 2.2 item 12), and the refusal says so."""
+    why = _why_no_card_borrow_of(holder, lambda: others)
+    if why is None and waiter_ahead:
+        why = ", and a request in the queue for the card is waiting for it"
+    if why is None and not swap_policy()[0]:
+        why = (", and swapping is off (tick 'Swap local models when the card holder is idle' in Providers > "
+               "Local engines)")
+    return why
+
+
+def card_borrow_bound() -> float:
+    """The `_swap_clock` time a card-borrow of the request in `_CARD_HOLD` waits until, as a
+    describer's `_QueuedRequest(borrows_from=...)` has it: its one deadline, `swap_wait_s` from its
+    acceptance, or less under `waiting_for_the_card_at_most`. A request with no time left has the
+    limit on a stop from now (`_STOP_WITH_NO_WAIT_LEFT_S`), as a `came_late` request does."""
+    hold = _CARD_HOLD.get()
+    now = _swap_clock()
+    if hold is None:
+        return now
+    wait_s = hold.wait_s
+    limit = _CARD_WAIT_LIMIT.get()
+    if limit is not None and limit[0] < wait_s:
+        wait_s = limit[0]
+    give_up_at = hold.accepted_at + wait_s
+    return give_up_at if give_up_at > now else now + _STOP_WITH_NO_WAIT_LEFT_S
+
+
+def lease_borrows_the_card(holder: "LlamaServerSupervisor", lease: Any, arrival: int, stop_bound: float,
+                           on_unloaded: Optional[Callable[[], None]] = None) -> Optional[asyncio.Task]:
+    """Rule 9's second sentence for a card lease (`why_a_lease_may_not_borrow` said it may): the
+    request in `_CARD_HOLD` gives up its own alias `holder` for `lease`'s description. `holder` is
+    marked and stopped as `swap_out_for_a_lease` stops an idle one, busy for nobody but this
+    request, and in the same stretch the request takes the borrow (`_hold_takes_the_borrow`): it
+    stands on `lease.alias`, counted against the turn's limit, and its way back is a place for its
+    own alias at `arrival`, the lease waiter's, so whatever came after waits behind it. Its next
+    round asks for its alias from that place and asks the lease to let go (`_take_the_way_back`).
+    None when nothing was marked: the holder is starting, stopping or busy for someone else, and the
+    waiter asks again on its next round."""
+    hold = _CARD_HOLD.get()
+    if hold is None or not hold.live:
+        return None
+    task = swap_out_for_a_lease(holder, lease, stop_bound, on_unloaded=on_unloaded, but_for=hold)
+    if task is not None:
+        _hold_takes_the_borrow(hold, lease.alias, None, arrival=arrival)
+    return task
 
 
 def _positive_int(name: str, value: Any) -> int:
@@ -2323,6 +2422,62 @@ def run_configs_in(folder: Path) -> List[str]:
     return [str(Path(os.path.abspath(directory / n))) for n in names]
 
 
+_MAX_GGUF_STR_BYTES = 16 * 1024 * 1024
+
+
+def gguf_chat_template(path: str) -> Optional[str]:
+    """Return `tokenizer.chat_template` from GGUF file `path`, or None if absent.
+
+    Raises OSError when `path` cannot be opened/read and ValueError when `path` is not a
+    supported GGUF >= 2 file or its header is truncated/malformed.
+    """
+    if not isinstance(path, str) or not path.strip():
+        raise ValueError("empty GGUF path")
+
+    with open(path, "rb") as f:
+        def read_exact(n_bytes: int) -> bytes:
+            data = f.read(n_bytes)
+            if len(data) != n_bytes:
+                raise ValueError("truncated GGUF header")
+            return data
+
+        def read_str() -> str:
+            n = struct.unpack("<Q", read_exact(8))[0]
+            if n > _MAX_GGUF_STR_BYTES:
+                raise ValueError(f"GGUF string length {n} exceeds limit")
+            return read_exact(n).decode("utf-8", errors="replace")
+
+        if read_exact(4) != b"GGUF":
+            raise ValueError("not a GGUF file (bad magic)")
+        version = struct.unpack("<I", read_exact(4))[0]
+        if version < 2:
+            raise ValueError(f"unsupported GGUF version {version}")
+        _, n_kv = struct.unpack("<QQ", read_exact(16))
+
+        for _ in range(n_kv):
+            key = read_str()
+            t = struct.unpack("<I", read_exact(4))[0]
+            if t == 8:
+                value = read_str()
+                if key == "tokenizer.chat_template":
+                    return value or None
+            elif t == 9:
+                et = struct.unpack("<I", read_exact(4))[0]
+                cnt = struct.unpack("<Q", read_exact(8))[0]
+                if et == 8:
+                    for _ in range(cnt):
+                        read_str()
+                elif et in _GGUF_VALUE_SIZES:
+                    f.seek(_GGUF_VALUE_SIZES[et] * cnt, 1)
+                else:
+                    raise ValueError(f"unknown GGUF array element type {et}")
+            elif t in _GGUF_VALUE_SIZES:
+                f.seek(_GGUF_VALUE_SIZES[t], 1)
+            else:
+                raise ValueError(f"unknown GGUF value type {t}")
+    return None
+
+
 def gguf_effort_dictionary(path: str) -> Optional[Tuple[Tuple[str, ...], Optional[str]]]:
     """(words the chat template accepts, the word it defaults to), or None.
 
@@ -2332,40 +2487,7 @@ def gguf_effort_dictionary(path: str) -> Optional[Tuple[Tuple[str, ...], Optiona
     guards the value names its own vocabulary in the guard.
     """
     try:
-        with open(path, "rb") as f:
-            if f.read(4) != b"GGUF":
-                return None
-            if struct.unpack("<I", f.read(4))[0] < 2:
-                return None
-            _, n_kv = struct.unpack("<QQ", f.read(16))
-
-            def read_str():
-                n = struct.unpack("<Q", f.read(8))[0]
-                return f.read(n).decode("utf-8", errors="replace")
-
-            template = None
-            for _ in range(n_kv):
-                key = read_str()
-                t = struct.unpack("<I", f.read(4))[0]
-                if t == 8:
-                    value = read_str()
-                    if key == "tokenizer.chat_template":
-                        template = value
-                        break
-                elif t == 9:
-                    et = struct.unpack("<I", f.read(4))[0]
-                    cnt = struct.unpack("<Q", f.read(8))[0]
-                    if et == 8:
-                        for _ in range(cnt):
-                            read_str()
-                    elif et in _GGUF_VALUE_SIZES:
-                        f.seek(_GGUF_VALUE_SIZES[et] * cnt, 1)
-                    else:
-                        return None
-                elif t in _GGUF_VALUE_SIZES:
-                    f.seek(_GGUF_VALUE_SIZES[t], 1)
-                else:
-                    return None
+        template = gguf_chat_template(path)
     except Exception as e:
         logger.warning("effort dictionary unreadable in %s: %s", path, e)
         return None
@@ -2382,7 +2504,13 @@ def gguf_effort_dictionary(path: str) -> Optional[Tuple[Tuple[str, ...], Optiona
 
 
 _EFFORT_GUARD = re.compile(r"reasoning_effort\s+not\s+in\s*\(([^)]*)\)")
-_EFFORT_DEFAULT = re.compile(r"reasoning_effort\s*\|\s*default\(\s*'([^']+)'")
+# The default a template applies to a call with no word, in either spelling a
+# template uses: `reasoning_effort | default('xhigh')` (qwen3.8-flash-next) or
+# `... reasoning_effort if reasoning_effort is not none else 'high'` (qwen4-35b).
+_EFFORT_DEFAULT = re.compile(
+    r"""reasoning_effort\s*\|\s*default\(\s*['"]([^'"]+)['"]"""
+    r"""|reasoning_effort\s+if\s+reasoning_effort\s+is\s+not\s+none\s+else\s+['"]([^'"]+)['"]"""
+)
 
 
 def effort_dictionary_of(template: str) -> Optional[Tuple[Tuple[str, ...], Optional[str]]]:
@@ -2394,7 +2522,7 @@ def effort_dictionary_of(template: str) -> Optional[Tuple[Tuple[str, ...], Optio
     if not words:
         return None
     default = _EFFORT_DEFAULT.search(template)
-    return words, (default.group(1) if default else None)
+    return words, ((default.group(1) or default.group(2)) if default else None)
 
 
 def _gguf_attention_kv_dims(path: str) -> Optional[Tuple[int, int]]:
@@ -2957,26 +3085,8 @@ class LlamaServerSupervisor:
         wait behind it is a wait on itself (`_this_request_stands_elsewhere_on_the_card`). Who else
         stands on the alias is not asked here: that is busy for someone else, and `_free_the_card`
         waits for it within the deadline, never forcing it."""
-        hold = _CARD_HOLD.get()
-        if not _CARD_BORROW.get() or hold is None:
-            return ""
-        if hold.borrow is not None:
-            return ", and it has already given up its own alias for a description"
-        if hold.alias != holder.alias or holder._draining:
-            return ""
-        if hold.borrows_used >= MAX_CARD_BORROWS_PER_TURN:
-            return (
-                f", and this turn has reached the limit of {MAX_CARD_BORROWS_PER_TURN} card borrow(s) "
-                "(batch multiple items in one call)"
-            )
-        others = [other.alias for other, _state in self._blocking_holders() if other is not holder]
-        if others:
-            return f", and '{others[0]}' is on the card too"
-        if _CARD_QUEUE:
-            return ", and a request in the queue for the card is waiting for it"
-        if hold.accepted_at + hold.wait_s <= _swap_clock():
-            return f", and this request's time for the card has run out ({hold.wait_s} s from its acceptance)"
-        return None
+        return _why_no_card_borrow_of(
+            holder, lambda: [other.alias for other, _state in self._blocking_holders() if other is not holder])
 
     def _ended_request_refusal(self) -> CardQueueRefusal:
         """A description's thread outlived its request (a Kill): nothing is stopped or loaded."""

@@ -10,7 +10,7 @@ import pytest
 from dpc_client_core.music import job_schemas as js
 from dpc_client_core.music import jobs as jobs_module
 from dpc_client_core.music.jobs import MusicJobError
-from dpc_client_core.music.runner import LM_PAYLOAD, build_lm_body, length_check_of, slug_of
+from dpc_client_core.music.runner import ace_music_request_name, build_ace_step_body, length_check_of, slug_of
 from tests._acestep_helpers import Rig, free_env, from_text, install_fake_engine
 from tests._music_jobs_helpers import LM_BODY, queued_job, store_at
 
@@ -98,7 +98,7 @@ async def test_a_job_naming_an_engine_that_is_not_set_up_is_refused_with_a_reaso
         rig.runner.wake()
         job = await rig.wait_for(job["id"], DONE)
         assert job["state"] == js.UNSUPPORTED
-        assert "not set up" in job["state_reason"] and "acestep" in job["state_reason"]
+        assert "not set up" in job["state_reason"] and "ACE-Step 1.5" in job["state_reason"]
         assert not rig.runner._skipped
 
 
@@ -115,13 +115,14 @@ async def test_an_intact_payload_left_by_a_crash_is_reused_on_restart(home, monk
     free_env(monkeypatch, record=tmp_path / "sent")
     async with Rig(home) as rig:
         job = rig.store.create_job("generate_from_text", from_text(variants=1, seed=42))
-        path = payload_file(home, job["id"], LM_PAYLOAD)
+        name = ace_music_request_name(1)
+        path = payload_file(home, job["id"], name)
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(build_lm_body(rig.store.get_job(job["id"])["params"], 42))
+        path.write_bytes(build_ace_step_body(rig.store.get_job(job["id"])["params"], 42))
         rig.runner.wake()
         job = await rig.wait_for(job["id"], DONE)
         assert job["state"] == js.REVIEW, job["state_reason"]
-        assert any(p["name"] == LM_PAYLOAD for p in job["payloads"])
+        assert any(p["name"] == name for p in job["payloads"])
 
 
 @pytest.mark.asyncio
@@ -129,7 +130,8 @@ async def test_a_payload_that_differs_from_the_one_on_disk_refuses_the_job_with_
     free_env(monkeypatch, record=tmp_path / "sent")
     async with Rig(home) as rig:
         job = rig.store.create_job("generate_from_text", from_text(variants=1, seed=42))
-        path = payload_file(home, job["id"], LM_PAYLOAD)
+        name = ace_music_request_name(1)
+        path = payload_file(home, job["id"], name)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(b'{"seed": 1}')
         rig.runner.wake()
@@ -169,9 +171,8 @@ async def test_an_acestep_take_and_its_sidecar_carry_the_window_and_the_check(ho
         job = await rig.wait_for(job["id"], DONE)
         assert job["state"] == js.REVIEW, job["state_reason"]
         [take] = rig.store.list_takes(job["id"])
-        assert take["engine_window_s"] == 30.0  # 150 codes x 0.2 s
-        assert take["length_check"] in ("ok", "mismatch")
-        assert take["length_delta_s"] == pytest.approx(take["file"]["duration_s"] - 30.0, abs=0.01)
+        assert take["engine"] == "audio.cpp"
+        assert take.get("engine_window_s") is None  # audio.cpp returns no audio codes
         side = json.loads(next((home / "music" / "generated" / job["id"]).glob("*.json")).read_text(encoding="utf-8"))
-        assert side["engine_window_s"] == 30.0 and side["length_check"] == take["length_check"]
-        assert side["length_delta_s"] == take["length_delta_s"]
+        assert side.get("engine_window_s") is None and side.get("length_check") == take.get("length_check")
+        assert side.get("length_delta_s") == take.get("length_delta_s")

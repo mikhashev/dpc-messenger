@@ -101,6 +101,7 @@ TAKE_KINDS = ("new_track", "edit")
 
 GENERATE_TYPE = "generate_from_text"
 EDIT_TYPE = "edit"
+SEPARATE_VOCALS_TYPE = js.SEPARATE_VOCALS
 SONG_TYPES = js.SONG_TYPES      # a new song from a source track (music/similar.py)
 NOTE_ACTION = "note"            # a comment-only edit job: it makes no audio, so it has no place in the graph
 STYLE_MAX = 200
@@ -110,7 +111,12 @@ NOTES = [
     "An edge has no clone / mutate kind yet; `kind` and `op` say what the job did.",
 ]
 
-_ENGINE_IDS = {"yue2": "yue2.cpp", "acestep": "acestep.cpp", "ace-step-1.5:text2music": "acestep.cpp"}
+_ENGINE_IDS = {
+    "yue2": "audio.cpp",
+    "acestep": "audio.cpp",
+    "ace-step-1.5:text2music": "acestep.cpp",
+    "audio-separator": "audio-separator",
+}
 
 
 class LineageError(Exception):
@@ -132,14 +138,20 @@ def _now() -> str:
 def _is_graph_job(job: Mapping[str, Any]) -> bool:
     if job.get("type") == GENERATE_TYPE:
         return True
+    if job.get("type") == SEPARATE_VOCALS_TYPE:
+        return bool(job.get("track_id"))
     if job.get("type") in SONG_TYPES:
         return bool(job.get("track_id"))
     return job.get("type") == EDIT_TYPE and bool(job.get("track_id")) and job.get("action") not in (None, NOTE_ACTION)
 
 
-def _engine_of(take: Optional[Mapping[str, Any]], job: Mapping[str, Any]) -> Optional[str]:
+def _engine_of(take: Optional[Mapping[str, Any]], job: Mapping[str, Any],
+               takes: Any = ()) -> Optional[str]:
     if take and isinstance(take.get("engine"), str) and take["engine"]:
         return take["engine"]
+    for t in takes or ():
+        if isinstance(t, Mapping) and isinstance(t.get("engine"), str) and t["engine"]:
+            return t["engine"]
     params = job.get("params") or {}
     eng = params.get("engine")
     if isinstance(eng, str) and eng:
@@ -274,6 +286,7 @@ def _take_params(take: Mapping[str, Any], job: Mapping[str, Any]) -> Dict[str, A
         "variant": take.get("variant"), "seed": take.get("seed"), "lm_seed": take.get("lm_seed"),
         "synth_batch_size": take.get("synth_batch_size"), "synth_batch_index": take.get("synth_batch_index"),
         "duration_requested_s": take.get("duration_requested_s"),
+        "stem": take.get("stem"),
     }
     if take.get("kind") == "edit":
         out.update({"action": job.get("action"), "region": copy.deepcopy(take.get("region") or job.get("region")),
@@ -341,7 +354,7 @@ class _Index:
         """`("take", take_id)` or `("source", library_track_id)` for an edit or a song job, None for any other:
         by the stored source track only. The content-hash fallback is not here: it is store-global, so
         `build_lineage` accepts it only inside the graph it is building (`hash_candidates`)."""
-        if job.get("type") != EDIT_TYPE and job.get("type") not in SONG_TYPES:
+        if job.get("type") not in (EDIT_TYPE, SEPARATE_VOCALS_TYPE) and job.get("type") not in SONG_TYPES:
             return None
         lib = self.source_track_of(job)
         hit = self.by_library.get(lib) if lib else None
@@ -621,7 +634,7 @@ def build_lineage(jobs: Iterable[Mapping[str, Any]], takes: Iterable[Mapping[str
             intent_node: Dict[str, Any] = {
                 "id": parent_id, "kind": "intent", "label": style or "generate from text",
                 "generation": 0, "created_at": job.get("created_at"), "job_id": jid,
-                "engine": _engine_of(None, job), "params": _intent_params(job, jtakes),
+                "engine": _engine_of(None, job, jtakes), "params": _intent_params(job, jtakes),
                 "job_state": job.get("state"), "state_reason": job.get("state_reason"),
                 "requested_by": copy.deepcopy(req_by),
             }
@@ -638,7 +651,7 @@ def build_lineage(jobs: Iterable[Mapping[str, Any]], takes: Iterable[Mapping[str
                 "id": parent_id, "kind": "intent",
                 "label": _clip((job.get("params") or {}).get("caption"), 60) or relation,
                 "generation": 0, "created_at": job.get("created_at"), "job_id": jid,
-                "engine": _engine_of(None, job), "params": _song_intent_params(job, jtakes), "relation": relation,
+                "engine": _engine_of(None, job, jtakes), "params": _song_intent_params(job, jtakes), "relation": relation,
                 "job_state": job.get("state"), "state_reason": job.get("state_reason"),
                 "requested_by": copy.deepcopy(req_by),
             }
@@ -649,6 +662,10 @@ def build_lineage(jobs: Iterable[Mapping[str, Any]], takes: Iterable[Mapping[str
                           "op": relation, "job_id": jid, "group": jid, "region": None, "rejected": False,
                           "reason": None})
             edge_kind, op = "generate", job["type"]
+        elif job["type"] == SEPARATE_VOCALS_TYPE:
+            parent = parent_in_graph(job)
+            parent_id = parent[1] if parent[0] == "take" else source_node(parent[1])
+            edge_kind, op = "derive", SEPARATE_VOCALS_TYPE
         else:
             parent = parent_in_graph(job)
             parent_id = parent[1] if parent[0] == "take" else source_node(parent[1])

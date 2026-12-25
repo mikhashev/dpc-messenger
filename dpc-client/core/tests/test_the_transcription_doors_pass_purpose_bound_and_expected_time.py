@@ -40,7 +40,7 @@ class RecordingWhisper:
         self.estimated = []
         self.extras = []
 
-    def expected_seconds(self, audio_s):
+    def expected_seconds(self, audio_s, song=False):
         self.estimated.append(audio_s)
         return ESTIMATE_S
 

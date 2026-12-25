@@ -8,12 +8,12 @@ that now belongs to another process are refused (`ProcessRegistry.open_entry_of`
 
 The kill goes through whoever owns the process, so the owner's own state stays true:
 
-- a `model_child`: its `ModelChild` supervisor (`stop_by_hand`), and a Whisper provider holding that
-  supervisor resets as it does for a child that died (`_reset_child_state`: model unloaded, card
-  lease let go, the `whisper_model_unloaded` event with reason `ui_stop`). GLiNER and the embedding
-  model read `is_running` on their next call and start a new child;
+- a `model_child`: its `ModelChild` supervisor (`stop_by_hand`). GLiNER and the embedding model read
+  `is_running` on their next call and start a new child;
 - a local engine (`strata`, `llamacpp_server`): `stop_local_engine` with the alias that runs it;
-- a music engine (`acestep_server`, `yue2_server`): `stop_music_engine` with `force` (a job running
+- a local Whisper alias's own `audiocpp_server`: its engine's stop, answered `local_whisper` (the
+  call it hears fails); the next voice message starts it again;
+- a music engine (`acestep_server`, `yue2_server`, `audiocpp_server`): `stop_music_engine` with `force` (a job running
   on it fails, as the card holder's armed Stop does);
 - the ComfyUI DPC started (`comfyui_server`, ADR-057 D1): its supervisor's stop, with the music
   engines' grace (a job rendering on it fails as for a ComfyUI that went away); the next job starts
@@ -27,7 +27,6 @@ Every route ends the entry `stopped` with `ui_stop`, which the row then shows.
 
 import asyncio
 import logging
-import sys
 from typing import Any, Dict, Optional, Tuple
 
 from .local_api import slow_command
@@ -40,40 +39,17 @@ _RECORD_POLL_S = 0.05
 
 _LOCAL_ENGINE_LAUNCHERS = ("strata", "llamacpp_server")
 
-_WHISPER_MODULE = "dpc_client_core.providers.whisper_provider"
-
 
 def stop_model_child_by_hand(pid: int) -> Optional[str]:
-    """Kill the model child `pid` through the supervisor that holds it and tell its Whisper
-    provider, if one holds it; what happened, or None when no supervisor in this process holds
-    the pid (the registry's kill is then the way). Blocks: call it off the event loop."""
+    """Kill the model child `pid` through the supervisor that holds it; what happened, or None when no
+    supervisor in this process holds the pid (the registry's kill is then the way). Blocks: call it
+    off the event loop."""
     from .model_child.supervisor import supervisor_holding
 
     child = supervisor_holding(pid)
     if child is None or not child.stop_by_hand():
         return None
-    _tell_whisper_its_child_was_stopped(child)
     return f"the model child {child.config.model_name} was killed"
-
-
-def _tell_whisper_its_child_was_stopped(child: Any) -> None:
-    """The Whisper provider that holds `child` takes the path of a child that died: its model is
-    unloaded, its card lease let go, the UI told. Read from the module only when it is loaded:
-    with no Whisper provider built, no provider holds a child."""
-    module = sys.modules.get(_WHISPER_MODULE)
-    if module is None:
-        return
-    with module._LIVE_PROVIDERS_LOCK:
-        providers = list(module._LIVE_PROVIDERS)
-    for provider in providers:
-        if getattr(provider, "_child", None) is not child:
-            continue
-        try:
-            provider._reset_child_state(
-                expected_child=child, release_lease_reason="stopped by hand", notify_reason="ui_stop")
-        except Exception:
-            logger.warning("kill_process: Whisper '%s' could not reset after its model child was killed",
-                           getattr(provider, "alias", "?"), exc_info=True)
 
 
 def _error(reason: str, message: str, **extra: Any) -> Dict[str, Any]:
@@ -144,6 +120,11 @@ class ProcessCommandsMixin:
                         return "comfyui_server", True, "the ComfyUI DPC started was stopped"
                     return "comfyui_server", False, "the ComfyUI DPC started did not stop"
             else:
+                whisper = self._whisper_server_running(entry)
+                if whisper is not None:
+                    if await whisper.stop("ui_stop"):
+                        return "local_whisper", True, f"{whisper.DISPLAY} was stopped"
+                    return "local_whisper", False, f"{whisper.DISPLAY} did not stop"
                 key = self._music_engine_running(entry)
                 if key is not None:
                     answer = await self.stop_music_engine(key, force=True)
@@ -155,6 +136,18 @@ class ProcessCommandsMixin:
         if after is None:
             return "process_registry", False, message
         return "process_registry", True, verdict
+
+    @staticmethod
+    def _whisper_server_running(entry: Any) -> Optional[Any]:
+        """The audio.cpp server of a local Whisper alias (or of its CPU twin) whose live child is `entry`, or None."""
+        from .providers.whisper_provider import audiocpp_transcribers
+
+        for engine in audiocpp_transcribers():
+            proc = getattr(engine, "_proc", None)
+            if (getattr(engine, "PROCESS_LAUNCHER", None) == entry.launcher and proc is not None
+                    and getattr(proc, "pid", None) == entry.pid and proc.returncode is None):
+                return engine
+        return None
 
     def _music_engine_running(self, entry: Any) -> Optional[str]:
         """The key of the music engine whose live child is `entry`, or None. Only engines already

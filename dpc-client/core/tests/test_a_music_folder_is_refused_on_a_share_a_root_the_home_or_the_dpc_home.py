@@ -130,3 +130,64 @@ async def test_more_than_the_cap_of_watched_folders_is_refused(tmp_path):
     assert MAX_FOLDERS == 32
     assert code == "too_many_folders"
     assert len(lib.list_folders()) == MAX_FOLDERS
+
+
+async def _refusal(lib, path):
+    with pytest.raises(MusicLibraryError) as err:
+        await lib.add_folder(str(path), scan=False)
+    return str(err.value)
+
+
+@pytest.mark.asyncio
+async def test_each_refusal_says_where_the_files_can_go(tmp_path, monkeypatch):
+    """Mike, 2026-11-29 and 2026-12-16: a folder of listening clips in the DPC temp folder was
+    refused with only the rule; each refusal now names an accepted place (card THE-REFUSAL-OF-A-
+    MUSIC-FOLDER-INSIDE-THE-DPC-HOME-DOES-NOT-SAY-WHERE-TO-PUT-THE-FILES)."""
+    home = tmp_path / "dpc"
+    (home / "temp" / "vocal-bench" / "clips_ab").mkdir(parents=True)
+    lib = _library(home)
+    await lib.open()
+    try:
+        inside = await _refusal(lib, home / "temp" / "vocal-bench" / "clips_ab")
+        dpc_itself = await _refusal(lib, home)
+        around = await _refusal(lib, tmp_path)
+        root = await _refusal(lib, Path(tmp_path.anchor))
+        user_home = await _refusal(lib, Path.home())
+        unc = await _refusal(lib, r"\\server\share\Music")
+    finally:
+        await lib.stop()
+    for msg in (inside, dpc_itself):
+        assert "inside the DPC home" in msg
+        assert str(home / "music") in msg and "outside" in msg, msg
+    for msg in (around, root, user_home):
+        assert "Pick the folder that holds the music" in msg, msg
+    assert "Copy the files to a folder on a local drive" in unc
+    # Each reads as a sentence of its own: the player's banner shows it as it is (Mike, team chat 800, 2026-12-19,
+    # saw «inside the DPC home, which…» with no subject).
+    assert inside.startswith("This folder is inside the DPC home"), inside
+    assert dpc_itself.startswith("This folder is inside the DPC home"), dpc_itself
+    assert around.startswith("This folder contains the DPC home"), around
+    assert root.startswith("A filesystem root cannot be watched"), root
+    assert user_home.startswith("The home folder itself cannot be watched"), user_home
+
+
+@pytest.mark.asyncio
+async def test_the_other_refusals_read_as_sentences_too(tmp_path):
+    """Anti's review, team chat 810, 2026-12-19: the neighbours of the DPC-home refusal began mid-sentence as well."""
+    home = tmp_path / "dpc"
+    music = tmp_path / "music"
+    (music / "inner").mkdir(parents=True)
+    lib = _library(home)
+    await lib.open()
+    try:
+        missing = await _refusal(lib, tmp_path / "nowhere")
+        relative = await _refusal(lib, "relative/folder")
+        await lib.add_folder(str(music), scan=False)
+        again = await _refusal(lib, music)
+        nested = await _refusal(lib, music / "inner")
+    finally:
+        await lib.stop()
+    assert missing.startswith("This is not a folder, or it cannot be reached"), missing
+    assert relative.startswith("This is not an absolute path"), relative
+    assert again.startswith("This folder is already watched"), again
+    assert nested.startswith("This folder overlaps the watched folder"), nested

@@ -11,6 +11,7 @@
     REMOTE_PEER_TYPE_LABEL, type PeerModelChoice,
   } from '$lib/utils/remotePeerProvider';
   import { voiceMemoryNote } from '$lib/utils/voiceMemoryExtra';
+  import { localWhisperNote } from '$lib/utils/localWhisper';
   import {
     blockedModelLine, formatQuotaLine, formatQuotaLineTitle, quotaHasWarning,
     accountLevel, balanceErrorText, providerTypeLabel, type AccountRow,
@@ -183,14 +184,9 @@
     vision_elastic?: boolean;    // the vision block's `elastic`: true = reader starts with the first picture; unset = auto
     model_params?: Record<string, unknown>; // Strata /config keys (runconfig.py EDITABLE)
     // Local Whisper specific (v0.13.1+)
-    device?: string;         // 'cuda', 'cpu', or 'auto'
-    compile_model?: boolean; // torch.compile optimization
-    use_flash_attention?: boolean; // Flash Attention 2 (optional)
-    chunk_length_s?: number; // Chunked transcription
-    batch_size?: number;     // Batch size for processing
+    device?: string;         // 'auto', 'cuda', 'mps' ('mlx' in an older config) or 'cpu'
     language?: string;       // 'auto' or specific language code
-    task?: string;           // 'transcribe' or 'translate'
-    lazy_loading?: boolean;  // Load model on first use
+    task?: string;           // 'transcribe' ('translate' in an older config: refused)
     // Remote Peer specific (v0.18.0+)
     peer_id?: string;        // Remote peer's node ID (also used by dpc_agent for remote inference)
     provider?: string;       // Remote provider alias (optional)
@@ -1176,7 +1172,7 @@
     aliasTouched = newProvider.alias.trim() !== '';
   }
 
-  let effortWords: Record<string, { words: string[]; default: string | null }> = {};
+  let effortWords: Record<string, { words: string[] | null; default: string | null; error?: string }> = {};
 
   const FLEET_EFFORTS = ['low', 'medium', 'high', 'max'];
 
@@ -1198,30 +1194,43 @@
     }));
   }
 
-  // The words a Strata chat template takes. The backend reads them from a GGUF
-  // (`effort_words`, keyed by gguf_path), which a Strata alias has none of, so
-  // this mirrors `TEMPLATE_EFFORTS` in llamacpp_server_provider.py; a test pins
-  // the two equal. `high` and `max` reach the engine as `xhigh`, so they are not
-  // offered as separate rungs.
-  const STRATA_EFFORTS = ['low', 'medium', 'xhigh'];
+  // The words a Strata alias's chat template takes, as the backend read them from
+  // that template (`effort_words[alias]`, with `error` when it could not). No list
+  // is kept here: one written for an earlier model offered `medium` to a model that
+  // refuses it (Mike's call, DPC Project team chat 292).
 
-  /** The Strata list. A stored value outside it (an old `high`) stays on the
-   *  list so opening the form cannot silently clear it. */
-  function strataEffortOptions(current?: string) {
-    const words = current && current !== 'off' && !STRATA_EFFORTS.includes(current)
-      ? [...STRATA_EFFORTS, current]
-      : STRATA_EFFORTS;
+  /** The model's own words, `off` aside; a stored value outside them stays on the list
+   *  so opening the form cannot silently clear it. Empty when the words were not read. */
+  function strataEffortOptions(allWords: typeof effortWords, alias: string, current?: string) {
+    const read = Array.isArray(allWords[alias]?.words);
+    const known = (allWords[alias]?.words ?? []).filter((w) => w !== 'off');
+    const fallback = allWords[alias]?.default;
+    const words = current && current !== 'off' && !known.includes(current)
+      ? [...known, current]
+      : known;
     return words.map((w) => ({
       value: w,
-      label: w + (STRATA_EFFORTS.includes(w) ? ''
-        : w === 'high' || w === 'max' ? ' — sent to the engine as xhigh'
-        : ' — not a word of the template, refused on save'),
+      label: w + (w === fallback ? ' — default for this model' : '')
+        + (known.includes(w) ? ''
+          // Unread words judge nothing: the save does not check a word then either.
+          : !read ? ' — not checked, the template was not read'
+          : (w === 'high' || w === 'max') && known.includes('xhigh') ? ' — sent to the engine as xhigh'
+          : ' — not a word of this model, refused on save'),
     }));
   }
 
   // Load config when modal opens
   $: if (open && !config) {
     loadConfig();
+  }
+
+  async function refreshEffortWords() {
+    try {
+      const result = await sendCommand('get_providers_config', {});
+      if (result.status === 'success') effortWords = result.effort_words || {};
+    } catch (error) {
+      console.error('Error reloading effort words:', error);
+    }
   }
 
   async function loadConfig() {
@@ -1336,6 +1345,9 @@
 
         // Update the displayed config
         config = JSON.parse(JSON.stringify(editedConfig));
+        // A saved alias may name another template now (a new alias, a fixed install
+        // path): its effort words are read again, not kept from when the window opened.
+        void refreshEffortWords();
 
         // Exit edit mode
         editMode = false;
@@ -1738,13 +1750,8 @@
       if (newProvider.resident_budget_gib != null) provider.resident_budget_gib = newProvider.resident_budget_gib;
     } else if (newProvider.type === 'local_whisper') {
       provider.device = 'auto';
-      provider.compile_model = true;
-      provider.use_flash_attention = false;
-      provider.chunk_length_s = 30;
-      provider.batch_size = 16;
       provider.language = 'auto';
       provider.task = 'transcribe';
-      provider.lazy_loading = true;
     } else if (newProvider.type === 'dpc_agent') {
       // dpc_agent doesn't require model - it uses the default AI provider
       // Optionally can have peer_id for remote inference
@@ -3106,13 +3113,13 @@
                             <option value={w.value}>{w.label}</option>
                           {/each}
                         </select>
-                        <p class="help-text">
-                          The level this alias asks for when neither the chat nor the agent
-                          named one — the last say before the model's own default. Leave it
-                          unset and nothing is sent, and the model applies its own default.
-                          {#if effortWords[editedConfig.providers[i].alias]}
+                        {#if effortWords[editedConfig.providers[i].alias]?.words}
+                          <p class="help-text">
+                            The level this alias asks for when neither the chat nor the agent
+                            named one — the last say before the model's own default. Leave it
+                            unset and nothing is sent, and the model applies its own default.
                             This model's chat template accepts
-                            <code>{effortWords[editedConfig.providers[i].alias].words.join(', ')}</code>
+                            <code>{effortWords[editedConfig.providers[i].alias].words?.join(', ')}</code>
                             {#if effortWords[editedConfig.providers[i].alias].default}
                               and defaults to
                               <code>{effortWords[editedConfig.providers[i].alias].default}</code>
@@ -3122,12 +3129,21 @@
                             scale — a chat header, an agent's own setting — is folded onto
                             the nearest rung this model has, or dropped with a warning when
                             it has none.
-                          {:else}
-                            This model names no words of its own, so the list above is the
-                            shared scale and the provider folds it onto whatever its model
-                            can do.
-                          {/if}
-                        </p>
+                          </p>
+                        {:else if effortWords[editedConfig.providers[i].alias]?.error}
+                          <p class="help-text warn">
+                            The effort words were not read from this model's chat template
+                            ({effortWords[editedConfig.providers[i].alias].error}).
+                            The list above is the shared scale, and the provider folds it onto
+                            whatever its model can do (leave unset and nothing is sent, so the
+                            model applies its own default).
+                          </p>
+                        {:else}
+                          <p class="help-text">
+                            The effort words are read from this model's chat template once the
+                            alias is saved; until then the list above is the shared scale.
+                          </p>
+                        {/if}
                       </div>
 
                       <div class="form-group">
@@ -3866,19 +3882,44 @@
                           value={sp.reasoning_effort ?? ''}
                           on:change={(e) => setStr(i, 'reasoning_effort', e.currentTarget.value)}
                         >
-                          <option value="">Not set — the chat template's default is sent</option>
+                          <option value="">{effortWords[editedConfig.providers[i].alias]?.default
+                            ? "Not set — the chat template's default is sent"
+                            : 'Not set — no word is sent'}</option>
                           <option value="off">Off</option>
-                          {#each strataEffortOptions(sp.reasoning_effort) as w}
+                          {#each strataEffortOptions(effortWords, editedConfig.providers[i].alias, sp.reasoning_effort) as w}
                             <option value={w.value}>{w.label}</option>
                           {/each}
                         </select>
-                        <p class="help-text">
-                          The level this alias asks for when neither the chat nor the agent named one. Unset
-                          still sends a word: Strata would fill a request without one from its own shared
-                          settings, so DPC sends the chat template's default rung (<code>xhigh</code> when the
-                          template names none). The list is the words of Strata's chat template. A word the
-                          template refuses is refused on save.
-                        </p>
+                        {#if effortWords[editedConfig.providers[i].alias]?.words}
+                          <p class="help-text">
+                            The level this alias asks for when neither the chat nor the agent named one.
+                            This model's chat template accepts
+                            <code>{effortWords[editedConfig.providers[i].alias].words?.join(', ')}</code>
+                            {#if effortWords[editedConfig.providers[i].alias].default}
+                              and defaults to <code>{effortWords[editedConfig.providers[i].alias].default}</code>
+                            {/if}
+                            — read from the template, and the list above offers exactly those.
+                            {#if effortWords[editedConfig.providers[i].alias].default}
+                              Unset sends the template's default;
+                            {:else}
+                              The template names no default DPC can read, so unset sends no word and Strata fills
+                              the call from its own shared settings;
+                            {/if}
+                            a word the template refuses is refused on save.
+                          </p>
+                        {:else if effortWords[editedConfig.providers[i].alias]?.error}
+                          <p class="help-text warn">
+                            The effort words were not read from this model's chat template
+                            ({effortWords[editedConfig.providers[i].alias].error}).
+                            No list is offered, and a call that names no word, or one the model refuses, goes
+                            out with no word: Strata then fills it from its own shared settings.
+                          </p>
+                        {:else}
+                          <p class="help-text">
+                            The effort words are read from this model's chat template once the
+                            alias is saved.
+                          </p>
+                        {/if}
                       </div>
 
                       <div class="form-group">
@@ -4218,62 +4259,14 @@
                         <label for="device-{i}">Device</label>
                         <select id="device-{i}" value={editedConfig.providers[i].device ?? 'auto'} on:change={(e) => setProviderField(i, 'device', e.currentTarget.value)}>
                           <option value="auto">Auto (detect best available)</option>
-                          <option value="mlx">MLX (Apple Silicon - M1/M2/M3/M4)</option>
                           <option value="cuda">CUDA (NVIDIA GPU)</option>
-                          <option value="mps">MPS (macOS Metal)</option>
+                          <option value="mps">Metal (Apple Silicon)</option>
+                          {#if editedConfig.providers[i].device?.trim().toLowerCase() === 'mlx'}
+                            <option value={editedConfig.providers[i].device}>MLX (runs on Metal)</option>
+                          {/if}
                           <option value="cpu">CPU</option>
                         </select>
-                        <p class="help-text">GPU recommended for fast transcription (~10-15x real-time)</p>
-                      </div>
-
-                      <div class="form-group">
-                        <label for="compile-model-{i}">
-                          <input
-                            id="compile-model-{i}"
-                            type="checkbox"
-                            bind:checked={editedConfig.providers[i].compile_model}
-                          />
-                          Enable torch.compile (4.5x speedup)
-                        </label>
-                        <p class="help-text">First transcription will be slower (model compilation)</p>
-                      </div>
-
-                      <div class="form-group">
-                        <label for="use-flash-attention-{i}">
-                          <input
-                            id="use-flash-attention-{i}"
-                            type="checkbox"
-                            bind:checked={editedConfig.providers[i].use_flash_attention}
-                          />
-                          Use Flash Attention 2 (20% speedup)
-                        </label>
-                        <p class="help-text warn">⚠️ Requires flash-attn package (difficult to install on Windows)</p>
-                      </div>
-
-                      <div class="form-group">
-                        <label for="chunk-length-{i}">Chunk Length (seconds)</label>
-                        <input
-                          id="chunk-length-{i}"
-                          type="number"
-                          bind:value={editedConfig.providers[i].chunk_length_s}
-                          placeholder="30"
-                          min="10"
-                          max="60"
-                        />
-                        <p class="help-text">Smaller = faster but less accurate for long audio</p>
-                      </div>
-
-                      <div class="form-group">
-                        <label for="batch-size-{i}">Batch Size</label>
-                        <input
-                          id="batch-size-{i}"
-                          type="number"
-                          bind:value={editedConfig.providers[i].batch_size}
-                          placeholder="16"
-                          min="1"
-                          max="32"
-                        />
-                        <p class="help-text">Higher = faster processing (more VRAM required)</p>
+                        <p class="help-text">Runs on audio.cpp with Whisper large-v3-turbo. A GPU is recommended; the processor is much slower.</p>
                       </div>
 
                       <div class="form-group">
@@ -4291,21 +4284,15 @@
                         <label for="task-{i}">Task</label>
                         <select id="task-{i}" value={editedConfig.providers[i].task ?? 'transcribe'} on:change={(e) => setProviderField(i, 'task', e.currentTarget.value)}>
                           <option value="transcribe">Transcribe (same language)</option>
-                          <option value="translate">Translate (to English)</option>
+                          {#if editedConfig.providers[i].task?.trim().toLowerCase() === 'translate'}
+                            <option value={editedConfig.providers[i].task}>Translate (no longer supported)</option>
+                          {/if}
                         </select>
                       </div>
 
-                      <div class="form-group">
-                        <label for="lazy-loading-{i}">
-                          <input
-                            id="lazy-loading-{i}"
-                            type="checkbox"
-                            bind:checked={editedConfig.providers[i].lazy_loading}
-                          />
-                          Lazy Loading (load on first use)
-                        </label>
-                        <p class="help-text">Model loads on first transcription (~3GB download)</p>
-                      </div>
+                      {#if localWhisperNote(editedConfig.providers[i])}
+                        <p class="help-text warn" data-testid="local-whisper-note">⚠️ {localWhisperNote(editedConfig.providers[i])}</p>
+                      {/if}
                     {/if}
 
                     {#if editedConfig.providers[i].type === 'gigachat'}
@@ -4552,17 +4539,11 @@
 
                     {#if provider.type === 'local_whisper'}
                       <p><strong>Device:</strong> {provider.device || 'auto'}</p>
-                      <p><strong>Torch Compile:</strong> {provider.compile_model ? 'Enabled' : 'Disabled'}</p>
-                      <p><strong>Flash Attention:</strong> {provider.use_flash_attention ? 'Enabled' : 'Disabled'}</p>
-                      {#if provider.chunk_length_s}
-                        <p><strong>Chunk Length:</strong> {provider.chunk_length_s}s</p>
-                      {/if}
-                      {#if provider.batch_size}
-                        <p><strong>Batch Size:</strong> {provider.batch_size}</p>
-                      {/if}
                       <p><strong>Language:</strong> {provider.language || 'auto'}</p>
                       <p><strong>Task:</strong> {provider.task || 'transcribe'}</p>
-                      <p><strong>Lazy Loading:</strong> {provider.lazy_loading !== false ? 'Enabled' : 'Disabled'}</p>
+                      {#if localWhisperNote(provider)}
+                        <p class="warn">⚠️ {localWhisperNote(provider)}</p>
+                      {/if}
                     {/if}
 
                     {#if provider.type === 'strata'}
@@ -4694,7 +4675,7 @@
                     newProvider.type === 'llamacpp_server' ? 'Absolute path to the .gguf model file' :
                     newProvider.type === 'strata' ? 'qwen3.8-flash-next-iq3_xxs' :
                     newProvider.type === 'openai_compatible' ? 'gpt-4o' :
-                    newProvider.type === 'local_whisper' ? 'openai/whisper-large-v3' :
+                    newProvider.type === 'local_whisper' ? 'openai/whisper-large-v3-turbo' :
                     newProvider.type === 'zai' ? 'glm-4.7' :
                     newProvider.type === 'deepseek' ? 'deepseek-v4-flash' :
                     newProvider.type === 'neuraldeep' ? 'qwen3.8-27b' :
@@ -4936,9 +4917,11 @@
               {:else if newProvider.type === 'anthropic'}
                 <p>API key will use environment variable: ANTHROPIC_API_KEY</p>
               {:else if newProvider.type === 'local_whisper'}
-                <p>Device: Auto-detect (CUDA if available)</p>
-                <p>Model will download on first use (~3GB)</p>
-                <p>GPU acceleration recommended for fast transcription</p>
+                <p>Runs on audio.cpp with Whisper large-v3-turbo, on the GPU when it can (device: auto)</p>
+                <p>DPC asks before it downloads audio.cpp and the Whisper package (about 0.9 GB)</p>
+                {#if localWhisperNote(newProvider)}
+                  <p class="warn">⚠️ {localWhisperNote(newProvider)}</p>
+                {/if}
               {:else if newProvider.type === 'gemini'}
                 <p>API key env var: GEMINI_API_KEY</p>
                 <p>Get a free key at Google AI Studio (aistudio.google.com)</p>

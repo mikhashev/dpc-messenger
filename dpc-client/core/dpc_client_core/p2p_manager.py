@@ -164,6 +164,7 @@ class PeerConnection:
         # The last LINK_PING round trip, seconds; None until one came back.
         # Kept apart from any throughput figure (managers/chunk_window.py).
         self.link_rtt_s: Optional[float] = None
+        self.supports_file_bundles: bool = False
         set_tcp_nodelay(writer)
         set_write_marks(writer)
 
@@ -332,6 +333,12 @@ def _enable_tcp_keepalive(writer: asyncio.StreamWriter) -> None:
 def _advertises_link_ping(fields: Any) -> bool:
     """A HELLO payload or HELLO_ACK says its sender answers LINK_PING (DPTP 1.13)."""
     value = fields.get("link_ping") if isinstance(fields, dict) else None
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 1
+
+
+def _advertises_file_bundles(fields: Any) -> bool:
+    """A HELLO payload or HELLO_ACK says its sender handles multi-attachment FILE_OFFERs (DPTP 1.22)."""
+    value = fields.get("file_bundles") if isinstance(fields, dict) else None
     return isinstance(value, int) and not isinstance(value, bool) and value >= 1
 
 
@@ -929,6 +936,7 @@ class P2PManager:
                 "name": self.display_name,
                 "node_id": self.node_id,  # Include actual node_id for validation
                 "link_ping": 1,  # this node answers LINK_PING (DPTP 1.13)
+                "file_bundles": 1,  # multi-attachment bundle FILE_OFFERs (DPTP 1.22)
             }
             local_addresses = self._own_local_addresses_for(peer_node_id)
             if local_addresses is not None:
@@ -936,6 +944,9 @@ class P2PManager:
             await write_message(writer, ack)
 
             peer = PeerConnection(node_id=peer_node_id, reader=reader, writer=writer, direction="in")
+            peer.supports_file_bundles = _advertises_file_bundles(payload)
+            if hasattr(self, '_core_service_ref') and self._core_service_ref:
+                self._core_service_ref.set_peer_metadata(peer_node_id, file_bundles=peer.supports_file_bundles)
 
             # Enable TCP keepalive on accepted connections to detect zombie connections.
             _enable_tcp_keepalive(writer)
@@ -1271,6 +1282,7 @@ class P2PManager:
                     "hello_preimage_version": HELLO_PREIMAGE_VERSION,
                     "hello_signature": hello_signature,
                     "link_ping": 1,  # this node answers LINK_PING (DPTP 1.13)
+                    "file_bundles": 1,  # multi-attachment bundle FILE_OFFERs (DPTP 1.22)
                 }
             }
             local_addresses = self._own_local_addresses_for(target_node_id)
@@ -1314,6 +1326,9 @@ class P2PManager:
 
             # actual_node_id is guaranteed to equal target_node_id after validation above
             peer = PeerConnection(node_id=target_node_id, reader=reader, writer=writer, direction="out")
+            peer.supports_file_bundles = _advertises_file_bundles(response)
+            if hasattr(self, '_core_service_ref') and self._core_service_ref:
+                self._core_service_ref.set_peer_metadata(target_node_id, file_bundles=peer.supports_file_bundles)
 
             # Set strategy_used for outgoing direct connections (for UI display)
             sock = writer.get_extra_info('socket')
@@ -1907,6 +1922,8 @@ class P2PManager:
             # Create WebRTC peer connection
             webrtc_peer = WebRTCPeerConnection(node_id=target_node_id, is_initiator=True)
             self._pending_webrtc[target_node_id] = webrtc_peer
+            if hasattr(self, "_core_service_ref") and self._core_service_ref:
+                self._core_service_ref.set_peer_metadata(target_node_id, file_bundles=False)
             
             # Set up ICE candidate handler
             async def handle_ice(candidate_dict):
@@ -2027,6 +2044,8 @@ class P2PManager:
         # Create WebRTC peer connection as answerer
         webrtc_peer = WebRTCPeerConnection(node_id=from_node, is_initiator=False)
         self._pending_webrtc[from_node] = webrtc_peer
+        if hasattr(self, "_core_service_ref") and self._core_service_ref:
+            self._core_service_ref.set_peer_metadata(from_node, file_bundles=False)
         
         # Set up ICE candidate handler
         async def handle_ice(candidate_dict):
@@ -2130,6 +2149,10 @@ class P2PManager:
 
             # Set strategy_used for WebRTC connections (for UI display)
             webrtc_peer.strategy_used = "hub_webrtc"
+            if not getattr(webrtc_peer, "_hello_capabilities_seen", False):
+                webrtc_peer.supports_file_bundles = False
+                if hasattr(self, '_core_service_ref') and self._core_service_ref:
+                    self._core_service_ref.set_peer_metadata(node_id, file_bundles=False)
 
             self.peers[node_id] = webrtc_peer
 

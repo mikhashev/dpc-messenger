@@ -27,9 +27,13 @@ Node, Rust and `npm install`. Then go to
 winget install Python.Python.3.12
 pip install uv
 winget install OpenJS.NodeJS.LTS
+# Needed for local voice transcription and music (edits, export, waveform):
+winget install Gyan.FFmpeg
 ```
 
-Install Rust from [rustup.rs](https://rustup.rs/) (download and run the installer).
+Open a new terminal afterwards, so that `ffmpeg` is on its `PATH`.
+
+Install Rust (1.94 or newer) from [rustup.rs](https://rustup.rs/) (download and run the installer).
 
 > **Build prerequisites (Windows):** the frontend (`npm run tauri dev`)
 > compiles Rust, which needs the **MSVC C++ Build Tools**. The rustup
@@ -50,10 +54,10 @@ cd ../ui
 npm install
 ```
 
-> **NVIDIA GPU users:** a plain `uv sync` installs no PyTorch. Local voice
-> transcription and agent memory search come with
-> `uv sync --extra voice-memory --inexact`, which installs a CUDA build of
-> PyTorch. If you have a very new card (Blackwell — RTX 50-series,
+> **NVIDIA GPU users:** a plain `uv sync` installs no PyTorch. Agent memory
+> search comes with `uv sync --extra voice-memory --inexact`, which installs a
+> CUDA build of PyTorch; local voice transcription needs no PyTorch (see
+> [First run](#first-run-model-downloads)). If you have a very new card (Blackwell — RTX 50-series,
 > RTX PRO 4500, etc.) and later see a `sm_120 is not compatible` warning, see
 > [GPU acceleration](#gpu-acceleration) below for the one-line fix.
 
@@ -90,6 +94,8 @@ brew install python@3.12
 pip3 install uv
 brew install node
 brew install rustup && rustup-init
+# Needed for local voice transcription and music (edits, export, waveform):
+brew install ffmpeg
 ```
 
 ### Step 2: Clone and install
@@ -141,18 +147,25 @@ sudo apt install -y nodejs
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 # The system libraries Tauri 2 builds the desktop window against (WebKitGTK and the rest):
 sudo apt install libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev \
-  libayatana-appindicator3-dev librsvg2-dev
+  libayatana-appindicator3-dev librsvg2-dev libdbus-1-dev
 # The media plugins WebKitGTK plays voice messages and music through in the window. Without
 # them the terminal prints "WebKit wasn't able to find a WebVTT encoder" and "GStreamer element
 # fakevideosink not found". A backend-only node needs none of them.
 sudo apt install gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-pulseaudio
+# Needed for local voice transcription and music (edits, export, waveform): ffmpeg, and the
+# libraries of the audio.cpp server (libvulkan1 only to run it on an NVIDIA card):
+sudo apt install ffmpeg libgomp1 libvulkan1
 ```
+
+DPC's audio.cpp server, which runs local voice transcription and the music models, needs
+glibc 2.38 or newer: Ubuntu 24.04, Debian 13, Fedora 39 (`ldd --version` prints yours). On an
+older system those features need another way: see [First run](#first-run-model-downloads).
 
 The UI needs Node 20 or newer (`node --version`). Ubuntu 24.04's own `nodejs` package is
 18, which `npm install` warns about (`EBADENGINE`) and the UI tests do not run on; the
 NodeSource lines above install Node 22 LTS with npm. A backend-only node needs none of Node,
 Rust or the Tauri libraries. The first `npm run tauri dev` compiles the Rust shell, which takes
-minutes once; a build that stops at `webkit2gtk-sys`, `javascriptcore` or `openssl-sys` lacks
+minutes once; a build that stops at `webkit2gtk-sys`, `javascriptcore`, `libdbus-sys` or `openssl-sys` lacks
 the libraries above.
 
 Voice recording requires:
@@ -167,7 +180,7 @@ git clone https://github.com/mikhashev/dpc-messenger.git
 cd dpc-messenger
 
 cd dpc-client/core
-uv sync          # the base install; voice and memory search: uv sync --extra voice-memory --inexact
+uv sync          # the base install; agent memory search: uv sync --extra voice-memory --inexact
 
 cd ../ui
 npm install
@@ -205,6 +218,29 @@ the screen is on an Intel GPU while an NVIDIA GPU is present, or the screen is o
 of generation 7.5 (Haswell) or older. The terminal shows one line saying what was decided and
 why. A value you set yourself wins: `WEBKIT_DISABLE_COMPOSITING_MODE=0 npm run tauri dev`
 keeps GPU rendering, and `=1` forces the CPU.
+
+---
+
+## Updating an existing copy
+
+The desktop window needs **Rust 1.94 or newer** (`rustc --version`). After a `git pull`, with
+DPC stopped:
+
+```bash
+rustup update stable
+
+cd dpc-client/core
+uv sync --inexact     # --inexact keeps the extras you installed
+
+cd ../ui
+npm install
+```
+
+Then start both terminals as usual. On Linux, run the `apt install` lines of
+[Step 1](#linux) again too: a release can need a new system library. Skipped steps show as
+`rustc … is not supported by the following packages` (Rust is too old) and `Found version
+mismatched Tauri packages` (`npm install` was not run). A backend-only node needs only the
+`uv sync` line.
 
 ---
 
@@ -386,8 +422,8 @@ If you cannot meet this, stop here: the steps below will not produce a working s
 ### Footprint
 
 This role does not use torch, transformers, sentence-transformers or faiss, and a plain
-`uv sync` no longer installs them: they sit in the optional `voice-memory` extra (local
-Whisper voice transcription and agent memory search). The default install is the size
+`uv sync` no longer installs them: they sit in the optional `voice-memory` extra (agent
+memory search). The default install is the size
 of the rest of the client.
 
 ---
@@ -395,8 +431,9 @@ of the rest of the client.
 ## First run: model downloads
 
 DPC does not download these models on its own. Agent memory needs an embedding
-model (`BAAI/bge-m3`, ~2.3 GB) and voice transcription needs Whisper
-(`openai/whisper-large-v3-turbo`, ~1.6 GB). When one is missing, the
+model (`BAAI/bge-m3`, ~2.3 GB). Local voice transcription needs the audio.cpp server
+(0.05 to 0.86 GB, by platform), its Whisper large-v3-turbo package (0.93 GB) and
+[ffmpeg](https://ffmpeg.org/) on `PATH`; it needs no extra. When a download is missing, the
 app opens a **Download Required** dialog that names the model, says what
 it is for and how large it is, and shows where it will be stored. Choose
 **Download**, **Not now**, or **Don't remind me**. The dialog is asked
@@ -406,9 +443,17 @@ a progress bar, so the app stays usable.
 Until you agree, the feature that needs the model stays off: memory
 search reports that it is unavailable and Active Recall is skipped (for
 Whisper, voice messages are not transcribed). Nothing hangs and nothing
-is fetched behind your back. After the download the model is cached in
-`~/.cache/huggingface/` and reused, so you answer **once**; downloading
-needs an internet connection.
+is fetched behind your back. After the download the model is kept (`bge-m3` in
+`~/.cache/huggingface/`, the audio.cpp files under `~/.dpc/`) and reused, so you answer
+**once**; downloading needs an internet connection. A Whisper model an earlier DPC put in
+`~/.cache/huggingface/` is no longer used, and DPC does not delete it.
+
+audio.cpp has no DPC build for some machines: Windows on ARM, Linux on ARM, and Linux with a
+glibc older than 2.38 (before Ubuntu 24.04, Debian 13 or Fedora 39). There the app gives the
+reason instead of a download. You can upgrade the system (older Linux), build audio.cpp yourself
+and name it in `[music] audiocpp_binary`, or, for voice messages, choose a cloud or a peer's
+voice provider. The builds and what each needs are in the table under "DPC's own audio.cpp
+server" in [CONFIGURATION.md](./docs/CONFIGURATION.md#notes-that-do-not-belong-to-a-single-key).
 
 ---
 
@@ -416,10 +461,18 @@ needs an internet connection.
 
 PyTorch is installed by the optional `voice-memory` extra
 (`uv sync --extra voice-memory --inexact`), which brings a CUDA build for
-NVIDIA GPUs (used for local Whisper transcription and agent-memory embeddings).
+NVIDIA GPUs (used for agent-memory embeddings).
 No NVIDIA GPU? The app still runs — PyTorch falls back to CPU, just slower.
-Without the extra there is no PyTorch and those two features are off; the
-backend says so once in its log at start.
+Without the extra there is no PyTorch and memory search is off; the
+backend says so once in its log at start. Local Whisper runs on audio.cpp, which
+brings its own CUDA, Vulkan or Metal and uses no PyTorch.
+
+**audio.cpp on an NVIDIA card (local voice transcription, music):** on Windows its CUDA build
+needs an RTX 20 series card or newer **and** NVIDIA driver 580 or newer. With an older card or
+driver it runs on the CPU, which is much slower, and the log says `audio.cpp runs on the CPU`
+with the reason; if only the driver is old, update it and restart DPC. On Linux it uses the
+card through Vulkan (`libvulkan1`). The table for every platform is under "DPC's own
+audio.cpp server" in [CONFIGURATION.md](./docs/CONFIGURATION.md#notes-that-do-not-belong-to-a-single-key).
 
 **Troubleshooting — `NVIDIA ... with CUDA capability sm_120 is not
 compatible` or `no kernel image is available for execution on the
@@ -444,20 +497,16 @@ cd dpc-client/core
 uv pip install torch --index-url https://download.pytorch.org/whl/rocm6.2
 ```
 
-**Apple Silicon (M1/M2/M3/M4) — MLX:** GPU-accelerated local Whisper through MLX is the
-optional `mlx` extra (`mlx>=0.4.0`, `mlx-whisper>=0.2.0`), off by default. Add it with
-`uv sync --extra mlx --inexact`, or take it with `uv sync --all-extras`: its lines carry
-`sys_platform == 'darwin' and platform_machine == 'arm64'`, so it installs on Apple Silicon
-and is skipped on Windows, Linux and Intel macOS. Without it the client falls back to an
-OpenAI-compatible transcription API or skips transcription. An older note put its size at
-about 500 MB; that figure has not been re-measured.
+**Apple Silicon (M1/M2/M3/M4):** local Whisper runs on audio.cpp's Metal build, downloaded from
+the app like on any other machine; no extra is needed and the former `mlx` extra is gone. That
+build is cross-compiled and has not yet been run on a real Mac.
 
 ---
 
 ## Optional features
 
 The default `uv sync` is lean: it does not install the machine-learning stack
-(torch, transformers, sentence-transformers, faiss, librosa), which is the
+(torch, transformers, sentence-transformers, faiss), which is the
 `voice-memory` extra below. Extras add optional capabilities and can be enabled at any
 time. (Before the extra existed the default install carried that stack: about 3.0 GB
 to download on Windows, 4.2 GB on Linux, measured 2026-10-31.)
@@ -475,12 +524,11 @@ uv sync --all-extras
 
 | Extra | What it adds |
 |---|---|
-| `voice-memory` | torch, transformers, sentence-transformers, faiss, librosa — local Whisper voice transcription and agent memory search (bge-m3). Needs `uv`: a packaged app without it cannot add this |
+| `voice-memory` | torch, transformers, sentence-transformers, faiss — agent memory search (bge-m3). Local voice transcription no longer needs it. Needs `uv`: a packaged app without it cannot add this |
 | `browser` | camoufox — headless browser tool for agents |
 | `graph-grafeo` | grafeo 0.5.42 — the Grafeo graph store and retrieval backend (`[knowledge_graph] backend = grafeo`) |
 | `graph-ner` | gliner — named-entity extraction (includes `voice-memory`, gliner runs on torch) |
 | `pdf` | pypdfium2 — PDF reading for `read_document` |
-| `mlx` | macOS Apple Silicon only — GPU Whisper via MLX |
 
 `--all-extras` replaced a hand-written list of `--extra` flags in the developer notes on
 2026-09-18. The list had fallen behind `pyproject.toml` — it named three extras where six
@@ -494,7 +542,7 @@ on an untested OS. An extra that is not declared is not ignored: uv refuses with
 > itself is a separate one-time download, pinned to release `v152.0.4-beta.28`
 > (the dialog shows its size for this platform). The first browser tool call that
 > needs it is refused and the app offers the download in the same dialog it
-> uses for the Whisper model, with a progress bar. A browser already installed
+> uses for a model, with a progress bar. A browser already installed
 > by other means keeps working while the camoufox package supports its
 > version. `uv run camoufox fetch` is not the supported path: it installs the
 > package's newest release over the pinned one, which only the backend's start
@@ -695,13 +743,18 @@ machine, with the Firewall deciding what it can and cannot see.
 
 ## Next steps
 
-Once your agent is answering, these guides go deeper on what it can
-do:
+Once your agent is answering, start here:
+
+- **[Working on a project → `docs/TEAM_WORKFLOW.md`](./docs/TEAM_WORKFLOW.md)** — run a project in DPC, alone or with a team: which chat to use, how to work in sessions, how to keep what was learned
+
+These guides go deeper on what the agent can do:
 
 - **[Agent reference → `docs/agent/DPC_AGENT_GUIDE.md`](./docs/agent/DPC_AGENT_GUIDE.md)** — tools, profiles, storage, troubleshooting
 - **[Skills → `docs/agent/DPC_AGENT_SKILLS.md`](./docs/agent/DPC_AGENT_SKILLS.md)** — teach the agent multi-step strategies
 - **[Telegram → `docs/agent/DPC_AGENT_TELEGRAM.md`](./docs/agent/DPC_AGENT_TELEGRAM.md)** — talk to your agent from Telegram
 - **[External agent (Claude Code or any harness) → `docs/agent/EXTERNAL_HARNESS_INTEGRATION_GUIDE.md`](./docs/agent/EXTERNAL_HARNESS_INTEGRATION_GUIDE.md)** — connect an external agent as a second participant in the same chat
+- **[Music → `docs/agent/DPC_AGENT_MUSIC.md`](./docs/agent/DPC_AGENT_MUSIC.md)** — music generation and agent tools
+- **[ComfyUI → `docs/agent/DPC_AGENT_COMFYUI.md`](./docs/agent/DPC_AGENT_COMFYUI.md)** — ComfyUI image workflow integration
 
 ---
 

@@ -57,56 +57,63 @@ export function appendToChatDraft(
     };
 }
 
-export interface ParkedComposerAttachments<I = unknown, F = unknown, V = unknown> {
+export interface ParkedComposerAttachments<I = unknown, F = unknown, V = unknown, A = unknown> {
     pendingImage: I | null;
     describeForAgents: boolean;
     pendingFile: F | null;
     voicePreview: V | null;
+    pendingAttachments?: A[];
 }
 
-export interface ChatComposerAttachmentsState<I = unknown, F = unknown, V = unknown> {
-    parked: Map<string, ParkedComposerAttachments<I, F, V>>;
+export interface ChatComposerAttachmentsState<I = unknown, F = unknown, V = unknown, A = unknown> {
+    parked: Map<string, ParkedComposerAttachments<I, F, V, A>>;
     pendingImage: I | null;
     describeForAgents: boolean;
     pendingFile: F | null;
     voicePreview: V | null;
+    pendingAttachments?: A[];
 }
 
-function emptyParkedAttachments<I, F, V>(): ParkedComposerAttachments<I, F, V> {
+function emptyParkedAttachments<I, F, V, A = unknown>(): ParkedComposerAttachments<I, F, V, A> {
     return {
         pendingImage: null,
         describeForAgents: false,
         pendingFile: null,
         voicePreview: null,
+        pendingAttachments: [],
     };
 }
 
 /** Whether a parked attachment slot holds anything worth keeping. */
-export function hasAnyParkedAttachment<I, F, V>(entry: ParkedComposerAttachments<I, F, V>): boolean {
+export function hasAnyParkedAttachment<I, F, V, A = unknown>(entry: ParkedComposerAttachments<I, F, V, A>): boolean {
     return (
         entry.pendingImage !== null
         || entry.pendingFile !== null
         || entry.voicePreview !== null
         || entry.describeForAgents
+        || (entry.pendingAttachments?.length ?? 0) > 0
     );
 }
 
 /**
- * Park the outgoing chat's composer attachments (pasted image, picked file, voice preview)
- * and restore the incoming chat's parked ones, removing the restored entry so live state
- * remains the single owner while that chat is active.
+ * Park the outgoing chat's composer attachments (ordered attachment list, pasted image,
+ * picked file, voice preview) and restore the incoming chat's parked ones, removing
+ * the restored entry so live state remains the single owner while that chat is active.
  */
-export function switchChatAttachments<I, F, V>(
-    state: ChatComposerAttachmentsState<I, F, V>,
+export function switchChatAttachments<I, F, V, A = unknown>(
+    state: ChatComposerAttachmentsState<I, F, V, A>,
     fromChatId: string,
     toChatId: string,
-): ChatComposerAttachmentsState<I, F, V> {
+): ChatComposerAttachmentsState<I, F, V, A> {
     const next = new Map(state.parked);
-    const outgoing: ParkedComposerAttachments<I, F, V> = {
+    const outgoing: ParkedComposerAttachments<I, F, V, A> = {
         pendingImage: state.pendingImage,
         describeForAgents: state.describeForAgents,
         pendingFile: state.pendingFile,
         voicePreview: state.voicePreview,
+        ...(state.pendingAttachments && state.pendingAttachments.length > 0
+            ? { pendingAttachments: state.pendingAttachments }
+            : {}),
     };
     if (hasAnyParkedAttachment(outgoing)) {
         next.set(fromChatId, outgoing);
@@ -122,6 +129,7 @@ export function switchChatAttachments<I, F, V>(
         describeForAgents: incoming?.describeForAgents ?? false,
         pendingFile: incoming?.pendingFile ?? null,
         voicePreview: incoming?.voicePreview ?? null,
+        pendingAttachments: incoming?.pendingAttachments ?? [],
     };
 }
 
@@ -130,15 +138,16 @@ export function switchChatAttachments<I, F, V>(
  * after switching away. Clears `pendingFile` and resets `describeForAgents` like `setPendingImage`,
  * while preserving any parked `voicePreview`.
  */
-export function parkImageInChat<I, F, V>(
-    parked: Map<string, ParkedComposerAttachments<I, F, V>>,
+export function parkImageInChat<I, F, V, A = unknown>(
+    parked: Map<string, ParkedComposerAttachments<I, F, V, A>>,
     chatId: string,
     image: I,
-): Map<string, ParkedComposerAttachments<I, F, V>> {
-    const existing = parked.get(chatId) ?? emptyParkedAttachments<I, F, V>();
+): Map<string, ParkedComposerAttachments<I, F, V, A>> {
+    const existing = parked.get(chatId) ?? emptyParkedAttachments<I, F, V, A>();
     const next = new Map(parked);
+    const { pendingAttachments: _drop, ...rest } = existing;
     next.set(chatId, {
-        ...existing,
+        ...rest,
         pendingImage: image,
         describeForAgents: false,
         pendingFile: null,
@@ -146,15 +155,67 @@ export function parkImageInChat<I, F, V>(
     return next;
 }
 
+/** Append composer attachments into a parked chat's slot up to `cap`, returning skipped count. */
+export function parkAttachmentsInChat<I, F, V, A = unknown>(
+    parked: Map<string, ParkedComposerAttachments<I, F, V, A>>,
+    chatId: string,
+    incoming: ReadonlyArray<A>,
+    cap: number = 10,
+): { parked: Map<string, ParkedComposerAttachments<I, F, V, A>>; added: number; truncated: number } {
+    const existing = parked.get(chatId) ?? emptyParkedAttachments<I, F, V, A>();
+    const prevList = existing.pendingAttachments ?? [];
+    const room = Math.max(0, cap - prevList.length);
+    const toAdd = incoming.slice(0, room);
+    const truncated = Math.max(0, incoming.length - toAdd.length);
+    if (toAdd.length === 0) {
+        return { parked, added: 0, truncated };
+    }
+    const next = new Map(parked);
+    next.set(chatId, {
+        ...existing,
+        pendingAttachments: [...prevList, ...toAdd],
+    });
+    return { parked: next, added: toAdd.length, truncated };
+}
+
+/** Remove exact object references from a parked chat's `pendingAttachments` list. */
+export function clearParkedAttachments<I, F, V, A = unknown>(
+    parked: Map<string, ParkedComposerAttachments<I, F, V, A>>,
+    chatId: string,
+    items: ReadonlyArray<A>,
+    resetDescribe: boolean = false,
+): Map<string, ParkedComposerAttachments<I, F, V, A>> {
+    const existing = parked.get(chatId);
+    const prev = existing?.pendingAttachments;
+    if (!existing || !prev?.length || !items.length) return parked;
+    const itemSet = new Set(items);
+    const remaining = prev.filter((item) => !itemSet.has(item));
+    if (remaining.length === prev.length) return parked;
+    const updated: ParkedComposerAttachments<I, F, V, A> = {
+        ...existing,
+        pendingAttachments: remaining,
+        ...(resetDescribe && !remaining.some((it: any) =>
+            it?.kind === 'image' || /\.(png|jpe?g|webp|gif|bmp)$/i.test(String(it?.file?.fileName ?? it?.file?.filename ?? ''))
+        ) ? { describeForAgents: false } : {}),
+    };
+    const next = new Map(parked);
+    if (hasAnyParkedAttachment(updated)) {
+        next.set(chatId, updated);
+    } else {
+        next.delete(chatId);
+    }
+    return next;
+}
+
 /** Clear `file` from a parked chat's slot only if that exact object is still held there. */
-export function clearParkedFile<I, F, V>(
-    parked: Map<string, ParkedComposerAttachments<I, F, V>>,
+export function clearParkedFile<I, F, V, A = unknown>(
+    parked: Map<string, ParkedComposerAttachments<I, F, V, A>>,
     chatId: string,
     file: F,
-): Map<string, ParkedComposerAttachments<I, F, V>> {
+): Map<string, ParkedComposerAttachments<I, F, V, A>> {
     const existing = parked.get(chatId);
     if (!existing || existing.pendingFile !== file) return parked;
-    const updated: ParkedComposerAttachments<I, F, V> = { ...existing, pendingFile: null };
+    const updated: ParkedComposerAttachments<I, F, V, A> = { ...existing, pendingFile: null };
     const next = new Map(parked);
     if (hasAnyParkedAttachment(updated)) {
         next.set(chatId, updated);
@@ -165,8 +226,8 @@ export function clearParkedFile<I, F, V>(
 }
 
 /** Whether `preview` is currently parked under `chatId`. */
-export function hasParkedVoicePreview<I, F, V>(
-    parked: Map<string, ParkedComposerAttachments<I, F, V>>,
+export function hasParkedVoicePreview<I, F, V, A = unknown>(
+    parked: Map<string, ParkedComposerAttachments<I, F, V, A>>,
     chatId: string,
     preview: V,
 ): boolean {
@@ -174,14 +235,14 @@ export function hasParkedVoicePreview<I, F, V>(
 }
 
 /** Clear `preview` from a parked chat's slot only if that exact object is still held there. */
-export function clearParkedVoicePreview<I, F, V>(
-    parked: Map<string, ParkedComposerAttachments<I, F, V>>,
+export function clearParkedVoicePreview<I, F, V, A = unknown>(
+    parked: Map<string, ParkedComposerAttachments<I, F, V, A>>,
     chatId: string,
     preview: V,
-): Map<string, ParkedComposerAttachments<I, F, V>> {
+): Map<string, ParkedComposerAttachments<I, F, V, A>> {
     const existing = parked.get(chatId);
     if (!existing || existing.voicePreview !== preview) return parked;
-    const updated: ParkedComposerAttachments<I, F, V> = { ...existing, voicePreview: null };
+    const updated: ParkedComposerAttachments<I, F, V, A> = { ...existing, voicePreview: null };
     const next = new Map(parked);
     if (hasAnyParkedAttachment(updated)) {
         next.set(chatId, updated);
@@ -192,8 +253,8 @@ export function clearParkedVoicePreview<I, F, V>(
 }
 
 /** Collect every parked voice preview across all chats (for cleanup on destroy). */
-export function collectParkedVoicePreviews<I, F, V>(
-    parked: Map<string, ParkedComposerAttachments<I, F, V>>,
+export function collectParkedVoicePreviews<I, F, V, A = unknown>(
+    parked: Map<string, ParkedComposerAttachments<I, F, V, A>>,
 ): V[] {
     const previews: V[] = [];
     for (const entry of parked.values()) {
@@ -210,17 +271,17 @@ export function collectParkedVoicePreviews<I, F, V>(
  * Returns `restored: false` without mutating state when a newer recording already
  * sits in that chat's slot.
  */
-export function restoreVoicePreviewToChat<I, F, V>(
+export function restoreVoicePreviewToChat<I, F, V, A = unknown>(
     state: {
         activeChatId: string;
         voicePreview: V | null;
-        parked: Map<string, ParkedComposerAttachments<I, F, V>>;
+        parked: Map<string, ParkedComposerAttachments<I, F, V, A>>;
     },
     chatId: string,
     preview: V,
 ): {
     voicePreview: V | null;
-    parked: Map<string, ParkedComposerAttachments<I, F, V>>;
+    parked: Map<string, ParkedComposerAttachments<I, F, V, A>>;
     restored: boolean;
 } {
     if (chatId === state.activeChatId) {
@@ -235,7 +296,7 @@ export function restoreVoicePreviewToChat<I, F, V>(
     }
     const next = new Map(state.parked);
     next.set(chatId, {
-        ...(existing ?? emptyParkedAttachments<I, F, V>()),
+        ...(existing ?? emptyParkedAttachments<I, F, V, A>()),
         voicePreview: preview,
     });
     return { voicePreview: state.voicePreview, parked: next, restored: true };

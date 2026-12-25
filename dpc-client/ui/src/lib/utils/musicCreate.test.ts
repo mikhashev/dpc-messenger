@@ -54,6 +54,7 @@ import {
     takeQaBadge,
     upsertJob,
     validateFromTextForm,
+    buildCreateRequest,
     instrumentalChoiceText,
     jobVoiceName,
     configuredDefaultEngineOf,
@@ -314,15 +315,15 @@ describe('the form mirrors the core limits', () => {
 describe('the YuE2 short-cap warning is an estimate from the sung lines', () => {
     const lyrics = '[verse]\none\ntwo\n\n[chorus]\nthree\nfour\nfive\nsix\n';
 
-    it('about 10 s per sung line plus a 20 s intro; tags and blank lines do not count', () => {
-        expect(estimateYue2Seconds(lyrics)).toBe(80);
-        expect(estimateYue2Seconds('')).toBe(20);
+    it('about 8 s per sung line plus a 25 s intro; tags and blank lines do not count', () => {
+        expect(estimateYue2Seconds(lyrics)).toBe(73);
+        expect(estimateYue2Seconds('')).toBe(25);
         expect(estimateYue2Seconds('a\r\nb', 12, 15)).toBe(39);
     });
 
     it('warns when the cap is under the estimate, and says it is an estimate', () => {
         const w = shortCapWarning({ engine: 'yue2', lyrics, instrumental: false, duration: 30 });
-        expect(w).toMatch(/estimate: about 80 s/);
+        expect(w).toMatch(/estimate: about 73 s/);
         expect(w).toMatch(/30 s looks short/);
         expect(shortCapWarning({ engine: 'yue2', lyrics, instrumental: false, duration: 180 })).toBe('');
         expect(shortCapWarning({ engine: 'acestep', lyrics, instrumental: false, duration: 30 })).toBe('');
@@ -565,12 +566,12 @@ describe('an Instrumental job on YuE2 says which engine and adapter it will use'
     it('names the adapter and the fallback when the adapter is installed', () => {
         const text = instrumentalChoiceText({ engine: 'yue2', instrumental: true }, withAdapter);
         expect(text).toContain(INST);
-        expect(text).toContain('acestep.cpp makes it instead');
+        expect(text).toContain('ACE-Step 1.5 (audio.cpp) makes it instead');
     });
 
-    it('says the job goes to acestep.cpp, and why, when the adapter is missing', () => {
+    it('says the job goes to ACE-Step 1.5 (audio.cpp), and why, when the adapter is missing', () => {
         expect(instrumentalChoiceText({ engine: 'yue2', instrumental: true }, withoutAdapter))
-            .toBe(`Runs on acestep.cpp instead of YuE2: the YuE2 instrumental adapter ${INST} is not installed.`);
+            .toBe(`Runs on ACE-Step 1.5 (audio.cpp) instead of YuE2: the YuE2 instrumental adapter ${INST} is not installed.`);
     });
 
     it('says nothing for a song, for acestep, or when the core names no rule', () => {
@@ -892,5 +893,29 @@ describe('Create lists every song and edit job type (not just generate_from_text
         expect(jobTypeLabel({ type: 'generate_from_lyrics' })).toBe('From lyrics');
         expect(jobTypeLabel({ type: 'generate_from_text' })).toBe('');
         expect(jobTypeLabel({ type: 'edit' })).toBe('');
+    });
+});
+
+describe('Instrumental omits voice adapter from proposed params and request metadata', () => {
+    it('omits adapters and voice fields even when a voice was selected first', () => {
+        const form = {
+            ...emptyFromTextForm(DEFAULT_FROM_TEXT_LIMITS, 'yue2'),
+            backbone: 'stock',
+            voice: 'voice-ru-f-contralto-167',
+            voiceMusic: '0.8',
+            voiceSound: '0.6',
+            instrumental: true,
+            style: 'ambient synth',
+        };
+        const checked = validateFromTextForm(form);
+        expect(checked.ok).toBe(true);
+        if (checked.ok) {
+            expect(checked.params.lyrics).toBeNull();
+            expect(checked.params.adapters).toBeUndefined();
+        }
+        const req = buildCreateRequest(form);
+        expect(req.form?.voice).toBeUndefined();
+        expect(req.form?.voice_music).toBeUndefined();
+        expect(req.form?.voice_sound).toBeUndefined();
     });
 });

@@ -12,14 +12,11 @@ library.
 `fix_seam` a window of at least `FIX_SEAM_WINDOW_S` around the seam). `params.splice_bounds` is where the
 take joins the source (null = the allowed zone). intent ⊆ splice bounds ⊆ allowed zone.
 
-**regenerate_region / fix_seam: acestep.cpp repaint.** acestep.cpp's `ace-server` serves repaint
-(`POST /synth` multipart, part `request` with `task_type: "repaint"`, `repainting_start` /
-`repainting_end` in seconds, part `audio` the source; tools/ace-server.cpp `handle_synth`,
-src/pipeline-synth.cpp `run_repaint`). The engine regenerates whole 25 Hz latent frames
+**regenerate_region / fix_seam: ACE-Step 1.5 Turbo repaint on audio.cpp.** audio.cpp serves repaint
+(`POST /v1/tasks/run`, `task_route: "repaint"`, `repaint_start` / `repaint_end` in seconds,
+`request.audio` the source). The engine regenerates whole 25 Hz latent frames
 (1920 samples at 48 kHz), so the window sent is the allowed zone widened to that grid
-(`engine_window`). It answers wav32 so the server does not peak-normalise the output
-(ace-server.cpp `synth_worker`: `audio_normalize` is skipped for `WAV_F32`), which would change the level
-of the whole file against the source. **Forge's option A** (SPEC §4): the runner splices only the
+(`engine_window`). **Forge's option A** (SPEC §4): the runner splices only the
 splice bounds of the engine's output back into the control, so the take is the control's length by
 construction and everything outside the splice bounds is the control's samples, unchanged.
 
@@ -100,7 +97,6 @@ JUMP_WINDOW_MS = 20.0             # SPEC §8: RMS of 20 ms before vs 20 ms after
 CLICK_SPAN_MS = 10.0
 LOCAL_WINDOW_MS = 250.0
 
-ENGINE_OUTPUT_FORMAT = "wav32"    # float: ace-server skips its peak normalisation for it
 CONTROL_FORMAT = "wav s24 48 kHz stereo"
 
 _PARAM_KEYS = ("engine", "takes", "seed", "allowed_zone", "splice_bounds", "crossfade_ms", "caption", "lyrics",
@@ -157,7 +153,7 @@ def normalize_params_edit(action: str, params: Any, region: Any, *, duration_s: 
         raise EditError("params must be an object", "params")
     extra = sorted(set(params) - set(_PARAM_KEYS) - set(_SOURCE_KEYS))
     if extra:
-        raise EditError(f"params has undeclared key(s) for an edit: {', '.join(extra)}", extra[0])
+        raise EditError(f"unknown param(s) for edit: {', '.join(extra)}", extra[0])
     intent = _range(region, "region")
     if intent is None:
         raise EditError("an edit job needs a region {t_start, t_end}", "region")
@@ -339,22 +335,6 @@ def engine_window(allowed: Tuple[float, float], control_frames: int, rate: int =
     sent_end = min(round(f1 / GRID_HZ + WINDOW_NUDGE_S, 4), source_s)
     return EngineWindow(f0, f1, round(f0 / GRID_HZ + WINDOW_NUDGE_S, 4), sent_end,
                         clamped_to_source=wanted > whole)
-
-
-def build_repaint_request(*, caption: str, lyrics: str, window: EngineWindow, seed: int, takes: int,
-                          inference_steps: int, synth_model: str, vae: str,
-                          vocal_language: Optional[str] = None) -> bytes:
-    """The `request` part of acestep.cpp's `/synth` multipart for a repaint (ARCHITECTURE.md "Repaint";
-    request.cpp field names). One request with `synth_batch_size` = the takes: the source is shared by
-    the batch (ace-server.cpp `handle_synth`) and variant i gets seed + i (`synth_worker`)."""
-    import json
-    req = {"task_type": "repaint", "caption": caption, "lyrics": lyrics,
-           "repainting_start": window.sent_start_s, "repainting_end": window.sent_end_s,
-           "seed": int(seed), "synth_batch_size": int(takes), "inference_steps": int(inference_steps),
-           "output_format": ENGINE_OUTPUT_FORMAT, "synth_model": synth_model, "vae": vae}
-    if vocal_language:
-        req["vocal_language"] = vocal_language
-    return json.dumps(req, ensure_ascii=False).encode("utf-8")
 
 
 # -- WAV in and out ------------------------------------------------------------------------

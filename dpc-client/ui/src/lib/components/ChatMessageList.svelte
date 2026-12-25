@@ -8,10 +8,11 @@
   import ThinkingBlock from './ThinkingBlock.svelte';
   import { showsThinkingBlock } from '$lib/utils/thinkingVisibility';
   import AgentProgressCollapsible from './AgentProgressCollapsible.svelte';
-  import { agentLiveTools, agentLiveAgentIds, agentStopNotes, blockedNodeIds, attachmentRequests, activeFileTransfers, sendCommand, rejectedRecords, rejectedRecordsMeta } from '$lib/coreService';
+  import { agentLiveTools, agentLiveAgentIds, agentStopNotes, blockedNodeIds, attachmentRequests, activeFileTransfers, nodeStatus, sendAttachmentsAgain, sendCommand, rejectedRecords, rejectedRecordsMeta } from '$lib/coreService';
   import {
     isMissingHere, showsRequestButton, requestKey, requestStatusText, requestFromAnswer,
   } from '$lib/utils/attachmentRequest';
+  import { sentStatusText, showsSendAgain, undeliveredMembers, undeliveredTo } from '$lib/utils/sentFileStatus';
   import { foldBlockedRuns, isBlockedAuthor, blockedRunLabel } from '$lib/utils/blockedRuns';
   import { dedupeMessagesById, formatDedupeDrop } from '$lib/utils/messageMapper';
   import { verdictNote } from '$lib/utils/messageVerdict';
@@ -19,7 +20,11 @@
   import type { Message, Mention, RejectedRecord } from '$lib/types.js';
   import { revealItemInDir } from '@tauri-apps/plugin-opener';
   import { revealInFolder } from '$lib/utils/revealInFolder';
-  import { playsInline, knownDurationSeconds, isAttachmentPlaceholderText } from '$lib/utils/pendingAttachment';
+  import {
+    playsInline, previewsImageInline, knownDurationSeconds, isAttachmentPlaceholderText,
+  } from '$lib/utils/pendingAttachment';
+  import { stripPerImageVlBlocks } from '$lib/utils/liveBundleMerge';
+  import { imageVlBadge, isForeignMessage, isImageLikeAttachment, showsVisionResult } from '$lib/utils/imageVlStatus';
   import {
     audioMetaParts, attachmentCaption, musicTrackIdOf, showsOpenInPlayer, renderableAttachments,
   } from '$lib/utils/musicAttachment';
@@ -71,6 +76,37 @@
     // An event may already have moved the request on (receiving): keep that.
     const now = $attachmentRequests.get(key);
     if (next.state !== 'requesting' || !now || now.state === 'requesting') setState({ ...now, ...next });
+  }
+
+  // Files of a message this node sent: what became of each, and "Send again".
+  let connectedPeers = $derived(new Set($nodeStatus?.p2p_peers ?? []));
+  let sendAgainErrors = $state<Record<string, string>>({});
+
+  function sentPercent(attachment: { transfer_id?: string }): number | undefined {
+    const row = attachment.transfer_id ? $activeFileTransfers.get(attachment.transfer_id) : undefined;
+    return row?.direction === 'upload' ? row.progress : undefined;
+  }
+
+  /** The files of the message "Send again" could offer now. */
+  function againIndexes(msg: Message): number[] {
+    return (msg.attachments ?? []).flatMap((a, i) =>
+      a && showsSendAgain(a, conversationId) && undeliveredTo(a, conversationId).some((id) => connectedPeers.has(id)) ? [i] : []);
+  }
+
+  async function sendAgain(messageId: string, indexes: number[]) {
+    let error = '';
+    try {
+      const answer = await sendAttachmentsAgain(conversationId, messageId, indexes);
+      if (answer?.status !== 'sending') error = answer?.message || 'Could not send again';
+    } catch (e) {
+      error = e instanceof Error ? e.message : String(e);
+    }
+    const next = { ...sendAgainErrors };
+    for (const index of indexes) {
+      if (error) next[`${messageId}:${index}`] = error;
+      else delete next[`${messageId}:${index}`];
+    }
+    sendAgainErrors = next;
   }
 
   // Whose agent ran these calls. A tool call carries its input, its full
@@ -430,6 +466,36 @@
   </div>
 {/snippet}
 
+<!-- Under a file of a message this node sent: the group members who did not get it, and
+     "Send again". An image or a voice message has no line of its own for the status
+     (`withStatus`), so it is said here, while there is something other than delivered. -->
+{#snippet sentFileRow(msg: Message, attachment: any, withStatus = false)}
+  {@const missed = undeliveredTo(attachment, conversationId)}
+  {@const status = withStatus ? sentStatusText(attachment, sentPercent(attachment)) : ''}
+  {@const index = msg.attachments?.indexOf(attachment) ?? -1}
+  {#if missed.length > 0 || (status && !['completed', 'delivered'].includes(attachment.status ?? ''))}
+    <div class="file-missing-row">
+      {#if status}<span class="file-missing-state">{status}</span>{/if}
+      {#each undeliveredMembers(attachment, (id) => peerDisplayNames.get(id)?.split(' | ')[0]) as line}
+        <span class="file-missing-state">{line}</span>
+      {/each}
+      {#if index >= 0 && showsSendAgain(attachment, conversationId)}
+        {@const reachable = missed.some((id) => connectedPeers.has(id))}
+        <button
+          type="button"
+          class="file-reveal-btn"
+          disabled={!reachable}
+          title={reachable ? 'Offer this file again to whoever did not get it' : 'Nobody who did not get it is connected now'}
+          onclick={() => sendAgain(msg.id, [index])}
+        >Send again</button>
+      {/if}
+      {#if sendAgainErrors[`${msg.id}:${index}`]}
+        <span class="file-missing-state file-missing-failed">{sendAgainErrors[`${msg.id}:${index}`]}</span>
+      {/if}
+    </div>
+  {/if}
+{/snippet}
+
 <!-- A record this node refused for a wrong signature (DPC #111), at the record's
      own place in time. The refused text is untrusted — it may carry instructions
      for agents — so it is rendered as text only, never through the markdown
@@ -490,6 +556,7 @@
     {#each displayMessages as msg, i (msg.id)}
       {@const run = runAt.get(i)}
       {@const verdict = verdictNote(msg.verification)}
+      {@const isForeignMsg = isForeignMessage(conversationId, msg, selfNodeId)}
       {#each rejectedSlots.get(i) ?? [] as row (row.key)}
         {@render rejectedRow(row)}
       {/each}
@@ -554,15 +621,18 @@
 
         <!-- Message text (hidden for voice attachments with transcription to avoid duplication, v0.15.1+,
              and when it is only the "Sent file: <name> (<MB> MB)" line the attachment card repeats) -->
-        {#if msg.text && msg.text !== '[Image]' && !msg.attachments?.some(a => a.type === 'voice' && a.transcription)
-             && !isAttachmentPlaceholderText(msg.text, msg.attachments)}
-          {#if enableMarkdown}
-            <MarkdownMessage content={msg.text} />
-          {:else if msg.mentions && msg.mentions.length > 0}
-            <!-- Group chat message with @-mentions -->
-            <p>{@html highlightMentions(msg.text, msg.mentions)}</p>
-          {:else}
-            <p>{@html linkifyMessageRefs(escapeHtml(msg.text))}</p>
+        {#if msg.text}
+          {@const visibleText = isForeignMsg ? msg.text : stripPerImageVlBlocks(msg.text, msg.attachments)}
+          {#if visibleText && visibleText !== '[Image]' && !msg.attachments?.some(a => a.type === 'voice' && a.transcription)
+               && !isAttachmentPlaceholderText(visibleText, msg.attachments)}
+            {#if enableMarkdown}
+              <MarkdownMessage content={visibleText} />
+            {:else if msg.mentions && msg.mentions.length > 0}
+              <!-- Group chat message with @-mentions -->
+              <p>{@html highlightMentions(visibleText, msg.mentions)}</p>
+            {:else}
+              <p>{@html linkifyMessageRefs(escapeHtml(visibleText))}</p>
+            {/if}
           {/if}
         {/if}
 
@@ -595,11 +665,12 @@
             {#each renderableAttachments(msg.attachments) as attachment}
               {#if attachment.type === 'image' && isMissingHere(attachment)}
                 <!-- An image whose file is not here: its thumbnail, if the record has one, and the request -->
-                <ImageMessage attachment={{ ...attachment, file_path: undefined }} {conversationId} />
+                <ImageMessage attachment={{ ...attachment, file_path: undefined }} {conversationId} messageText={msg.text} describing={!!msg.describing} isForeign={isForeignMsg} />
                 {@render missingFileRow(msg.id, attachment)}
               {:else if attachment.type === 'image'}
                 <!-- Image attachment (Phase 2.5: Screenshot + Vision) -->
-                <ImageMessage {attachment} {conversationId} />
+                <ImageMessage {attachment} {conversationId} messageText={msg.text} describing={!!msg.describing} isForeign={isForeignMsg} />
+                {@render sentFileRow(msg, attachment, true)}
               {:else if attachment.type === 'voice' && attachment.voice_metadata}
                 <!-- Voice attachment (v0.13.0: Voice Messages) -->
                 <div class="voice-attachment">
@@ -627,11 +698,17 @@
                       {/if}
                     </div>
                   {/if}
+                  {@render sentFileRow(msg, attachment, true)}
                 </div>
               {:else}
-                <!-- Regular file attachment; an audio/* file also plays here (ADR-051 D19) -->
+                <!-- Regular file attachment; audio/* plays inline (ADR-051 D19) and image/* previews inline -->
                 {@const missingHere = isMissingHere(attachment)}
-                <div class="file-attachment" class:audio-file={!missingHere && playsInline(attachment)}>
+                {@const imagePreview = !missingHere && previewsImageInline(attachment)}
+                <div
+                  class="file-attachment"
+                  class:audio-file={!missingHere && playsInline(attachment)}
+                  class:image-file={imagePreview}
+                >
                   <div class="file-details">
                     <div class="file-name">{attachment.filename}</div>
                     <div class="file-meta">
@@ -642,8 +719,8 @@
                       {#each audioMetaParts(attachment) as part}
                         • {part}
                       {/each}
-                      {#if attachment.status && !missingHere}
-                        • {attachment.status}
+                      {#if !missingHere && sentStatusText(attachment, sentPercent(attachment))}
+                        • {sentStatusText(attachment, sentPercent(attachment))}
                       {/if}
                     </div>
                     {#if attachmentCaption(attachment)}
@@ -663,7 +740,32 @@
                           />
                         {/key}
                       </div>
+                    {:else if imagePreview}
+                      <div class="file-image-preview">
+                        <ImageMessage {attachment} {conversationId} hideInfo={true} messageText={msg.text} describing={!!msg.describing} isForeign={isForeignMsg} />
+                      </div>
                     {/if}
+                    {#if !imagePreview && isImageLikeAttachment(attachment)}
+                      {@const vlBadge = imageVlBadge(attachment, { conversationId, messageText: msg.text, describing: !!msg.describing, isForeign: isForeignMsg })}
+                      {#if vlBadge}
+                        <div
+                          class="vl-status-badge"
+                          class:vl-status-described={vlBadge.state === 'described'}
+                          class:vl-status-describing={vlBadge.state === 'describing'}
+                          class:vl-status-error={vlBadge.state === 'not_described' && !!vlBadge.reason}
+                          class:vl-status-none={vlBadge.state === 'not_described' && !vlBadge.reason}
+                        >
+                          {vlBadge.label}
+                        </div>
+                      {/if}
+                    {/if}
+                    {#if !imagePreview && showsVisionResult(attachment, isForeignMsg)}
+                      <div class="file-vision-result">
+                        <div class="file-vision-header">🔍 Vision Analysis:</div>
+                        <div class="file-vision-text">{attachment.vision_result}</div>
+                      </div>
+                    {/if}
+                    {@render sentFileRow(msg, attachment)}
                     {#if attachment.file_path && revealErrors[attachment.file_path]}
                       <div class="file-reveal-error">{revealErrors[attachment.file_path]}</div>
                     {/if}
@@ -693,6 +795,11 @@
                 </div>
               {/if}
             {/each}
+            {#if againIndexes(msg).length > 1}
+              <button type="button" class="file-reveal-btn send-all-again" onclick={() => sendAgain(msg.id, againIndexes(msg))}>
+                Send all {againIndexes(msg).length} again
+              </button>
+            {/if}
           </div>
         {/if}
 
@@ -1000,6 +1107,9 @@
 
   .message-attachments {
     margin-top: 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
   }
 
   .file-attachment {
@@ -1023,12 +1133,14 @@
     min-width: 0;
   }
 
-  /* The player sits under the name; "Show in folder" stays at the top right. */
-  .file-attachment.audio-file {
+  /* The player or preview sits under the name; "Show in folder" stays at the top right. */
+  .file-attachment.audio-file,
+  .file-attachment.image-file {
     align-items: flex-start;
   }
 
-  .file-audio-player {
+  .file-audio-player,
+  .file-image-preview {
     margin-top: 8px;
   }
 
@@ -1054,6 +1166,61 @@
     margin-top: 4px;
     white-space: pre-wrap;
     overflow-wrap: anywhere;
+  }
+
+  .file-vision-result {
+    margin-top: 8px;
+    padding: 8px 10px;
+    background: #e3f2fd;
+    border-left: 3px solid #2196f3;
+    border-radius: 4px;
+    font-size: 13px;
+  }
+
+  .file-vision-header {
+    font-weight: 600;
+    color: #1976d2;
+    margin-bottom: 4px;
+  }
+
+  .file-vision-text {
+    color: #333;
+    line-height: 1.4;
+    white-space: pre-wrap;
+  }
+
+  .vl-status-badge {
+    display: inline-block;
+    margin-top: 6px;
+    font-size: 0.78rem;
+    line-height: 1.35;
+    padding: 2px 8px;
+    border-radius: 4px;
+    overflow-wrap: anywhere;
+  }
+
+  .vl-status-described {
+    background: #e8f5e9;
+    color: #2e7d32;
+    border: 1px solid #c8e6c9;
+  }
+
+  .vl-status-describing {
+    background: #f3e5f5;
+    color: #6b4fd0;
+    border: 1px solid #e1bee7;
+  }
+
+  .vl-status-error {
+    background: #fdecea;
+    color: #b3261e;
+    border: 1px solid #f5c2c0;
+  }
+
+  .vl-status-none {
+    background: #f5f5f5;
+    color: #666;
+    border: 1px solid #e0e0e0;
   }
 
   .file-actions {
@@ -1092,6 +1259,16 @@
     gap: 8px;
     margin-top: 4px;
     font-size: 12px;
+  }
+
+  .file-reveal-btn:disabled {
+    opacity: 0.5;
+    cursor: default;
+  }
+
+  .send-all-again {
+    align-self: flex-start;
+    margin-top: 6px;
   }
 
   .file-missing-state {

@@ -1,9 +1,11 @@
 """The music engines DPC supervises, and the rule that only one is on the card at a time
 (ADR-051 D35; SPEC §12 decision 40).
 
-`MusicEngines` holds one supervisor per engine word: `yue2` (yue2.cpp, the default, Mike
-#198) and `acestep` (acestep.cpp). Each loads several GB onto the GPU (YuE2 Q8 peaks at
-5.2-5.6 GB, acestep.cpp at about 9.3 GB), so two side by side would fight for the card.
+`MusicEngines` holds one supervisor per engine word: `audiocpp` (audio.cpp, ADR-058; runs YuE2
+packages, ACE-Step 1.5 Turbo, ACE Music V1 Flash, vocal separation, and Music Flamingo 2601).
+Logical engine keys `yue2` and `acestep` resolve to `audiocpp` while preserving `default` so
+job routing and settings keep distinguishing them. Each loads several GB onto the GPU, so two
+side by side would fight for the card.
 
 **Mutual exclusion.** Every start of a music engine goes through `exclusive(key)`, which
 holds one switch lock and, before the start, looks at every other music engine:
@@ -50,7 +52,13 @@ class MusicEngines:
         if not engines:
             raise ValueError("MusicEngines needs at least one engine")
         self._engines: Dict[str, Any] = dict(engines)
-        self.default = default if default in self._engines else next(iter(self._engines))
+        if (
+            default in self._engines
+            or (default in (js.ENGINE_ACESTEP, js.ENGINE_YUE2) and "audiocpp" in self._engines)
+        ):
+            self.default = default
+        else:
+            self.default = next(iter(self._engines))
         self.poll_s = poll_s
         self._lock: Optional[asyncio.Lock] = None
 
@@ -61,7 +69,7 @@ class MusicEngines:
             return engines
         if isinstance(engines, Mapping):
             return cls(engines, **kw)
-        key = getattr(engines, "KEY", None) or js.ENGINE_ACESTEP
+        key = getattr(engines, "KEY", None) or "audiocpp"
         return cls({key: engines}, default=key, **kw)
 
     def keys(self) -> List[str]:
@@ -71,7 +79,14 @@ class MusicEngines:
         return self._engines.items()
 
     def find(self, key: Optional[str]) -> Optional[Any]:
-        return self._engines.get(key or self.default)
+        target = key or self.default
+        if (
+            target not in self._engines
+            and target in (js.ENGINE_ACESTEP, js.ENGINE_YUE2)
+            and "audiocpp" in self._engines
+        ):
+            target = "audiocpp"
+        return self._engines.get(target)
 
     def get(self, key: Optional[str] = None) -> Any:
         """The supervisor of `key` (the default when None); `invalid_engine` otherwise."""

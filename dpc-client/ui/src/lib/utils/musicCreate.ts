@@ -16,10 +16,12 @@
 //   turned up, since `HTMLAudioElement.volume` stops at 1;
 // - the A/B switch keeps the position, clamped to the other take's length;
 // - a Discard or "None of these" needs a reason: text, a class, or both (decision 35);
-// - two engines (decision 40, Mike #198): yue2 (the default) and acestep, each with its own
-//   duration limits; for yue2 the duration is a cap, and the form warns when the cap looks
-//   short for the lyrics (an estimate: ~10 s per sung line plus a ~20 s intro).
+// - three engines (decision 40, Mike #198; ADR-058 decision 4): yue2 (the default), acestep and
+//   acemusic (ACE Music V1 Flash on audio.cpp, new songs from text only, never the default), each
+//   with its own duration limits; for yue2 the duration is a cap, and the form warns when the cap
+//   looks short for the lyrics (an estimate: ~10 s per sung line plus a ~20 s intro).
 
+import { missingBytes, missingFilesText } from './downloadProgress';
 import { lyricsPrepFor, type LyricsPrepState } from './musicLyricsPrep';
 import type { TakeQc } from './musicQc';
 
@@ -132,6 +134,7 @@ export interface MusicTake {
     qc?: TakeQc | null;
     engine?: string | null;
     lm_seed?: number | null;
+    stem?: 'vocal' | 'accompaniment' | string | null;
 }
 
 export type EngineState = 'not_built' | 'not_installed' | 'stopped' | 'starting' | 'running' | 'error';
@@ -139,7 +142,7 @@ export type EngineState = 'not_built' | 'not_installed' | 'stopped' | 'starting'
 /** `EngineStatus.as_dict()` (the event) or `SupervisedEngine.details()` (the command). */
 export interface MusicEngine {
     id?: string;
-    /** The job-param word: 'yue2' or 'acestep'. */
+    /** The job-param word: 'yue2', 'acestep' or 'acemusic'. */
     key?: string | null;
     name?: string;
     state: EngineState | string;
@@ -166,7 +169,7 @@ export interface FailureClass {
     meaning: string;
 }
 
-/** A voice or style adapter yue2.cpp can stack (capabilities `engines.yue2.adapters`). */
+/** A voice or style adapter YuE2 can run with (capabilities `engines.yue2.adapters`). */
 export interface EngineAdapter {
     name: string;
     file?: string;
@@ -184,26 +187,57 @@ export interface EngineInfo extends MusicEngine {
     non_commercial?: boolean | null;
     licence_summary?: string;
     limits?: Record<string, any>;
-    backbones?: Record<string, { present: boolean; file?: string; reason?: string | null }>;
+    /** `audiocpp` on `stock`: audio.cpp's 3B package, which runs a stock job when it is here (core
+     *  `AudioCppServer.yue2_problem`). */
+    backbones?: Record<string, { present: boolean; file?: string; reason?: string | null;
+                                 audiocpp?: { present: boolean; reason?: string | null; precision?: string } }>;
     backbone_default?: string;
     adapters?: EngineAdapter[];
     adapter_note?: string;
     /** What the Create panel's install line needs (core `install_info`): whether the engine program
      *  and its model files are here, and the model files' download (`yue2-models`, `acestep-models`). */
     install?: EngineInstall;
+    /** The credit the engine's licence asks the player to show (ACE Music: its section 3). */
+    attribution?: EngineAttribution;
+    /** ACE-Step and YuE2 (core `acestep_runs_on_by_job`, `yue2_runs_on`): where each job type runs now, `audio.cpp`, or
+     *  `acestep.cpp` / `yue2.cpp`; `engine` null for a job type ACE-Step no longer makes (same style, a song from a
+     *  track's lyrics), `reason` then the withdrawal's words. YuE2's is for the stock backbone and no adapter. An older
+     *  core, and a peer's report, has none. */
+    runs_on_by_job?: Record<string, RunsOn>;
+    /** YuE2 only (core `yue2_runs_on`): where a song from text runs on each backbone, with no adapter. */
+    runs_on_by_backbone?: Record<string, RunsOn>;
+    /** YuE2 only: where a song from text runs on the stock backbone with an adapter. */
+    runs_on_with_adapter?: RunsOn;
+}
+
+/** One answer of the report's `runs_on*` fields: the program that does the work, and what makes it so. */
+export interface RunsOn {
+    engine: string | null;
+    reason?: string;
+}
+
+export interface EngineAttribution {
+    text: string;
+    url: string;
 }
 
 export interface EngineInstall {
     binary_present: boolean;
     model_files_present: boolean;
-    download_name: string;
+    /** null: nothing to download (audio.cpp's own entry when its server is here or cannot be offered). */
+    download_name: string | null;
+    /** What the audio.cpp server's download fetches (audio.cpp's own entry only). */
+    size_bytes?: number | null;
+    /** The word `install_music_model_files` takes when it is not the engine's own key: ACE-Step's audio.cpp package
+     *  (`ace_step`) while acestep.cpp is not here and audio.cpp is. */
+    install_key?: string;
 }
 
 /** What the engine card offers for a not-installed engine: the model files' download when only
- *  they are missing, a plain line when the program itself is missing (DPC does not fetch it yet),
+ *  they are missing, a plain line when the program itself is missing (`engineProgramMissingText`),
  *  else nothing. Read from the live state and the report's `install`. */
 export type EngineInstallOffer =
-    | { kind: 'model_files'; downloadName: string }
+    | { kind: 'model_files'; downloadName: string; installKey?: string }
     | { kind: 'program_missing' }
     | null;
 
@@ -212,25 +246,149 @@ export function engineInstallOffer(engine: MusicEngine | null | undefined,
     const install = info?.install;
     if (!engine || engine.state !== 'not_installed' || !install) return null;
     if (!install.binary_present) return { kind: 'program_missing' };
-    if (!install.model_files_present) return { kind: 'model_files', downloadName: install.download_name };
+    if (!install.model_files_present) return { kind: 'model_files', downloadName: install.download_name ?? '', installKey: install.install_key };
     return null;
 }
 
-/** The plain line when the engine program is missing: no download is offered for it. */
+/** One precision of an audio.cpp model package (core `AudioCppServer.packages`). */
+export interface AudioCppPrecision {
+    precision: string;
+    label: string;
+    size_bytes: number;
+    /** The expected peak VRAM in MiB, null when nobody has measured it. */
+    vram_mib: number | null;
+    vram_note: string;
+    present: boolean;
+}
+
+/** An audio.cpp model package DPC runs: the `[music]` key that chooses its precision, the chosen one,
+ *  whether it is here, and its download through the consent dialog (`install_key` is what
+ *  `install_music_model_files` takes). */
+export interface AudioCppPackage {
+    family: string;
+    /** A YuE2 package's backbone (`rs-ftw-4.6b-v2`, `rs-ftw-4.6b`); null for the others. */
+    backbone?: string | null;
+    name: string;
+    /** The `[music]` key that chooses the precision; null for a package that has one precision only (SheetSage2). */
+    setting: string | null;
+    precision: string;
+    present: boolean;
+    download_name: string;
+    install_key: string;
+    licence?: { key: string; url?: string; note?: string };
+    precisions: AudioCppPrecision[];
+    /** The chosen precision's files not in place, and how many it has (team chat 751); absent from an
+     *  older backend. Fewer missing than the count: a package that lost a file. */
+    missing_files?: { name: string; size_bytes: number }[];
+    file_count?: number;
+}
+
+/** A precision as the settings table's choice lists it: the label and its size (VRAM and presence have
+ *  their own columns). */
+export function precisionChoiceText(p: AudioCppPrecision): string {
+    return `${p.label} — ${(p.size_bytes / 1e9).toFixed(2)} GB`;
+}
+
+/** The settings table's «On this machine» cell: Downloaded, «1 of 6 files missing: …», or Not downloaded. */
+export function packageStatusText(pkg: AudioCppPackage): { text: string; kind: 'ok' | 'partial' | 'none' } {
+    if (pkg.present) return { text: 'Downloaded', kind: 'ok' };
+    const partly = missingFilesText(pkg.missing_files, pkg.file_count);
+    return partly ? { text: partly, kind: 'partial' } : { text: 'Not downloaded', kind: 'none' };
+}
+
+/** The precision a package row's Size and Peak VRAM columns show: the one chosen in the form (`draft`, '' when
+ *  nothing is chosen yet), else the saved one; undefined when the package is not offered at it. */
+export function precisionShown(pkg: AudioCppPackage, draft?: string | null): AudioCppPrecision | undefined {
+    const word = draft || pkg.precision;
+    return pkg.precisions.find(p => p.precision === word);
+}
+
+/** What the engine settings show beside a package: its Download button when the chosen precision is
+ *  missing and the audio.cpp server is here; nothing to press when the server itself is missing (it has a
+ *  Download of its own, `audioCppServerOffer`); nothing when the package is here. */
+export type AudioCppPackageOffer =
+    | { kind: 'download'; installKey: string; label: string; sizeBytes: number | null }
+    | { kind: 'server_missing' }
+    | null;
+
+export function audioCppPackageOffer(pkg: AudioCppPackage | null | undefined,
+                                     binaryPresent: boolean | null | undefined): AudioCppPackageOffer {
+    if (!pkg || pkg.present) return null;
+    if (!binaryPresent) return { kind: 'server_missing' };
+    const chosen = pkg.precisions.find(p => p.precision === pkg.precision);
+    // What Download fetches: the missing files when the backend lists them (one lost file is 1.4 KB, not the
+    // whole package), else the chosen precision's size.
+    const missing = pkg.missing_files?.length ? missingBytes(pkg.missing_files) : null;
+    return { kind: 'download', installKey: pkg.install_key,
+             label: `${pkg.name} ${chosen?.label ?? pkg.precision.toUpperCase()}`,
+             sizeBytes: missing ?? chosen?.size_bytes ?? null };
+}
+
+/** The line above the audio.cpp server's Download button. */
+export const AUDIOCPP_SERVER_MISSING_TEXT =
+    'audio.cpp is the program that runs DPC\'s sound models on this computer: making songs, separating vocals, ' +
+    'writing down lyrics and turning voice messages into text. It is not installed yet, so the models below cannot be ' +
+    'downloaded or used. Download it first, once for all of them. You confirm the size and the folder before ' +
+    'anything is fetched, and can cancel and continue later.';
+
+/** What the engine settings show for the audio.cpp server: its Download while it is missing and DPC has a build
+ *  for this machine, else the core's reason (no build here, or the server field names a file that is not there);
+ *  nothing when the server is here or the core says nothing of it. */
+export type AudioCppServerOffer =
+    | { kind: 'download'; sizeBytes: number | null }
+    | { kind: 'not_offered'; reason: string }
+    | null;
+
+export function audioCppServerOffer(caps: MusicCapabilities | null | undefined): AudioCppServerOffer {
+    const install = caps?.audiocpp?.install;
+    if (!install || install.binary_present) return null;
+    if (install.download_name) return { kind: 'download', sizeBytes: install.size_bytes ?? null };
+    return { kind: 'not_offered', reason: caps?.audiocpp?.reason || 'audio.cpp is not installed.' };
+}
+
+/** What Create says when nothing here can run `label`: what is missing and where its Download is. A core
+ *  without an audio.cpp entry gets the plain line about the engine's own program. */
+export function engineProgramMissingText(label: string, caps: MusicCapabilities | null | undefined): string {
+    const server = audioCppServerOffer(caps);
+    if (server?.kind === 'download') {
+        return `Nothing here can run ${label} yet: the audio.cpp server is not installed. Download it in ` +
+            "Engine settings… below (beside the audio.cpp fields), then the engine's model package there.";
+    }
+    if (server?.kind === 'not_offered') return `Nothing here can run ${label} yet: ${server.reason}`;
+    if (caps?.audiocpp?.install?.binary_present) {
+        return `Nothing here can run ${label} yet: the audio.cpp server is installed, its model package for this ` +
+            'engine is not. Download it in Engine settings… below, in the audio.cpp table.';
+    }
+    return programMissingText(label);
+}
+
+/** The plain line when the engine's own program is missing: no download is offered for it. */
 export function programMissingText(label: string): string {
     return `The ${label} program itself is not installed yet. DPC cannot download it for you yet; ` +
-        'it has to be built by hand (the reason above names where DPC looked).';
+        'it has to be built by hand (the engine line above says what is missing).';
 }
 
 export interface MusicCapabilities {
     engine?: MusicEngine;
     engines?: Record<string, EngineInfo>;
+    /** audio.cpp's own entry (ADR-058), with the model packages DPC runs on it. */
+    audiocpp?: (EngineInfo & { packages?: AudioCppPackage[] }) | null;
     default_engine?: string;
     configured_default_engine?: string;
     default_engine_fallback_reason?: string | null;
     /** What each rule would choose now (core `MusicCapabilities.engine_choice_rules`). */
     engine_choice_rules?: Record<string, Omit<EngineChoice, 'at' | 'fell_back'> | null>;
-    job_types?: Record<string, { status: string; reason: string }>;
+    job_types?: Record<string, { status: string; reason: string; uses_card?: boolean }>;
+    /** The cover's status per engine for the stock backbone, and `cover_by_backbone` for each YuE2 backbone (core
+     *  `MusicCapabilities._cover_problem`; an older core, a peer, has no `cover_by_backbone`). */
+    features?: { cover?: { cover_engines?: Record<string, { status: string; reason?: string }>;
+                           cover_by_backbone?: Record<string, { status: string; reason?: string }> };
+                 /** Same style on yue2: the status per engine, and for each YuE2 backbone (core
+                  *  `MusicCapabilities._same_style_problem`, the rule the job's refusal uses too). */
+                 same_style?: { same_style_engines?: Record<string, { status: string; reason?: string }>;
+                                same_style_by_backbone?: Record<string, { status: string; reason?: string }> };
+                 /** The describer's status (core `MusicCapabilities.describer_status`). */
+                 describe?: { status: string; alias?: string | null; runs_on?: string | null; reason?: string } };
     /** Each comment / edit action's `{status, reason}` (SPEC §7 `actions`). */
     actions?: Record<string, { status: string; reason: string }>;
     limits?: { generate_from_text?: Partial<FromTextLimits> & Record<string, any>; edit?: Record<string, any> };
@@ -263,7 +421,7 @@ export interface ComputeSource {
 }
 
 /** The step an engine generates with on another node (core `GENERATE_STEPS`). */
-const GENERATE_STEPS: Record<EngineKey, string> = { yue2: 'yue2.synth', acestep: 'acestep.generate' };
+const GENERATE_STEPS: Partial<Record<EngineKey, string>> = { yue2: 'yue2.synth', acestep: 'acestep.generate' };
 
 /** The engines Create can run on another node in this version (ADR-054 S2: `yue2.synth` only). */
 export const REMOTE_RUNNABLE_ENGINES: readonly EngineKey[] = ['yue2'];
@@ -282,8 +440,9 @@ export function remoteEngineSources(caps: MusicCapabilities | null | undefined, 
         { node_id: string; label: string; status: PeerStep['status']; state?: string; runnable: boolean }[] {
     const out = [];
     for (const src of caps?.compute_sources ?? []) {
-        if (src?.kind !== 'remote_node') continue;
-        const step = src.steps?.[GENERATE_STEPS[key]];
+        const stepName = GENERATE_STEPS[key];
+        if (src?.kind !== 'remote_node' || !stepName) continue;   // no node shares ACE Music
+        const step = src.steps?.[stepName];
         if (!step || (step.status !== 'shared' && step.status !== 'unavailable')) continue;
         const name = typeof src.name === 'string' && src.name.trim() ? src.name.trim() : src.node_id.slice(0, 20);
         out.push({ node_id: src.node_id, label: name, status: step.status, state: step.state,
@@ -302,7 +461,7 @@ export function parseEngineOption(value: string): { engine: EngineKey; node: str
     const at = value.indexOf('@');
     const word = at < 0 ? value : value.slice(0, at);
     const node = at < 0 ? '' : value.slice(at + 1);
-    return { engine: word === 'acestep' ? 'acestep' : 'yue2', node: node.startsWith('dpc-node-') ? node : null };
+    return { engine: isEngineKey(word) ? word : 'yue2', node: node.startsWith('dpc-node-') ? node : null };
 }
 
 /** The job's `compute` for a form whose engine runs on another node, else undefined. */
@@ -333,7 +492,8 @@ export function remoteSupport(caps: MusicCapabilities | null | undefined, nodeId
     const name = src?.name?.trim() || nodeId.slice(0, 20);
     if (!src) return { supported: false, reason: `node ${name} has not said which music steps it shares` };
     if (!REMOTE_RUNNABLE_ENGINES.includes(key)) return { supported: false, reason: `only YuE2 runs on another node in this version` };
-    const step = src.steps?.[GENERATE_STEPS[key]];
+    const stepName = GENERATE_STEPS[key];
+    const step = stepName ? src.steps?.[stepName] : undefined;
     if (step?.status === 'shared') return { supported: true, reason: '' };
     return { supported: false, reason: step?.status === 'unavailable'
         ? `YuE2 on node ${name} cannot run now (${step.state ?? 'unavailable'})` : `node ${name} does not share YuE2` };
@@ -629,17 +789,283 @@ export function fromTextSupport(caps: MusicCapabilities | null | undefined, engi
 
 // -- engines -------------------------------------------------------------------------
 
-export type EngineKey = 'yue2' | 'acestep';
+export type EngineKey = 'yue2' | 'acestep' | 'acemusic';
 /** Mike #198, 2026-11-21: YuE2 is the default engine. */
 export const DEFAULT_ENGINE: EngineKey = 'yue2';
 export const ENGINE_CHOICES: readonly { key: EngineKey; label: string; detail: string }[] = [
-    { key: 'yue2', label: 'YuE2 (yue2.cpp)', detail: 'yue2.cpp · YuE2 3B Q8 · one run per variant · FLAC' },
-    { key: 'acestep', label: 'ACE-Step 1.5 (acestep.cpp)', detail: 'acestep.cpp · turbo Q8 · 8 steps · FLAC' },
+    { key: 'yue2', label: 'YuE2 (audio.cpp)', detail: 'audio.cpp · YuE2 3B Q8 · one run per variant · FLAC' },
+    { key: 'acestep', label: 'ACE-Step 1.5 (audio.cpp)', detail: 'audio.cpp · turbo BF16 · 8 steps · FLAC' },
+    { key: 'acemusic', label: 'ACE Music V1 Flash (audio.cpp)', detail: aceMusicDetail('Q8_0') },
 ];
+/** The engines `[music] default_engine` may name: the song jobs' default too, so not ACE Music, which makes
+ *  new songs from text only (core `job_schemas.DEFAULT_ENGINE_CHOICES`). */
+export const DEFAULT_ENGINE_CHOICES = ENGINE_CHOICES.filter(c => c.key !== 'acemusic');
+
+function aceMusicDetail(precision: string): string {
+    return `audio.cpp · ACE Music V1 Flash ${precision} · 15 steps · one run per variant · FLAC`;
+}
+
+/** The ACE Music precision `[music] audiocpp_ace_music_precision` chooses, as the report's package entry
+ *  labels it (`caps.audiocpp.packages`, family `ace_music`); the default Q8_0 before the report says. */
+export function aceMusicPrecisionLabel(caps: MusicCapabilities | null | undefined): string {
+    const pkg = caps?.audiocpp?.packages?.find(p => p.family === 'ace_music');
+    if (!pkg?.precision) return 'Q8_0';
+    return pkg.precisions?.find(p => p.precision === pkg.precision)?.label ?? pkg.precision.toUpperCase();
+}
+
+/** The line beside the form's heading for an engine choice: ACE Music's names the chosen precision, ACE-Step's the
+ *  program and the precision a song from text runs at (`aceStepDetail`), YuE2's the program it runs on and what differs
+ *  with a backbone or an adapter (`yue2Detail`). */
+export function engineChoiceDetail(choice: { key: EngineKey; detail: string },
+                                   caps: MusicCapabilities | null | undefined): string {
+    if (choice.key === 'acestep') return aceStepDetail(caps);
+    if (choice.key === 'yue2') return yue2Detail(choice, caps);
+    return choice.key === 'acemusic' ? aceMusicDetail(aceMusicPrecisionLabel(caps)) : choice.detail;
+}
+
+/** ACE-Step's line: always audio.cpp, with the DiT, precision and steps the report's limits or its `ace_step`
+ *  package entry give. */
+function aceStepDetail(caps: MusicCapabilities | null | undefined): string {
+    const limits = caps?.engines?.acestep?.limits ?? {};
+    const model = typeof limits.dit_model === 'string' && limits.dit_model ? limits.dit_model : 'turbo';
+    const steps = Number.isInteger(limits.inference_steps) && limits.inference_steps > 0 ? limits.inference_steps : 8;
+    let quant = typeof limits.dit_quant === 'string' && limits.dit_quant ? limits.dit_quant : '';
+    if (!quant) {
+        const pkg = caps?.audiocpp?.packages?.find(p => p.family === 'ace_step');
+        quant = pkg?.precision ? (pkg.precisions?.find(p => p.precision === pkg.precision)?.label ?? pkg.precision.toUpperCase()) : 'BF16';
+    }
+    return `audio.cpp · ${model}${quant ? ` ${quant}` : ''} · ${steps} steps · FLAC`;
+}
+
+/** What the Create panel's install line downloads: the engine's own model files, or, when the report offers audio.cpp's
+ *  package in their place (`install_key`, ACE-Step's `ace_step` while acestep.cpp is not here), that package by the name
+ *  and chosen precision its entry in `caps.audiocpp.packages` gives. */
+export function installModelFilesName(engineLabel: string, offer: EngineInstallOffer,
+                                      caps: MusicCapabilities | null | undefined): string {
+    if (offer?.kind !== 'model_files' || !offer.installKey) return `${engineLabel} model files`;
+    const pkg = offer.installKey === 'yue2-stock'
+        ? caps?.audiocpp?.packages?.find(p => p.family === 'yue2' && p.backbone === 'stock')
+        : caps?.audiocpp?.packages?.find(p => p.family === offer.installKey);
+    if (!pkg) return `audio.cpp ${offer.installKey} package`;
+    const precision = pkg.precisions?.find(p => p.precision === pkg.precision)?.label ?? pkg.precision?.toUpperCase() ?? '';
+    return `audio.cpp ${pkg.name}${precision ? ` ${precision}` : ''} package`;
+}
+
+/** An engine choice's name in the picker and on the buttons: ACE-Step and YuE2 always run on audio.cpp. */
+export function engineChoiceLabel(choice: { key: EngineKey; label: string },
+                                  caps: MusicCapabilities | null | undefined): string {
+    if (choice.key === 'yue2') return choice.label.replace(/\((?:yue2|audio)\.cpp\)$/, `(${yue2ProgramOf(caps)})`);
+    return choice.key === 'acestep' ? choice.label.replace(/\((?:acestep|audio)\.cpp\)$/, `(${acestepProgramOf(caps)})`) : choice.label;
+}
+
+export function isEngineKey(value: unknown): value is EngineKey {
+    return value === 'yue2' || value === 'acestep' || value === 'acemusic';
+}
+
+/** The credit ACE Music's licence asks for where music is made or played (its section 3): a visible
+ *  "ACE Music" link to acemusic.ai, never on hover only. */
+export const ACE_MUSIC_ATTRIBUTION: EngineAttribution = { text: 'ACE Music', url: 'https://acemusic.ai' };
+
+/** The credit an engine's licence asks the player to show, from the report, else the one this build knows;
+ *  null for an engine that asks for none. */
+export function engineAttribution(caps: MusicCapabilities | null | undefined, key: string | null | undefined): EngineAttribution | null {
+    if (!key) return null;
+    const fromCaps = caps?.engines?.[key]?.attribution;
+    if (fromCaps && typeof fromCaps.text === 'string' && /^https:\/\//.test(fromCaps.url ?? '')) return fromCaps;
+    return key === 'acemusic' ? ACE_MUSIC_ATTRIBUTION : null;
+}
+
+/** Whether the Create form shows ACE Music's credit: while it is chosen, and while this node can run it. */
+export function showsAceMusicCredit(caps: MusicCapabilities | null | undefined, selected: string | null | undefined): boolean {
+    return selected === 'acemusic' || !!caps?.engines?.acemusic?.available;
+}
+
+/** The credit a take's job asks for: ACE Music's for a job made on it, else null. */
+export function jobAttribution(job: Pick<MusicJob, 'params'> | null | undefined): EngineAttribution | null {
+    return job?.params?.engine === 'acemusic' ? ACE_MUSIC_ATTRIBUTION : null;
+}
 export const BACKBONE_CHOICES: readonly { key: string; label: string }[] = [
     { key: 'stock', label: 'Stock (m-a-p YuE2 3B)' },
-    { key: 'rs-tw', label: 'RS-TW finetune' },
+    { key: 'rs-ftw-4.6b-v2', label: 'RS-FTW 4.6B v2 (audio.cpp)' },
+    { key: 'rs-ftw-4.6b', label: 'RS-FTW 4.6B (audio.cpp)' },
 ];
+
+/** The backbones audio.cpp runs (core `job_schemas.YUE2_AUDIOCPP_BACKBONES`): from text only, on this node, with no
+ *  voice adapter yet. */
+export const AUDIOCPP_BACKBONES: readonly string[] = ['rs-ftw-4.6b-v2', 'rs-ftw-4.6b'];
+
+export function runsOnAudioCpp(backbone: string | null | undefined): boolean {
+    return !!backbone && AUDIOCPP_BACKBONES.includes(backbone);
+}
+
+/** The report's verdict on a YuE2 cover for `backbone` (`features.cover.cover_by_backbone`), or null when this core
+ *  does not report it (an older one): the caller then reads what the report does say. */
+export function coverVerdict(caps: MusicCapabilities | null | undefined,
+                             backbone: string | null | undefined): { status: string; reason?: string } | null {
+    return caps?.features?.cover?.cover_by_backbone?.[backbone || 'stock'] ?? null;
+}
+
+/** The report's verdict on a YuE2 same-style song for `backbone` (`features.same_style.same_style_by_backbone`), or null
+ *  when this core does not report it (an older one): the caller then reads what the report does say. */
+export function sameStyleVerdict(caps: MusicCapabilities | null | undefined,
+                                 backbone: string | null | undefined): { status: string; reason?: string } | null {
+    return caps?.features?.same_style?.same_style_by_backbone?.[backbone || 'stock'] ?? null;
+}
+
+/** Whether audio.cpp has its YuE2 audio tokenizer package (core `AudioCppServer.audio_tokenizer_problem`): what a
+ *  same-style song needs beside the backbone's package, to turn its section into codes. */
+export function audioTokenizerPresent(caps: MusicCapabilities | null | undefined): boolean {
+    return !!caps?.audiocpp?.packages?.some(p => p.family === 'yue2_audio_tokenizer' && p.present);
+}
+
+/** Why a backbone cannot be picked in the form, or null: an audio.cpp one on another node, or a file not here. */
+export function backboneBlocked(caps: MusicCapabilities | null | undefined, backbone: string,
+                                computeNode: string | null | undefined): string | null {
+    if (computeNode) return runsOnAudioCpp(backbone) ? 'not on another node yet' : null;
+    return backbonePresent(caps, backbone) ? null : 'not installed';
+}
+
+/** Whether audio.cpp has its SheetSage2 package (the score of a cover, core `AudioCppServer.sheetsage2_problem`). */
+export function sheetsage2Present(caps: MusicCapabilities | null | undefined): boolean {
+    return !!caps?.audiocpp?.packages?.some(p => p.family === 'sheetsage2' && p.present);
+}
+
+/** Whether a stock job runs on audio.cpp: its 3B package is here (core `AudioCppServer.yue2_problem`).
+ *  audio.cpp takes at most one AR + one NAR adapter per session (single voice or instrumental adapter).
+ *  A cover (`jobType` 'cover') also needs audio.cpp's SheetSage2 package; a same-style song (`jobType` 'same_style')
+ *  needs its YuE2 audio tokenizer package. */
+export function stockOnAudioCpp(caps: MusicCapabilities | null | undefined, backbone: string | null | undefined,
+                                _voice?: string | null, _instrumental?: boolean | null, jobType?: string | null): boolean {
+    if (backbone !== 'stock' || !caps?.engines?.yue2?.backbones?.stock?.audiocpp?.present) return false;
+    if (jobType === 'cover') return sheetsage2Present(caps);
+    if (jobType === 'same_style') return audioTokenizerPresent(caps);
+    return true;
+}
+
+/** The line under the backbone: which engine a song from this form runs on, and why not audio.cpp when it
+ *  could (the mock-up of 2026-12-18, team chat 751). `stockPackage` is audio.cpp's 3B package from the
+ *  engine settings; empty for a song made on another node, which runs there. `jobType` 'cover' asks for a
+ *  cover, which also needs audio.cpp's SheetSage2 package (team chat 783, 2026-12-19). */
+export function runsOnText(caps: MusicCapabilities | null | undefined, backbone: string | null | undefined,
+                           voice: string | null | undefined, computeNode: string | null | undefined,
+                           stockPackage?: AudioCppPackage | null, instrumental?: boolean | null,
+                           jobType?: string | null): string {
+    if (computeNode) return '';
+    backbone = backbone || 'stock';   // the core's default, as `coverVerdict` reads it
+    // A cover on a backbone: the report's verdict for it (core `_cover_problem`, the door's own rule), when it has one.
+    const verdict = jobType === 'cover' ? coverVerdict(caps, backbone)
+        : jobType === 'same_style' ? sameStyleVerdict(caps, backbone) : null;
+    if (runsOnAudioCpp(backbone)) {
+        // An RS-FTW cover has no other engine: without SheetSage2 or its own package it runs nowhere, so the line
+        // gives the reason Create gives (or nothing when the backbone picker already says "not installed").
+        if (jobType === 'cover') {
+            if (backbonePresent(caps, backbone!) === false) return '';
+            if (verdict) return verdict.status === 'supported' ? 'Runs on audio.cpp.' : verdict.reason || 'A cover cannot run here.';
+            if (!sheetsage2Present(caps)) return "audio.cpp's SheetSage2 package is not downloaded.";
+        }
+        // The same for a same-style song, which needs the audio tokenizer's package instead of SheetSage2's.
+        if (jobType === 'same_style') {
+            if (backbonePresent(caps, backbone!) === false) return '';
+            if (verdict) return verdict.status === 'supported' ? 'Runs on audio.cpp.' : verdict.reason || 'A same-style song cannot run here.';
+            if (!audioTokenizerPresent(caps)) return "audio.cpp's YuE2 audio tokenizer package is not downloaded.";
+        }
+        return 'Runs on audio.cpp.';
+    }
+    if (jobType === 'cover') {
+        // One rule with the door (core `_cover_problem`), first: a shut door says why, audio.cpp's packages or not.
+        const door = verdict ?? caps?.features?.cover?.cover_engines?.yue2;
+        if (door && door.status !== 'supported') return door.reason || 'A cover cannot run here.';
+    }
+    if (jobType === 'same_style') {
+        // The same rule as the door (core `_same_style_problem`), first.
+        const door = verdict ?? caps?.features?.same_style?.same_style_engines?.yue2;
+        if (door && door.status !== 'supported') return door.reason || 'A same-style song cannot run here.';
+    }
+    if (stockOnAudioCpp(caps, backbone, voice, instrumental, jobType)) return 'Runs on audio.cpp.';
+    const onAudioCpp = caps?.engines?.yue2?.backbones?.stock?.audiocpp;
+    if (!onAudioCpp) return '';
+    if (jobType === 'cover') {
+        if (onAudioCpp.present) return "audio.cpp's SheetSage2 package is not downloaded.";
+    } else if (jobType === 'same_style') {
+        if (onAudioCpp.present) return "audio.cpp's YuE2 audio tokenizer package is not downloaded.";
+    }
+    if (caps?.audiocpp?.install?.binary_present === false) return 'The audio.cpp server is not installed.';
+    const partly = stockPackage ? missingFilesText(stockPackage.missing_files, stockPackage.file_count) : '';
+    if (partly) {
+        const n = stockPackage!.missing_files!.length;
+        return `audio.cpp's YuE2 3B package is missing ${n} ${n === 1 ? 'file' : 'files'}.`;
+    }
+    return "audio.cpp's YuE2 3B package is not downloaded.";
+}
+
+/** The job type the Create panel makes (a song from text), the one `acestepRunsOnAudioCpp` reads when none is named. */
+const TEXT_JOB_TYPE = 'generate_from_text';
+
+/** Whether ACE-Step's `jobType` runs on audio.cpp (`acestep.cpp` is retired, so every non-withdrawn job does). */
+export function acestepRunsOnAudioCpp(caps: MusicCapabilities | null | undefined, jobType?: string | null): boolean {
+    const entry = caps?.engines?.acestep?.runs_on_by_job?.[jobType || TEXT_JOB_TYPE];
+    return entry?.engine !== null;
+}
+
+/** The engine program ACE-Step runs on (`acestep.cpp` is retired). */
+export function acestepProgramOf(_caps?: MusicCapabilities | null | undefined, _jobType?: string | null): string {
+    return 'audio.cpp';
+}
+
+/** The engine program YuE2 runs on (`yue2.cpp` is retired). */
+export function yue2ProgramOf(_caps?: MusicCapabilities | null | undefined, _jobType?: string | null): string {
+    return 'audio.cpp';
+}
+
+/** Why ACE-Step makes no `jobType` any more, in the core's words (`runs_on_by_job[jobType]` with a null `engine`), or
+ *  null when the report does not withdraw it (an older core, a type ACE-Step still makes). */
+export function acestepWithdrawnReason(caps: MusicCapabilities | null | undefined, jobType: string): string | null {
+    const entry = caps?.engines?.acestep?.runs_on_by_job?.[jobType];
+    return entry && entry.engine === null ? (entry.reason || 'ACE-Step no longer makes this') : null;
+}
+
+/** The detail line's tail when the answer depends on the backbone or an adapter: what runs on the other program than a song
+ *  from text with the stock backbone does (`runs_on_by_backbone`, `runs_on_with_adapter`), e.g. ` · with RS-FTW: audio.cpp`;
+ *  empty when everything runs on `program` or the report has no such fields. */
+function yue2OtherwiseText(caps: MusicCapabilities | null | undefined, program: string): string {
+    const info = caps?.engines?.yue2;
+    const other = new Map<string, string[]>();
+    const add = (engine: string | null | undefined, name: string) => {
+        if (!engine || engine === program) return;
+        const names = other.get(engine) ?? [];
+        if (!names.includes(name)) names.push(name);
+        other.set(engine, names);
+    };
+    for (const [backbone, answer] of Object.entries(info?.runs_on_by_backbone ?? {})) {
+        add(answer?.engine, backbone.startsWith('rs-ftw') ? 'RS-FTW' : backbone === 'stock' ? 'the stock backbone' : backbone);
+    }
+    add(info?.runs_on_with_adapter?.engine, 'an adapter');
+    return [...other].map(([engine, names]) => ` · with ${names.join(' or ')}: ${engine}`).join('');
+}
+
+/** YuE2's line: the program `runs_on_by_job` names for a song from text, the 3B backbone and, on audio.cpp, the
+ *  precision of its package (`backbones.stock.audiocpp.precision`), then what runs on the other program (`yue2OtherwiseText`). */
+function yue2Detail(_choice: { detail: string }, caps: MusicCapabilities | null | undefined): string {
+    const program = yue2ProgramOf(caps);
+    const precision = caps?.engines?.yue2?.backbones?.stock?.audiocpp?.precision;
+    const quant = precision ? precision.toUpperCase() : 'Q8';
+    return `${program} · YuE2 3B ${quant} · one run per variant · FLAC` + yue2OtherwiseText(caps, program);
+}
+
+/** The engine whose live state the Create panel shows and whose Start and Stop it presses: audio.cpp's for ACE Music
+ *  once it is available, and always for ACE-Step and YuE2 (`acestep.cpp` and `yue2.cpp` are retired). */
+export function liveEngineKeyOf(selected: string, _backbone: string | null | undefined,
+                                caps: MusicCapabilities | null | undefined, _voice?: string | null,
+                                _instrumental?: boolean | null, _jobType?: string | null): string {
+    if (selected === 'acemusic' && caps?.engines?.acemusic?.available) return 'audiocpp';
+    if (selected === 'acestep' || selected === 'yue2') return 'audiocpp';
+    return selected;
+}
+
+/** The note under the voice choice while an audio.cpp backbone is picked. */
+export const AUDIOCPP_NO_VOICE_TEXT = 'RS-FTW runs on audio.cpp, which takes no voice adapter yet: pick Stock for a voice.';
+/** The note under the voice choice while Instrumental is checked. */
+export const INSTRUMENTAL_NO_VOICE_TEXT = 'Instrumental uses audio.cpp\'s single music adapter slot, so a voice adapter cannot be combined with Instrumental.';
 export const ADAPTER_MUSIC_DEFAULT = 0.45;
 export const ADAPTER_SOUND_DEFAULT = 0.35;
 export const VOICE_NOTE = "Voice adapters are trained on real readers' voices without stated consent: for local listening only.";
@@ -647,6 +1073,7 @@ export const VOICE_NOTE = "Voice adapters are trained on real readers' voices wi
 export const ENGINE_LICENCES: Record<EngineKey, string> = {
     yue2: 'CC BY-NC 4.0 (non-commercial)',
     acestep: 'MIT (commercial OK)',
+    acemusic: 'ACE Music v1 Flash Community License (commercial use conditional, credit required)',
 };
 
 /** The engine the panel starts on: the report's effective default, else yue2. */
@@ -687,7 +1114,7 @@ export function syncDraftDefaultEngine(
     return formForEngine(form, nextEngine, caps);
 }
 
-/** The adapters the person can pick in the Voice select, voices first: what yue2.cpp offers
+/** The adapters the person can pick in the Voice select, voices first: what YuE2 offers
  *  minus the instrumental adapter, which an Instrumental job gets by itself. */
 export function yue2Adapters(caps: MusicCapabilities | null | undefined): EngineAdapter[] {
     const list = (caps?.engines?.yue2?.adapters ?? []).filter(a => a.kind !== 'instrumental');
@@ -704,9 +1131,9 @@ export function instrumentalChoiceText(form: Pick<FromTextForm, 'engine' | 'inst
     if (!rule) return '';
     if (rule.engine === 'yue2') {
         const name = rule.adapters?.[0] ?? 'the instrumental adapter';
-        return `Runs on YuE2 with the instrumental adapter ${name}${rule.fallback === 'acestep' ? '; if it does not load, acestep.cpp makes it instead' : ''}.`;
+        return `Runs on YuE2 with the instrumental adapter ${name}${rule.fallback === 'acestep' ? '; if it does not load, ACE-Step 1.5 (audio.cpp) makes it instead' : ''}.`;
     }
-    return `Runs on acestep.cpp instead of YuE2: ${rule.reason.replace(/^[^:]*:\s*acestep\.cpp,\s*because\s*/i, '')}.`;
+    return `Runs on ACE-Step 1.5 (audio.cpp) instead of YuE2: ${rule.reason.replace(/^[^:]*:\s*(?:ACE-Step 1\.5 \(audio\.cpp\)|acestep\.cpp),\s*because\s*/i, '')}.`;
 }
 
 /** The voice adapter a job names, leaving out the adapters its engine choice added. */
@@ -719,13 +1146,13 @@ export function jobVoiceName(job: Pick<MusicJob, 'params' | 'engine_choice'>): s
 /** Whether a backbone's file is present (true when the report does not say). */
 export function backbonePresent(caps: MusicCapabilities | null | undefined, backbone: string): boolean {
     const b = caps?.engines?.yue2?.backbones?.[backbone];
-    return b ? !!b.present : true;
+    return b ? !!b.present || !!b.audiocpp?.present : true;
 }
 
 // -- the short-cap warning (yue2) ---------------------------------------------------
 
-export const YUE2_SECONDS_PER_LINE = 10;
-export const YUE2_INTRO_S = 20;
+export const YUE2_SECONDS_PER_LINE = 8;
+export const YUE2_INTRO_S = 25;
 
 /** About how long YuE2 needs to sing these lyrics: an intro plus a few seconds per sung
  *  line (section tags such as [verse] and blank lines do not count). The core's
@@ -762,6 +1189,7 @@ export interface FromTextLimits {
 export const ENGINE_DURATION_LIMITS: Record<EngineKey, { min: number; max: number; default: number }> = {
     yue2: { min: 30, max: 360, default: 180 },
     acestep: { min: 10, max: 600, default: 120 },
+    acemusic: { min: 10, max: 600, default: 120 },
 };
 
 /** The default engine's limits. */
@@ -775,7 +1203,7 @@ export const DEFAULT_FROM_TEXT_LIMITS: FromTextLimits = {
  *  with the defaults for what it leaves out. */
 export function limitsFrom(caps: MusicCapabilities | null | undefined, engine?: string): FromTextLimits {
     const l = caps?.limits?.generate_from_text ?? {};
-    const key: EngineKey = engine === 'acestep' || engine === 'yue2' ? engine : defaultEngineOf(caps);
+    const key: EngineKey = isEngineKey(engine) ? engine : defaultEngineOf(caps);
     const pick = <T extends object>(given: any, fallback: T): T =>
         given && typeof given === 'object' ? { ...fallback, ...given } : fallback;
     const perEngine = l.engines?.[key]?.duration_s;
@@ -797,9 +1225,9 @@ export interface FromTextForm {
     duration: string | number | null;
     /** Empty: the runner draws one. */
     seed: string | number | null;
-    /** 'yue2' (the default) or 'acestep'; a form without it is yue2. */
+    /** 'yue2' (the default), 'acestep' or 'acemusic'; a form without it is yue2. */
     engine?: EngineKey;
-    /** yue2 only: 'stock' or 'rs-tw'. */
+    /** yue2 only: 'stock', or an audio.cpp backbone (`AUDIOCPP_BACKBONES`). */
     backbone?: string;
     /** yue2 only: an adapter name, or '' for none (the default). */
     voice?: string;
@@ -808,15 +1236,15 @@ export interface FromTextForm {
     /** The Prepare lyrics check (music/lyrics_prep.py) and the exact text and engine it describes;
      *  it becomes the job's `lyrics_prep` only while those still match (`lyricsPrepFor`). */
     lyricsPrep?: LyricsPrepState | null;
-    /** acestep only, sung lyrics: the job's `vocal_language`; '' leaves it to the core (read from the lyrics,
-     *  else none). */
+    /** acestep and acemusic, sung lyrics: the job's `vocal_language`; '' leaves it to the core (read from the
+     *  lyrics, else none). */
     vocalLanguage?: string;
     /** ADR-054 S2: the node whose engine runs the job, or null/absent for this node's own. */
     computeNode?: string | null;
 }
 
 /** The values of acestep.cpp's `vocal_language` a person can name (core job_schemas.ACESTEP_VOCAL_LANGUAGES
- *  without 'unknown'). yue2.cpp takes no language. */
+ *  without 'unknown'); ACE Music takes the same list. YuE2 takes no language. */
 export const VOCAL_LANGUAGES: readonly string[] = [
     'ar', 'az', 'bg', 'bn', 'ca', 'cs', 'da', 'de', 'el', 'en', 'es', 'fa', 'fi', 'fr', 'he', 'hi', 'hr', 'ht', 'hu',
     'id', 'is', 'it', 'ja', 'ko', 'la', 'lt', 'ms', 'ne', 'nl', 'no', 'pa', 'pl', 'pt', 'ro', 'ru', 'sa', 'sk', 'sr',
@@ -827,6 +1255,11 @@ export const VOCAL_LANGUAGE_AUTO = 'Auto (read from the lyrics)';
 export const VOCAL_LANGUAGE_AUTO_SOURCE = "Auto (the source track's language, if DPC knows it)";
 
 /** "Russian (ru)" in the interface's English, or the code where the runtime has no name for it. */
+/** Whether an engine takes the person's vocal language (core `check_vocal_language`). */
+export function takesVocalLanguage(engine: string | null | undefined): boolean {
+    return engine === 'acestep' || engine === 'acemusic';
+}
+
 export function vocalLanguageLabel(code: string): string {
     try {
         const name = new Intl.DisplayNames(['en'], { type: 'language' }).of(code);
@@ -858,7 +1291,7 @@ export function buildCreateRequest(form: FromTextForm): MusicRequest {
     };
     if (engine === 'yue2') {
         payloadForm.backbone = form.backbone || 'stock';
-        if (form.voice) {
+        if (form.voice && !form.instrumental && !runsOnAudioCpp(form.backbone)) {
             payloadForm.voice = form.voice;
             const vm = asNumber(form.voiceMusic);
             const vs = asNumber(form.voiceSound);
@@ -866,7 +1299,7 @@ export function buildCreateRequest(form: FromTextForm): MusicRequest {
             if (Number.isFinite(vs)) payloadForm.voice_sound = vs;
         }
     }
-    if (engine === 'acestep' && !form.instrumental && form.vocalLanguage) payloadForm.vocal_language = form.vocalLanguage;
+    if (takesVocalLanguage(engine) && !form.instrumental && form.vocalLanguage) payloadForm.vocal_language = form.vocalLanguage;
     const variants = asNumber(form.variants);
     if (Number.isInteger(variants)) payloadForm.variants = variants;
     const duration = asNumber(form.duration);
@@ -933,7 +1366,7 @@ export function validateFromTextForm(form: FromTextForm, limits: FromTextLimits 
     const extra: Record<string, any> = {};
     if (engine === 'yue2') {
         extra.backbone = form.backbone || 'stock';
-        if (form.voice) {
+        if (form.voice && !form.instrumental && !runsOnAudioCpp(form.backbone)) {
             const music = asNumber(form.voiceMusic);
             const sound = asNumber(form.voiceSound);
             if (![music, sound].every(x => Number.isFinite(x) && x >= 0 && x <= 2)) {
@@ -941,7 +1374,7 @@ export function validateFromTextForm(form: FromTextForm, limits: FromTextLimits 
             } else extra.adapters = [{ name: form.voice, music, sound }];
         }
     }
-    if (engine === 'acestep' && !form.instrumental && form.vocalLanguage) extra.vocal_language = form.vocalLanguage;
+    if (takesVocalLanguage(engine) && !form.instrumental && form.vocalLanguage) extra.vocal_language = form.vocalLanguage;
     if (Object.keys(errors).length) return { ok: false, errors };
     const prep = lyricsPrepFor(form.lyricsPrep, lyrics, engine);
     if (Object.keys(prep).length) extra.lyrics_prep = prep;
@@ -1159,6 +1592,7 @@ function clock(seconds: number): string {
 export function takeInfo(take: MusicTake): string {
     const parts: string[] = [];
     if (take.engine) parts.push(take.engine);
+    if (take.stem) parts.push(take.stem);
     if (typeof take.seed === 'number') parts.push(`seed ${take.seed}`);
     if (typeof take.lm_seed === 'number' && take.lm_seed !== take.seed) parts.push(`lm_seed ${take.lm_seed}`);
     parts.push(`variant ${take.variant}`);

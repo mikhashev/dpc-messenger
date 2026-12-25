@@ -1,11 +1,10 @@
 """The music job runner: runs `generate_from_text` jobs on the DPC-supervised music engines,
 one at a time, oldest first (SPEC §5, §6; §12 decisions 31-35, 40; ADR-051 D30-D32, D35).
 
-A job runs on the engine its params name (`job_schemas.engine_of`): yue2.cpp by default
-(Mike #198), or acestep.cpp. Both share the steps below except where each engine's own
-requests and answers differ; "yue2.cpp" at the end says how it differs. Before an engine
-starts, the other music engine is made to leave the card (`MusicEngines.exclusive`: an idle
-one is stopped, a busy one is waited for).
+A job runs on `audio.cpp` (ADR-058; `yue2.cpp` and `acestep.cpp` are retired), serving YuE2
+(default), ACE-Step 1.5 Turbo, and ACE Music V1 Flash. They share the steps below except where
+each model's own requests and answers differ ("YuE2 on audio.cpp", "ACE Music", and
+"ACE-Step on audio.cpp" below).
 
 One asyncio task per backend. It takes the oldest `queued` job, runs it to `review`,
 `failed` or `cancelled`, and takes the next; at start it resumes whatever is queued (a job
@@ -15,8 +14,8 @@ job store, which keeps the state machine; every store call goes through
 
 **One job**, in order:
 
-1. **The LM payload.** The `/lm` body is built from the params and a seed (the job's, or
-   one drawn here) and written as payload `lm.request.json` before anything is sent. A job
+1. **The request payloads.** Each body is built from the params and a seed (the job's, or
+   one drawn here) and written as a payload before anything is sent. A job
    resumed after a restart reuses the bytes already on disk, so its seed does not change.
 2. **The card** (decision 32; ADR-052 slice S4, section 3.2). The job holds its engine's card
    lease (`music:<key>`) through `engine.in_use(...)`, one use from before `start_job` to the
@@ -29,23 +28,15 @@ job store, which keeps the state machine; every store call goes through
    (Mike #70), else waited for. The job card's "Stop X" is the person's press, through the
    existing `stop_local_engine` command with the holder's alias. The job's expected time
    (`job_schemas.music_expected_s`) is what the waiters behind it count.
-3. `queued -> running`; the server is started when it is not running (`AceStepServer.start`,
-   one try; a failure fails the job with the engine's reason and log tail). A child that ended
+3. `queued -> running`; the engine server is started when it is not running (one try; a
+   failure fails the job with the engine's reason and log tail). A child that ended
    under the job's use let the card go (L8): the start asks for it again and the job waits
    `running`, its `card_wait` shown the same way (the runner's second gate: it ends only on a
    real cancel, never on the job's state).
-4. **`POST /lm`**, polled through `/job` until done. The answer (the JSON with
-   `audio_codes`, the only thing that makes the song repeatable: PROVENANCE §1) is written
-   as payload `lm.result.json`.
-5. **`POST /synth`, once, with `synth_batch_size` = the job's variants.** This is what the
-   trial client did (`run_trial.py`: one request, `synth_batch_size` 2, the variants read
-   in wire order). Batch size changes the audio even of variant 0 (measured 2026-11-21), so
-   it is part of each take's identity: every take records `synth_batch_size` and its
-   `synth_batch_index`, and the engine's seed of variant i is `seed + i` (acestep.cpp
-   `synth_worker`). The body is the LM answer with `output_format: wav24`,
-   `synth_batch_size`, `seed`, `inference_steps: 8` and the model names set, written as
-   payload `synth.request.json` before it is sent.
-6. **Files.** The multipart answer is streamed to `<DPC home>/music/generated/<job_id>/
+4. **Generation request** (historical `acestep.cpp` used `POST /lm` -> `lm.result.json` then
+   one batched `POST /synth` -> `synth.request.json`; `acestep.cpp` is retired and ACE-Step
+   now runs solely on `audio.cpp`, see "ACE-Step on audio.cpp" below).
+5. **Files.** The multipart answer is streamed to `<DPC home>/music/generated/<job_id>/
    synth.multipart.part`; each audio part becomes `<slug>_v<n>.wav.part`, is converted to
    `<slug>_v<n>.flac.part` by ffmpeg (FLAC, 24-bit, lossless), checked lossless (the FLAC
    STREAMINFO MD5 must equal the MD5 of the WAV's PCM data) and renamed to
@@ -55,7 +46,7 @@ job store, which keeps the state machine; every store call goes through
    (`<DPC home>/music` may be watched) and for a Delete to leave
    behind. Its sha256 and PCM MD5 stay in the sidecar. `.part` is not an audio extension,
    so the library never sees a half-written file.
-7. **Record.** Basic Vorbis tags (title, artist, genre, date, comment, `DPC_*` ids) are written by
+6. **Record.** Basic Vorbis tags (title, artist, genre, date, comment, `DPC_*` ids) are written by
    ffmpeg. Then the full provenance record `mp.provenance/1` (`provenance.py`, PROVENANCE §2:
    genotype with the `audio_codes` or the YuE2 score and semantic tokens, substrate with the
    weights and binaries by sha256 and the hidden genes batch size and index, phenotype with the
@@ -68,12 +59,16 @@ job store, which keeps the state machine; every store call goes through
    `library_track_id`. A record the guard refuses or that cannot be built is logged, the file gets
    no record, and the sidecar falls back to the older `dpc.take-sidecar/1` subset: a take is never
    lost to its metadata.
-8. **Loudness.** The staged FLAC is measured with ffmpeg `ebur128` (integrated LUFS, LRA, true
+7. **Loudness.** The staged FLAC is measured with ffmpeg `ebur128` (integrated LUFS, LRA, true
    peak; `loudness.py`) before the record is built, for the record and for the review's
    level-matched A/B (decision 37). A failed
    measurement is logged and leaves the take's `loudness` null: it is advisory (decision
    29), never a reason to fail the job, and `measure_music_take_loudness` can retry it.
-9. **Stage-1 QA** (`qa.py`, SPEC §8 "What gates a take"). The same staged FLAC goes through one
+   Before the WAV is converted, a song take (not a region edit, not a separated stem) is measured
+   and brought to one loudness, about -14 LUFS under a -1 dBTP true-peak ceiling, by one gain
+   (`take_level.py`); the levelled audio is what the FLAC, the hashes and the library hold, and the
+   take's `dpc_postprocess.level` records before, gain and after.
+8. **Stage-1 QA** (`qa.py`, SPEC §8 "What gates a take"). The same staged FLAC goes through one
    ffmpeg pass (`astats` for the clipped samples, `silencedetect` for the silence; the loudness
    record above gives the integrated loudness and true peak, so ebur128 is not run twice) and the
    take gets a valid `mp.qa/1` as `qa` and the four gates and a verdict as `qa_report` (length
@@ -91,9 +86,9 @@ job store, which keeps the state machine; every store call goes through
    (`_finalize_deferred`); on the CPU or a cloud Whisper it runs after the card is let go.
 
 **Cancel.** The person's Cancel moves the job to `cancelled` in the store; the runner reads
-the state between steps and on every engine poll, asks the engine to cancel its job
-(`POST /job?id=N&cancel=1`), and stops. Files already written stay (decision 35: files are
-never deleted by these actions).
+the state between steps and stops the `audio.cpp` server while a request is in flight so the
+card is free at once. Files already written stay (decision 35: files are never deleted by these
+actions).
 
 **Progress.** `set_progress` after each step (0.05 started, 0.1 engine up, 0.4 codes, 0.8
 audio, then per take). `on_job_change(job)` is called after every change the runner makes;
@@ -102,18 +97,43 @@ the service turns it into a `music_job_updated` broadcast.
 **ffmpeg** is found on PATH (`MediaTools.discover`) and run through the process registry
 (`run_probe`, as the library's probes). Without it a job fails with that reason.
 
-**yue2.cpp** (decision 40). No `/lm` pass: each variant is one `/synth` request at batch 1
-(`lm_batch_size` and `synth_batch_size` 1; the CUDA flash-attention mask bug at batch > 1),
-with seed and lm_seed `seed + i` (`variant_seed`). Every variant's body is written as
-payload `synth.v<n>.request.json` before the card wait, so a resumed job keeps its seeds.
-The answer is multipart: the engine's replay request (the score, the semantic codes and
-the seeds it consumed; written as payload `synth.v<n>.result.json`, what makes the song
-repeatable), the wav24 audio, and the latents. Each take records `synth_batch_size` 1,
-index 0, its own seed and lm_seed and engine `yue2.cpp`; the sidecar adds the commit, the
-backbone and its sha256, the adapters with the source and both split sha256s and the
-strengths, `cot`, and the duration cap beside the received length. Cancel stops between
-variants and cancels the engine's job in flight. A job's engine-job limit grows with the
-cap (about 3.5x real time on the trial card).
+**YuE2 (retired `yue2.cpp` note).** Historically `yue2.cpp` used `/synth` with batch 1 and
+`synth.v<n>.request.json` / `synth.v<n>.result.json`; all YuE2 jobs now run solely on `audio.cpp`
+(see "YuE2 on audio.cpp" below).
+
+**ACE Music** (`acemusic`, ADR-058 decision 4). Refused before the card when audio.cpp or its package is
+missing (`AudioCppServer.ace_music_problem`, what the report says too). One request per variant
+with seed `seed + i`, every body written as payload `run.v<n>.request.json` before the card wait. The job
+holds audio.cpp's lease `music:audiocpp` with ACE Music's VRAM estimate; the server starts with the package
+registered at the job's precision (family `ace_music`, task `gen`; a server without it restarts), loads it at the
+first run and answers each `POST /v1/tasks/run` with a 48 kHz stereo WAV, which goes
+the way of every take (FLAC, QA with the duration as an exact length, the record of
+`provenance.build_ace_music_record` with the weights' licence and the credit it asks for). The precision is read
+once per job; a package whose sha256 differs from its pin fails the job before the start. A cancel drops the
+request in flight and stops the server (it has no cancel for a run), so the card is free at once.
+
+**ACE-Step on audio.cpp.** A `generate_from_text` job on the engine `acestep` runs solely on audio.cpp, family
+`ace_step`, route `text2music` (`acestep.cpp` is retired, ADR-058). It refuses before the card when the server or the
+ACE-Step 1.5 Turbo package is missing (`ac.ace_step_audiocpp_problem`, the one rule the capability report, the form's
+"runs on" words and the door all ask). The same path as ACE Music: one `POST /v1/tasks/run` per
+variant with seed `seed + i`, the lease `music:audiocpp`, each body
+written as `run.v<n>.request.json` before the card wait (or `run.ace_step.v<n>.request.json` when a YuE2-on-audio.cpp
+job already wrote `run.v<n>.request.json` and fell back to ACE-Step), the package's sha256 checked against its pin before the
+start. The caption, lyrics (`[Instrumental]` for none), `vocal_language`, duration and the 8
+turbo steps are preserved; the planner's and the sampler's settings are the engine's own. audio.cpp's
+answer holds no audio codes, so the take has no genome id: the request, the seed and the package repeat it. Covers and
+region edits run there the same way (`similar.py`, `_edit_on_the_card_audiocpp`).
+
+**YuE2 on audio.cpp** (ADR-058). Every supported YuE2 job (`generate_from_text`, `generate_from_lyrics`,
+`cover`, `generate_similar`) runs on `audio.cpp` (`yue2.cpp` is retired): refused before the card when
+audio.cpp or the backbone package is missing (`AudioCppServer.yue2_problem`), one `POST /v1/tasks/run` per
+variant (`build_yue2_audiocpp_body`: family `yue2`, task `gen`, 32 midpoint steps and cot, the cap as
+`semantic_max_tokens`, `export_semantic` on), each body written as `run.v<n>.request.json` before the card wait.
+What the run gives back besides the audio (the ABC score and the semantic codes) is written as `run.v<n>.result.json`
+and goes into the record (`provenance.build_yue2_audiocpp_record`); the duration is a cap
+(`job_schemas.duration_is_cap`). `generate_from_lyrics` takes the same path (`similar.py`), and so does
+`generate_similar` (same style) when the audio tokenizer's package is here too (`similar._same_style_on_audiocpp`);
+a job with lyrics keeps every WAV until Whisper has heard them (`similar.hear_takes`).
 
 **Region edits** (`edit` jobs with a built action, `region_edit.py`; ADR-051 row B4). The same queue,
 oldest first. Before the card: the base track is looked up in the library (gone, missing, or its audio
@@ -122,11 +142,9 @@ ffmpeg to the **control** (48 kHz stereo 24-bit WAV, `generated/<job>/control.wa
 payload `edit.request.json` (the action, the zones, the crossfade, the seed, the base's ids and the
 control's sha256 and frames) is written; a resumed job must decode to the same control. The style
 caption and lyrics a repaint sends are the params', else the base file's own provenance record's, else
-(lyrics only) the track's stored lyrics; a repaint with no caption anywhere is refused, since acestep.cpp
-requires one. `regenerate_region` and `fix_seam` then hold acestep.cpp's card like a from-text job, write
-`synth.request.json` (the repaint request) and send it with the control as one multipart `/synth`
-(`submit_form`); every audio part (wav32) is spliced into the control (`region_edit.splice`). A
-`remove_region` needs no engine and no card. Each take is written as a 24-bit WAV and goes the same way
+(lyrics only) the track's stored lyrics; a repaint with no caption anywhere is refused. `regenerate_region`
+and `fix_seam` run on `audio.cpp` (ACE-Step route `repaint`, `_edit_on_the_card_audiocpp`); each audio part
+is spliced into the control (`region_edit.splice`). A `remove_region` needs no engine and no card. Each take is written as a 24-bit WAV and goes the same way
 as a from-text take (FLAC, lossless check, loudness, stage-1 QA with the edit zone and the seam numbers,
 the `mp.provenance/1` record of `build_edit_record` naming the parent, the library with lineage
 `region_edit`, an `edit` take of the job). A take the splice cannot make the control's length is not
@@ -137,6 +155,8 @@ removal re-times the base's stored lyrics onto the take (decision 27).
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import contextlib
 import hashlib
 import inspect
@@ -147,6 +167,7 @@ import mmap
 import os
 import re
 import secrets
+import shutil
 import unicodedata
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -160,7 +181,8 @@ from . import provenance as prov
 from . import region_edit as re_
 from . import similar as song_jobs
 from . import vocal_language
-from .acestep import MODEL_FILES
+from . import take_level
+from . import audiocpp as ac
 from .audio_tags import AlreadyTagged, TagError, flac_add_comments, flac_read_comments
 from .engine_base import MusicEngineError
 from .engines import MusicEngines
@@ -178,11 +200,11 @@ LM_RESULT_PAYLOAD = "lm.result.json"
 SYNTH_PAYLOAD = "synth.request.json"
 REMOTE_CALL_PAYLOAD = "remote_call.request.json"   # a job on another node: the typed call it sends (ADR-054 S2)
 EDIT_PAYLOAD = "edit.request.json"
+SEPARATION_PAYLOAD = "separate.json"
 SOURCE_PEAKS_PAYLOAD = "source.peaks.json"   # the source's one measurement, kept with the job (follow-up 22)
 EDIT_SCHEMA = "dpc.region-edit/1"
 SIDECAR_SCHEMA = "dpc.take-sidecar/1"
-INSTRUMENTAL_LYRICS = "[Instrumental]"   # acestep.cpp's instrumental marker (request.cpp)
-CODES_HZ = 5.0                            # audio_codes run at 5 Hz: received length = codes x 0.2 s
+INSTRUMENTAL_LYRICS = "[Instrumental]"   # ACE-Step's instrumental marker
 FFMPEG_TIMEOUT_S = 600.0
 YUE2_BATCH_NOTE = ("batch 1 per variant: the CUDA flash-attention mask bug at batch > 1 is unfixed in ggml "
                    "ef4555b7 (ai-studio engine/yue2-cpp/BUILD.md)")
@@ -338,28 +360,184 @@ def vocal_language_for(params: Mapping[str, Any], lyrics: str,
     return vocal_language.of_text(lyrics) if lyrics.strip() else source_language
 
 
-def build_lm_body(params: Mapping[str, Any], seed: int) -> bytes:
-    """The `/lm` body, in the shape of the trial's `request_lm.json`, plus the model
-    names (the server's folder holds more than one DiT)."""
+def ace_music_request_name(variant: int) -> str:
+    return f"run.v{variant}.request.json"
+
+
+def _validate_audiocpp_request_body(name: str, raw: bytes) -> int:
+    """Validate one stored `/v1/tasks/run` payload and return its integer seed."""
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise MusicJobError(
+            "invalid_payload", f"invalid_payload: stored payload {name!r} is not valid UTF-8 JSON: {exc}"
+        ) from exc
+    if not isinstance(data, dict):
+        raise MusicJobError("invalid_payload", f"invalid_payload: stored payload {name!r} must be a JSON object")
+    model = data.get("model")
+    if not isinstance(model, str) or not model:
+        raise MusicJobError("invalid_payload", f"invalid_payload: stored payload {name!r} has invalid model")
+    req = data.get("request")
+    if not isinstance(req, dict):
+        raise MusicJobError("invalid_payload", f"invalid_payload: stored payload {name!r} must contain a request object")
+    seed = req.get("seed")
+    if isinstance(seed, bool) or not isinstance(seed, int):
+        raise MusicJobError("invalid_payload", f"invalid_payload: stored payload {name!r} has invalid seed")
+    for field in ("lyrics", "text"):
+        if field in req and not isinstance(req[field], str):
+            raise MusicJobError("invalid_payload", f"invalid_payload: stored payload {name!r} has invalid {field}")
+    if "options" in req:
+        options = req["options"]
+        if not isinstance(options, dict):
+            raise MusicJobError("invalid_payload", f"invalid_payload: stored payload {name!r} has invalid options")
+        if model.startswith("yue2"):
+            style = options.get("style")
+            if not isinstance(style, str) or not style.strip():
+                raise MusicJobError(
+                    "invalid_payload", f"invalid_payload: stored payload {name!r} has missing or empty style"
+                )
+    return seed
+
+
+def build_ace_music_body(params: Mapping[str, Any], seed: int) -> bytes:
+    """One variant's audio.cpp `/v1/tasks/run` body for ACE Music, `{model, request}` (app/server/api.md
+    `NestedRunRequest`; the request's fields are `TaskRequest`'s): the style as `text`, the lyrics as written
+    (none for an instrumental: the model then sings none), `duration_sec`, `seed`, the steps and, in `options`,
+    the sampler; `language` is the vocal language when one is known (`vocal_language_for`), else left to the
+    model's plan and its classifier."""
+    lyrics = params.get("lyrics")
+    req: Dict[str, Any] = {"text": params["style"]}
+    if lyrics is not None:
+        req["lyrics"] = lyrics
+        language = vocal_language_for(params, lyrics)
+        if language and language != js.VOCAL_LANGUAGE_UNKNOWN:
+            req["language"] = language
+    req.update({"duration_sec": float(params["duration_s"]), "seed": seed,
+                "num_inference_steps": ac.ACE_MUSIC_INFERENCE_STEPS,
+                "options": {"sampler_mode": ac.ACE_MUSIC_SAMPLER}})
+    return json.dumps({"model": ac.ACE_MUSIC_MODEL_ID, "request": req}, ensure_ascii=False).encode("utf-8")
+
+
+def _ace_step_language(params: Mapping[str, Any], lyrics: str, source_language: Optional[str] = None,
+                       recorded: Optional[str] = None) -> Optional[str]:
+    """The `language` an ACE-Step run on audio.cpp is told, by acestep.cpp's own rule (`vocal_language_for`): `unknown`
+    for `[Instrumental]`, else the person's choice, what the lyrics show, or the source's."""
+    return vocal_language_for(params, lyrics, source_language, recorded)
+
+
+def build_ace_step_body(params: Mapping[str, Any], seed: int) -> bytes:
+    """One variant's audio.cpp `/v1/tasks/run` body for ACE-Step 1.5, route `text2music` (`{model, request}`; app/server/
+    api.md `TaskRequest`, audio.cpp src/models/ace_step/request_parser.cpp:120-298): the style as `text` (acestep.cpp's
+    caption), the lyrics as written and `[Instrumental]` for none (the marker acestep.cpp sends), `language` by the same
+    rule (`unknown` for an instrumental), `duration_sec`, `seed` and the 8 turbo steps; `task_route` is named even though
+    text2music is the default, so the stored body says which route it is. Nothing else is sent: the planner's sampling and
+    the sampler are the engine's own, as they are acestep.cpp's."""
+    lyrics = params.get("lyrics")
+    sent = lyrics if lyrics is not None else INSTRUMENTAL_LYRICS
+    req: Dict[str, Any] = {"text": params["style"], "lyrics": sent, "task_route": ac.ACE_STEP_ROUTE_TEXT2MUSIC}
+    language = _ace_step_language(params, sent)
+    if language:
+        req["language"] = language
+    req.update({"duration_sec": float(params["duration_s"]), "seed": seed,
+                "num_inference_steps": js.FROM_TEXT_INFERENCE_STEPS})
+    return json.dumps({"model": ac.ACE_STEP_MODEL_ID, "request": req}, ensure_ascii=False).encode("utf-8")
+
+
+def build_ace_step_repaint_body(*, caption: str, lyrics: str, window: Any, seed: int,
+                                vocal_language: Optional[str] = None) -> bytes:
+    """One take's audio.cpp `/v1/tasks/run` body for a region edit, route `repaint` (`{model, request}`; the source goes
+    beside it as `request.audio` when the run is made, `AudioCppServer.run_task(source=...)`): the style as `text`, the
+    lyrics, the engine window as `repaint_start` and `repaint_end` (the server forwards them as `repainting_start` and
+    `repainting_end`, app/cli/request.cpp:497-502; the same 25 Hz grid and nudge `region_edit.engine_window` gives
+    acestep.cpp, whose latent span audio.cpp floors the same way, src/models/ace_step/pre_dit.cpp:330-333), the take's
+    seed and the 8 turbo steps. The repaint's blend (`repaint_mode`, `repaint_strength`) is the engine's own, as it is
+    acestep.cpp's."""
+    req: Dict[str, Any] = {"text": caption, "lyrics": lyrics, "task_route": ac.ACE_STEP_ROUTE_REPAINT,
+                           "repaint_start": window.sent_start_s, "repaint_end": window.sent_end_s}
+    if vocal_language:
+        req["language"] = vocal_language
+    req.update({"seed": int(seed), "num_inference_steps": js.FROM_TEXT_INFERENCE_STEPS})
+    return json.dumps({"model": ac.ACE_STEP_MODEL_ID, "request": req}, ensure_ascii=False).encode("utf-8")
+
+
+def build_yue2_audiocpp_body(params: Mapping[str, Any], seed: int, *, abc: Optional[str] = None,
+                             min_tokens: Optional[int] = None, max_tokens: Optional[int] = None,
+                             prefix: Optional[List[int]] = None, guidance_scale: Optional[float] = None,
+                             instrumental_lyrics: Optional[str] = None) -> bytes:
+    """One variant's audio.cpp `/v1/tasks/run` body for YuE2 (docs/models/yue2.md), `{model, request}`: the lyrics as
+    written (the instrumental adapter's bare tag when `instrumental_lyrics` is set, else empty), the seed, the
+    midpoint steps (`num_inference_steps`), and in `options` the style, cot, `semantic_max_tokens` (25 codes a second)
+    and `export_semantic`. Covers (`similar._cover_on_audiocpp`) add `options.abc` and token bounds; same-style songs
+    (`similar._same_style_on_audiocpp`) add `options.semantic_prefix` with cot off and `guidance_scale`."""
+    backbone = params["backbone"]
+    cap_tokens = int(round(float(params["duration_s"]) * ac.YUE2_FRAMES_PER_S))
     lyrics = params.get("lyrics")
     req: Dict[str, Any] = {
-        "caption": params["style"],
-        "lyrics": lyrics if lyrics is not None else INSTRUMENTAL_LYRICS,
-        "duration": params["duration_s"],
-    }
-    language = vocal_language_for(params, req["lyrics"])
-    if language:
-        req["vocal_language"] = language
-    req.update({
+        "lyrics": lyrics if lyrics is not None else (instrumental_lyrics or ""),
         "seed": seed,
-        "inference_steps": js.FROM_TEXT_INFERENCE_STEPS,
-        "output_format": js.ENGINE_OUTPUT_FORMAT,
-        "synth_batch_size": params["variants"],
-        "lm_model": MODEL_FILES["lm"],
-        "synth_model": MODEL_FILES["dit"],
-        "vae": MODEL_FILES["vae"],
-    })
-    return json.dumps(req, ensure_ascii=False).encode("utf-8")
+        "num_inference_steps": js.YUE2_STEPS,
+        "options": {"style": params["style"], "cot": params.get("cot") or js.YUE2_COT_DEFAULT,
+                    "semantic_max_tokens": cap_tokens, "export_semantic": True},
+    }
+    if abc is not None:
+        req["options"]["abc"] = abc
+    if min_tokens is not None:
+        req["options"]["semantic_min_tokens"] = int(min_tokens)
+    if max_tokens is not None:
+        req["options"]["semantic_max_tokens"] = int(max_tokens)
+    if prefix is not None:
+        req["options"]["semantic_prefix"] = [int(c) for c in prefix]
+    if guidance_scale is not None:
+        req["guidance_scale"] = float(guidance_scale)
+    return json.dumps({"model": ac.yue2_model_id(backbone), "request": req}, ensure_ascii=False).encode("utf-8")
+
+
+def yue2_audiocpp_result_name(variant: int) -> str:
+    return f"run.v{variant}.result.json"
+
+
+def _artifact_text(payload: Any) -> Optional[str]:
+    """An artifact's payload as text: audio.cpp sends the bytes as Base64 (app/server/api.md, `artifacts`; a
+    `data:...;base64,` URI is accepted too); None when it is not Base64 of UTF-8 text."""
+    if not isinstance(payload, str):
+        return None
+    raw = payload
+    if payload.startswith("data:"):
+        header, _, raw = payload.partition(",")
+        if not raw or ";base64" not in header.lower():
+            return None   # a data URI that is not Base64 (percent-encoded text) is not decoded as if it were
+    try:
+        return base64.b64decode(raw, validate=True).decode("utf-8")
+    except (binascii.Error, ValueError):
+        return None
+
+
+def yue2_audiocpp_replay(result: Mapping[str, Any]) -> Dict[str, Any]:
+    """What a YuE2 run on audio.cpp gave back besides the audio, as a replay: the generated ABC score (`score`
+    artifact) and the semantic codes as yue2.cpp writes them (comma-separated), with their frame count and whether
+    the cap stopped them (`semantic` artifact), and the server's timing. A payload that is not Base64 text is left
+    out, and the record then says the codes are missing."""
+    out: Dict[str, Any] = {"abc": "", "semantic_tokens": "", "semantic_frames": 0, "semantic_truncated": None}
+    for art in result.get("artifacts") or []:
+        if not isinstance(art, Mapping):
+            continue
+        meta = art.get("meta") if isinstance(art.get("meta"), Mapping) else {}
+        payload = _artifact_text(art.get("payload"))
+        if art.get("id") == "score" and payload is not None:
+            out["abc"] = payload
+        elif art.get("id") == "semantic" and payload is not None:
+            try:
+                codes = json.loads(payload)
+            except ValueError:
+                codes = None
+            if isinstance(codes, list) and all(isinstance(c, int) and not isinstance(c, bool) for c in codes):
+                out["semantic_tokens"] = ",".join(str(c) for c in codes)
+                out["semantic_frames"] = len(codes)
+            truncated = meta.get("truncated")
+            out["semantic_truncated"] = truncated in (True, "true") if truncated is not None else None
+    if isinstance(result.get("timing"), Mapping):
+        out["timing"] = dict(result["timing"])
+    return out
 
 
 def yue2_request_name(variant: int) -> str:
@@ -374,49 +552,6 @@ def variant_seed(seed: int, index: int) -> int:
     """The seed of variant `index` (0-based): `(seed + index) % (SEED_MAX + 1)`, kept in the
     seed range."""
     return (seed + index) % (js.SEED_MAX + 1)
-
-
-def build_yue2_body(params: Mapping[str, Any], seed: int, adapters: Optional[List[Dict[str, Any]]] = None,
-                    instrumental_lyrics: Optional[str] = None) -> bytes:
-    """One variant's yue2.cpp `/synth` body, in the shape of the trial's requests
-    (`engine/yue2-cpp/scripts/mkreq.py`): batch 1, the token and noise seeds both `seed`,
-    wav24. `adapters` is the request form, one entry per split half
-    (`Yue2Server.request_adapters`). An instrumental sends `instrumental_lyrics` (the
-    instrumental adapter's tag, `Yue2Server.instrumental_lyrics_for`), else empty lyrics: the
-    model then composes on its own (ARCHITECTURE.md, `lyrics`)."""
-    lyrics = params.get("lyrics")
-    req: Dict[str, Any] = {
-        "style": params["style"],
-        "lyrics": lyrics if lyrics is not None else (instrumental_lyrics or ""),
-        "cot": params.get("cot") or js.YUE2_COT_DEFAULT,
-        "duration": float(params["duration_s"]),
-        "lm_seed": seed,
-        "seed": seed,
-        "steps": js.YUE2_STEPS,
-        "lm_batch_size": 1,
-        "synth_batch_size": 1,
-        "output_format": js.ENGINE_OUTPUT_FORMAT,
-        "peak_clip": js.YUE2_PEAK_CLIP,
-    }
-    if adapters:
-        req["adapters"] = [{"name": a["name"], "scale": a["scale"]} for a in adapters]
-    return json.dumps(req, ensure_ascii=False).encode("utf-8")
-
-
-def build_synth_body(lm_answer: Dict[str, Any], *, seed: int, batch_size: int) -> bytes:
-    """The `/synth` body: the LM's answer with the trial's overrides (`run_trial.py`). The answer carries the
-    `vocal_language` the `/lm` body named; an instrumental's is set to `unknown` here too, whatever the LM wrote
-    over it (it fills an `unknown` with its own guess, 973517b src/metadata-fsm.h:656, which `/synth` discards)."""
-    r0 = dict(lm_answer)
-    if r0.get("lyrics") == INSTRUMENTAL_LYRICS:
-        r0["vocal_language"] = js.VOCAL_LANGUAGE_UNKNOWN
-    r0["output_format"] = js.ENGINE_OUTPUT_FORMAT
-    r0["synth_batch_size"] = batch_size
-    r0["seed"] = seed
-    r0["inference_steps"] = js.FROM_TEXT_INFERENCE_STEPS
-    r0["synth_model"] = MODEL_FILES["dit"]
-    r0["vae"] = MODEL_FILES["vae"]
-    return json.dumps(r0, ensure_ascii=False).encode("utf-8")
 
 
 # -- WAV, multipart, FLAC --------------------------------------------------------------
@@ -625,6 +760,8 @@ class MusicJobRunner:
         describer: Optional[Callable[[Path, Optional[str], float, Path], Awaitable[Dict[str, Any]]]] = None,
         auto_align: Optional[Callable[..., Awaitable[Any]]] = None,
         auto_align_needs_card: Optional[Callable[[], Any]] = None,
+        transcribe: Optional[Callable[[Path, Optional[str]], Awaitable[Dict[str, Any]]]] = None,
+        transcribe_needs_card: Optional[Callable[[], Any]] = None,
         remote_engine: Optional[Callable[[str], Any]] = None,
         remote_busy_pause_s: float = DEFAULT_REMOTE_BUSY_PAUSE_S,
     ):
@@ -650,6 +787,11 @@ class MusicJobRunner:
         self._lyrics_save = lyrics_save
         self._auto_align = auto_align
         self._auto_align_needs_card = auto_align_needs_card
+        # DPC's local Whisper on one file, `(path, language or None)` to its result with word times
+        # (`MusicCommandsMixin._music_transcribe_for_same_style`): what a same-style job hears of its section and its
+        # takes (`similar.py`, `_transcribe_in_the_jobs_use`); None: nothing is heard, and the record says so.
+        self._transcribe = transcribe
+        self._transcribe_needs_card = transcribe_needs_card
         # A same-style song's describer (`similar._describe_for_job`, `describe.py`): `(source, content hash, seconds,
         # work dir)` to a description record; None runs none (the record says so).
         self._describer = describer
@@ -669,6 +811,8 @@ class MusicJobRunner:
         self.current_engine: Optional[str] = None
         # job id -> `similar.SongDress` while a song job's takes are made (`_store_take` wears it)
         self._song_dress: Dict[str, Any] = {}
+        # A song job's YuE2 package on audio.cpp, as the job captured it before the card (`similar.run_song_job`).
+        self._song_precision: Dict[str, Any] = {}
         self._pending_align: Dict[str, List[Dict[str, Any]]] = {}
         self._idle_align: List[Tuple[str, List[Dict[str, Any]]]] = []
         self._card_listener: Optional[Callable[[], None]] = None
@@ -777,25 +921,24 @@ class MusicJobRunner:
         return False
 
     def has_pending_card_jobs(self) -> bool:
-        """True when a job of this node's own engines is queued or running: a job whose engine step
-        runs on another node (`compute`) does not hold this node's card (ADR-054 S2)."""
-        def local(job: Optional[Mapping[str, Any]]) -> bool:
+        """True when a job of this node's own GPU engines is queued or running."""
+        def local_card(job: Optional[Mapping[str, Any]]) -> bool:
             return job is not None and not job.get("compute")
         if self.current_job_id is not None:
             try:
-                if local(self.store.get_job(self.current_job_id)):
+                if local_card(self.store.get_job(self.current_job_id)):
                     return True
             except MusicJobError:
                 pass
-        return any(local(job) and self.runs(job) and job.get("id") not in self._skipped
+        return any(local_card(job) and self.runs(job) and job.get("id") not in self._skipped
                    for job in self.store.list_jobs(states=[js.QUEUED, js.RUNNING]))
 
     @staticmethod
     def runs(job: Mapping[str, Any]) -> bool:
         """Whether this runner runs a job of this kind: `generate_from_text`, the song types
-        (`job_schemas.SONG_TYPES`, `similar.py`), and an `edit` with a built action
+        (`job_schemas.SONG_TYPES`, `similar.py`), `separate_vocals`, and an `edit` with a built action
         (`region_edit.BUILT_ACTIONS`)."""
-        return job.get("type") in (js.GENERATE_FROM_TEXT,) + js.SONG_TYPES or (
+        return job.get("type") in (js.GENERATE_FROM_TEXT, js.SEPARATE_VOCALS) + js.SONG_TYPES or (
             job.get("type") == "edit" and job.get("action") in re_.BUILT_ACTIONS)
 
     def _next_queued(self) -> Optional[str]:
@@ -908,6 +1051,9 @@ class MusicJobRunner:
     # -- one job ----------------------------------------------------------------------
 
     async def run_job(self, job_id: str) -> None:
+        await self._run_job(job_id)
+
+    async def _run_job(self, job_id: str) -> None:
         job = await self._get(job_id)
         if job is None or job["state"] != js.QUEUED or not self.runs(job):
             return
@@ -915,81 +1061,39 @@ class MusicJobRunner:
             if job["type"] == "edit":
                 await self._run_edit(job)
                 return
+            if job["type"] == js.SEPARATE_VOCALS:
+                await self._run_separate_vocals(job)
+                return
             if job["type"] in js.SONG_TYPES:
                 await song_jobs.run_song_job(self, job)
                 return
             if job.get("compute"):
                 await self._run_remote(job)
                 return
-            started = False
-            try:
-                while True:
-                    fell: Optional[_FallBack] = None
-                    key = js.engine_of(job["params"])
-                    engine = self.engines.find(key)
-                    if engine is None:
-                        logger.error("music: job %s names engine %s, which this DPC has not set up", job_id, key)
-                        reason = f"engine {key!r} is not set up in this DPC; install or configure it and propose the job again"
-                        await (self._fail(job_id, reason) if started else self._refuse(job_id, reason))
-                        return
-                    if key == js.ENGINE_YUE2:
-                        try:
-                            seed = await self._yue2_payloads(job)
-                        except (MusicEngineError, MusicJobError) as exc:
-                            # The adapter went missing between the proposal and the run, or a payload
-                            # cannot be written (too large, or an unrecorded earlier file that differs).
-                            why = self._fall_back_why(job, exc, "is no longer offered by the adapters folders")
-                            moved = await self._fall_back(job_id, why, exc.message) if why else None
-                            if moved is None:
-                                await self._refuse(job_id, exc.message)
-                                return
-                            job = moved
-                            continue
-                        lm_body = b""
-                    else:
-                        try:
-                            lm_body, seed = await self._lm_payload(job)
-                        except MusicJobError as exc:
-                            await (self._fail(job_id, exc.message) if started else self._refuse(job_id, exc.message))
-                            return
-                    shown = _CardWait(self, job_id, engine.card_lease)
-                    try:
-                        # The card first (ADR-052 section 3.2): one lease use for the whole job, asked for while
-                        # the job is queued; no deadline of its own, only the person's cancel ends the wait.
-                        async with engine.in_use(f"music job {job_id}", wait_s=None, check=self._card_check(job_id),
-                                                 on_wait=shown, expected_s=js.music_expected_s(job["params"])):
-                            await shown.settled()
-                            await self._run_on_the_card(job_id, job, key, engine, lm_body, seed, started=started)
-                            await self._align_in_the_jobs_use(job_id, engine)
-                    except _Cancelled:
-                        # Cancelled while it waited in the lease line: the wait left the line (`_leaves`).
-                        await shown.settled()
-                        self._clear_deferred_align(job_id)
-                        logger.info("music: job %s cancelled while it waited for the card", job_id)
-                    except _FallBack as exc:
-                        self._clear_deferred_align(job_id)
-                        fell = exc   # handled once this engine's lease use has ended
-                    finally:
-                        # A grant with nothing on the card (the job ended before its engine came up) goes back.
-                        engine.card_lease.release_when_empty("its job ended with no engine running", holds=engine.alive)
-                    if fell is None:
-                        await self._finalize_deferred(job_id)
-                        return
-                    # The running job moves to the fallback engine, which asks for the card through its own
-                    # lease use; the idle engine left behind is let go by the usual exclusive start.
-                    moved = None if await self._cancelled(job_id) else await self._fall_back(job_id, fell.why, fell.detail)
-                    if moved is None:
-                        if not await self._cancelled(job_id):
-                            await self._fail(job_id, fell.detail)
-                        return
-                    job, started = moved, True
-            finally:
-                self._clear_deferred_align(job_id)
+            if js.engine_of(job["params"]) == js.ENGINE_ACEMUSIC:
+                await self._run_ace_music(job)
+                return
+            if js.engine_of(job["params"]) == js.ENGINE_ACESTEP:
+                await self._run_ace_music(job, ace_step=True)
+                return
+            if js.engine_of(job["params"]) == js.ENGINE_YUE2:
+                moved = await self._run_yue2_on_audiocpp(job)
+                if moved is None:
+                    return
+                job, started = moved
+                if js.engine_of(job["params"]) == js.ENGINE_ACESTEP:
+                    await self._run_ace_music(job, ace_step=True, started=started)
+                return
+            reason = (
+                f"engine {js.engine_of(job['params'])!r} is not set up in this DPC; "
+                "install or configure it and propose the job again"
+            )
+            await self._refuse(job_id, reason)
 
     @staticmethod
     def _adapter_mentioned(name: str, message: str) -> bool:
         """Whether `name` or either of its split filenames appears in `message`."""
-        from .yue2 import split_name as yue2_split_name
+        from .yue2_adapters import split_name as yue2_split_name
 
         if name in message:
             return True
@@ -1036,11 +1140,11 @@ class MusicJobRunner:
             await self._check(job_id)
         return check
 
-    async def _run_on_the_card(self, job_id: str, job: dict, key: str, engine: Any, lm_body: bytes,
-                               seed: int, *, started: bool = False) -> None:
+    async def _run_on_the_card(self, job_id: str, job: dict, key: str, engine: Any, seed: int, *,
+                               started: bool = False, precision: Optional[Any] = None) -> None:
         """Run the job on its engine; `started` when it is already `running` (it fell back to this
-        engine from another). Raises `_FallBack` when the adapters its engine choice picked do
-        not load."""
+        engine from another); `precision`, ACE Music's package as the job captured it. Raises `_FallBack`
+        when the adapters its engine choice picked do not load."""
         if not started:
             try:
                 await self._change(self.store.start_job, job_id)
@@ -1048,22 +1152,20 @@ class MusicJobRunner:
                 if await self._cancelled(job_id):
                     return
                 raise
-        self.current_engine = key
-        engine_job: List[Optional[str]] = [None]
+        on_ace_step = key == js.ENGINE_ACESTEP
+        self.current_engine = ac.KEY
         try:
-            if key == js.ENGINE_YUE2:
+            if key == js.ENGINE_ACEMUSIC or on_ace_step:
+                await self._produce_ace_music(job_id, job["params"], seed, engine, precision, ace_step=on_ace_step)
+            else:
                 try:
-                    await self._produce_yue2(job_id, job["params"], seed, engine, engine_job)
+                    await self._produce_yue2_on_audiocpp(job_id, job["params"], seed, engine, precision)
                 except MusicEngineError as exc:
-                    why = self._fall_back_why(job, exc, "did not load in yue2.cpp")
+                    why = self._fall_back_why(job, exc, "did not load in audio.cpp")
                     if why is None:
                         raise
                     raise _FallBack(why, exc.message) from exc
-            else:
-                await self._produce(job_id, job["params"], lm_body, seed, engine_job, engine)
         except _Cancelled:
-            if engine_job[0] is not None and engine.alive():
-                await engine.cancel(engine_job[0])
             logger.info("music: job %s cancelled", job_id)
         except (_JobFailure, MusicEngineError, MusicJobError) as exc:
             # A MusicJobError here is the store refusing a write of this run (a payload over the limit
@@ -1073,115 +1175,6 @@ class MusicJobRunner:
             if await self._cancelled(job_id):
                 return
             await self._fail(job_id, reason)
-
-    async def _lm_payload(self, job: dict) -> Tuple[bytes, int]:
-        """The acestep `/lm` body on disk, written now or reused from an earlier start."""
-        job_id = job["id"]
-        if any(p["name"] == LM_PAYLOAD for p in job.get("payloads") or []):
-            body = await self._call(self.store.read_payload, job_id, LM_PAYLOAD)
-            return body, int(json.loads(body.decode("utf-8"))["seed"])
-        params = job["params"]
-        seed = params["seed"] if params.get("seed") is not None else int(self._draw_seed())
-        body = build_lm_body(params, seed)
-        await self._call(self.store.write_payload, job_id, LM_PAYLOAD, body, endpoint="/lm")
-        self._emit(await self._get(job_id))
-        return body, seed
-
-    async def _read_stored_yue2_body(self, job_id: str, name: str) -> Dict[str, Any]:
-        """Read and validate a stored yue2.cpp `/synth` body on resume, raising a named
-        `MusicJobError('invalid_payload', ...)` when missing or corrupt."""
-        try:
-            raw = await self._call(self.store.read_payload, job_id, name)
-        except OSError as exc:
-            raise MusicJobError(
-                "invalid_payload",
-                f"invalid_payload: stored payload {name!r} could not be read: {exc}",
-            ) from exc
-        try:
-            stored = json.loads(raw.decode("utf-8"))
-        except (ValueError, UnicodeDecodeError) as exc:
-            raise MusicJobError(
-                "invalid_payload",
-                f"invalid_payload: stored payload {name!r} is not valid UTF-8 JSON: {exc}",
-            ) from exc
-        if not isinstance(stored, dict):
-            raise MusicJobError(
-                "invalid_payload",
-                f"invalid_payload: stored payload {name!r} must be a JSON object",
-            )
-        style = stored.get("style")
-        if style is not None and not isinstance(style, str):
-            raise MusicJobError(
-                "invalid_payload",
-                f"invalid_payload: stored payload {name!r} has non-string style",
-            )
-        lyrics = stored.get("lyrics")
-        if lyrics is not None and not isinstance(lyrics, str):
-            raise MusicJobError(
-                "invalid_payload",
-                f"invalid_payload: stored payload {name!r} has non-string lyrics",
-            )
-        duration = stored.get("duration")
-        if duration is not None:
-            if (isinstance(duration, bool) or not isinstance(duration, (int, float))
-                    or not math.isfinite(float(duration)) or float(duration) <= 0):
-                raise MusicJobError(
-                    "invalid_payload",
-                    f"invalid_payload: stored payload {name!r} has invalid duration",
-                )
-        return stored
-
-    async def _yue2_payloads(self, job: dict) -> int:
-        """Every variant's yue2.cpp `/synth` body on disk before anything is sent (one per
-        variant, batch 1, seed and lm_seed `seed + i`), written now or reused from an
-        earlier start so the seeds do not change. Returns the job's seed."""
-        job_id, params = job["id"], job["params"]
-        names = [yue2_request_name(v) for v in range(1, int(params["variants"]) + 1)]
-        have = {p["name"] for p in job.get("payloads") or []}
-        stored_bodies: Dict[str, Dict[str, Any]] = {}
-        for name in names:
-            if name in have:
-                stored_bodies[name] = await self._read_stored_yue2_body(job_id, name)
-        if names[0] in stored_bodies:
-            raw_seed = stored_bodies[names[0]].get("seed")
-            if isinstance(raw_seed, bool) or not isinstance(raw_seed, int):
-                raise MusicJobError(
-                    "invalid_payload",
-                    f"invalid_payload: stored payload {names[0]!r} has invalid seed",
-                )
-            seed = raw_seed
-        else:
-            seed = params["seed"] if params.get("seed") is not None else int(self._draw_seed())
-        engine = self.engines.get(js.ENGINE_YUE2)
-        request_adapters = engine.request_adapters(params.get("adapters") or [])
-        instrumental_lyrics = engine.instrumental_lyrics_for(params.get("adapters") or [])
-        # Bodies written before the ceiling existed (or changed on disk) are read back and counted the way the
-        # check below counts a new one: the style and lyrics the stored body carries, its own duration. The
-        # stored payloads are write-once and stay as they are; the job is refused before anything is sent
-        # (follow-up 23, Zcode #214; corrupt/missing bodies refused cleanly, follow-up 24, Zcode #217).
-        for stored in stored_bodies.values():
-            why = js.yue2_text_overflow(stored.get("style") or "", stored.get("lyrics"),
-                                        float(stored.get("duration") or params["duration_s"]))
-            if why is not None:
-                raise MusicJobError("context_exceeded", f"context_exceeded: {why}")
-        if any(name not in have for name in names):
-            # The door's context ceiling again, on the lyrics the body will carry (an instrumental's is the
-            # adapter's tag), before any body is written (follow-up 22).
-            lyrics = params.get("lyrics")
-            why = js.yue2_text_overflow(params["style"], lyrics if lyrics is not None else (instrumental_lyrics or ""),
-                                        float(params["duration_s"]))
-            if why is not None:
-                raise MusicJobError("context_exceeded", f"context_exceeded: {why}")
-        wrote = False
-        for index, name in enumerate(names):
-            if name in have:
-                continue
-            body = build_yue2_body(params, variant_seed(seed, index), request_adapters, instrumental_lyrics)
-            await self._call(self.store.write_payload, job_id, name, body, endpoint="/synth")
-            wrote = True
-        if wrote:
-            self._emit(await self._get(job_id))
-        return seed
 
     async def _start_engine(self, job_id: str, key: str, engine: Any, **start_kw) -> None:
         """Start the job's engine on the job's grant, with the card free of the other music engine:
@@ -1206,233 +1199,570 @@ class MusicJobRunner:
         async with self.engines.exclusive(key, check=check):
             await engine.start(**start_kw)
 
-    async def _engine_job(self, job_id: str, engine: Any, path: str, body: bytes,
-                          engine_job: List[Optional[str]], dest: Optional[Path] = None,
-                          timeout_s: Optional[float] = None,
-                          files: Optional[List[Tuple[str, Path, str]]] = None) -> Tuple[str, Optional[bytes]]:
-        """POST a body (with `files`, a multipart form whose `request` part is the body), poll `/job`
-        until it ends (watching for the person's Cancel), and fetch the result."""
-        await self._check(job_id)
-        eid = await (engine.submit_form(path, body, files) if files else engine.submit(path, body))
-        engine_job[0] = eid
-        limit = timeout_s if timeout_s is not None else self.engine_job_timeout_s
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + limit
-        while True:
-            await self._check(job_id)
-            status = await engine.job_status(eid)
-            if status == "done":
-                break
-            if status in ("failed", "cancelled"):
-                raise _JobFailure(engine.with_log_tail(f"{engine.DISPLAY} {path} job {eid} {status}"))
-            if loop.time() > deadline:
-                await engine.cancel(eid)
-                raise _JobFailure(f"{engine.DISPLAY} {path} job {eid} did not finish within {limit:g} s")
-            await asyncio.sleep(self.engine_poll_s)
-        result = await engine.fetch_result(eid, dest)
-        engine_job[0] = None
-        return result
+    # -- ACE Music and ACE-Step 1.5 on audio.cpp: one /v1/tasks/run per variant --------------------
 
-    # -- acestep.cpp: one /lm, then one /synth with every variant -------------------------
-
-    async def _produce(self, job_id: str, params: Mapping[str, Any], lm_body: bytes, seed: int,
-                       engine_job: List[Optional[str]], engine: Any,
-                       synth_files: Optional[List[Tuple[str, Path, str]]] = None) -> None:
-        variants = int(params["variants"])
-        await self._progress(job_id, 0.05)
-        await self._check(job_id)
-        await self._start_engine(job_id, js.ENGINE_ACESTEP, engine)
-        await self._progress(job_id, 0.1)
-
-        # LM: codes.
-        _ctype, lm_raw = await self._engine_job(job_id, engine, "/lm", lm_body, engine_job)
-        assert lm_raw is not None
-        await self._check(job_id)
-        await self._call(self.store.write_payload, job_id, LM_RESULT_PAYLOAD, lm_raw, endpoint="/lm")
+    async def _run_ace_music(self, job: dict, *, ace_step: bool = False, started: bool = False) -> None:
+        """A `generate_from_text` job on ACE Music, or with `ace_step` on ACE-Step 1.5 (both on the audio.cpp server;
+        module docstring): the checks and the payloads before the card, then one use of audio.cpp's lease for the whole
+        job, as `run_job` holds a song engine's. `started`: the job is already `running` (it fell back here from YuE2),
+        so it is failed, not refused, and `start_job` is not called again."""
+        job_id = job["id"]
+        problem_ends = self._fail if started else self._refuse
+        engine = self.engines.find(ac.KEY)
+        name = ac.ACE_STEP_NAME if ace_step else ac.ACE_MUSIC_NAME
+        ask = getattr(engine, "ace_step_problem" if ace_step else "ace_music_problem", None)
+        if engine is None or not callable(ask):
+            await problem_ends(job_id, f"audio.cpp is not set up in this DPC; {name} runs on it")
+            return
+        # The precision is read once, here: the card's estimate, the registration and the record all name it,
+        # whatever the setting says by the time the card comes.
+        chosen = engine.ace_step_precision if ace_step else engine.ace_music_precision
+        problem, precision = await asyncio.to_thread(lambda: (ask(), chosen()))
+        if problem:
+            await problem_ends(job_id, problem)
+            return
         try:
-            lm_answer = json.loads(lm_raw.decode("utf-8"))
-            lm0 = lm_answer[0] if isinstance(lm_answer, list) else lm_answer
-            if not isinstance(lm0, dict):
-                raise ValueError("not an object")
-        except (ValueError, IndexError, UnicodeDecodeError) as exc:
-            raise _JobFailure(f"the /lm answer is not the request JSON acestep.cpp returns: {exc}")
-        codes = str(lm0.get("audio_codes") or "")
-        if not codes.strip():
-            raise _JobFailure("the /lm answer has no audio_codes")
-        await self._progress(job_id, 0.4)
-
-        # Synth: one batch of all variants.
-        synth_body = build_synth_body(lm0, seed=seed, batch_size=variants)
-        await self._check(job_id)
-        await self._call(self.store.write_payload, job_id, SYNTH_PAYLOAD, synth_body, endpoint="/synth")
-        out_dir = self.generated_root / job_id
-        out_dir.mkdir(parents=True, exist_ok=True)
-        multipart = out_dir / "synth.multipart.part"
+            seed = await self._ace_music_payloads(job, build_ace_step_body if ace_step else build_ace_music_body,
+                                                  model_id=ac.ACE_STEP_MODEL_ID if ace_step else None)
+        except MusicJobError as exc:
+            await problem_ends(job_id, exc.message)
+            return
+        shown = _CardWait(self, job_id, engine.card_lease)
         try:
-            ctype, _ = await self._engine_job(job_id, engine, "/synth", synth_body, engine_job, dest=multipart,
-                                              files=synth_files)
-            await self._check(job_id)
-            parts = await asyncio.to_thread(split_multipart_file, multipart, multipart_boundary(ctype))
-            audio = [(h, s, e) for h, s, e in parts if "audio/" in h.lower()]
-            latents = [(h, s, e) for h, s, e in parts if "audio/" not in h.lower()]
-            if len(audio) != variants:
-                raise _JobFailure(f"acestep.cpp returned {len(audio)} audio part(s) for synth_batch_size {variants}; "
-                                  "without all of them the batch index of each cannot be told")
-            await self._progress(job_id, 0.8)
-            job = await self._get(job_id)
-            # Only the requests and the answer acestep.cpp took part in: a job that fell back from YuE2
-            # holds `synth.vN.request.json` files that were written and never sent (Zcode, follow-up 10
-            # review, P2), and a record names only what was sent.
-            sent_here = (LM_PAYLOAD, LM_RESULT_PAYLOAD, SYNTH_PAYLOAD)
-            payloads = {p["name"]: p["sha256"] for p in (job or {}).get("payloads") or []
-                        if p["name"] in sent_here}
-            identity = await asyncio.to_thread(engine.identity)
-            req_title = job_request_title(job)
-            slug = slug_of(req_title or params.get("style") or "")
-            for index, (_h, start, end) in enumerate(audio):
-                await self._check(job_id)
-                latent_sha = None
-                if index < len(latents):
-                    latent_sha = await asyncio.to_thread(_range_sha256, multipart, latents[index][1], latents[index][2])
-                await self._one_take(job_id, params, out_dir, slug, multipart, start, end, index, variants, seed,
-                                     lm0, codes, payloads, identity, latent_sha, lm_body, synth_body,
-                                     engine_choice=(job or {}).get("engine_choice"),
-                                     title=take_title_of(job, index + 1, variants, "") or None,
-                                     requested_by=(job or {}).get("requested_by"),
-                                     job_request=(job or {}).get("request"))
-                await self._progress(job_id, round(0.8 + 0.2 * (index + 1) / variants, 4))
-        finally:
             try:
-                multipart.unlink()
-            except OSError:
-                pass
-        await self._check(job_id)
-        await self._complete_generation(job_id)
+                async with engine.in_use(f"music job {job_id}", wait_s=None, check=self._card_check(job_id),
+                                         on_wait=shown, expected_s=js.music_expected_s(job["params"]),
+                                         vram_mib=precision.vram_mib):
+                    await shown.settled()
+                    await self._run_on_the_card(job_id, job, js.ENGINE_ACESTEP if ace_step else js.ENGINE_ACEMUSIC,
+                                                engine, seed, started=started, precision=precision)
+                    await self._align_in_the_jobs_use(job_id, engine)
+            except _Cancelled:
+                await shown.settled()
+                self._clear_deferred_align(job_id)
+                logger.info("music: job %s cancelled while it waited for the card", job_id)
+            finally:
+                # A grant with nothing on the card goes back; a running server keeps it until a contender's yield.
+                engine.card_lease.release_when_empty("its job ended with no engine running", holds=engine.alive)
+            await self._finalize_deferred(job_id)
+        finally:
+            self._clear_deferred_align(job_id)
 
-    async def _one_take(self, job_id: str, params: Mapping[str, Any], out_dir: Path, slug: str, multipart: Path,
-                        start: int, end: int, index: int, batch_size: int, seed: int, lm0: Mapping[str, Any],
-                        codes: str, payloads: Dict[str, str], identity: Dict[str, Any],
-                        latent_sha: Optional[str], lm_body: bytes, synth_body: bytes,
-                        engine_choice: Optional[Mapping[str, Any]] = None,
-                        title: Optional[str] = None,
-                        requested_by: Optional[Mapping[str, Any]] = None,
-                        job_request: Optional[Mapping[str, Any]] = None) -> None:
-        variant = index + 1
-        lm_request = json.loads(lm_body.decode("utf-8"))
-        synth_request = json.loads(synth_body.decode("utf-8"))
-        version = identity.get("version") or ""
-        lm_seed = lm0.get("lm_seed")
-        codes_count = len([c for c in codes.split(",") if c.strip()])
-        window = round(codes_count * (1.0 / CODES_HZ), 3)
-        def make_record(facts: Dict[str, Any]) -> Dict[str, Any]:
-            return prov.build_acestep_record(
-                job_id=job_id, variant=variant, params=params, identity=identity, lm_request=lm_request,
-                lm_result=lm0, synth_request=synth_request, seed=seed, batch_size=batch_size, batch_index=index,
-                window_s=window, payloads=payloads, engine_choice=engine_choice,
-                requested_by=requested_by, job_request=job_request, **facts)
+    async def _ace_step_request_name(self, job: Mapping[str, Any], variant: int, model_id: Optional[str]) -> str:
+        """Payload name for variant `variant`. When ACE-Step runs after a YuE2-on-audio.cpp fallback,
+        `run.v<n>.request.json` already belongs to YuE2 (`model != 'ace_step'`); use a distinct name so
+        the write-once payload store never collides or replays YuE2's LoRA request."""
+        name = ace_music_request_name(variant)
+        if not model_id:
+            return name
+        have = {p["name"] for p in job.get("payloads") or []}
+        if name in have:
+            try:
+                raw = await self._call(self.store.read_payload, job["id"], name)
+                if json.loads(raw.decode("utf-8")).get("model") != model_id:
+                    return f"run.{model_id}.v{variant}.request.json"
+            except (OSError, ValueError, UnicodeDecodeError, AttributeError):
+                pass        # `_stored_body_seeds` reads it next and refuses the job with the reason
+        return name
 
-        await self._store_take(
-            job_id, params, out_dir, slug, variant, multipart, start, end, latent_sha=latent_sha,
-            window_s=window, provenance=make_record, title=title,
-            artist="DPC (acestep.cpp)",
-            comment=(f"Generated by DPC with acestep.cpp {version}; job {job_id}, variant {variant}, seed {seed}, "
-                     f"synth batch {index}/{batch_size}").replace("  ", " "),
-            tags={"DPC_SEED": str(seed), "DPC_SYNTH_BATCH_SIZE": str(batch_size),
-                  "DPC_SYNTH_BATCH_INDEX": str(index)},
-            record={
-                "task_type": lm0.get("task_type") or "text2music",
-                "engine": {k: identity.get(k) for k in ("engine", "version", "binaries", "server_args")},
-                "models": identity.get("models"),
-                "engine_choice": engine_choice,
-                "payloads": payloads,
-                "seed": seed,
-                "variant_seed": variant_seed(seed, index),
-                "synth_batch_size": batch_size,
-                "synth_batch_index": index,
-                "inference_steps": lm0.get("inference_steps", js.FROM_TEXT_INFERENCE_STEPS),
-                "synth_model": MODEL_FILES["dit"],
-                "lm_model": MODEL_FILES["lm"],
-                "solver": lm0.get("solver"),
-                "lm_seed": lm_seed,
-                "audio_codes_sha256": "sha256:" + hashlib.sha256(codes.encode("utf-8")).hexdigest(),
-                "codes_count": codes_count,
-            },
-            take={"seed": seed, "synth_batch_size": batch_size, "synth_batch_index": index, "payload": SYNTH_PAYLOAD,
-                  "engine": identity.get("engine") or "acestep.cpp",
-                  "lm_seed": lm_seed if isinstance(lm_seed, int) and not isinstance(lm_seed, bool)
-                  and 0 <= lm_seed <= js.LM_SEED_MAX else None})
+    async def _stored_body_seeds(self, job: Mapping[str, Any], names: List[str]) -> Dict[str, int]:
+        """The seed of every body of `names` the job already has, each one read and checked before any is sent: a job
+        resumed with one missing or damaged body is refused (`invalid_payload`) before its first variant is made."""
+        have = {p["name"] for p in job.get("payloads") or []}
+        seeds: Dict[str, int] = {}
+        for name in names:
+            if name not in have:
+                continue
+            try:
+                raw = await self._call(self.store.read_payload, job["id"], name)
+            except OSError as exc:
+                raise MusicJobError(
+                    "invalid_payload", f"invalid_payload: stored payload {name!r} is unreadable ({type(exc).__name__})"
+                ) from exc
+            seeds[name] = _validate_audiocpp_request_body(name, raw)
+        return seeds
 
-    # -- yue2.cpp: one /synth per variant, batch 1 ----------------------------------------
+    async def _ace_music_payloads(self, job: dict,
+                                  build: Callable[[Mapping[str, Any], int], bytes] = build_ace_music_body,
+                                  *, model_id: Optional[str] = None) -> int:
+        """Every variant's `/v1/tasks/run` body on disk before the card wait (seed `seed + i`), written now or
+        reused from an earlier start so the seeds do not change; `build` makes one (ACE Music's, or YuE2's on
+        audio.cpp). Returns the job's seed."""
+        job_id, params = job["id"], job["params"]
+        names = [await self._ace_step_request_name(job, v, model_id) for v in range(1, int(params["variants"]) + 1)]
+        have = {p["name"] for p in job.get("payloads") or []}
+        first_seed = (await self._stored_body_seeds(job, names)).get(names[0])
+        if first_seed is not None:
+            seed = first_seed
+        elif yue2_request_name(1) in have:
+            # Pre-upgrade queued YuE2 job: preserve the seed recorded in synth.v1.request.json.
+            legacy_name = yue2_request_name(1)
+            try:
+                raw = await self._call(self.store.read_payload, job_id, legacy_name)
+                seed = json.loads(raw.decode("utf-8"))["seed"]
+            except (OSError, ValueError, UnicodeDecodeError, KeyError, TypeError):
+                seed = None
+            if isinstance(seed, bool) or not isinstance(seed, int):
+                raise MusicJobError(
+                    "invalid_payload", f"invalid_payload: stored payload {legacy_name!r} has invalid seed"
+                )
+        else:
+            seed = params["seed"] if params.get("seed") is not None else int(self._draw_seed())
+        wrote = False
+        for index, name in enumerate(names):
+            if name not in have:
+                await self._call(self.store.write_payload, job_id, name,
+                                 build(params, variant_seed(seed, index)), endpoint="/v1/tasks/run")
+                wrote = True
+        if wrote:
+            self._emit(await self._get(job_id))
+        return seed
 
-    async def _produce_yue2(self, job_id: str, params: Mapping[str, Any], seed: int, engine: Any,
-                            engine_job: List[Optional[str]]) -> None:
+    async def _run_yue2_on_audiocpp(self, job: dict) -> Optional[Tuple[dict, bool]]:
+        """A `generate_from_text` job on YuE2 with a backbone audio.cpp runs (module docstring): the checks and the
+        payloads before the card, then one use of audio.cpp's lease for the whole job, as `_run_ace_music` holds it.
+        Returns `(fallback_job, started)` when an instrumental adapter is missing or fails to load and the job
+        falls back to ACE-Step; else None."""
+        job_id, params = job["id"], job["params"]
+        backbone = params["backbone"]
+        engine = self.engines.find(ac.KEY)
+        ask = getattr(engine, "yue2_problem", None)
+        if engine is None or not callable(ask):
+            await self._refuse(job_id, f"audio.cpp is not set up in this DPC; YuE2 backbone {backbone} runs on it")
+            return None
+        # The precision is read once, here: the card's estimate, the registration and the record all name it.
+        problem, precision = await asyncio.to_thread(lambda: (ask(backbone), engine.yue2_precision(backbone)))
+        if problem or precision is None:
+            await self._refuse(job_id, problem or f"audio.cpp has no {backbone} package at the chosen precision")
+            return None
+        adapters = params.get("adapters") or []
+        inst_lyrics_fn = getattr(engine, "yue2_instrumental_lyrics_for", None)
+        instrumental_lyrics = inst_lyrics_fn(adapters) if (adapters and callable(inst_lyrics_fn)) else None
+        try:
+            if adapters:
+                slots_fn = getattr(engine, "yue2_adapter_slots", None)
+                fit_fn = getattr(engine, "yue2_adapters_fit", None)
+                if callable(fit_fn):
+                    ok, fit_why = await asyncio.to_thread(fit_fn, adapters)
+                    if not ok:
+                        raise MusicEngineError("invalid_adapter", fit_why or "too many adapters for audio.cpp")
+                if callable(slots_fn):
+                    offered_fn = getattr(engine, "yue2_offered_adapters", None)
+                    if callable(offered_fn):
+                        offered = {a["name"]: a for a in await asyncio.to_thread(offered_fn)}
+                        for a in adapters:
+                            if str(a.get("name")) not in offered:
+                                raise MusicEngineError("invalid_adapter", f"adapter {a.get('name')!r} is not in the adapters folder")
+            lyrics = params.get("lyrics")
+            why = js.yue2_text_overflow(params["style"], lyrics if lyrics is not None else (instrumental_lyrics or ""),
+                                        float(params["duration_s"]))
+            if why is not None:
+                raise MusicJobError("context_exceeded", f"context_exceeded: {why}")
+            build = (lambda p, s: build_yue2_audiocpp_body(p, s, instrumental_lyrics=instrumental_lyrics))
+            seed = await self._ace_music_payloads(job, build)
+        except (MusicEngineError, MusicJobError) as exc:
+            why = self._fall_back_why(job, exc, "is no longer offered by the adapters folders")
+            moved = await self._fall_back(job_id, why, exc.message) if why else None
+            if moved is not None:
+                return moved, False
+            await self._refuse(job_id, exc.message)
+            return None
+        shown = _CardWait(self, job_id, engine.card_lease)
+        fell: Optional[_FallBack] = None
+        try:
+            try:
+                async with engine.in_use(f"music job {job_id}", wait_s=None, check=self._card_check(job_id),
+                                         on_wait=shown, expected_s=js.music_expected_s(params),
+                                         vram_mib=precision.vram_mib):
+                    await shown.settled()
+                    await self._run_on_the_card(job_id, job, js.ENGINE_YUE2, engine, seed, precision=precision)
+                    await self._align_in_the_jobs_use(job_id, engine)
+            except _Cancelled:
+                await shown.settled()
+                self._clear_deferred_align(job_id)
+                logger.info("music: job %s cancelled while it waited for the card", job_id)
+            except _FallBack as exc:
+                self._clear_deferred_align(job_id)
+                fell = exc
+            finally:
+                engine.card_lease.release_when_empty("its job ended with no engine running", holds=engine.alive)
+            if fell is None:
+                await self._finalize_deferred(job_id)
+                return None
+            moved = None if await self._cancelled(job_id) else await self._fall_back(job_id, fell.why, fell.detail)
+            if moved is None:
+                if not await self._cancelled(job_id):
+                    await self._fail(job_id, fell.detail)
+                return None
+            return moved, True
+        finally:
+            self._clear_deferred_align(job_id)
+
+    async def _engine_call(self, job_id: str, engine: Any, call: Awaitable[Any]) -> Any:
+        """Await an audio.cpp call while reading the person's cancel every `engine_poll_s`. A cancel drops the
+        request and stops the server at once (`cancelled`, Mike's call, 2026-12-17): it has no cancel for a run,
+        and would finish the dropped one with the model on the card. The next job starts it again. A stop that
+        fails is logged; the cancel goes on. The same stop ends a request that gave up waiting (`ac._timed_out`:
+        the run goes on at the server with the card), and a cancel of this task itself (`CancelledError`) when its
+        request had gone out (`request_in_flight`): a cancel that came in the conversion left nothing there. The job's
+        own grant of the card stays with its use, which gives it back (`keep_the_card`)."""
+        run = asyncio.ensure_future(call)
+        try:
+            while not run.done():
+                await asyncio.wait({run}, timeout=self.engine_poll_s)
+                if not run.done():
+                    await self._check(job_id)
+        except BaseException as exc:
+            dropped = not run.done()
+            # The request may have timed out in the same tick as the cancel came (during `_check`): done, but its run
+            # goes on at the server as a dropped one does.
+            timed_out = (not dropped and not run.cancelled() and isinstance(run.exception(), MusicEngineError)
+                         and ac._timed_out(run.exception()))
+            reached = bool(getattr(engine, "request_in_flight", False))   # read before the cancel below clears it
+            run.cancel()
+            with contextlib.suppress(BaseException):
+                await run
+            if timed_out or (dropped and (isinstance(exc, Exception) or reached)):
+                await self._stop_after_abandoned_run(job_id, engine, "the cancel")
+            raise
+        try:
+            return run.result()
+        except MusicEngineError as exc:
+            if ac._timed_out(exc):
+                await self._stop_after_abandoned_run(job_id, engine, "the request's timeout")
+            raise
+
+    async def _stop_after_abandoned_run(self, job_id: str, engine: Any, after: str) -> None:
+        """Stop audio.cpp without the unload (`ac.CANCEL_STOP`), keeping the job's own grant of the card; a failure
+        is logged. A cancel of the job's task again during the stop does not cut it short
+        (`ac.stop_shielded_from_a_cancel`)."""
+        await ac.stop_shielded_from_a_cancel(engine, ac.CANCEL_STOP, keep_the_card=True,
+                                             what=f"{after} of job {job_id}")
+
+    async def _produce_ace_music(self, job_id: str, params: Mapping[str, Any], seed: int, engine: Any,
+                                 precision: Optional[Any] = None, *, ace_step: bool = False,
+                                 source: Optional[Path] = None, task_type: str = "text2music") -> None:
+        """Start the server with the package registered at the precision the job captured (`precision`, else read
+        now; ACE Music's, or with `ace_step` ACE-Step 1.5 Turbo's), once its sha256 matches the pin, run each variant's
+        stored body (the first run loads the package) and store its WAV as a take. A cover passes its `source` (the
+        track decoded to 48 kHz stereo: each run's `audio`) and `task_type` `cover`; the song job's dress
+        (`similar.SongDress`) titles it and makes its record the source's."""
+        from .capabilities import ace_music_model_entry, ace_step_model_entry
         variants = int(params["variants"])
-        backbone = params.get("backbone") or js.YUE2_BACKBONE_DEFAULT
         await self._progress(job_id, 0.05)
         await self._check(job_id)
-        await self._start_engine(job_id, js.ENGINE_YUE2, engine, backbone=backbone,
-                                 adapters=params.get("adapters") or [])
+        name_of = ac.ACE_STEP_NAME if ace_step else ac.ACE_MUSIC_NAME
+        family = ac.ACE_STEP_FAMILY if ace_step else ac.ACE_MUSIC_FAMILY
+        precision = precision or (engine.ace_step_precision() if ace_step else engine.ace_music_precision())
+        mismatch = await asyncio.to_thread(engine.package_pin_problem, family, precision)
+        if mismatch:
+            raise MusicEngineError("not_installed", mismatch)
+        await self._check(job_id)
+        registration = (engine.ace_step_registration(precision) if ace_step
+                        else engine.ace_music_registration(precision))
+        await self._start_engine(job_id, ac.KEY, engine, models=[registration])
+        package = registration.path
+        identity = await asyncio.to_thread(engine.identity, packages={"model": package})
+        model = identity["models"]["model"]
+        entry = ace_step_model_entry if ace_step else ace_music_model_entry
+        model.update({**entry(model.get("file"), precision.precision), "size_bytes": model.get("bytes")})
+        await self._check(job_id)
         await self._progress(job_id, 0.1)
         out_dir = self.generated_root / job_id
-        out_dir.mkdir(parents=True, exist_ok=True)
-        identity = await asyncio.to_thread(lambda: engine.identity(backbone=backbone,
-                                                                   adapters=params.get("adapters") or []))
-        job_now = await self._get(job_id)
-        req_title = job_request_title(job_now)
-        slug = slug_of(req_title or params.get("style") or "")
-        # A deliberately generous safety net, not an estimate: six seconds per audio second plus five
-        # minutes, far above what the trial card measured, so it only ever catches a stuck engine. It is
-        # independent of the ETA the queue shows (`job_schemas.yue2_wall_s`); do not tighten it to that.
+        await asyncio.to_thread(out_dir.mkdir, parents=True, exist_ok=True)
+        first = await self._get(job_id) or {}
+        slug = slug_of(job_request_title(first) or (f"{first['params']['source_title']}-cover" if source is not None
+                                                    else params.get("style") or ""))
+        # A safety net for a stuck server, not an estimate.
         timeout_s = max(self.engine_job_timeout_s, float(params["duration_s"]) * 6 + 300)
+        version = identity.get("version") or ""
+        # ACE Music's licence asks for a visible credit (its section 3); ACE-Step's weights are MIT and ask for none.
+        credit = "" if ace_step else f" ({ac.ACE_MUSIC_ATTRIBUTION['url']})"
+        job = await self._get(job_id) or {}
+        run_names = [await self._ace_step_request_name(job, v, ac.ACE_STEP_MODEL_ID if ace_step else None)
+                     for v in range(1, variants + 1)]
         for index in range(variants):
             variant = index + 1
             await self._check(job_id)
-            name = yue2_request_name(variant)
-            body = await self._call(self.store.read_payload, job_id, name)
-            multipart = out_dir / f"synth.v{variant}.multipart.part"
+            name = run_names[index]
+            sent = json.loads((await self._call(self.store.read_payload, job_id, name)).decode("utf-8"))
+            v_seed = int(sent["request"]["seed"])
+            wav = out_dir / f"run.v{variant}.wav.part"
             try:
-                ctype, _ = await self._engine_job(job_id, engine, "/synth", body, engine_job, dest=multipart,
-                                                  timeout_s=timeout_s)
+                source_kw = ({"source": source, "rate": ac.ACE_STEP_RATE, "channels": ac.ACE_STEP_CHANNELS}
+                             if source is not None else {})
+                await self._engine_call(job_id, engine, engine.run_task(sent["model"], sent["request"], dest=wav,
+                                                                        timeout_s=timeout_s, **source_kw))
+                if not wav.is_file():
+                    raise MusicEngineError("engine_refused", f"audio.cpp's {name_of} run answered no audio "
+                                                             f"(variant {variant})")
                 await self._check(job_id)
-                parts = await asyncio.to_thread(split_multipart_file, multipart, multipart_boundary(ctype))
-                replays = [(h, s, e) for h, s, e in parts if "application/json" in h.lower()]
-                audio = [(h, s, e) for h, s, e in parts if "audio/" in h.lower()]
-                latents = [(h, s, e) for h, s, e in parts if "application/octet-stream" in h.lower()]
-                if len(audio) != 1:
-                    raise _JobFailure(f"yue2.cpp returned {len(audio)} audio part(s) for one song at batch 1 "
-                                      f"(variant {variant})")
-                replay_raw = b""
-                replay: Dict[str, Any] = {}
-                if replays:
-                    replay_raw = await asyncio.to_thread(_read_range, multipart, replays[0][1], replays[0][2])
-                    try:
-                        loaded = json.loads(replay_raw.decode("utf-8"))
-                        replay = loaded if isinstance(loaded, dict) else {}
-                    except (ValueError, UnicodeDecodeError):
-                        logger.warning("music: the replay request of variant %s of job %s is not JSON",
-                                       variant, job_id)
-                    await self._call(self.store.write_payload, job_id, yue2_result_name(variant), replay_raw,
-                                     endpoint="/synth")
-                latent_sha = None
-                if latents:
-                    latent_sha = await asyncio.to_thread(_range_sha256, multipart, latents[0][1], latents[0][2])
-                job = await self._get(job_id)
-                payloads = {p["name"]: p["sha256"] for p in (job or {}).get("payloads") or []}
-                sent = json.loads(body.decode("utf-8"))
-                await self._yue2_take(job_id, params, out_dir, slug, multipart, audio[0][1], audio[0][2], variant,
-                                      seed, sent, replay, replay_raw, payloads, identity, latent_sha,
-                                      engine_choice=(job or {}).get("engine_choice"),
-                                      title=take_title_of(job, variant, variants, "") or None,
-                                      requested_by=(job or {}).get("requested_by"),
-                                      job_request=(job or {}).get("request"))
+                job = await self._get(job_id) or {}
+                # Exclude unsent YuE2 synth payloads and YuE2-on-audio.cpp run payloads when a job fell back mid-run.
+                payloads = {p["name"]: p["sha256"] for p in job.get("payloads") or []
+                            if not p["name"].startswith("synth.v")
+                            and (not name.startswith(f"run.{ac.ACE_STEP_MODEL_ID}.") or not p["name"].startswith("run.v"))}
+
+                def make_record(facts: Dict[str, Any], *, _sent=sent, _v=variant, _vs=v_seed,
+                                _job=job, _payloads=payloads) -> Dict[str, Any]:
+                    return prov.build_ace_music_record(
+                        job_id=job_id, variant=_v, params=params, identity=identity, sent=_sent, seed=seed,
+                        variant_seed=_vs, payloads=_payloads, engine_choice=_job.get("engine_choice"),
+                        requested_by=_job.get("requested_by"), job_request=_job.get("request"),
+                        task_type=task_type, **facts)
+
+                await self._store_take(
+                    job_id, params, out_dir, slug, variant, wav, 0, wav.stat().st_size, latent_sha=None,
+                    provenance=make_record, title=take_title_of(job, variant, variants, "") or None,
+                    artist="DPC (ACE-Step on audio.cpp)" if ace_step else "DPC (ACE Music on audio.cpp)",
+                    comment=((f"Cover by DPC with {name_of} on audio.cpp {version} of library track "
+                              f"{job['track_id']}; job {job_id}, variant {variant}, seed {v_seed}")
+                             if source is not None else
+                             f"Generated by DPC with {name_of}{credit} on "
+                             f"audio.cpp {version}; job {job_id}, variant {variant}, seed {v_seed}").replace("  ", " "),
+                    tags={"DPC_ENGINE": ac.ENGINE_ID, "DPC_MODEL": name_of, "DPC_SEED": str(v_seed),
+                          "DPC_SYNTH_BATCH_SIZE": "1", "DPC_SYNTH_BATCH_INDEX": "0",
+                          **({"DPC_COVER_OF": str((job.get("params") or {}).get("source_content_hash") or "")}
+                             if source is not None else {})},
+                    record={
+                        "task_type": task_type,
+                        "engine": {k: identity.get(k) for k in ("engine", "version", "commit", "binaries",
+                                                                "server_args")},
+                        "models": identity.get("models"),
+                        "engine_choice": job.get("engine_choice"),
+                        "payloads": payloads,
+                        "seed": seed,
+                        "variant_seed": v_seed,
+                        "synth_batch_size": 1,
+                        "synth_batch_index": 0,
+                        "request": sent["request"],
+                    },
+                    take={"seed": v_seed, "synth_batch_size": 1, "synth_batch_index": 0, "payload": name,
+                          "engine": ac.ENGINE_ID, "lm_seed": None})
             finally:
                 try:
-                    multipart.unlink()
+                    wav.unlink()
                 except OSError:
                     pass
             await self._progress(job_id, round(0.1 + 0.9 * variant / variants, 4))
         await self._check(job_id)
         await self._complete_generation(job_id)
+
+    # -- YuE2 on audio.cpp: one /v1/tasks/run per variant -------------------------------------
+
+    async def _produce_yue2_on_audiocpp(self, job_id: str, params: Mapping[str, Any], seed: int, engine: Any,
+                                        precision: Optional[Any] = None, progress_from: float = 0.05,
+                                        registration: Optional[Any] = None) -> None:
+        """Start the server with the job's YuE2 package registered at the precision the job captured (`precision`,
+        else read now; `registration` when the job has its own, a same-style song's with the audio tokenizer named),
+        once its sha256 matches the pin, run each variant's stored body (the first run loads the package) and store its
+        WAV as a take, with the score and the codes the run gave back. A same-style job with lyrics keeps every WAV
+        until the last is made, has Whisper hear them (`similar.hear_takes`) and then stores them."""
+        from .capabilities import yue2_audiocpp_model_entry
+        backbone = params["backbone"]
+        variants = int(params["variants"])
+        await self._progress(job_id, progress_from)     # a cover's score is done by then: progress never goes back
+        await self._check(job_id)
+        precision = precision or engine.yue2_precision(backbone)
+        if precision is None:
+            raise MusicEngineError("not_installed", engine.yue2_problem(backbone) or f"no {backbone} package")
+        mismatch = await asyncio.to_thread(engine.package_pin_problem, ac.YUE2_FAMILY, precision, backbone)
+        if mismatch:
+            raise MusicEngineError("not_installed", mismatch)
+        await self._check(job_id)
+        adapters = params.get("adapters") or []
+        if adapters:
+            refresh_fn = getattr(engine, "yue2_adapters_need_refresh", None)
+            if engine.alive() and callable(refresh_fn) and await asyncio.to_thread(refresh_fn, adapters):
+                engine.card_lease.mark_starting()
+                await engine.stop("swap", keep_the_card=True)
+            prepare_fn = getattr(engine, "prepare_yue2_adapters", None)
+            if callable(prepare_fn):
+                await asyncio.to_thread(prepare_fn)
+            ar_lora, nar_lora = await asyncio.to_thread(engine.yue2_adapter_slots, adapters)
+            has_tok = registration is not None and any(
+                k == ac.YUE2_AUDIO_TOKENIZER_OPTION for k, _ in (registration.session_options or ()))
+            registration = engine.yue2_registration(
+                backbone, precision, audio_tokenizer=has_tok, ar_lora=ar_lora, nar_lora=nar_lora)
+        else:
+            registration = registration or engine.yue2_registration(backbone, precision)
+        await self._start_engine(job_id, ac.KEY, engine, models=[registration])
+        # The main GGUF by name, size and sha256; a package folder's VAE beside it (the 3B package); with the audio
+        # tokenizer in the session, its head and its MERT file.
+        files = {"model": engine.package_path(precision.package)}
+        files.update({"vae": engine.package_path(f) for f in precision.companions if f == ac.YUE2_STOCK_VAE})
+        with_tokenizer = any(k == ac.YUE2_AUDIO_TOKENIZER_OPTION for k, _v in registration.session_options)
+        if with_tokenizer:
+            tokenizer = ac.YUE2_AUDIO_TOKENIZER_PRECISIONS[ac.YUE2_AUDIO_TOKENIZER_PRECISION]
+            files.update({"audio_tokenizer": engine.package_path(tokenizer.package),
+                          "mert": engine.package_path(ac.YUE2_MERT)})
+        identity = await asyncio.to_thread(engine.identity, packages=files, adapters=adapters)
+        model = identity["models"]["model"]
+        model.update({**yue2_audiocpp_model_entry(backbone, precision.precision, model.get("file")),
+                      "size_bytes": model.get("bytes")})
+        if "vae" in identity["models"]:
+            from ..managers import music_model_fetcher as mmf
+            pinned = mmf.for_package(ac.YUE2_FAMILY, backbone).COMPANIONS[ac.YUE2_STOCK_VAE.as_posix()]
+            vae = identity["models"]["vae"]
+            vae.update({"name": "YuE2 VAE", "size_bytes": vae.get("bytes"),
+                        "source_url": f"https://huggingface.co/{pinned.repo}/blob/{pinned.revision}/{pinned.name}",
+                        "licence_url": ac.package_licence_url(ac.YUE2_FAMILY, backbone),
+                        "licence": ac.package_licence(ac.YUE2_FAMILY, backbone)})
+        if with_tokenizer:
+            from ..managers import music_model_fetcher as mmf
+            models = mmf.for_package(ac.YUE2_AUDIO_TOKENIZER_FAMILY)
+            for role, name, pinned in (
+                    ("audio_tokenizer", ac.YUE2_AUDIO_TOKENIZER_NAME, models.PRECISIONS[ac.YUE2_AUDIO_TOKENIZER_PRECISION]),
+                    ("mert", "MERT-v2-FullSong", models.COMPANIONS[ac.YUE2_MERT.as_posix()])):
+                identity["models"][role].update({
+                    "name": name, "size_bytes": identity["models"][role].get("bytes"),
+                    "source_url": f"https://huggingface.co/{pinned.repo}/blob/{pinned.revision}/{pinned.name}",
+                    "licence_url": ac.package_licence_url(ac.YUE2_AUDIO_TOKENIZER_FAMILY),
+                    "licence": ac.package_licence(ac.YUE2_AUDIO_TOKENIZER_FAMILY)})
+        await self._check(job_id)
+        await self._progress(job_id, 0.1)
+        out_dir = self.generated_root / job_id
+        await asyncio.to_thread(out_dir.mkdir, parents=True, exist_ok=True)
+        slug = slug_of(job_request_title(await self._get(job_id)) or params.get("style") or "")
+        # A safety net for a stuck server, not an estimate.
+        timeout_s = max(self.engine_job_timeout_s, float(params["duration_s"]) * 6 + 300)
+        version = identity.get("version") or ""
+        name_of = ac.YUE2_NAMES[backbone]
+        dress = self._song_dress.get(job_id)
+        hear = getattr(dress, "hear_takes", None) if dress is not None else None
+        kept: List[Tuple[int, Path, int, Dict[str, Any]]] = []     # (variant, WAV, bytes, `_audiocpp_yue2_take` arguments)
+
+        async def store(variant: int, wav: Path, size: int, args: Dict[str, Any]) -> None:
+            await self._audiocpp_yue2_take(wav=wav, size=size, **args)
+            await self._progress(job_id, round(0.1 + 0.9 * variant / variants, 4))
+
+        try:
+            for index in range(variants):
+                variant = index + 1
+                await self._check(job_id)
+                name = ace_music_request_name(variant)
+                sent = json.loads((await self._call(self.store.read_payload, job_id, name)).decode("utf-8"))
+                wav = out_dir / f"run.v{variant}.wav.part"
+                keep = False
+                try:
+                    try:
+                        result = await self._engine_call(job_id, engine, engine.run_task(
+                            sent["model"], sent["request"], dest=wav, timeout_s=timeout_s))
+                    except MusicEngineError as exc:
+                        if adapters and variant == 1 and exc.code == "engine_refused":
+                            msg = exc.message or ""
+                            hit = [str(a.get("name")) for a in adapters
+                                   if a.get("name") and self._adapter_mentioned(str(a.get("name")), msg)]
+                            if hit or ac.YUE2_AR_LORA_OPTION in msg or ac.YUE2_NAR_LORA_OPTION in msg:
+                                label = ", ".join(hit or [str(a.get("name")) for a in adapters if a.get("name")])
+                                raise MusicEngineError("invalid_adapter", f"{msg} (adapter: {label})") from exc
+                        raise
+                    if not wav.is_file():
+                        raise MusicEngineError("engine_refused", f"audio.cpp's YuE2 run answered no audio (variant {variant})")
+                    await self._check(job_id)
+                    replay = yue2_audiocpp_replay(result)
+                    replay_raw = json.dumps(replay, ensure_ascii=False).encode("utf-8")
+                    await self._call(self.store.write_payload, job_id, yue2_audiocpp_result_name(variant), replay_raw,
+                                     endpoint="/v1/tasks/run")
+                    job = await self._get(job_id) or {}
+                    args = dict(job_id=job_id, params=params, out_dir=out_dir, slug=slug, variant=variant,
+                                variants=variants, seed=seed, sent=sent, replay=replay, replay_raw=replay_raw,
+                                job=job, identity=identity, precision=precision, backbone=backbone, name=name,
+                                name_of=name_of, version=version)
+                    if hear is not None:
+                        kept.append((variant, wav, wav.stat().st_size, args))
+                        keep = True
+                    else:
+                        await store(variant, wav, wav.stat().st_size, args)
+                finally:
+                    if not keep:
+                        try:
+                            wav.unlink()
+                        except OSError:
+                            pass
+            if hear is not None and kept:
+                await self._check(job_id)
+                await hear(self, job_id, engine, [(v, w, 0, size) for v, w, size, _ in kept])
+                for variant, wav, size, args in kept:
+                    await self._check(job_id)
+                    await store(variant, wav, size, args)
+                await song_jobs.record_heard(self, job_id)
+        finally:
+            for _v, wav, _size, _args in kept:
+                try:
+                    wav.unlink()
+                except OSError:
+                    pass
+        await self._check(job_id)
+        await self._complete_generation(job_id)
+
+    async def _audiocpp_yue2_take(self, *, job_id: str, params: Mapping[str, Any], out_dir: Path, slug: str,
+                                  variant: int, variants: int, seed: int, sent: Mapping[str, Any],
+                                  replay: Mapping[str, Any], replay_raw: bytes, job: Mapping[str, Any],
+                                  identity: Dict[str, Any], precision: Any, backbone: str, name: str, name_of: str,
+                                  version: str, wav: Path, size: int,
+                                  remote: Optional[Mapping[str, Any]] = None) -> None:
+        """One YuE2 take made on audio.cpp (`wav`, `size` bytes) with its record."""
+        v_seed = int(sent["request"]["seed"])
+        payloads = {
+            p["name"]: p["sha256"]
+            for p in job.get("payloads") or []
+            if not p["name"].startswith("synth.v")
+        }
+
+        def make_record(facts: Dict[str, Any]) -> Dict[str, Any]:
+            if remote is not None:
+                facts = {**facts, "device": remote["device"]}
+            rec = prov.build_yue2_audiocpp_record(
+                job_id=job_id, variant=variant, params=params, identity=identity, sent=sent, replay=replay,
+                seed=seed, variant_seed=v_seed, backbone=backbone, payloads=payloads,
+                engine_choice=job.get("engine_choice"), requested_by=job.get("requested_by"),
+                job_request=job.get("request"), **facts)
+            if remote is not None:
+                rec["computed_on"] = dict(remote["computed_on"])
+                rec["asserted_by"] = dict(remote["asserted_by"])
+            return rec
+
+        tokens = replay["semantic_tokens"]
+        abc = replay["abc"]
+        used_adapters = identity.get("adapters") or []
+        adapter_note = (f", adapters {', '.join(str(a.get('name')) for a in used_adapters)}"
+                        if used_adapters else "")
+        await self._store_take(
+            job_id, params, out_dir, slug, variant, wav, 0, size, latent_sha=None,
+            provenance=make_record, title=take_title_of(job, variant, variants, "") or None,
+            artist="DPC (YuE2 on audio.cpp)",
+            comment=(f"Generated by DPC with {name_of} on audio.cpp {version}; job {job_id}, variant "
+                     f"{variant}, seed {v_seed}, backbone {backbone} {precision.label}{adapter_note}").replace("  ", " "),
+            tags={"DPC_ENGINE": ac.ENGINE_ID, "DPC_MODEL": name_of, "DPC_SEED": str(v_seed),
+                  "DPC_BACKBONE": backbone, "DPC_SYNTH_BATCH_SIZE": "1", "DPC_SYNTH_BATCH_INDEX": "0"},
+            record={
+                "task_type": "text2music",
+                "engine": {k: identity.get(k) for k in ("engine", "version", "commit", "binaries", "server_args")},
+                "models": identity.get("models"),
+                "backbone": backbone,
+                "adapters": used_adapters,
+                "precision": precision.precision,
+                "engine_choice": job.get("engine_choice"),
+                "payloads": payloads,
+                "seed": seed,
+                "variant_seed": v_seed,
+                "synth_batch_size": 1,
+                "synth_batch_index": 0,
+                "steps": sent["request"].get("num_inference_steps"),
+                "cot": (sent["request"].get("options") or {}).get("cot"),
+                "duration_cap_s": params.get("duration_s"),
+                "request": sent["request"],
+                "replay": {"payload": yue2_audiocpp_result_name(variant),
+                           "sha256": "sha256:" + hashlib.sha256(replay_raw).hexdigest(),
+                           "semantic_tokens_count": replay["semantic_frames"],
+                           "semantic_truncated": replay["semantic_truncated"],
+                           "abc_sha256": ("sha256:" + hashlib.sha256(abc.encode("utf-8")).hexdigest())
+                           if abc else None},
+            },
+            take={"seed": v_seed, "synth_batch_size": 1, "synth_batch_index": 0, "payload": name,
+                  "engine": ac.ENGINE_ID, "lm_seed": None},
+            align_replay={"abc": abc, "semantic_tokens": tokens} if (abc or tokens) else None)
 
     async def _yue2_take(self, job_id: str, params: Mapping[str, Any], out_dir: Path, slug: str, multipart: Path,
                          start: int, end: int, variant: int, seed: int, sent: Mapping[str, Any],
@@ -1511,7 +1841,7 @@ class MusicJobRunner:
     # -- another node's engine (ADR-054 S2): one typed call per variant --------------------------------
 
     async def _run_remote(self, job: dict) -> None:
-        """A `generate_from_text` job whose yue2.cpp step runs on the node its `compute` names: no card
+        """A `generate_from_text` job whose YuE2 step runs on the node its `compute` names: no card
         of this node is asked for; each variant is one call (`RemoteMusicEngine.yue2_synth`), and its
         WAV becomes a take here like a local one, its record carrying `computed_on` and `asserted_by`."""
         from .remote_engine import RemoteCallFailed, remote_take_facts
@@ -1551,21 +1881,44 @@ class MusicJobRunner:
                     sent, replay = facts["sent"], facts["replay"]
                     # The request the node ran and its replay, kept with the job as a local run keeps them.
                     replay_raw = json.dumps(replay, ensure_ascii=False).encode("utf-8") if replay else b""
-                    await self._call(self.store.write_payload, job_id, yue2_request_name(variant),
-                                     json.dumps(sent, ensure_ascii=False).encode("utf-8"), endpoint="/synth")
-                    if replay_raw:
-                        await self._call(self.store.write_payload, job_id, yue2_result_name(variant), replay_raw,
-                                         endpoint="/synth")
-                    current = await self._get(job_id)
-                    payloads = {p["name"]: p["sha256"] for p in (current or {}).get("payloads") or []}
-                    await self._yue2_take(job_id, params, out_dir, slug_of(job_request_title(current)
-                                                                           or params.get("style") or ""),
-                                          part, 0, part.stat().st_size, variant, seed, sent, replay, replay_raw,
-                                          payloads, facts["identity"], facts["latent_sha256"],
-                                          engine_choice=(current or {}).get("engine_choice"),
-                                          title=take_title_of(current, variant, variants, "") or None,
-                                          requested_by=(current or {}).get("requested_by"),
-                                          job_request=(current or {}).get("request"), remote=facts)
+                    if facts.get("engine") == ac.ENGINE_ID:
+                        from types import SimpleNamespace
+                        req_name = ace_music_request_name(variant)
+                        await self._call(self.store.write_payload, job_id, req_name,
+                                         json.dumps(sent, ensure_ascii=False).encode("utf-8"), endpoint="/v1/tasks/run")
+                        if replay_raw:
+                            await self._call(self.store.write_payload, job_id, yue2_audiocpp_result_name(variant),
+                                             replay_raw, endpoint="/v1/tasks/run")
+                        current = await self._get(job_id)
+                        backbone = facts["backbone"]
+                        prec_key = facts.get("precision") or ac.YUE2_DEFAULT_PRECISION
+                        precs = ac.YUE2_PRECISIONS.get(backbone) or {}
+                        prec_obj = precs.get(prec_key) or SimpleNamespace(precision=prec_key, label=prec_key.upper())
+                        model_name = (facts["identity"].get("models") or {}).get("model", {}).get("name") or ac.YUE2_NAMES.get(backbone, backbone)
+                        await self._audiocpp_yue2_take(
+                            job_id=job_id, params=params, out_dir=out_dir,
+                            slug=slug_of(job_request_title(current) or params.get("style") or ""),
+                            variant=variant, variants=variants, seed=seed, sent=sent, replay=replay,
+                            replay_raw=replay_raw, job=current or job, identity=facts["identity"],
+                            precision=prec_obj, backbone=backbone, name=req_name, name_of=model_name,
+                            version=str(facts["identity"].get("version") or ""), wav=part, size=part.stat().st_size,
+                            remote=facts)
+                    else:
+                        await self._call(self.store.write_payload, job_id, yue2_request_name(variant),
+                                         json.dumps(sent, ensure_ascii=False).encode("utf-8"), endpoint="/synth")
+                        if replay_raw:
+                            await self._call(self.store.write_payload, job_id, yue2_result_name(variant), replay_raw,
+                                             endpoint="/synth")
+                        current = await self._get(job_id)
+                        payloads = {p["name"]: p["sha256"] for p in (current or {}).get("payloads") or []}
+                        await self._yue2_take(job_id, params, out_dir, slug_of(job_request_title(current)
+                                                                               or params.get("style") or ""),
+                                              part, 0, part.stat().st_size, variant, seed, sent, replay, replay_raw,
+                                              payloads, facts["identity"], facts["latent_sha256"],
+                                              engine_choice=(current or {}).get("engine_choice"),
+                                              title=take_title_of(current, variant, variants, "") or None,
+                                              requested_by=(current or {}).get("requested_by"),
+                                              job_request=(current or {}).get("request"), remote=facts)
                 finally:
                     part.unlink(missing_ok=True)
                 await self._progress(job_id, round(0.05 + 0.95 * variant / variants, 4))
@@ -1608,16 +1961,30 @@ class MusicJobRunner:
                 await self._running_reason(job_id, None)
         raise AssertionError("unreachable")
 
-    # -- region edits: regenerate_region, fix_seam (acestep.cpp repaint), remove_region ---------------
+    # -- region edits: regenerate_region, fix_seam (ACE-Step 1.5 repaint on audio.cpp), remove_region --
 
     async def _run_edit(self, job: dict) -> None:
-        """One edit job, from `queued` (module docstring, "Region edits")."""
+        """One edit job, from `queued` (module docstring, "Region edits"). Repaints run on audio.cpp's ACE-Step 1.5."""
         job_id, action = job["id"], job["action"]
         out_dir = self.generated_root / job_id
         control = out_dir / "control.wav.part"
         try:
+            is_repaint = action in re_.REPAINT_ACTIONS
+            audiocpp = self.engines.find(ac.KEY) if is_repaint else None
+            precision: Optional[Any] = None
+            if is_repaint:
+                if audiocpp is None:
+                    await self._refuse(job_id, f"audio.cpp is not set up in this DPC; {ac.ACE_STEP_NAME} repaint runs on it")
+                    return
+                # The precision is read once, here: the card's estimate, the bodies, the registration and the record
+                # all name it, whatever the setting says by the time the card comes (as for a song).
+                problem, precision = await asyncio.to_thread(
+                    lambda: (audiocpp.ace_step_problem(), audiocpp.ace_step_precision()))
+                if problem:
+                    await self._refuse(job_id, problem)
+                    return
             try:
-                prepared = await self._edit_prepare(job, out_dir, control)
+                prepared = await self._edit_prepare(job, out_dir, control, on_audiocpp=is_repaint)
             except (_JobFailure, re_.EditError, MusicJobError, MusicEngineError) as exc:
                 reason = exc.message if hasattr(exc, "message") else str(exc)
                 logger.warning("music: edit job %s cannot run: %s", job_id, reason)
@@ -1627,21 +1994,17 @@ class MusicJobRunner:
             if action == re_.REMOVE_REGION:
                 await self._edit_on_its_own(job, prepared)
                 return
-            engine = self.engines.find(js.ENGINE_ACESTEP)
-            if engine is None:
-                await self._refuse(job_id, "acestep.cpp is not set up in this DPC; a repaint needs it")
-                return
-            shown = _CardWait(self, job_id, engine.card_lease)
+            shown = _CardWait(self, job_id, audiocpp.card_lease)
             try:
-                async with engine.in_use(f"music job {job_id}", wait_s=None, check=self._card_check(job_id),
-                                         on_wait=shown, expected_s=None):
+                async with audiocpp.in_use(f"music job {job_id}", wait_s=None, check=self._card_check(job_id),
+                                           on_wait=shown, expected_s=None, vram_mib=precision.vram_mib):
                     await shown.settled()
-                    await self._edit_on_the_card(job, prepared, engine)
+                    await self._edit_on_the_card_audiocpp(job, prepared, audiocpp, precision)
             except _Cancelled:
                 await shown.settled()
                 logger.info("music: edit job %s cancelled while it waited for the card", job_id)
             finally:
-                engine.card_lease.release_when_empty("its job ended with no engine running", holds=engine.alive)
+                audiocpp.card_lease.release_when_empty("its job ended with no engine running", holds=audiocpp.alive)
         finally:
             for p in (control, out_dir / "repaint.multipart.part"):
                 try:
@@ -1651,8 +2014,10 @@ class MusicJobRunner:
                 except OSError:
                     logger.warning("music: could not remove %s", p, exc_info=True)
 
-    async def _edit_prepare(self, job: dict, out_dir: Path, control: Path) -> Dict[str, Any]:
-        """The base track, the control and the payloads, while the job is still `queued`."""
+    async def _edit_prepare(self, job: dict, out_dir: Path, control: Path, *,
+                            on_audiocpp: bool = False) -> Dict[str, Any]:
+        """The base track, the control and the payloads, while the job is still `queued`. On audio.cpp a repaint's
+        payloads are one `run.v<n>.request.json` per take (seed + i); on acestep.cpp the one `/synth` body."""
         job_id, action, params = job["id"], job["action"], job["params"]
         library = await self._library()
         try:
@@ -1757,47 +2122,127 @@ class MusicJobRunner:
             await self._call(self.store.write_payload, job_id, EDIT_PAYLOAD, body, endpoint=None)
             wrote = True
         if action in re_.REPAINT_ACTIONS:
-            if SYNTH_PAYLOAD in have:
-                if not await self._call(self.store.verify_payload, job_id, SYNTH_PAYLOAD):
-                    raise MusicJobError("invalid_payload",
-                                        f"invalid_payload: stored payload {SYNTH_PAYLOAD!r} is missing or corrupt")
-                try:
-                    raw_synth = await self._call(self.store.read_payload, job_id, SYNTH_PAYLOAD)
-                    parsed_synth = json.loads(raw_synth.decode("utf-8"))
-                except (OSError, ValueError, UnicodeDecodeError) as exc:
-                    raise MusicJobError("invalid_payload",
-                                        f"invalid_payload: stored payload {SYNTH_PAYLOAD!r} is unreadable: {exc}") from exc
-                if not isinstance(parsed_synth, dict):
-                    raise MusicJobError("invalid_payload",
-                                        f"invalid_payload: stored payload {SYNTH_PAYLOAD!r} must be a JSON object")
-            else:
-                caption = request.get("caption")
-                lyrics = request.get("lyrics")
-                seed = request.get("seed")
-                raw_window = request.get("engine_window")
-                if (not isinstance(caption, str) or not caption.strip()
-                        or not isinstance(lyrics, str)
-                        or isinstance(seed, bool) or not isinstance(seed, int)
-                        or not isinstance(raw_window, Mapping)):
-                    raise MusicJobError("invalid_payload",
-                                        f"invalid_payload: stored payload {EDIT_PAYLOAD!r} lacks repaint fields")
-                try:
-                    window = re_.EngineWindow.from_dict(raw_window)
-                except (KeyError, TypeError, ValueError) as exc:
-                    raise MusicJobError("invalid_payload",
-                                        f"invalid_payload: stored payload {EDIT_PAYLOAD!r} has invalid engine_window: {exc}") from exc
-                synth = re_.build_repaint_request(
-                    caption=caption.strip(), lyrics=lyrics, window=window, seed=seed,
-                    takes=params["takes"], inference_steps=js.FROM_TEXT_INFERENCE_STEPS,
-                    synth_model=MODEL_FILES["dit"], vae=MODEL_FILES["vae"],
-                    vocal_language=request.get("vocal_language"))
-                await self._call(self.store.write_payload, job_id, SYNTH_PAYLOAD, synth, endpoint="/synth")
-                wrote = True
+            wrote = await self._edit_audiocpp_payloads(job, request, have) or wrote
         if wrote:
             self._emit(await self._get(job_id))
         return {"entry": entry, "path": Path(path), "control": control, "pcm": pcm, "control_sha": control_sha,
                 "zones": zones, "request": request, "parent": parent,
                 "source_peaks": await self._measure_source(control, job_id, "the control", control_sha)}
+
+    async def _edit_audiocpp_payloads(self, job: dict, request: Mapping[str, Any], have: set) -> bool:
+        """A repaint's `run.v<n>.request.json` for every take on audio.cpp (seed `seed + i`), written now or, when
+        already on disk, verified and kept so a resumed job keeps its seeds; True when one was written. The fields come
+        from the edit request, which holds what acestep.cpp's `/synth` body would (`_edit_prepare`)."""
+        job_id, params = job["id"], job["params"]
+        caption, lyrics, seed = request.get("caption"), request.get("lyrics"), request.get("seed")
+        raw_window = request.get("engine_window")
+        if (not isinstance(caption, str) or not caption.strip() or not isinstance(lyrics, str)
+                or isinstance(seed, bool) or not isinstance(seed, int) or not isinstance(raw_window, Mapping)):
+            raise MusicJobError("invalid_payload",
+                                f"invalid_payload: stored payload {EDIT_PAYLOAD!r} lacks repaint fields")
+        try:
+            window = re_.EngineWindow.from_dict(raw_window)
+        except (KeyError, TypeError, ValueError) as exc:
+            raise MusicJobError("invalid_payload", f"invalid_payload: stored payload {EDIT_PAYLOAD!r} has invalid "
+                                                   f"engine_window: {exc}") from exc
+        wrote = False
+        for index in range(int(params["takes"])):
+            name = ace_music_request_name(index + 1)
+            if name in have:
+                if not await self._call(self.store.verify_payload, job_id, name):
+                    raise MusicJobError("invalid_payload", f"invalid_payload: stored payload {name!r} is missing or corrupt")
+                try:
+                    stored = json.loads((await self._call(self.store.read_payload, job_id, name)).decode("utf-8"))
+                    stored_seed = stored["request"]["seed"]
+                except (OSError, ValueError, UnicodeDecodeError, KeyError, TypeError) as exc:
+                    raise MusicJobError("invalid_payload",
+                                        f"invalid_payload: stored payload {name!r} is unreadable: {exc}") from exc
+                if isinstance(stored_seed, bool) or not isinstance(stored_seed, int):
+                    raise MusicJobError("invalid_payload", f"invalid_payload: stored payload {name!r} has invalid seed")
+                continue
+            body = build_ace_step_repaint_body(caption=caption.strip(), lyrics=lyrics, window=window,
+                                               seed=variant_seed(seed, index),
+                                               vocal_language=request.get("vocal_language"))
+            await self._call(self.store.write_payload, job_id, name, body, endpoint="/v1/tasks/run")
+            wrote = True
+        return wrote
+
+    async def _edit_on_the_card_audiocpp(self, job: dict, prepared: Dict[str, Any], engine: Any,
+                                         precision: Any) -> None:
+        """regenerate_region / fix_seam on audio.cpp: the control as the run's source (a 48 kHz stereo WAV,
+        `run_task(source=...)`), one `POST /v1/tasks/run` per take with route `repaint`, each answer spliced into the
+        control as acestep.cpp's are (`region_edit.splice`). The server starts with the package registered at the
+        precision the job captured, once its sha256 matches the pin."""
+        from .capabilities import ace_step_model_entry
+        job_id, params = job["id"], job["params"]
+        if not await self._edit_start(job_id):
+            return
+        self.current_engine = ac.KEY
+        out_dir = self.generated_root / job_id
+        takes = int(params["takes"])
+        try:
+            await self._progress(job_id, 0.05)
+            mismatch = await asyncio.to_thread(engine.package_pin_problem, ac.ACE_STEP_FAMILY, precision)
+            if mismatch:
+                raise MusicEngineError("not_installed", mismatch)
+            await self._check(job_id)
+            registration = engine.ace_step_registration(precision)
+            await self._start_engine(job_id, ac.KEY, engine, models=[registration])
+            identity = await asyncio.to_thread(engine.identity, packages={"model": registration.path})
+            model = identity["models"]["model"]
+            model.update({**ace_step_model_entry(model.get("file"), precision.precision),
+                          "size_bytes": model.get("bytes")})
+            await self._progress(job_id, 0.1)
+            raw_window = prepared["request"].get("engine_window")
+            window = re_.EngineWindow.from_dict(raw_window) if isinstance(raw_window, Mapping) else None
+            # A safety net for a stuck server, not an estimate (as for a song).
+            timeout_s = max(self.engine_job_timeout_s, prepared["pcm"].frames / prepared["pcm"].rate * 6 + 300)
+            rejected: List[str] = []
+            for index in range(takes):
+                variant = index + 1
+                await self._check(job_id)
+                name = ace_music_request_name(variant)
+                sent = json.loads((await self._call(self.store.read_payload, job_id, name)).decode("utf-8"))
+                wav = out_dir / f"run.v{variant}.wav.part"
+                try:
+                    await self._engine_call(job_id, engine, engine.run_task(
+                        sent["model"], sent["request"], source=prepared["control"], rate=ac.ACE_STEP_RATE,
+                        channels=ac.ACE_STEP_CHANNELS, dest=wav, timeout_s=timeout_s))
+                    if not wav.is_file():
+                        raise MusicEngineError("engine_refused", f"audio.cpp's {ac.ACE_STEP_NAME} repaint answered no "
+                                                                 f"audio (take {variant})")
+                    await self._check(job_id)
+                    try:
+                        engine_pcm = await asyncio.to_thread(re_.read_pcm, wav)
+                        result = await asyncio.to_thread(
+                            re_.splice, prepared["pcm"], engine_pcm, prepared["zones"]["splice"],
+                            params["crossfade_ms"], window=window, source_duration_s=params.get("source_duration_s"))
+                    except re_.EditError as exc:
+                        logger.warning("music: variant %s of edit job %s is not kept: %s", variant, job_id, exc.message)
+                        rejected.append(f"variant {variant} rejected: {exc.message}")
+                        continue
+                    raw_sha = await asyncio.to_thread(_file_sha256, wav)
+                    sent_request = sent["request"]
+                    view = {"caption": sent_request["text"], "lyrics": sent_request["lyrics"],
+                            "vocal_language": sent_request.get("language"),
+                            "inference_steps": sent_request["num_inference_steps"],
+                            "seed": prepared["request"]["seed"], "task_route": sent_request["task_route"],
+                            "synth_model": registration.path.name}
+                    await self._edit_take(
+                        job, prepared, variant, result, rejected, identity=identity, request=view,
+                        run={"payload": name, "seed": int(sent_request["seed"])},
+                        engine_raw={"format": "wav", "bits": 16, "sha256": raw_sha, "frames": engine_pcm.frames})
+                finally:
+                    try:
+                        wav.unlink()
+                    except OSError:
+                        pass
+                await self._progress(job_id, round(0.1 + 0.9 * variant / takes, 4))
+            await self._edit_finish(job_id, rejected)
+        except _Cancelled:
+            logger.info("music: edit job %s cancelled", job_id)
+        except (_JobFailure, re_.EditError, MusicEngineError, MusicJobError) as exc:
+            await self._edit_failed(job_id, exc)
 
     async def _edit_start(self, job_id: str) -> bool:
         try:
@@ -1828,60 +2273,6 @@ class MusicJobRunner:
         except (_JobFailure, re_.EditError, MusicEngineError, MusicJobError) as exc:
             await self._edit_failed(job_id, exc)
 
-    async def _edit_on_the_card(self, job: dict, prepared: Dict[str, Any], engine: Any) -> None:
-        """regenerate_region / fix_seam: one multipart `/synth` repaint with every take in its batch."""
-        job_id, params = job["id"], job["params"]
-        if not await self._edit_start(job_id):
-            return
-        self.current_engine = js.ENGINE_ACESTEP
-        engine_job: List[Optional[str]] = [None]
-        out_dir = self.generated_root / job_id
-        multipart = out_dir / "repaint.multipart.part"
-        try:
-            await self._progress(job_id, 0.05)
-            await self._start_engine(job_id, js.ENGINE_ACESTEP, engine)
-            await self._progress(job_id, 0.1)
-            synth_body = await self._call(self.store.read_payload, job_id, SYNTH_PAYLOAD)
-            ctype, _ = await self._engine_job(job_id, engine, "/synth", synth_body, engine_job, dest=multipart,
-                                              files=[("audio", prepared["control"], "audio/wav")])
-            await self._check(job_id)
-            parts = await asyncio.to_thread(split_multipart_file, multipart, multipart_boundary(ctype))
-            audio = [(h, a, b) for h, a, b in parts if "audio/" in h.lower()]
-            takes = int(params["takes"])
-            if len(audio) != takes:
-                raise _JobFailure(f"acestep.cpp returned {len(audio)} audio part(s) for a repaint of {takes} takes")
-            await self._progress(job_id, 0.8)
-            identity = await asyncio.to_thread(engine.identity)
-            request = json.loads(synth_body.decode("utf-8"))
-            raw_window = prepared["request"].get("engine_window")
-            window = re_.EngineWindow.from_dict(raw_window) if isinstance(raw_window, Mapping) else None
-            rejected: List[str] = []
-            for index, (_h, a, b) in enumerate(audio):
-                await self._check(job_id)
-                variant = index + 1
-                try:
-                    engine_pcm = await asyncio.to_thread(re_.read_pcm, multipart, a, b)
-                    result = await asyncio.to_thread(
-                        re_.splice, prepared["pcm"], engine_pcm, prepared["zones"]["splice"],
-                        params["crossfade_ms"], window=window, source_duration_s=params.get("source_duration_s"))
-                except re_.EditError as exc:
-                    logger.warning("music: variant %s of edit job %s is not kept: %s", variant, job_id, exc.message)
-                    rejected.append(f"variant {variant} rejected: {exc.message}")
-                    continue
-                raw_sha = await asyncio.to_thread(_range_sha256, multipart, a, b)
-                await self._edit_take(job, prepared, variant, result, rejected, identity=identity, request=request,
-                                      batch=(takes, index), engine_raw={"format": re_.ENGINE_OUTPUT_FORMAT,
-                                                                        "sha256": raw_sha,
-                                                                        "frames": engine_pcm.frames})
-                await self._progress(job_id, round(0.8 + 0.2 * variant / takes, 4))
-            await self._edit_finish(job_id, rejected)
-        except _Cancelled:
-            if engine_job[0] is not None and engine.alive():
-                await engine.cancel(engine_job[0])
-            logger.info("music: edit job %s cancelled", job_id)
-        except (_JobFailure, re_.EditError, MusicEngineError, MusicJobError) as exc:
-            await self._edit_failed(job_id, exc)
-
     async def _edit_failed(self, job_id: str, exc: Exception) -> None:
         reason = exc.message if hasattr(exc, "message") else str(exc)
         logger.warning("music: edit job %s failed: %s", job_id, reason)
@@ -1897,8 +2288,11 @@ class MusicJobRunner:
 
     async def _edit_take(self, job: dict, prepared: Dict[str, Any], variant: int, result: "re_.SpliceResult",
                          rejected: List[str], *, identity: Dict[str, Any], request: Optional[Dict[str, Any]] = None,
-                         batch: Optional[Tuple[int, int]] = None, engine_raw: Optional[Dict[str, Any]] = None) -> None:
-        """One edit take: the spliced samples to a 24-bit WAV, the seam numbers, then the shared take path."""
+                         batch: Optional[Tuple[int, int]] = None, engine_raw: Optional[Dict[str, Any]] = None,
+                         run: Optional[Mapping[str, Any]] = None) -> None:
+        """One edit take: the spliced samples to a 24-bit WAV, the seam numbers, then the shared take path. A take
+        made by its own run on audio.cpp passes `run` (`{payload, seed}`: its body and its seed, `seed + i`) instead of
+        a batch: it is a batch of one."""
         job_id, action, params = job["id"], job["action"], job["params"]
         pcm, zones, entry = prepared["pcm"], prepared["zones"], prepared["entry"]
         out_dir = self.generated_root / job_id
@@ -1963,8 +2357,9 @@ class MusicJobRunner:
                     job_id=job_id, variant=variant, action=action,
                     task_type="repaint" if action in re_.REPAINT_ACTIONS else action,
                     identity=identity, parent=prepared["parent"], edit=edit_rec, duration_requested_s=control_s,
-                    request=request, seed=seed, batch_size=batch[0] if batch else None,
-                    batch_index=batch[1] if batch else None, payloads=payloads,
+                    request=request, seed=seed, batch_size=1 if run else (batch[0] if batch else None),
+                    batch_index=0 if run else (batch[1] if batch else None), payloads=payloads,
+                    variant_seed=int(run["seed"]) if run else None,
                     requested_by=source_job.get("requested_by"), job_request=source_job.get("request"),
                     **{k: facts[k] for k in ("created_at", "duration_received_s", "loudness", "device",
                                              "engine_output", "postprocess", "output")})
@@ -1986,10 +2381,11 @@ class MusicJobRunner:
                 record={"task_type": "repaint" if action in re_.REPAINT_ACTIONS else action,
                         "relation": "region_edit", "parent": prepared["parent"], "edit": edit_rec,
                         "payloads": payloads, "seed": seed},
-                take={"seed": variant_seed(seed, batch[1]) if seed is not None and batch else None,
-                      "synth_batch_size": batch[0] if batch else None,
-                      "synth_batch_index": batch[1] if batch else None,
-                      "payload": SYNTH_PAYLOAD if request is not None else EDIT_PAYLOAD,
+                take={"seed": (int(run["seed"]) if run else variant_seed(seed, batch[1])
+                               if seed is not None and batch else None),
+                      "synth_batch_size": 1 if run else (batch[0] if batch else None),
+                      "synth_batch_index": 0 if run else (batch[1] if batch else None),
+                      "payload": (run["payload"] if run else SYNTH_PAYLOAD if request is not None else EDIT_PAYLOAD),
                       "engine": identity.get("engine") or prov.EDIT_ENGINE_LOCAL,
                       "duration_requested_s": control_s},
                 title=title,
@@ -2003,6 +2399,257 @@ class MusicJobRunner:
                 pass
             except OSError:
                 logger.warning("music: could not remove %s", spliced, exc_info=True)
+
+    # -- vocal separation (Mel-Band RoFormer on audio.cpp) -----------------------------------------
+
+    def _audiocpp_for_separation(self) -> Tuple[Optional[Any], str]:
+        """`(the audio.cpp engine, "")` when `separate_vocals` runs on it (ADR-058), else `(None, why not)`:
+        `capabilities.audiocpp_separation_problem`, the answer the capability report gives. Blocking (a few `stat`s)."""
+        from .capabilities import audiocpp_separation_problem
+        engine = self.engines.find(ac.KEY)
+        problem = audiocpp_separation_problem(engine)
+        return (engine, "") if problem is None else (None, problem)
+
+    def _separation_engine_and_precision(self) -> Tuple[Optional[Any], str, Optional[Any]]:
+        """`_audiocpp_for_separation` and, on audio.cpp, the Mel-Band RoFormer precision chosen now. Blocking."""
+        engine, why = self._audiocpp_for_separation()
+        return engine, why, (engine.mel_band_roformer_precision() if engine is not None else None)
+
+    async def _run_separate_vocals(self, job: dict) -> None:
+        """Two takes, the vocal and the accompaniment, from one library track, on audio.cpp (Mel-Band
+        RoFormer) under its lease `music:audiocpp`."""
+        job_id, params = job["id"], job["params"]
+        # The precision is read once, with the engine: the payload, the card's estimate and the run name it.
+        audiocpp, not_on_audiocpp, precision = await asyncio.to_thread(self._separation_engine_and_precision)
+        if audiocpp is None:
+            await self._refuse(job_id, not_on_audiocpp)
+            return
+
+        library = await self._library()
+        try:
+            entry = library.get_entry(job["track_id"])
+        except Exception:
+            await self._refuse(job_id, f"the track {job['track_id']} is no longer in the library")
+            return
+        if (entry.get("source") or {}).get("kind") == "web":
+            await self._refuse(job_id, "a web track's file cannot be separated (no local audio file)")
+            return
+        path = library.get_track_path(job["track_id"])
+        if path is None or not Path(path).is_file():
+            await self._refuse(job_id, "the track's file is missing; relink or rescan it and propose again")
+            return
+        want = params.get("source_content_hash")
+        if want and entry.get("content_hash") and entry["content_hash"] != want:
+            await self._refuse(job_id, "hash_mismatch: the track's file changed since the job was proposed")
+            return
+        expected_hash = want or entry.get("content_hash")
+        if expected_hash and hasattr(library, "content_hash_of"):
+            try:
+                actual_hash = await library.content_hash_of(Path(path))
+            except OSError as exc:
+                await self._refuse(job_id, f"the track's file cannot be read to check its hash: {exc}")
+                return
+            if actual_hash != expected_hash:
+                await self._refuse(job_id, "hash_mismatch: the track's file holds other audio than when proposed")
+                return
+
+        if not any(p["name"] == SEPARATION_PAYLOAD for p in job.get("payloads") or []):
+            payload_obj = {
+                "source_track_id": job["track_id"],
+                "engine": ac.ENGINE_ID,
+                "model": precision.package.name,
+                "family": ac.MEL_BAND_ROFORMER_FAMILY,
+                "task": ac.MEL_BAND_ROFORMER_TASK,
+                "input": {"sample_rate": ac.MEL_BAND_ROFORMER_RATE, "channels": ac.MEL_BAND_ROFORMER_CHANNELS},
+            }
+            payload_bytes = json.dumps(payload_obj, ensure_ascii=False, sort_keys=True).encode("utf-8")
+            await self._call(self.store.write_payload, job_id, SEPARATION_PAYLOAD, payload_bytes, endpoint=None)
+            self._emit(await self._get(job_id))
+
+        parent_take = await self._call(self.store.find_take_by_library_track, job["track_id"])
+        parent = {
+            "library_track_id": job["track_id"],
+            "content_hash": entry.get("content_hash"),
+            "parent_file_sha256": entry.get("content_hash"),
+            "version_id": job.get("base_version_id"),
+            "take_id": (parent_take or {}).get("id"),
+            "job_id": (parent_take or {}).get("job_id") or ((entry.get("source") or {}).get("lineage") or {}).get("job_id"),
+            "licence_key": (entry.get("provenance") or {}).get("licence_key"),
+        }
+
+        out_dir = self.generated_root / job_id
+        work_dir = out_dir / "stems.part"
+        lease = audiocpp.card_lease
+        shown = _CardWait(self, job_id, lease)
+        use = audiocpp.in_use(f"music job {job_id}", wait_s=None, check=self._card_check(job_id), on_wait=shown,
+                              expected_s=ac.MEL_BAND_ROFORMER_EXPECTED_DURATION_S,
+                              vram_mib=precision.vram_mib)
+        try:
+            async with use:
+                await shown.settled()
+                if not await self._edit_start(job_id):
+                    return
+                self.current_engine = ac.KEY
+                try:
+                    src_dur = params.get("source_duration_s") or entry.get("duration_s")
+                    await self._progress(job_id, 0.1)
+                    vocal_wav, accompaniment_wav, identity = await self._separate_on_audiocpp(
+                        job_id, audiocpp, Path(path), work_dir, precision, duration_s=src_dur)
+                    await self._progress(job_id, 0.7)
+
+                    source_job = await self._get(job_id) or job
+                    payloads = {p["name"]: p["sha256"] for p in source_job.get("payloads") or []}
+                    base_title = " ".join(str(entry.get("title") or params.get("source_title") or "track").split())[:60]
+                    slug = slug_of(f"{base_title}-stems")
+                    qa_override = (
+                        {"requested_s": float(src_dur), "length_mode": LENGTH_SAME}
+                        if isinstance(src_dur, (int, float)) and not isinstance(src_dur, bool) and src_dur > 0
+                        else None
+                    )
+                    stems = (
+                        (1, js.STEM_VOCAL, vocal_wav),
+                        (2, js.STEM_ACCOMPANIMENT, accompaniment_wav),
+                    )
+                    for variant, stem_name, wav_path in stems:
+                        await self._check(job_id)
+
+                        def make_record(facts: Dict[str, Any], *, _v: int = variant, _s: str = stem_name) -> Dict[str, Any]:
+                            return prov.build_vocal_separation_record(
+                                job_id=job_id,
+                                variant=_v,
+                                stem=_s,
+                                identity=identity,
+                                parent=parent,
+                                payloads=payloads,
+                                requested_by=source_job.get("requested_by"),
+                                job_request=source_job.get("request"),
+                                **{
+                                    k: facts[k]
+                                    for k in (
+                                        "created_at",
+                                        "duration_received_s",
+                                        "loudness",
+                                        "device",
+                                        "engine_output",
+                                        "postprocess",
+                                        "output",
+                                    )
+                                },
+                            )
+
+                        take_title = f"{base_title} ({stem_name})"
+                        await self._store_take(
+                            job_id,
+                            {"style": base_title, "duration_s": src_dur},
+                            out_dir,
+                            slug,
+                            variant,
+                            wav_path,
+                            0,
+                            wav_path.stat().st_size,
+                            latent_sha=None,
+                            provenance=make_record,
+                            artist="DPC (vocal separation)",
+                            comment=f"Vocal separation ({stem_name}) of library track {job['track_id']}; job {job_id}",
+                            tags={
+                                "DPC_STEM": stem_name,
+                                "DPC_DERIVED_FROM": str(entry.get("content_hash") or ""),
+                            },
+                            record={
+                                "task_type": "separate_vocals",
+                                "relation": "vocal_separation",
+                                "stem": stem_name,
+                                "parent": parent,
+                                "payloads": payloads,
+                            },
+                            take={
+                                "seed": None,
+                                "synth_batch_size": None,
+                                "synth_batch_index": None,
+                                "payload": SEPARATION_PAYLOAD,
+                                "engine": identity["engine"],
+                                "duration_requested_s": src_dur,
+                                "stem": stem_name,
+                            },
+                            title=take_title,
+                            lineage={
+                                "relation": "vocal_separation",
+                                "variant": variant,
+                                "stem": stem_name,
+                                "source_track_id": job["track_id"],
+                            },
+                            qa_override=qa_override,
+                        )
+                        await self._progress(job_id, 0.7 + 0.15 * variant)
+                    await self._check(job_id)
+                    await self._change(self.store.finish_job, job_id, None)
+                except _Cancelled:
+                    logger.info("music: separate_vocals job %s cancelled", job_id)
+                except (_JobFailure, MusicEngineError, MusicJobError) as exc:
+                    reason = exc.message if hasattr(exc, "message") else str(exc)
+                    logger.warning("music: separate_vocals job %s failed: %s", job_id, reason)
+                    if not await self._cancelled(job_id):
+                        await self._fail(job_id, reason)
+        except _Cancelled:
+            if shown is not None:
+                await shown.settled()
+            logger.info("music: separate_vocals job %s cancelled while waiting for the card", job_id)
+        finally:
+            if shown is not None:
+                await shown.settled()
+            if audiocpp is not None:
+                # A grant with nothing on the card (the job ended before the server came up) goes back; a running
+                # server keeps it until a contender's yield unloads and stops it (`AudioCppServer._yield_card`).
+                audiocpp.card_lease.release_when_empty("its job ended with no engine running", holds=audiocpp.alive)
+            if work_dir.exists():
+                await asyncio.to_thread(shutil.rmtree, work_dir, True)
+
+    async def _separate_on_audiocpp(self, job_id: str, engine: Any, source: Path, work_dir: Path,
+                                    precision: Optional[Any] = None,
+                                    duration_s: Optional[float] = None) -> Tuple[Path, Path, Dict[str, Any]]:
+        """Mel-Band RoFormer on audio.cpp, inside the job's use of its lease: once the package at the precision
+        the job captured (`precision`, else read now) matches its pin, start the server with it registered
+        (family `mel_band_roformer`, task `sep`; the other music engines let go of the card first,
+        `_start_engine`), run it, which loads it, on the source converted to a 44.1 kHz stereo WAV (ADR-058:
+        WAV only, at the model's rate), and write the named outputs `vocals` and `instrumental` into
+        `work_dir`. `(vocals.wav, instrumental.wav, identity)`. The person's cancel is read while the run
+        waits; it drops the request and stops the server (`_engine_call`)."""
+        precision = precision or engine.mel_band_roformer_precision()
+        mismatch = await asyncio.to_thread(engine.package_pin_problem, ac.MEL_BAND_ROFORMER_FAMILY, precision)
+        if mismatch:
+            raise MusicEngineError("not_installed", mismatch)
+        await self._check(job_id)
+        registration = engine.mel_band_roformer_registration(precision)
+        await self._start_engine(job_id, ac.KEY, engine, models=[registration])
+        package = registration.path
+        identity = await asyncio.to_thread(engine.identity, packages={"separator": package})
+        identity["models"]["separator"].update({
+            "name": ac.MEL_BAND_ROFORMER_NAME, "size_bytes": identity["models"]["separator"].get("bytes"),
+            "source_url": ac.package_source_url(ac.MEL_BAND_ROFORMER_FAMILY, precision.precision),
+            "licence_url": ac.package_licence_url(ac.MEL_BAND_ROFORMER_FAMILY),
+            "licence": ac.MEL_BAND_ROFORMER_LICENCE})
+        await self._check(job_id)
+        await asyncio.to_thread(work_dir.mkdir, parents=True, exist_ok=True)
+        run_kw: Dict[str, Any] = {}
+        if (isinstance(duration_s, (int, float)) and not isinstance(duration_s, bool) and duration_s > 0
+                and callable(getattr(engine, "separation_timeout_s", None))):
+            sep_timeout = engine.separation_timeout_s(duration_s)
+            if sep_timeout is not None:
+                run_kw["timeout_s"] = sep_timeout
+        result = await self._engine_call(job_id, engine, engine.run_task(
+            ac.MEL_BAND_ROFORMER_MODEL_ID, {}, source=source, rate=ac.MEL_BAND_ROFORMER_RATE,
+            channels=ac.MEL_BAND_ROFORMER_CHANNELS, named_dir=work_dir, **run_kw))
+        outputs = {str(item.get("id")): item for item in result.get("named_audio_outputs") or []
+                   if isinstance(item, dict)}
+        found = []
+        for name in (ac.MEL_BAND_ROFORMER_VOCALS, ac.MEL_BAND_ROFORMER_INSTRUMENTAL):
+            item = outputs.get(name) or {}
+            wav = Path(item["audio_file"]) if isinstance(item.get("audio_file"), str) else None
+            if wav is None or not wav.is_file():
+                raise MusicEngineError("engine_refused", f"audio.cpp's separation answered no {name!r} output "
+                                                         f"(outputs: {', '.join(sorted(outputs)) or 'none'})")
+            found.append(wav)
+        return found[0], found[1], identity
 
     def _retime_lyrics_after(self, base_track_id: str, region_s: Tuple[float, float]):
         """The hook that gives a cut-with-shift take the base's lyrics re-timed (decision 27)."""
@@ -2176,6 +2823,53 @@ class MusicJobRunner:
             self.aligning_engine = None
             self._idle_align = [(jid, items) for jid, items in self._idle_align if items]
 
+    async def _transcribe_in_the_jobs_use(self, job_id: str, engine: Any, paths: List[Path],
+                                          language: Optional[str] = None) -> Optional[List[Any]]:
+        """DPC's local Whisper (`transcribe`) on each of `paths`, while the card is still the job's: when Whisper asks
+        for the card, the engine is stopped with the grant kept and Whisper is granted beside it
+        (`card_lease.ask_beside`), as `_align_in_the_jobs_use` does, and the next `_start_engine` loads the engine
+        again. One answer per path, the result or the exception it raised; None when this runner has no Whisper. A
+        cancel between files stops it."""
+        if self._transcribe is None:
+            return None
+        probe = self._transcribe_needs_card
+        needs = False
+        if callable(probe):
+            try:
+                res = await asyncio.to_thread(probe)
+                needs = bool(await res) if inspect.isawaitable(res) else bool(res)
+            except Exception:
+                logger.debug("music: checking whether Whisper needs the card failed", exc_info=True)
+                needs = True
+        from ..managers import card_lease
+
+        lease = getattr(engine, "card_lease", None)
+        out: List[Any] = []
+        try:
+            beside = contextlib.nullcontext()
+            if needs and lease is not None:
+                self.aligning_engine = engine.KEY
+                if engine.alive():
+                    await engine.stop("swap", keep_the_card=True)
+                if engine.alive():
+                    failure = MusicEngineError("engine_busy", f"{engine.DISPLAY} did not stop for Whisper")
+                    return [failure for _ in paths]
+                if lease.granted:
+                    beside = card_lease.ask_beside(lease)
+            with beside:
+                for path in paths:
+                    await self._check(job_id)
+                    try:
+                        out.append(await self._transcribe(path, language))
+                    except (asyncio.CancelledError, _Cancelled):
+                        raise
+                    except Exception as exc:
+                        logger.warning("music: Whisper on %s of job %s failed: %s", path.name, job_id, exc)
+                        out.append(exc)
+        finally:
+            self.aligning_engine = None
+        return out
+
     async def _the_next_job_will_align(self, job_id: str) -> bool:
         """True when nobody waits for the card and a queued job will come to `_align_in_the_jobs_use`:
         the takes are left to it, and the engine is not stopped between the two jobs."""
@@ -2287,9 +2981,9 @@ class MusicJobRunner:
             title = f"{style[:60]} (v{variant})" if style else f"Generated take v{variant}"
 
         length_take: Dict[str, Any] = {}
-        cut_s = getattr(dress, "prompt_cut_s", None) if dress is not None else None
+        cut_s = dress.cut_s_for(variant) if dress is not None and hasattr(dress, "cut_s_for") else None
         if cut_s:
-            # A same-style take on yue2.cpp opens with the source's section, rendered: cut off before anything is
+            # A same-style take on YuE2 opens with the source's section, rendered: cut off before anything is
             # measured or stored (`similar.cut_head`).
             from .similar import PROMPT_CUT_FADE_MS, cut_head
             try:
@@ -2305,6 +2999,7 @@ class MusicJobRunner:
         library_added = False
         added_alt_path: Optional[str] = None
         recorded_take = False
+        level_part = out_dir / f"{stem}.level.wav.part"
         source_track_id = (lineage or {}).get("base_track_id") or (lineage or {}).get("source_track_id")
         try:
             try:
@@ -2312,6 +3007,19 @@ class MusicJobRunner:
             except ValueError as exc:
                 raise _JobFailure(f"variant {variant}: the engine's audio is not a WAV file: {exc}")
             wav_md5, wav_sha = await asyncio.to_thread(pcm_md5_and_sha256, wav_part, wav)
+            # One loudness for every generated take (take_level.py): the engine's bytes stay named by wav_md5 and
+            # wav_sha (engine_output); the audio that is converted, hashed and registered is the levelled one.
+            level: Optional[Dict[str, Any]] = None
+            before: Optional[Dict[str, Any]] = None
+            audio_md5 = wav_md5
+            if not take_level.is_exempt(lineage):
+                before = await self._measure_loudness(wav_part, job_id, variant)
+                level = take_level.plan(before)
+                if level["applied"]:
+                    await asyncio.to_thread(take_level.apply_gain, wav_part, level_part, level["gain_db"])
+                    os.replace(level_part, wav_part)
+                    audio_md5, _sha = await asyncio.to_thread(
+                        lambda: pcm_md5_and_sha256(wav_part, read_wav_info(wav_part)))
             all_tags = {
                 "TITLE": title,
                 "ARTIST": artist,
@@ -2326,9 +3034,9 @@ class MusicJobRunner:
             info = await asyncio.to_thread(read_flac_streaminfo, flac_part)
             if info is None:
                 raise _JobFailure(f"variant {variant}: the converter did not write a FLAC file")
-            if info.md5 != wav_md5:
-                raise _JobFailure(f"variant {variant}: the FLAC's decoded audio (md5 {info.md5}) is not the engine's "
-                                  f"PCM (md5 {wav_md5}); the conversion was not lossless")
+            if info.md5 != audio_md5:
+                raise _JobFailure(f"variant {variant}: the FLAC's decoded audio (md5 {info.md5}) is not the PCM it was "
+                                  f"made from (md5 {audio_md5}); the conversion was not lossless")
             # Advisory only (decision 29): the received length against what the engine's codes
             # promise. Never fails the job.
             if window_s is not None and info.duration_s is not None:
@@ -2337,19 +3045,24 @@ class MusicJobRunner:
                     logger.warning("music: variant %s of job %s is %.2f s long, its codes promise %.2f s",
                                    variant, job_id, info.duration_s, window_s)
             # Loudness of the staged FLAC: advisory (decision 29), and the provenance record holds it.
-            loudness = await self._measure_loudness(flac_part, job_id, variant)
+            # A take left unlevelled holds the PCM measured before, so that reading stands (Anti, team chat 887).
+            unchanged = level is not None and not level["applied"] and before is not None
+            loudness = before if unchanged else await self._measure_loudness(flac_part, job_id, variant)
+            if level is not None and level["applied"]:
+                level["after"] = ({"lufs_i": loudness.get("lufs_i"), "true_peak_dbtp": loudness.get("true_peak_dbtp")}
+                                  if loudness else None)
             qa_record = await self._measure_qa(flac_part, job_id, variant, params, take, info.duration_s, loudness,
                                                override=qa_override)
             created_at = _now()
             record_obj, record_text = await self._take_record(
                 provenance, job_id, variant, flac_part, wav_part, all_tags, loudness, created_at, wav, wav_md5,
-                wav_sha, latent_sha, info, length_take)
-            embedded = await asyncio.to_thread(self._embed, flac_part, record_obj, record_text, wav_md5, job_id,
+                wav_sha, latent_sha, info, length_take, level)
+            embedded = await asyncio.to_thread(self._embed, flac_part, record_obj, record_text, audio_md5, job_id,
                                                variant)
             os.replace(flac_part, flac)
             wrote_flac = True
         finally:
-            for p in (wav_part, flac_part):
+            for p in (wav_part, flac_part, level_part):
                 try:
                     p.unlink()
                 except FileNotFoundError:
@@ -2374,9 +3087,9 @@ class MusicJobRunner:
                     "library_track_id": None,
                     "variant": variant,
                     "created_at": created_at,
+                    **record,
                     **({"requested_by": job_snap["requested_by"]} if isinstance((job_snap or {}).get("requested_by"), Mapping) else {}),
                     **({"request": job_snap["request"]} if isinstance((job_snap or {}).get("request"), Mapping) else {}),
-                    **record,
                     **({"engine_window_s": window_s, **length_take} if length_take else {}),
                     "duration_requested_s": params.get("duration_s"),
                     "duration_received_s": info.duration_s,
@@ -2384,7 +3097,8 @@ class MusicJobRunner:
                                       "sample_rate": wav.sample_rate, "channels": wav.channels, "bits": wav.bits,
                                       "latent_sha256": latent_sha, "kept": False},
                     "dpc_postprocess": {"tool": "ffmpeg", "codec": "flac",
-                                        "lossless_check": "flac streaminfo md5 == wav pcm md5"},
+                                        "lossless_check": "flac streaminfo md5 == wav pcm md5",
+                                        **({"level": level} if level is not None else {})},
                     "output": {"container": js.LIBRARY_FORMAT, "file": flac.name, "pcm_md5": info.md5,
                                "sample_rate": info.sample_rate, "channels": info.channels,
                                "bits": info.bits_per_sample},
@@ -2549,7 +3263,7 @@ class MusicJobRunner:
         an edit take passes its own terms (`override`: the control's length, mode `same`, `edit`)."""
         requested = params.get("duration_s")
         requested = float(requested) if isinstance(requested, (int, float)) and not isinstance(requested, bool) else None
-        mode = LENGTH_CAP if str(take.get("engine") or "").startswith("yue2") else LENGTH_EXACT
+        mode = LENGTH_CAP if js.duration_is_cap(take, params) else LENGTH_EXACT
         extra: Dict[str, Any] = {}
         if override:
             requested, mode = override.get("requested_s", requested), override.get("length_mode", mode)
@@ -2646,7 +3360,8 @@ class MusicJobRunner:
                            variant: int, flac_part: Path, wav_part: Path, tags: Mapping[str, str],
                            loudness: Optional[Dict[str, Any]], created_at: str, wav: WavInfo, wav_md5: str,
                            wav_sha: str, latent_sha: Optional[str], info: Any,
-                           length_take: Mapping[str, Any]) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+                           length_take: Mapping[str, Any],
+                           level: Optional[Mapping[str, Any]] = None) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
         """`(record, compact JSON)` of the take's `mp.provenance/1`, or `(None, None)` when it cannot
         be built or the privacy guard refuses it: the take is kept either way, with the older
         sidecar, and the reason is logged."""
@@ -2669,7 +3384,8 @@ class MusicJobRunner:
                                 "cmd_paths": "exact argv; the engine file and the output are file names, ffmpeg is "
                                              "its bare name (PROVENANCE rule 3)",
                                 "lossless_check": "flac streaminfo md5 == wav pcm md5",
-                                "tags_written_by_dpc_after": [prov.TAG, "LYRICS", "UNSYNCEDLYRICS"]},
+                                "tags_written_by_dpc_after": [prov.TAG, "LYRICS", "UNSYNCEDLYRICS"],
+                                **({"level": dict(level)} if level is not None else {})},
                 "output": {"container": js.LIBRARY_FORMAT, "pcm_md5": info.md5, "sample_rate": info.sample_rate,
                            "channels": info.channels, "bits": info.bits_per_sample},
             }

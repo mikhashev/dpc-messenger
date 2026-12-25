@@ -16,6 +16,7 @@ from dpc_client_core.managers.llama_server_supervisor import (
     bind_local_engine_settings,
 )
 from dpc_client_core.managers.strata_supervisor import StrataSupervisor
+from dpc_client_core.music import job_schemas as js
 from dpc_client_core.music.engine_base import MusicEngineError
 from dpc_client_core.settings import Settings
 from tests._acestep_helpers import free_env, install_fake_engine, make_engine
@@ -523,45 +524,6 @@ def test_post_eviction_order_and_machine_threshold_message(monkeypatch):
     assert "host-machine threshold setting" in msg
     assert "previously loaded engine was already unloaded" in msg
     assert "other-alias" not in lss._CARD_CLAIMS
-
-
-@pytest.mark.asyncio
-async def test_yue2_swap_notes_previous_unloaded_on_prestart_refusal(monkeypatch, tmp_path):
-    monkeypatch.setattr(engine_prestart, "_BYPASS_FOR_TESTS", False)
-    home = tmp_path / "dpc"
-    yue2_env(monkeypatch)
-    install_fake_yue2(home, backbones=("stock", "rs-tw"))
-    eng = make_yue2(home)
-    eng.card_lease._granted = True
-    eng._proc = SimpleNamespace(pid=4321, returncode=None)
-    eng._state = "running"
-    eng._backbone = "stock"
-
-    stop_calls = []
-
-    async def fake_stop(why="stop", *, keep_the_card=False):
-        stop_calls.append((why, keep_the_card))
-        eng._proc = None
-        eng._state = "stopped"
-        return True
-
-    monkeypatch.setattr(eng, "stop", fake_stop)
-    monkeypatch.setattr(
-        engine_prestart,
-        "read_free_commit_or_physical",
-        lambda: _win_mem(ram_free=512, commit_free=10000),
-    )
-    monkeypatch.setattr(
-        engine_prestart,
-        "sample_primed_cpu_cores",
-        AsyncMock(return_value=_cpu_ok(free=4)),
-    )
-
-    with pytest.raises(MusicEngineError) as exc_info:
-        await eng.start(backbone="rs-tw")
-    assert stop_calls == [("swap", True)]
-    assert exc_info.value.code == "insufficient_resources"
-    assert "previously loaded engine was already unloaded" in exc_info.value.message
 
 
 @pytest.mark.asyncio

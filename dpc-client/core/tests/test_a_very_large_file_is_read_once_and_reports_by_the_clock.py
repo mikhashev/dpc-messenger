@@ -335,7 +335,7 @@ async def test_a_size_refusal_names_the_limit(tmp_path):
 
 
 def _cancel_handler(events, transfer=None):
-    async def _handle_file_cancel(node_id, payload):
+    async def _handle_file_cancel(node_id, payload, denial_reason=None):
         return None
 
     async def _broadcast(name, payload):
@@ -352,7 +352,7 @@ def _cancel_handler(events, transfer=None):
     return FileCancelHandler(service)
 
 
-_UPLOAD = SimpleNamespace(filename="big.iso", direction="upload", group_id="group-x")
+_UPLOAD = SimpleNamespace(filename="big.iso", direction="upload", group_id="group-x", status_noted=False)
 
 
 @pytest.mark.asyncio
@@ -376,7 +376,7 @@ async def test_the_sender_ui_event_carries_the_denial_reason_and_the_group():
 @pytest.mark.asyncio
 async def test_a_cancel_from_an_older_peer_without_the_field_behaves_as_before():
     events = []
-    handler = _cancel_handler(events, SimpleNamespace(filename="a", direction="upload", group_id=None))
+    handler = _cancel_handler(events, SimpleNamespace(filename="a", direction="upload", group_id=None, status_noted=False))
 
     await handler.handle(PEER, {"transfer_id": "t1", "reason": "firewall_denied"})
 

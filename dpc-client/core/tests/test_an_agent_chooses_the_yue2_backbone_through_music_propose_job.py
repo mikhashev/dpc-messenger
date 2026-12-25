@@ -33,10 +33,10 @@ def test_the_tool_description_names_the_yue2_choices():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("backbone, installed, made", [
-    ("rs-tw", ("stock", "rs-tw"), True),       # listed and present: the job carries it
-    ("stock", ("stock", "rs-tw"), True),       # the default named explicitly
-    ("rs-tw", ("stock",), False),              # listed, its file missing
-    ("rs-ftw", ("stock", "rs-tw"), False),     # not a backbone this DPC knows
+    ("stock", ("stock",), True),        # the default named explicitly and present
+    ("stock", (), False),               # listed, its file missing
+    ("rs-tw", ("stock",), False),       # retired backbone refused for new jobs
+    ("rs-ftw", ("stock",), False),      # not a backbone this DPC knows
 ])
 async def test_an_agents_backbone_reaches_the_job_or_is_refused_before_the_person_is_asked(
         tmp_path, monkeypatch, backbone, installed, made):
@@ -54,4 +54,4 @@ async def test_an_agents_backbone_reaches_the_job_or_is_refused_before_the_perso
             assert [j["params"]["backbone"] for j in jobs] == [backbone]
             assert len(person.asked) == 1
         else:
-            assert "backbone" in out and jobs == [] and person.asked == [], out
+            assert ("backbone" in out or "no YuE2 model package" in out) and jobs == [] and person.asked == [], out

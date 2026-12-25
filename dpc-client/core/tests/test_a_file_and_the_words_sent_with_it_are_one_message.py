@@ -167,8 +167,8 @@ def _p2p_records(node, other):
 async def _accept(peer, author):
     """The person on the peer presses Accept (P2PCoordinator.accept_file_transfer)."""
     (offer,) = peer.api.named("file_transfer_offered")
-    coordinator = SimpleNamespace(service=peer.service, p2p_manager=peer.service.p2p_manager)
-    await P2PCoordinator.accept_file_transfer(coordinator, offer["transfer_id"])
+    peer.service.hub_client = None
+    await P2PCoordinator(peer.service).accept_file_transfer(offer["transfer_id"])
     return offer
 
 

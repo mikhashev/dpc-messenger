@@ -52,7 +52,7 @@ def home(tmp_path, monkeypatch):
     def _no_network(*a, **kw):
         raise AssertionError("urlopen reached inside the test")
 
-    monkeypatch.setattr(pin_mod.urllib.request, "urlopen", _no_network)
+    monkeypatch.setattr(pin_mod, "_open", _no_network)
     monkeypatch.setattr(base_mod, "_MODEL_DOWNLOAD_SERVICE", None)
     return dpc
 
@@ -304,6 +304,8 @@ def test_enough_free_space_is_size_plus_installed_times_one_point_one():
     assert mds._short_of_space(1000, None, 1099)
     assert not mds._short_of_space(1000, None, 1100)
     assert not mds._short_of_space(None, 500, 1)
+    assert mds._short_of_space(0, 500, 549) and not mds._short_of_space(0, 500, 551)   # all here, not unpacked
+    assert not mds._short_of_space(0, None, 0)
     assert not mds._short_of_space(1000, 500, None)
     assert mds._stated_installed_bytes(mds.camoufox_binary) is None
 

@@ -19,6 +19,7 @@ import subprocess
 import sys
 import textwrap
 import time
+import traceback
 from pathlib import Path
 
 import pytest
@@ -450,6 +451,17 @@ def _held_bytes(reader) -> int:
     return sum(len(chunk) for chunks in list(reader._chunks.values()) for chunk in list(chunks))
 
 
+def _where_readers_are(reader) -> str:
+    """The stack of each reader thread still alive, and each pipe's last chunk: what a
+    failure needs to say where a reader is stuck, not only that it is."""
+    frames = sys._current_frames()
+    lines = [f"last chunk at {reader._last_chunk_at}, now {time.time()}"]
+    for thread in reader._threads:
+        if thread.is_alive() and thread.ident in frames:
+            lines.append(f"{thread.name}:\n" + "".join(traceback.format_stack(frames[thread.ident])[-6:]))
+    return "\n".join(lines)
+
+
 # A grandchild that inherits both pipes and writes to them until it is killed,
 # carrying on past a closed pipe; it ends itself after 60 s if nothing kills it.
 ESCAPED_WRITER = textwrap.dedent("""
@@ -491,7 +503,7 @@ def test_an_abandoned_drain_stops_readers_that_an_escaped_writer_keeps_busy(tmp_
         (reader,) = readers
         at_return = _held_bytes(reader)
         assert _wait(lambda: not any(t.is_alive() for t in reader._threads), 5.0), \
-            "a reader still reads for a call that is over"
+            "a reader still reads for a call that is over\n" + _where_readers_are(reader)
         held = _held_bytes(reader)
         assert held <= at_return + 2 * process_mod._READ_CHUNK_BYTES, (at_return, held)
         assert marker.exists() and pr.probe_identity(int(marker.read_text()), None) != "gone", \

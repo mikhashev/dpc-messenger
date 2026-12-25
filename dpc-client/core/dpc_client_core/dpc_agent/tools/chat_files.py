@@ -66,7 +66,8 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 from ...music import job_schemas as js
-from .core import _dpc_home, _resolve_file_path
+from ..utils import AGENT_SCRATCH_DIRNAME
+from .core import _dpc_home, _not_owner, _resolve_file_path, chat_folder
 from .registry import ToolContext, ToolEntry
 
 log = logging.getLogger(__name__)
@@ -346,8 +347,17 @@ def _dpc_home_refusal(ctx: ToolContext, resolved: Path) -> Optional[str]:
     from .archive import reads_own_chat_files
     if reads_own_chat_files(ctx, resolved):
         return None
+    if _not_owner(ctx) is None:
+        hint = (f" Write files you want to post inside your own sandbox "
+                f"(for example, `{Path(ctx.agent_root) / AGENT_SCRATCH_DIRNAME}`), "
+                f"not in shared DPC folders like `~/.dpc/temp`.")
+    else:
+        own = chat_folder(ctx)
+        hint = (f" Write files you want to post inside this chat's folder (`{own}`), "
+                f"not in shared DPC folders like `~/.dpc/temp`."
+                if own is not None else "")
     return _refusal("the file is inside the DPC home, outside the agent's own directory and its "
-                    "chats' files; such files (tokens, keys, settings) are never posted.")
+                    "chats' files; such files (tokens, keys, settings) are never posted." + hint)
 
 
 def _chat_files_dir(ctx: ToolContext, conversation_id: str) -> Path:

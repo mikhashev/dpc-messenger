@@ -1,11 +1,8 @@
 """What the DPC-supervised music engines share (ADR-051 D30, D35; SPEC §12 decisions 31, 40).
 
-DPC runs two music engines as child servers: acestep.cpp (`music/acestep.py`) and yue2.cpp
-(`music/yue2.py`). Both come from the same author and speak the same job protocol on
-loopback: `GET /health` answers `{"status": "ok"}`, `GET /props` names the version and the
-models, a job is a `POST` that answers `{"id": ...}`, `GET /job?id=N` polls it,
-`GET /job?id=N&result=1` fetches the result, and `POST /job?id=N&cancel=1` cancels it.
-`SupervisedEngine` holds everything that does not depend on which engine it is:
+DPC runs music engines as a child server: `audio.cpp` (`music/audiocpp.py`, ADR-058; legacy
+`acestep.cpp` and `yue2.cpp` are retired). `SupervisedEngine` holds everything that does not
+depend on which engine it is:
 
 - **The child.** It gets a process group of its own and streams its output to a log file
   under `<DPC home>/logs/`; it is entered in the process registry at its birth (ADR-046),
@@ -82,19 +79,18 @@ CREATION_NEW_PROCESS_GROUP = subprocess.CREATE_NEW_PROCESS_GROUP if sys.platform
 LOOPBACK = "127.0.0.1"
 START_TIMEOUT_S = 60.0
 STOP_GRACE_S = 15.0
-# A multipart upload to a local engine (a source track's WAV, about 17 MB a minute) gets the base time plus
-# a second per MiB, so a long source is not cut off where a short one fits.
+# Upload timeout scaling for large requests/models sent to a local engine.
 UPLOAD_TIMEOUT_BASE_S = 300.0
 UPLOAD_TIMEOUT_S_PER_MIB = 1.0
 
 
 def upload_timeout_s(size_bytes: int) -> float:
-    """The timeout of a multipart POST of `size_bytes` (`submit_form`)."""
+    """Timeout scaled by `size_bytes` for large local engine requests or loads."""
     return UPLOAD_TIMEOUT_BASE_S + UPLOAD_TIMEOUT_S_PER_MIB * max(0, size_bytes) / (1024 * 1024)
 
 
 def card_wait_words_for_a_start(display: str, estimate: Optional[Dict[str, Any]]) -> str:
-    """A person's line for a start by hand waiting for the card: "yue2.cpp is waiting for the card:
+    """A person's line for a start by hand waiting for the card: "audio.cpp is waiting for the card:
     Whisper (turbo) is letting go, at most about 30 s", "..., about 6 min" or "..., time unknown". From
     the lease's wait estimate (L10); an estimate that is a declared bound (`upper_bound`) says "at
     most"."""
@@ -309,8 +305,8 @@ def sha256_file(path: Path) -> str:
 class SupervisedEngine:
     """A DPC-owned engine server child. One instance per engine per backend."""
 
-    KEY = "engine"                # the job-param word: "yue2", "acestep"
-    ENGINE = "engine"             # the engine id in records: "yue2.cpp", "acestep.cpp"
+    KEY = "engine"                # the supervisor's key: "audiocpp"
+    ENGINE = "engine"             # the engine id in records: "audio.cpp"
     DISPLAY = "the engine"        # in messages
     NAME = "the engine"           # the long name in the capability report
     PROCESS_LAUNCHER = "engine"
@@ -318,6 +314,9 @@ class SupervisedEngine:
     LOG_NAME = "engine.log"
     IDENTITY_CACHE = "engine_identity_cache.json"
     PORT_SETTING = "port"
+    # The route a start reads after `/health` and hands to `_check_props`: `/props` for the two engines of one
+    # author; audio.cpp has none and names its build in `/health` (`music/audiocpp.py`).
+    PROPS_PATH = "/props"
     # The engine's declared peak on the card in MiB (ADR-052 L11: a music holder's peak is its declared
     # `vram_mib`), None for unknown; each engine carries its trial's figure.
     VRAM_ESTIMATE_MIB: Optional[int] = None
@@ -351,7 +350,12 @@ class SupervisedEngine:
         self._hashes = HashCache(music_dir_of(self.dpc_home) / self.IDENTITY_CACHE)
         # One standing on the card per engine (ADR-052 section 3.2): a job, a start by hand and a
         # contender's yield all go through it.
-        self.card_lease = CardLease(
+        self.card_lease = self._new_card_lease()
+
+    def _new_card_lease(self) -> Any:
+        """This engine's standing on the card: `music:<KEY>`, kind music. A server that is not a music
+        engine (the audio.cpp transcriber, `music/audiocpp.py`) builds its own."""
+        return CardLease(
             f"music:{self.KEY}", kind="music", engine=self.ENGINE, display=self.DISPLAY,
             vram_mib=self.VRAM_ESTIMATE_MIB, yield_cost="engine", on_yield=self._yield_card,
             waits_for_engines=True, stop_hint=_STOP_HINT,
@@ -549,7 +553,7 @@ class SupervisedEngine:
         on the terms a queued job gets, and waited for (`CardLease.acquire`), and the wait is shown:
         `card_wait` in this engine's status (`_show_card_wait`) names what is being let go and the
         estimate, until the grant or the refusal. Never under a client lock: callers run it before
-        `_the_lock` (yue2.cpp before its own start lock too)."""
+        `_the_lock`."""
         if self.card_lease.granted:
             return bool(self.card_lease._grant_unloaded_holder)
         try:
@@ -650,7 +654,12 @@ class SupervisedEngine:
         await self._check_host_resources_before_start(previous_unloaded=previous_unloaded)
         self._port = port
         cmd = self.build_command(port)
-        self._open_log(cmd)
+        try:
+            self._open_log(cmd)
+        except BaseException:
+            # No child, and none will come: what `build_command` wrote for it (audio.cpp's API key file) goes now.
+            self._end_child(None)
+            raise
         # Busy for the card while it boots (L1): no contender marks a booting engine.
         self.card_lease.mark_starting()
         self._set_state("starting")
@@ -658,6 +667,7 @@ class SupervisedEngine:
             proc = await self._spawn(cmd)
         except OSError as exc:
             self._close_log()
+            self._end_child(None)
             reason = f"{self.DISPLAY} did not start: {exc}"
             self._set_state("error", reason)
             raise MusicEngineError("start_failed", reason) from exc
@@ -665,15 +675,17 @@ class SupervisedEngine:
             # A cancel inside the spawn: no child came back, so none is counted, and the state must not
             # stay `starting` for it (Zcode, follow-up 10 review, P2). Not a failure of the engine: `stopped`.
             self._close_log()
+            self._end_child(None)
             self._set_state("stopped", f"{self.DISPLAY} start was cancelled before its child came up")
             raise
         self._proc = proc
         self._build = None  # a new start reads `build.json` again
         try:
             await self._wait_healthy(proc, port)
-            props = await self._get_json("/props")
-            self._answered_by(proc, "/props")
+            props = await self._get_json(self.PROPS_PATH)
+            self._answered_by(proc, self.PROPS_PATH)
             self._check_props(props)
+            await self._after_healthy()
         except BaseException as exc:
             try:
                 await self._stop_proc(proc, "failed_start")
@@ -695,6 +707,10 @@ class SupervisedEngine:
         self._watch_task = asyncio.ensure_future(self._watch(proc))
         if self._idle_task is None or self._idle_task.done():
             self._idle_task = asyncio.ensure_future(self._idle_loop())
+
+    async def _after_healthy(self) -> None:
+        """What an engine does once its child answers and before the state says `running` (audio.cpp asks whether its
+        server enforces its API key); a failure here fails the start like a failed `/props`. Nothing by default."""
 
     async def _spawn(self, cmd: List[str]) -> asyncio.subprocess.Process:
         proc = await asyncio.create_subprocess_exec(
@@ -786,6 +802,8 @@ class SupervisedEngine:
         self._set_state("error", reason)
 
     def _end_child(self, proc: Any) -> None:
+        """A child has ended, or (`proc` None) a start gave up before any child came: what an engine keeps for its
+        child goes (audio.cpp: the config file with the API key)."""
         pid, code = getattr(proc, "pid", None), getattr(proc, "returncode", None)
         if isinstance(pid, int) and code is not None:
             _procreg.get_registry().end(pid, code)
@@ -805,17 +823,21 @@ class SupervisedEngine:
         restart claimed it while the old child was stopping."""
         return self.busy or bool(self.card_lease._uses) or self.card_lease._starting
 
-    async def stop(self, why: str = "ui_stop", *, keep_the_card: bool = False) -> bool:
+    async def stop(self, why: str = "ui_stop", *, keep_the_card: bool = False,
+                   only_if_idle: bool = False) -> bool:
         """Ask the child to stop, then kill it after `STOP_GRACE_S`. True when a running
         child was stopped. `why` is the registry's stop word (`ui_stop`, `idle_unload`,
         `swap` when another client needs the card). The card is let go with the child
-        (ADR-052 L8), unless `keep_the_card`: a restart for other boot options (yue2.cpp) is
-        one start, and the card stays with the engine across it."""
+        (ADR-052 L8), unless `keep_the_card`: a restart for other models or options is
+        one start, and the card stays with the engine across it. `only_if_idle` makes any `why`
+        stand down as `idle_unload` does: checked under the lock, and again before the child is
+        signalled, a job that took the engine meanwhile keeps it and the card."""
         async with self._the_lock():
-            return await self._stop_locked(why, keep_the_card=keep_the_card)
+            return await self._stop_locked(why, keep_the_card=keep_the_card, only_if_idle=only_if_idle)
 
-    async def _stop_locked(self, why: str, *, keep_the_card: bool = False) -> bool:
-        if why == "idle_unload" and self._idle_stop_blocked():
+    async def _stop_locked(self, why: str, *, keep_the_card: bool = False, only_if_idle: bool = False) -> bool:
+        idle_like = only_if_idle or why == "idle_unload"
+        if idle_like and self._idle_stop_blocked():
             return False
         proc = self._proc
         if proc is None or proc.returncode is not None:
@@ -839,7 +861,7 @@ class SupervisedEngine:
         finally:
             self._stopping = False
             if not keep_the_card and not self.alive():
-                if why == "idle_unload" and self._keep_card_on_idle_stop():
+                if idle_like and self._keep_card_on_idle_stop():
                     logger.info("%s: a job took the engine during %s; keeping the card", self.DISPLAY, why)
                 else:
                     self._let_go_of_the_card(why)
@@ -905,9 +927,8 @@ class SupervisedEngine:
         cancellation, which goes on after the release.
 
         A start that owns `_the_lock` and has no child yet keeps the card (the guard below). A start
-        outside `_the_lock` does not: yue2.cpp's `start` runs `prepare_adapters` under its own
-        `_start_lock` with `_the_lock` free, so a `shutdown` in that window releases the card, and the
-        start is stopped by the grant check in `_start_child` (`card_busy`, "lost the card before its
+        that has not taken `_the_lock` yet does not: a `shutdown` in that window releases the card, and
+        the start is stopped by the grant check in `_start_child` (`card_busy`, "lost the card before its
         start"), not by the guard."""
         task, self._idle_task = self._idle_task, None
         if task is not None:
@@ -930,9 +951,8 @@ class SupervisedEngine:
                 # (`_start_child`). Releasing it here would let that child come up with no lease, unseen by
                 # L11 (Zcode #14, follow-up 10). A child that exists is killed above and the card let go
                 # here; the start then finds it dead and releases again, which does nothing. (This guard
-                # sees only a start under `_the_lock`: yue2.cpp's `prepare_adapters` window is under its
-                # own `_start_lock`, the lock is free here, the card is released, and the grant check in
-                # `_start_child` is what stops that start.)
+                # sees only a start under `_the_lock`; before it the card is released, and the grant check
+                # in `_start_child` is what stops that start.)
                 logger.info("%s: the stop did not finish while a start owns the engine; the start keeps "
                             "the card", self.DISPLAY)
             else:
@@ -1008,105 +1028,6 @@ class SupervisedEngine:
     def _unreachable(self, exc: Exception, what: str) -> MusicEngineError:
         state = "" if self.alive() else f" ({self._reason or 'the server is not running'})"
         return MusicEngineError("engine_unreachable", f"{self.DISPLAY} did not answer {what}: {exc}{state}")
-
-    async def submit(self, path: str, body: bytes) -> str:
-        """POST a job body (`/lm`, `/synth`); the engine's job id."""
-        import httpx
-        self._last_used = time.monotonic()
-        try:
-            async with self._client(30.0) as client:
-                resp = await client.post(self.base_url + path, content=body,
-                                         headers={"Content-Type": "application/json"})
-        except httpx.HTTPError as exc:
-            raise self._unreachable(exc, f"POST {path}") from exc
-        if resp.status_code != 200:
-            raise MusicEngineError("engine_refused", f"POST {path} answered {resp.status_code}: {resp.text[:300]}")
-        try:
-            job_id = resp.json()["id"]
-        except (ValueError, KeyError, TypeError):
-            raise MusicEngineError("engine_refused", f"POST {path} answered without a job id: {resp.text[:200]}")
-        return str(job_id)
-
-    async def submit_form(self, path: str, request: bytes, files: List[Tuple[str, Path, str]],
-                          fields: Optional[Mapping[str, str]] = None) -> str:
-        """POST a multipart job (`/synth` with source audio): part `request` holds the JSON body and
-        each `(part name, file, content type)` streams a file from disk (acestep.cpp `handle_synth`
-        reads parts `request`, `audio`, `ref_audio`, `src_latents`); `fields` are plain form fields
-        (yue2.cpp `/transcribe` reads `melody_only` as one). The engine's job id."""
-        import httpx
-        self._last_used = time.monotonic()
-        handles = []
-        try:
-            parts: List[Tuple[str, Tuple[str, Any, str]]] = [("request", ("request.json", request, "application/json"))]
-            for name, file, ctype in files:
-                fh = open(file, "rb")
-                handles.append(fh)
-                parts.append((name, (Path(file).name, fh, ctype)))
-            size = len(request) + sum(os.fstat(fh.fileno()).st_size for fh in handles)
-            try:
-                async with self._client(upload_timeout_s(size)) as client:
-                    resp = await client.post(self.base_url + path, files=parts, data=dict(fields or {}))
-            except httpx.HTTPError as exc:
-                raise self._unreachable(exc, f"POST {path}") from exc
-        finally:
-            for fh in handles:
-                fh.close()
-        if resp.status_code != 200:
-            raise MusicEngineError("engine_refused", f"POST {path} answered {resp.status_code}: {resp.text[:300]}")
-        try:
-            job_id = resp.json()["id"]
-        except (ValueError, KeyError, TypeError):
-            raise MusicEngineError("engine_refused", f"POST {path} answered without a job id: {resp.text[:200]}")
-        return str(job_id)
-
-    async def job_status(self, engine_job_id: str) -> str:
-        """`running`, `done`, `failed` or `cancelled`."""
-        import httpx
-        self._last_used = time.monotonic()
-        try:
-            async with self._client(10.0) as client:
-                resp = await client.get(self.base_url + "/job", params={"id": engine_job_id})
-        except httpx.HTTPError as exc:
-            raise self._unreachable(exc, "GET /job") from exc
-        if resp.status_code != 200:
-            raise MusicEngineError("engine_refused", f"GET /job?id={engine_job_id} answered {resp.status_code}: "
-                                                     f"{resp.text[:200]}")
-        try:
-            return str(resp.json()["status"])
-        except (ValueError, KeyError, TypeError):
-            raise MusicEngineError("engine_refused", f"GET /job answered no status: {resp.text[:200]}")
-
-    async def fetch_result(self, engine_job_id: str, dest: Optional[Path] = None) -> Tuple[str, Optional[bytes]]:
-        """The result of a done job: `(content type, body)`, or `(content type, None)` with
-        the body streamed into `dest` (a synth result can be hundreds of MB)."""
-        import httpx
-        self._last_used = time.monotonic()
-        try:
-            async with self._client(600.0) as client:
-                async with client.stream("GET", self.base_url + "/job",
-                                         params={"id": engine_job_id, "result": "1"}) as resp:
-                    if resp.status_code != 200:
-                        text = (await resp.aread())[:300].decode("utf-8", errors="replace")
-                        raise MusicEngineError("engine_refused",
-                                               f"GET /job result answered {resp.status_code}: {text}")
-                    ctype = resp.headers.get("content-type", "")
-                    if dest is None:
-                        return ctype, await resp.aread()
-                    dest.parent.mkdir(parents=True, exist_ok=True)
-                    with open(dest, "wb") as f:
-                        async for chunk in resp.aiter_bytes(1024 * 1024):
-                            f.write(chunk)
-                    return ctype, None
-        except httpx.HTTPError as exc:
-            raise self._unreachable(exc, "GET /job result") from exc
-
-    async def cancel(self, engine_job_id: str) -> None:
-        """Ask the engine to cancel a job (`POST /job?id=N&cancel=1`); never raises."""
-        try:
-            async with self._client(10.0) as client:
-                await client.post(self.base_url + "/job", params={"id": engine_job_id, "cancel": "1"})
-        except Exception as exc:
-            logger.info("%s: cancelling engine job %s failed: %s", self.DISPLAY, engine_job_id, exc)
 
     # -- identity (blocking) ---------------------------------------------------------
 

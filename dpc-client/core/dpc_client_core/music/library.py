@@ -137,6 +137,11 @@ FAVOURITES_ID = "pl_favourites"
 FAVOURITES_NAME = "Favourites"
 
 
+# What a refusal of a watched folder says to do (each refusal names an accepted place).
+_COPY_LOCALLY = "Copy the files to a folder on a local drive and add that folder."
+_PICK_INSIDE = "Pick the folder that holds the music, such as your Music folder, and add that."
+
+
 class MusicLibraryError(Exception):
     """A request the library refuses; `code` is a short machine word."""
 
@@ -1232,18 +1237,24 @@ class MusicLibrary:
     def list_folders(self) -> List[dict]:
         return [copy.deepcopy(f) for f in self._folders.values()]
 
+    def _where_instead(self) -> str:
+        """Where files inside the DPC home can go instead (card THE-REFUSAL-OF-A-MUSIC-FOLDER-
+        INSIDE-THE-DPC-HOME-DOES-NOT-SAY-WHERE-TO-PUT-THE-FILES; Mike's call, 2026-12-16)."""
+        return (f"Move the files into a folder under {self.root} (DPC's own music folder, which can be "
+                f"watched), or into an ordinary folder outside {self.dpc_home}, and add that folder.")
+
     def _check_watchable(self, chosen: Path) -> None:
         """Raise `MusicLibraryError` unless `chosen` (absolute, normalised) may be
         watched. Blocking: `add_folder` calls it in a thread. The checks run on the
         path as given and on its real path, so a symlink or a `subst` drive does not
         get past them."""
         if _is_network_drive(chosen):
-            raise MusicLibraryError("network_path", f"a network drive cannot be watched: {chosen}")
+            raise MusicLibraryError("network_path", f"A network drive cannot be watched: {chosen}. {_COPY_LOCALLY}")
         if not chosen.is_dir():
-            raise MusicLibraryError("not_a_folder", f"not a folder, or not reachable: {chosen}")
+            raise MusicLibraryError("not_a_folder", f"This is not a folder, or it cannot be reached: {chosen}")
         real = _realpath(chosen)
         if _is_unc_text(str(real)) or (real != chosen and _is_network_drive(real)):
-            raise MusicLibraryError("network_path", f"a network path cannot be watched: {chosen} is {real}")
+            raise MusicLibraryError("network_path", f"A network path cannot be watched: {chosen} is {real}. {_COPY_LOCALLY}")
 
         def keys(p: Path) -> Set[str]:
             return {path_key(str(p)), path_key(str(_realpath(p)))}
@@ -1256,40 +1267,42 @@ class MusicLibrary:
         music_keys = keys(self.root)
         for candidate in (chosen, real):
             if candidate.parent == candidate or str(candidate) == candidate.anchor:
-                raise MusicLibraryError("protected_folder", f"a filesystem root cannot be watched: {chosen}")
+                raise MusicLibraryError("protected_folder", f"A filesystem root cannot be watched: {chosen}. {_PICK_INSIDE}")
             key = path_key(str(candidate))
             if key in home_keys:
-                raise MusicLibraryError("protected_folder", f"the home folder itself cannot be watched: {chosen}")
+                raise MusicLibraryError("protected_folder", f"The home folder itself cannot be watched: {chosen}. {_PICK_INSIDE}")
             if any(_is_inside(key, m) for m in music_keys):
                 continue  # the DPC home's own music/ subtree is allowed
             if any(_is_inside(key, d) for d in dpc_keys):
-                raise MusicLibraryError("protected_folder", f"inside the DPC home, which cannot be watched: {chosen}")
+                raise MusicLibraryError("protected_folder", f"This folder is inside the DPC home, which cannot be watched: {chosen}. "
+                                       f"{self._where_instead()}")
             if any(_is_inside(d, key) for d in dpc_keys):
-                raise MusicLibraryError("protected_folder", f"contains the DPC home, which cannot be watched: {chosen}")
+                raise MusicLibraryError("protected_folder", f"This folder contains the DPC home, which cannot be watched: {chosen}. "
+                                       f"{_PICK_INSIDE}")
 
     async def add_folder(self, path: str, *, watch: bool = True, scan: bool = True) -> dict:
         """Add a watched folder (only the person does this; SPEC §6). The first scan
         starts in the background when `scan`."""
         if not isinstance(path, str) or not path.strip():
-            raise MusicLibraryError("invalid_path", "a folder path is required")
+            raise MusicLibraryError("invalid_path", "A folder path is required.")
         if len(self._folders) >= MAX_FOLDERS:
-            raise MusicLibraryError("too_many_folders", f"at most {MAX_FOLDERS} watched folders")
+            raise MusicLibraryError("too_many_folders", f"At most {MAX_FOLDERS} folders can be watched.")
         text = path.strip()
         # Before any filesystem call: a check of an unreachable share can hang for seconds.
         if _is_unc_text(text):
-            raise MusicLibraryError("network_path", f"a network (UNC) path cannot be watched: {text}")
+            raise MusicLibraryError("network_path", f"A network (UNC) path cannot be watched: {text}. {_COPY_LOCALLY}")
         chosen = Path(text).expanduser()
         if not chosen.is_absolute():
-            raise MusicLibraryError("invalid_path", f"not an absolute path: {path}")
+            raise MusicLibraryError("invalid_path", f"This is not an absolute path: {path}")
         chosen = Path(os.path.normpath(chosen))
         await asyncio.to_thread(self._check_watchable, chosen)
         key = path_key(str(chosen))
         for f in self._folders.values():
             other = path_key(f["path"])
             if other == key:
-                raise MusicLibraryError("already_added", f"already a watched folder: {f['path']}")
+                raise MusicLibraryError("already_added", f"This folder is already watched: {f['path']}")
             if _is_inside(key, other) or _is_inside(other, key):
-                raise MusicLibraryError("nested_folder", f"overlaps the watched folder {f['path']}")
+                raise MusicLibraryError("nested_folder", f"This folder overlaps the watched folder {f['path']}")
         folder = {
             "schema": schemas.MUSIC_FOLDER,
             "id": _new_id("mf_"),

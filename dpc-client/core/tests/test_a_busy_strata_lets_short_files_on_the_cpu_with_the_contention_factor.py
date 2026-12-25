@@ -22,11 +22,11 @@ from dpc_client_core.managers.llama_server_supervisor import card_held_for
 from dpc_client_core.providers.whisper_provider import transcribe_with_route
 
 from tests._card_lease_helpers import BOUND, fast, holding, nothing_left, until, waiting  # noqa: F401
-from tests._whisper_lease_helpers import cpu_twin, gpu_whisper, host_ram, l12_settings
+from tests._whisper_lease_helpers import cpu_twin, gpu_whisper, host_ram, l12_settings, slow_cpu  # noqa: F401
 from tests.test_music_swaps_out_an_idle_supervisor_when_nothing_waits import quick, running_strata  # noqa: F401
 from tests.test_one_local_engine_holds_the_card import card  # noqa: F401
 
-pytestmark = pytest.mark.usefixtures("fast", "quick")
+pytestmark = pytest.mark.usefixtures("slow_cpu", "fast", "quick")
 
 
 def ask(p, audio_s, **kw):
@@ -156,7 +156,7 @@ async def test_an_idle_strata_and_a_long_file_swap_it_out_with_the_swap_on(tmp_p
     strata, events = await running_strata(tmp_path)
     p = gpu_whisper(monkeypatch)
     twin = cpu_twin(monkeypatch, p)
-    assert await asyncio.wait_for(transcribe_with_route(p, "d", **ask(p, 400.0)), BOUND) == {"text": "d"}
-    assert events == ["parked read", "live saved", "stopped"] and holding() == ["whisper:turbo"]
+    assert (await asyncio.wait_for(transcribe_with_route(p, "d", **ask(p, 400.0)), BOUND))["text"] == "d"
+    assert events == ["parked read", "live saved", "stopped"] and holding() == ["whisper:turbo:audio.cpp"]
     assert twin.ran == [] and p.loads == 1
     await nothing_left()

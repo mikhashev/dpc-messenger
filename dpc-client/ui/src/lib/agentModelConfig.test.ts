@@ -127,3 +127,21 @@ describe('the agent\'s own Voice model (follow-up 13)', () => {
     expect('voice_provider_alias' in payload).toBe(false);
   });
 });
+
+describe('rounds without progress before the agent must answer', () => {
+  it('sends the number typed, as a number', () => {
+    expect(buildAgentModelConfigPayload({ ...base, researchLimitRounds: 40 }).research_limit_rounds).toBe(40);
+    expect(buildAgentModelConfigPayload({ ...base, researchLimitRounds: '40' }).research_limit_rounds).toBe(40);
+  });
+
+  it('passes a number out of range or with a fraction through, for the backend to refuse aloud', () => {
+    expect(buildAgentModelConfigPayload({ ...base, researchLimitRounds: 61 }).research_limit_rounds).toBe(61);
+    expect(buildAgentModelConfigPayload({ ...base, researchLimitRounds: '12.5' }).research_limit_rounds).toBe(12.5);
+  });
+
+  it('reads an empty box as leave it, and an absent field as not this call\'s business', () => {
+    expect(buildAgentModelConfigPayload({ ...base, researchLimitRounds: '' }).research_limit_rounds).toBeNull();
+    expect(buildAgentModelConfigPayload({ ...base, researchLimitRounds: '  ' }).research_limit_rounds).toBeNull();
+    expect('research_limit_rounds' in buildAgentModelConfigPayload(base)).toBe(false);
+  });
+});

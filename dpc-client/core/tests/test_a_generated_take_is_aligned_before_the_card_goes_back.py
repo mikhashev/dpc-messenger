@@ -14,6 +14,7 @@ import pytest
 from dpc_client_core.managers import card_lease
 from dpc_client_core.managers import llama_server_supervisor as base_mod
 from dpc_client_core.music.commands import MusicCommandsMixin
+from dpc_client_core.music.engine_base import MusicEngineError
 from dpc_client_core.settings import Settings
 
 from tests._acestep_helpers import Rig, fake_flac, free_env, install_fake_engine, wait_until
@@ -94,21 +95,21 @@ class _Setup:
     def gate_whisper(self):
         """(entered, release): the fake transcription stops in the middle until released."""
         entered, release = asyncio.Event(), asyncio.Event()
-        run = self.whisper._transcribe_loaded
 
-        async def gated(path, **kw):
-            entered.set()
-            await release.wait()
-            return await run(path, **kw)
+        class Gate:
+            async def wait(self):
+                entered.set()
+                await release.wait()
 
-        self.monkeypatch.setattr(self.whisper, "_transcribe_loaded", gated)
+        self.whisper.hearing.gate = Gate()
         return entered, release
 
     async def an_llm_queues_during(self, job_id: str, gate: asyncio.Event):
         """A llama-server start asked while the job holds the card; returns its task."""
+        expected_engine = "audiocpp"
         await wait_until(
             lambda: (self.rig.runner.current_job_id == job_id
-                     and self.rig.runner.current_engine == self.name
+                     and self.rig.runner.current_engine == expected_engine
                      and self.engine.alive())
         )
         llm = _llama()
@@ -136,7 +137,7 @@ async def test_a_client_queued_for_the_card_gets_it_only_after_every_take_is_ali
         await asyncio.wait_for(entered.wait(), 30)
         assert s.rig.store.get_job(job_id)["state"] == "review", "listenable before the align ends"
         assert not s.engine.alive() and s.engine.card_lease.granted, "its memory is off the card, its grant kept"
-        assert holding() == [s.engine.card_lease.alias, "whisper:wg"]
+        assert holding() == [s.engine.card_lease.alias, "whisper:wg:audio.cpp"]
         assert base_mod.card_holders()[-1]["beside"] == s.engine.card_lease.alias
         assert not llm_start.done() and s.rig.runner.aligning_engine == s.engine.KEY
 
@@ -161,7 +162,7 @@ async def test_with_nobody_waiting_the_take_is_aligned_at_once_and_the_card_ends
 @pytest.mark.asyncio
 @pytest.mark.parametrize("case", ["setting_off", "instrumental", "no_text_to_align", "no_whisper", "not_downloaded"])
 async def test_where_whisper_will_not_run_the_engine_is_not_stopped(tmp_path, monkeypatch, case):
-    from dpc_client_core.providers import model_sizes
+    from dpc_client_core.providers import whisper_provider
 
     async with _Setup(tmp_path, monkeypatch) as s:
         lyrics = LYRICS
@@ -174,7 +175,7 @@ async def test_where_whisper_will_not_run_the_engine_is_not_stopped(tmp_path, mo
         elif case == "no_whisper":
             s.svc.llm_manager.providers = {}
         else:
-            monkeypatch.setattr(model_sizes, "is_model_cached", lambda _model: False)
+            monkeypatch.setattr(whisper_provider, "audiocpp_whisper_is_here", lambda: False)
         job_id = s.job(lyrics=lyrics)
         await s.rig.wait_for(job_id, ("review",))
         await s.rig.runner.wait_auto_align()
@@ -199,7 +200,7 @@ async def test_a_failed_align_lets_the_card_go_and_keeps_the_job_in_review(tmp_p
             raise RuntimeError("boom")
 
         if failure == "transcription":
-            monkeypatch.setattr(s.whisper, "_transcribe_loaded", boom)
+            s.whisper.hearing.error = MusicEngineError("run_failed", "boom")
         else:
             s.rig.runner._auto_align = boom
             s.rig.runner._auto_align_needs_card = lambda: True
@@ -208,7 +209,7 @@ async def test_a_failed_align_lets_the_card_go_and_keeps_the_job_in_review(tmp_p
         llm_start = await s.an_llm_queues_during(job_id, gate)
 
         await asyncio.wait_for(llm_start, 30)
-        assert asked and s.aligned(job_id) == [False]
+        assert (asked or s.whisper.ran) and s.aligned(job_id) == [False]
         assert s.rig.store.get_job(job_id)["state"] == "review"
         assert holding() == ["qwen27"] and s.rig.runner.aligning_engine is None
 
@@ -360,7 +361,7 @@ async def test_a_song_jobs_take_is_aligned_in_the_jobs_use_too(tmp_path, monkeyp
 
         await asyncio.wait_for(entered.wait(), 30)
         assert s.rig.store.get_job(job_id)["state"] == "review"
-        assert not s.engine.alive() and holding() == [s.engine.card_lease.alias, "whisper:wg"]
+        assert not s.engine.alive() and holding() == [s.engine.card_lease.alias, "whisper:wg:audio.cpp"]
         release.set()
         await s.rig.runner.wait_auto_align()
         assert s.aligned(job_id) == [True]

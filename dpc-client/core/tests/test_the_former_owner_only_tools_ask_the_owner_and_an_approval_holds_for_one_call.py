@@ -107,7 +107,7 @@ async def test_a_foreign_music_job_shows_one_card_with_the_asker_and_the_cost_an
         registry, tmp_path, music_calls):
     service = _Service("refuse")
     ctx = _ctx(tmp_path, service, FRIEND)
-    result = await _run(registry, "music_propose_job", {"params": PARAMS}, ctx)
+    result = await _run(registry, "music_propose_job", {"type": "generate_from_text", "params": PARAMS}, ctx)
     assert len(service.cards) == 1
     card = service.cards[0]
     assert card["task_type"] == "music_job", "the tool's own card, not a second one from the gate"
@@ -121,9 +121,9 @@ async def test_a_foreign_music_job_shows_one_card_with_the_asker_and_the_cost_an
 async def test_an_approved_music_job_runs_once_and_the_next_call_asks_again(registry, tmp_path, music_calls):
     service = _Service("approve")
     ctx = _ctx(tmp_path, service, FRIEND)
-    first = await _run(registry, "music_propose_job", {"params": PARAMS}, ctx)
+    first = await _run(registry, "music_propose_job", {"type": "generate_from_text", "params": PARAMS}, ctx)
     assert "Proposed" in first and music_calls.count("propose_music_job") == 1
-    second = await _run(registry, "music_propose_job", {"params": PARAMS, "idempotency_key": "k2"}, ctx)
+    second = await _run(registry, "music_propose_job", {"type": "generate_from_text", "params": PARAMS, "idempotency_key": "k2"}, ctx)
     assert len(service.cards) == 2, "an approval holds for one call"
     assert music_calls.count("propose_music_job") == 2 and "Proposed" in second
 
@@ -132,7 +132,7 @@ async def test_an_approved_music_job_runs_once_and_the_next_call_asks_again(regi
 async def test_the_owners_music_card_states_the_cost_and_names_no_asker(registry, tmp_path, music_calls):
     service = _Service("approve")
     ctx = _ctx(tmp_path, service, MIKE)
-    await _run(registry, "music_propose_job", {"params": PARAMS}, ctx)
+    await _run(registry, "music_propose_job", {"type": "generate_from_text", "params": PARAMS}, ctx)
     assert "asker" not in service.cards[0] and "GPU card" in service.cards[0]["cost"]
 
 

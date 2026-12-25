@@ -76,7 +76,6 @@ SENTINELS: Dict[str, Tuple[bool, str]] = {
     "AIProvider.get_balance": (True, "a provider's balance API"),
     "OllamaProvider.get_model_info": (True, "the Ollama daemon's HTTP API"),
     "fetch_model_ids": (False, "a provider's model-list API"),
-    "LocalWhisperProvider.download_model_async": (True, "a model download"),
     "DpcAgentManager._start_telegram_bridge": (True, "logs a Telegram bot in and starts polling"),
     "TelegramService._stop_agent_telegram_bridge": (False, "stops a Telegram bot's polling"),
     "AgentTelegramBridge.send_markdown": (True, "a Telegram Bot API send"),
@@ -97,7 +96,7 @@ _WHOLE_FILE_HASH = (
 # The handlers that hash a whole file before an offer, by the walk's own finding.
 HASHES_A_WHOLE_FILE = (
     "send_file", "send_p2p_image", "send_voice_message",
-    "send_group_file", "send_group_voice_message",
+    "send_group_file", "send_group_voice_message", "send_p2p_attachments",
 )
 
 _STATUS_PUSH_SCAN = (
@@ -125,6 +124,12 @@ INLINE_ON_PURPOSE: Dict[str, str] = {
     "send_group_image": (
         "Keeps the group's order: with 'Describe for agents' on it waits for a vision "
         "model, and a text the user sends after the image must not land before it."
+    ),
+    "send_group_attachments": (
+        "send_group_image's reason for each image of the message (it waits for a vision "
+        "model with 'Describe for agents' on) and send_group_file's for each file (a whole-"
+        "file hash before the offer): a text sent next must not land before the message. "
+        "Card A-SEND-KEEPS-ITS-PLACE-IN-A-CHAT-ONLY-BY-HOLDING-THE-UI-SOCKETS-READ-LOOP."
     ),
 }
 

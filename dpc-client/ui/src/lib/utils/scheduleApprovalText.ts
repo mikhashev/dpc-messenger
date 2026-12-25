@@ -36,6 +36,8 @@ export interface MusicJobRequest {
   eta_seconds?: number;
   /** True when `eta_seconds` is a cap-based estimate (YuE2): the card reads it as "up to". */
   eta_is_upper_bound?: boolean;
+  /** One sentence, only when a YuE2 song's lyrics need more than its cap: the song will be cut off (the person can refuse it). */
+  short_cap_warning?: string;
   /** An edit (`type: "edit"`, ADR-051 row B4): the action, the region in words, the track, whether it holds the GPU. */
   action?: string;
   region_text?: string;
@@ -152,6 +154,12 @@ export function musicJobSentence(request: Pick<ApprovalRequestLike, 'about' | 'm
   return about || 'Run a music job on the GPU';
 }
 
+/** The cut-song warning row, only when core sent one. */
+function shortCapRow(m: MusicJobRequest | null | undefined): ApprovalRow[] {
+  const text = m && typeof m.short_cap_warning === 'string' ? m.short_cap_warning.trim() : '';
+  return text ? [{ label: 'Warning', value: text, long: true }] : [];
+}
+
 /** The lyrics excerpt row, only when core sent one. */
 function lyricsRow(m: MusicJobRequest | null | undefined): ApprovalRow[] {
   const text = m && typeof m.lyrics_excerpt === 'string' ? m.lyrics_excerpt.trim() : '';
@@ -193,6 +201,7 @@ export function approvalView(request: ApprovalRequestLike): ApprovalView {
         ...ownerCardRows(request, false).filter((r) => r.label === 'Asked by'),
         { label: 'Request', value: musicJobSentence(request), long: true },
         ...lyricsRow(request.music),
+        ...shortCapRow(request.music),
         ...ownerCardRows(request, false).filter((r) => r.label === 'Cost'),
       ],
       approveLabel: 'Approve',

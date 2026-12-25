@@ -1,6 +1,14 @@
 # macOS Build Guide
 
-Complete guide for building D-PC Messenger as a distributable macOS application.
+How to build D-PC Messenger as a macOS application.
+
+> **Not verified on a real Mac.** The project has not verified a bundled build (the window
+> with the Python backend inside) on a real Mac. Read the bundling, signing and distribution steps
+> below as a starting point, not a tested recipe. To run DPC on a Mac from source, follow
+> [QUICK_START.md](../QUICK_START.md#macos).
+
+In the commands and file names below, replace `<version>` with the version in
+[`tauri.conf.json`](../dpc-client/ui/src-tauri/tauri.conf.json).
 
 ---
 
@@ -27,13 +35,13 @@ Complete guide for building D-PC Messenger as a distributable macOS application.
    xcode-select --install
    ```
 
-3. **Rust**
+3. **Rust** (1.94 or newer)
    ```bash
    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
    source ~/.cargo/env
    ```
 
-4. **Node.js and npm** (v18+ recommended)
+4. **Node.js and npm** (v20 or newer)
    ```bash
    # Using Homebrew
    brew install node
@@ -55,12 +63,22 @@ Complete guide for building D-PC Messenger as a distributable macOS application.
    pip install pyinstaller
    ```
 
+7. **ffmpeg**, for local voice transcription and music, on every Mac that runs the app
+   (the bundle does not carry it)
+   ```bash
+   brew install ffmpeg
+   ```
+
+The audio.cpp server that runs local voice transcription and the music models is not part of the
+build: the person downloads it from the app. Its Apple Silicon (Metal) build is cross-built and
+has not yet been run on a real Mac.
+
 ### Verify Installation
 
 ```bash
 xcode-select -p         # Should show: /Library/Developer/CommandLineTools
-rustc --version         # Should show: rustc 1.x.x
-node --version          # Should show: v18.x.x or higher
+rustc --version         # Should show: rustc 1.94.0 or higher
+node --version          # Should show: v20.x.x or higher
 uv --version            # Should show: uv 0.x.x
 pyinstaller --version   # Should show: 6.x.x or higher
 ```
@@ -77,7 +95,7 @@ npm install
 npm run tauri build
 ```
 
-**Output:** `src-tauri/target/release/bundle/dmg/dpc-messenger_0.1.0_x64.dmg`
+**Output:** `src-tauri/target/release/bundle/dmg/dpc-messenger_<version>_x64.dmg`
 
 **Limitation:** Users must manually:
 1. Install Python and uv
@@ -133,132 +151,69 @@ cp ../../core/dist/dpc-backend binaries/dpc-backend-aarch64-apple-darwin
 - `dpc-backend-x86_64-apple-darwin` (Intel)
 - `dpc-backend-aarch64-apple-darwin` (Apple Silicon)
 
-### Step 3: Update Tauri Configuration
+### Step 3: Add the Backend to the Tauri Configuration
 
-Edit `dpc-client/ui/src-tauri/tauri.conf.json`:
+In [`tauri.conf.json`](../dpc-client/ui/src-tauri/tauri.conf.json), add one key to the existing
+`bundle` object and leave the rest as it is:
 
 ```json
-{
-  "$schema": "https://schema.tauri.app/config/2",
-  "productName": "dpc-messenger",
-  "version": "0.1.0",
-  "identifier": "com.mike.dpc-messenger",
-  "build": {
-    "beforeDevCommand": "npm run dev",
-    "devUrl": "http://localhost:1420",
-    "beforeBuildCommand": "npm run build",
-    "frontendDist": "../build"
-  },
-  "app": {
-    "windows": [
-      {
-        "title": "dpc-messenger",
-        "width": 1000,
-        "height": 700,
-        "minWidth": 800,
-        "minHeight": 600,
-        "resizable": true,
-        "fullscreen": false,
-        "maximizable": true
-      }
-    ],
-    "security": {
-      "csp": null
-    }
-  },
-  "bundle": {
-    "active": true,
-    "targets": "all",
-    "externalBin": [
-      "binaries/dpc-backend"
-    ],
-    "icon": [
-      "icons/32x32.png",
-      "icons/128x128.png",
-      "icons/128x128@2x.png",
-      "icons/icon.icns",
-      "icons/icon.ico"
-    ]
-  }
-}
+"externalBin": ["binaries/dpc-backend"]
 ```
 
-**Key addition:** The `externalBin` array tells Tauri to bundle the Python backend.
+It tells Tauri to bundle the Python backend. From then on every build, `npm run tauri dev`
+included, needs the binary of Step 2 in place.
 
-### Step 4: Update Rust Code to Launch Backend
+### Step 4: Add the Shell Plugin
 
-Edit `dpc-client/ui/src-tauri/src/main.rs`:
-
-```rust
-// Prevents additional console window on Windows in release, DO NOT REMOVE!!
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
-
-use tauri::Manager;
-use tauri_plugin_shell::ShellExt;
-use std::sync::Mutex;
-
-struct BackendProcess(Mutex<Option<tauri_plugin_shell::process::CommandChild>>);
-
-fn main() {
-    tauri::Builder::default()
-        .plugin(tauri_plugin_opener::init())
-        .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_shell::init())
-        .manage(BackendProcess(Mutex::new(None)))
-        .setup(|app| {
-            // Launch Python backend as sidecar
-            let sidecar_command = app.shell().sidecar("dpc-backend").unwrap();
-
-            match sidecar_command.spawn() {
-                Ok(child) => {
-                    println!("Backend process started with PID: {:?}", child.pid());
-
-                    // Store the child process for cleanup
-                    let backend_state = app.state::<BackendProcess>();
-                    *backend_state.0.lock().unwrap() = Some(child);
-                }
-                Err(e) => {
-                    eprintln!("Failed to start backend: {}", e);
-                    // Optionally show error dialog to user
-                }
-            }
-
-            #[cfg(debug_assertions)]
-            {
-                if let Some(window) = app.get_webview_window("main") {
-                    window.open_devtools();
-                }
-            }
-            Ok(())
-        })
-        .on_window_event(|window, event| {
-            if let tauri::WindowEvent::Destroyed = event {
-                // Kill backend process when window closes
-                if let Some(backend_state) = window.app_handle().try_state::<BackendProcess>() {
-                    if let Some(mut child) = backend_state.0.lock().unwrap().take() {
-                        let _ = child.kill();
-                        println!("Backend process terminated");
-                    }
-                }
-            }
-        })
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
-}
-```
-
-### Step 5: Update Cargo.toml
-
-Edit `dpc-client/ui/src-tauri/Cargo.toml` to add the shell plugin:
+In [`Cargo.toml`](../dpc-client/ui/src-tauri/Cargo.toml), add under `[dependencies]`:
 
 ```toml
-[dependencies]
-tauri = { version = "2", features = [] }
-tauri-plugin-opener = "2"
-tauri-plugin-dialog = "2"
-tauri-plugin-shell = "2"  # Add this line
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+tauri-plugin-shell = "2"
+```
+
+### Step 5: Launch the Backend from Rust
+
+In [`main.rs`](../dpc-client/ui/src-tauri/src/main.rs), keep the existing plugins, commands and
+`setup` code, and add these pieces.
+
+After `use tauri::Manager;`:
+
+```rust
+use std::sync::Mutex;
+use tauri_plugin_shell::{process::CommandChild, ShellExt};
+
+struct BackendProcess(Mutex<Option<CommandChild>>);
+```
+
+After the last `.plugin(...)` line:
+
+```rust
+.plugin(tauri_plugin_shell::init())
+.manage(BackendProcess(Mutex::new(None)))
+```
+
+At the start of the `.setup(|app| {` block:
+
+```rust
+let (mut events, child) = app.shell().sidecar("dpc-backend")?.spawn()?;
+*app.state::<BackendProcess>().0.lock().unwrap() = Some(child);
+// Keep reading the backend's output, so that its pipe does not fill up.
+tauri::async_runtime::spawn(async move { while events.recv().await.is_some() {} });
+```
+
+In place of the final `.run(tauri::generate_context!())` and its `.expect(...)`, so that the
+backend stops with the app:
+
+```rust
+.build(tauri::generate_context!())
+.expect("error while building tauri application")
+.run(|app, event| {
+    if let tauri::RunEvent::Exit = event {
+        if let Some(child) = app.state::<BackendProcess>().0.lock().unwrap().take() {
+            let _ = child.kill();
+        }
+    }
+});
 ```
 
 ### Step 6: Build the Complete App
@@ -284,8 +239,8 @@ After running `npm run tauri build`, find your distributable files:
 ```
 dpc-client/ui/src-tauri/target/release/bundle/
 ├── dmg/
-│   └── dpc-messenger_0.1.0_x64.dmg          # DMG installer (recommended)
-│   └── dpc-messenger_0.1.0_aarch64.dmg      # Apple Silicon
+│   └── dpc-messenger_<version>_x64.dmg      # DMG installer (recommended)
+│   └── dpc-messenger_<version>_aarch64.dmg  # Apple Silicon
 └── macos/
     └── dpc-messenger.app                     # Standalone .app bundle
 ```
@@ -299,7 +254,7 @@ dpc-client/ui/src-tauri/target/release/bundle/
 open src-tauri/target/release/bundle/macos/dpc-messenger.app
 
 # Or mount the DMG
-open src-tauri/target/release/bundle/dmg/dpc-messenger_0.1.0_x64.dmg
+open src-tauri/target/release/bundle/dmg/dpc-messenger_<version>_x64.dmg
 ```
 
 ---
@@ -327,19 +282,14 @@ Look for: `Developer ID Application: Your Name (TEAM_ID)`
 
 ### Step 2: Update tauri.conf.json
 
+Add `macOS` to the existing `bundle` object:
+
 ```json
 {
   "bundle": {
-    "active": true,
-    "targets": "all",
-    "externalBin": ["binaries/dpc-backend"],
     "macOS": {
-      "signing": {
-        "identity": "Developer ID Application: Your Name (TEAM_ID)",
-        "entitlements": null
-      }
-    },
-    "icon": [...]
+      "signingIdentity": "Developer ID Application: Your Name (TEAM_ID)"
+    }
   }
 }
 ```
@@ -359,7 +309,7 @@ Tauri will automatically sign the app during build.
 ```bash
 # Submit for notarization
 xcrun notarytool submit \
-  src-tauri/target/release/bundle/dmg/dpc-messenger_0.1.0_x64.dmg \
+  src-tauri/target/release/bundle/dmg/dpc-messenger_<version>_x64.dmg \
   --apple-id your@email.com \
   --team-id TEAM_ID \
   --password APP_SPECIFIC_PASSWORD \
@@ -367,7 +317,7 @@ xcrun notarytool submit \
 
 # Staple the notarization ticket
 xcrun stapler staple \
-  src-tauri/target/release/bundle/dmg/dpc-messenger_0.1.0_x64.dmg
+  src-tauri/target/release/bundle/dmg/dpc-messenger_<version>_x64.dmg
 ```
 
 **Create App-Specific Password:**
@@ -384,7 +334,7 @@ codesign -dv --verbose=4 \
 
 # Check notarization
 spctl -a -vv -t install \
-  src-tauri/target/release/bundle/dmg/dpc-messenger_0.1.0_x64.dmg
+  src-tauri/target/release/bundle/dmg/dpc-messenger_<version>_x64.dmg
 ```
 
 Should show: `accepted` and `source=Notarized Developer ID`
@@ -425,13 +375,13 @@ Create a Homebrew formula for easy installation:
 
 ```ruby
 cask "dpc-messenger" do
-  version "0.1.0"
+  version "<version>"
   sha256 "checksum_here"
 
-  url "https://github.com/yourusername/dpc-messenger/releases/download/v#{version}/dpc-messenger_#{version}_x64.dmg"
+  url "https://github.com/mikhashev/dpc-messenger/releases/download/v#{version}/dpc-messenger_#{version}_x64.dmg"
   name "D-PC Messenger"
   desc "Privacy-first peer-to-peer messaging platform"
-  homepage "https://github.com/yourusername/dpc-messenger"
+  homepage "https://github.com/mikhashev/dpc-messenger"
 
   app "dpc-messenger.app"
 end
@@ -542,7 +492,7 @@ npm run tauri build
    - Run: `codesign -s "Developer ID" binaries/dpc-backend-*`
 
 2. **"Hardened runtime required"**
-   - Add to `tauri.conf.json`:
+   - Tauri turns it on by default; check that `tauri.conf.json` does not set it to false:
      ```json
      "macOS": {
        "hardenedRuntime": true
@@ -632,15 +582,15 @@ chmod +x build-macos.sh
 
 ## References
 
-- [Tauri Sidecar Documentation](https://tauri.app/v1/guides/building/sidecar)
+- [Tauri Sidecar Documentation](https://v2.tauri.app/develop/sidecar/)
 - [PyInstaller Manual](https://pyinstaller.org/en/stable/)
 - [Apple Notarization Guide](https://developer.apple.com/documentation/security/notarizing_macos_software_before_distribution)
-- [Tauri Bundle Configuration](https://tauri.app/v1/api/config/#bundleconfig)
+- [Tauri Bundle Configuration](https://v2.tauri.app/reference/config/#bundleconfig)
 
 ---
 
 ## Support
 
 For issues or questions:
-- GitHub Issues: [dpc-messenger/issues](https://github.com/yourusername/dpc-messenger/issues)
+- GitHub Issues: [dpc-messenger/issues](https://github.com/mikhashev/dpc-messenger/issues)
 - Documentation: See `CLAUDE.md` for development setup

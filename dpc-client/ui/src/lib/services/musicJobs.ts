@@ -78,6 +78,7 @@ import { loadMusicLibrary, noteTracksHidden } from '$lib/services/music';
 
 export const FROM_TEXT = 'generate_from_text';
 export const EDIT = 'edit';
+export const SEPARATE_VOCALS = 'separate_vocals';
 
 export type JobsStatus = 'idle' | 'loading' | 'ready' | 'unavailable' | 'error';
 
@@ -338,6 +339,15 @@ export async function proposeSong(type: string, trackId: string, params: Record<
     return a;
 }
 
+/** Propose vocal separation (`separate_vocals`): splits a local track into vocal and accompaniment FLAC stems. */
+export async function proposeSeparateVocals(trackId: string, idempotencyKey?: string,
+                                            request?: MusicRequest):
+        Promise<MusicAnswer<{ job: MusicJob }>> {
+    const a = await proposeMusicSong(SEPARATE_VOCALS, trackId, {}, idempotencyKey, request);
+    if (a.ok) putJob(a.data.job);
+    return a;
+}
+
 export async function cancelJob(jobId: string): Promise<MusicAnswer<{ job: MusicJob }>> {
     const a = await cancelMusicJob(jobId);
     if (a.ok) putJob(a.data.job);
@@ -462,7 +472,7 @@ export async function startEngine(engine?: string, backbone?: string): Promise<M
 
 /** "Install model files" for `engine`: the consent dialog follows (ModelDownloadPanel); files
  *  already present read the engines again at once. */
-export async function installEngineModelFiles(engine: EngineKey): Promise<MusicAnswer<{
+export async function installEngineModelFiles(engine: EngineKey | string): Promise<MusicAnswer<{
     download_name: string; asked: boolean; message?: string }>> {
     const a = await installMusicModelFiles(engine);
     if (a.ok && !a.data.asked) await loadMusicJobs();

@@ -35,9 +35,9 @@ configure_native_thread_limits()
 
 # HF fast-transfer guard — must run BEFORE any import that pulls in
 # huggingface_hub. The env var is read at huggingface_hub import time, not at
-# use time, so per-consumer guards (memory.py, whisper_provider.py, etc.) are
+# use time, so per-consumer guards (memory.py, etc.) are
 # too late if the parent module already imported huggingface_hub. Single
-# source of truth — every downstream HF consumer (BGE-M3, GLiNER, Whisper)
+# source of truth — every downstream HF consumer (BGE-M3, GLiNER)
 # inherits the corrected value automatically.
 if os.environ.get("HF_HUB_ENABLE_HF_TRANSFER") == "1":
     try:
@@ -72,15 +72,14 @@ os.environ.setdefault("DISABLE_SAFETENSORS_CONVERSION", "true")
 # so transformers / sentence-transformers / gliner read cached models from
 # disk without ETag-refresh HEAD requests to huggingface.co. Default off
 # so first-time users still download models normally; flip to true after
-# the BGE-M3 / GLiNER / Whisper models are cached locally if the per-startup
+# the BGE-M3 / GLiNER models are cached locally if the per-startup
 # HF HEAD-request noise in dpc-client.log bothers you.
 #
 # Risk when on: a missing-cache load raises OSError("We couldn't connect to
 # huggingface.co") instead of silently downloading. Acceptable for the
 # explicit-opt-in use case (Mike's machine has all needed models cached
-# at S144 time — bge-m3 4.4GB, gliner_multi-v2.1 2.2GB, whisper-large-v3
-# -turbo 1.5GB). Per-call-site local_files_only=True wrappers stay as
-# defense-in-depth where they exist (whisper_provider, token_count_manager).
+# at S144 time — bge-m3 4.4GB, gliner_multi-v2.1 2.2GB). Per-call-site local_files_only=True wrappers stay as
+# defense-in-depth where they exist (token_count_manager).
 import configparser as _hf_configparser
 from pathlib import Path as _HFPath
 from dpc_protocol.paths import dpc_home as _hf_dpc_home
@@ -158,30 +157,8 @@ def _hf_required_models() -> set:
     except Exception:
         pass
 
-    # Whisper has no module constant — the id lives in providers.json, which
-    # is also the only place that knows whether this install has one at all.
-    try:
-        from dpc_client_core.dpc_agent.tools.transcribe import _WHISPER_PROVIDER_TYPE
-
-        providers_path = _hf_dpc_home() / "providers.json"
-        providers = _hf_json.loads(providers_path.read_text(encoding="utf-8"))
-
-        def _walk(node):
-            if isinstance(node, dict):
-                if node.get("type") == _WHISPER_PROVIDER_TYPE:
-                    model = node.get("model")
-                    if isinstance(model, str) and model:
-                        yield model
-                for value in node.values():
-                    yield from _walk(value)
-            elif isinstance(node, list):
-                for item in node:
-                    yield from _walk(item)
-
-        wanted.update(_walk(providers))
-    except Exception:
-        pass
-
+    # A `local_whisper` provider's model is not here: Whisper runs on audio.cpp, whose package
+    # DPC downloads by itself, and a Hugging Face copy is read by nobody.
     return wanted
 
 
@@ -301,11 +278,10 @@ from dpc_client_core.process_registry import start_resource_sampler
 logger = logging.getLogger(__name__)
 
 # Third-party loggers with no project signal at DEBUG, quieted to WARNING
-# regardless of the root level. numba's JIT pipeline (bytecode/SSA/type-
-# inference dumps, triggered via librosa) and urllib3's connection pool are
-# the confirmed offenders — see docs/LOGGING.md. Applied in setup_logging()
+# regardless of the root level. urllib3's connection pool is the confirmed
+# offender — see docs/LOGGING.md. Applied in setup_logging()
 # before the `[logging.modules]` overrides so an explicit override still wins.
-QUIET_THIRD_PARTY_LOGGERS = ("numba", "librosa", "urllib3")
+QUIET_THIRD_PARTY_LOGGERS = ("urllib3",)
 
 
 class Base64TruncatingFilter(logging.Filter):
@@ -476,16 +452,15 @@ _VOICE_MEMORY_COMMAND = VOICE_MEMORY_COMMAND
 def _warn_if_voice_memory_missing():
     """One WARNING when the optional `voice-memory` extra is not installed.
 
-    The stack (torch, transformers, sentence-transformers, faiss, librosa)
-    carries local Whisper transcription and agent memory search; the service
-    starts without it and those two features say what is missing. The command
+    The stack (torch, transformers, sentence-transformers, faiss) carries
+    agent memory search; the service starts without it and that feature says
+    what is missing. Local Whisper does not need it (audio.cpp). The command
     needs `uv`, which a packaged app may not ship: there the extra is added
     from a source checkout, or the features stay off. Called once logging exists.
     """
     if not voice_memory_installed():
         logger.warning(
-            "The voice-memory extra is not installed: local voice transcription "
-            "(Whisper) and agent memory search (bge-m3) are unavailable. "
+            "The voice-memory extra is not installed: agent memory search (bge-m3) is unavailable. "
             "From dpc-client/core run: %s (needs uv; --inexact keeps the other "
             "extras)",
             _VOICE_MEMORY_COMMAND,

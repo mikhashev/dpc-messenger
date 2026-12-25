@@ -81,7 +81,7 @@ async def test_params_core_would_refuse_are_refused_before_the_person_is_asked(h
     async with Rig(home, start_runner=False) as rig:
         person = Person(True)
         ctx = make_ctx(home, MusicService(home, rig, person))
-        out = await call(registry_for(ctx), ctx, "music_propose_job", params=from_text(**bad))
+        out = await call(registry_for(ctx), ctx, "music_propose_job", type="generate_from_text", params=from_text(**bad))
         assert "invalid_params" in out and "Nothing was asked or proposed" in out, out
         assert person.asked == [], "the person was asked to approve a job core then refused"
         assert rig.store.list_jobs() == []
@@ -94,8 +94,8 @@ async def test_a_job_core_would_make_unsupported_asks_nothing_and_makes_no_job(b
         ctx = make_ctx(bare_home, MusicService(bare_home, rig, person))
         reg = registry_for(ctx)
         for turn in ("turn-1", "turn-1", "turn-2"):
-            out = await call(reg, ctx, "music_propose_job", turn=turn, params=from_text())
-            assert "unsupported" in out and "binary is missing" in out and "Nothing was asked" in out, out
+            out = await call(reg, ctx, "music_propose_job", type="generate_from_text", turn=turn, params=from_text())
+            assert "unsupported" in out and "audio.cpp is not installed" in out and "Nothing was asked" in out, out
         assert person.asked == []
         assert rig.store.list_jobs() == []
 
@@ -109,7 +109,7 @@ async def test_an_unsupported_job_of_the_turn_counts_in_its_turn_cap_in_the_tool
 
         person = Person(True)
         ctx = make_ctx(home, MusicService(home, rig, person))
-        out = await call(registry_for(ctx), ctx, "music_propose_job", params=from_text(style="another"))
+        out = await call(registry_for(ctx), ctx, "music_propose_job", type="generate_from_text", params=from_text(style="another"))
         assert "already proposed 1 music job(s), at most 1 per turn" in out, out
         assert person.asked == [] and len(rig.store.list_jobs()) == 1
 
@@ -125,7 +125,7 @@ async def test_the_tools_own_queue_cap_answers_before_the_card(home):
         _agent_job(rig, turn="turn-b", style="two")
         person = Person(True)
         ctx = make_ctx(home, MusicService(home, rig, person))
-        out = await call(registry_for(ctx), ctx, "music_propose_job", params=from_text(style="three"))
+        out = await call(registry_for(ctx), ctx, "music_propose_job", type="generate_from_text", params=from_text(style="three"))
         # The tool's wording, not core's: the tool's check ran, before anything else was asked.
         assert out.startswith("⚠️ music_propose_job refused: requester_queue_full: 2 of this agent's music"), out
         assert person.asked == [] and len(rig.store.list_jobs()) == 2
@@ -177,7 +177,7 @@ async def test_stop_while_the_card_is_up_withdraws_it_and_a_later_yes_makes_no_j
         stop = asyncio.Event()
         ctx.turn_stop_event = stop
         reg = registry_for(ctx)
-        pending = asyncio.ensure_future(call(reg, ctx, "music_propose_job", params=from_text()))
+        pending = asyncio.ensure_future(call(reg, ctx, "music_propose_job", type="generate_from_text", params=from_text()))
         deadline = time.monotonic() + 5
         while not service.requests:
             assert time.monotonic() < deadline, "the card never went up"
@@ -199,7 +199,7 @@ async def test_an_agent_cancels_its_job_only_from_the_chat_that_proposed_it(home
         service = MusicService(home, rig, Person(True))
         ctx = make_ctx(home, service)
         reg = registry_for(ctx)
-        await call(reg, ctx, "music_propose_job", params=from_text())
+        await call(reg, ctx, "music_propose_job", type="generate_from_text", params=from_text())
         [job] = rig.store.list_jobs()
         elsewhere = make_ctx(home, service)
         elsewhere.conversation_id = "agent_a_other_chat"
@@ -218,7 +218,7 @@ async def test_a_hold_that_is_not_live_makes_no_self_wait(home, monkeypatch):
     async with Rig(home, start_runner=False) as rig:
         ctx = make_ctx(home, MusicService(home, rig, Person(True)))
         reg = registry_for(ctx)
-        await call(reg, ctx, "music_propose_job", params=from_text())
+        await call(reg, ctx, "music_propose_job", type="generate_from_text", params=from_text())
         [job] = rig.store.list_jobs()
         monkeypatch.setattr(music_tools, "current_card_hold",
                             lambda: SimpleNamespace(live=False, alias=LOCAL))
@@ -248,8 +248,8 @@ async def test_the_card_carries_duration_has_lyrics_and_an_excerpt_only_with_lyr
         ctx = make_ctx(home, MusicService(home, rig, person))
         reg = registry_for(ctx)
         long_lyrics = "[verse]\n" + "la " * 100
-        await call(reg, ctx, "music_propose_job", params=from_text(lyrics=long_lyrics, duration_s=45))
-        await call(reg, ctx, "music_propose_job", turn="turn-2", params=from_text(lyrics=None, duration_s=20))
+        await call(reg, ctx, "music_propose_job", type="generate_from_text", params=from_text(lyrics=long_lyrics, duration_s=45))
+        await call(reg, ctx, "music_propose_job", type="generate_from_text", turn="turn-2", params=from_text(lyrics=None, duration_s=20))
         sung, instrumental = (asked["music"] for asked in person.asked)
         assert sung["duration_s"] == 45.0 and sung["has_lyrics"] is True and sung["instrumental"] is False
         excerpt = sung["lyrics_excerpt"]
@@ -268,7 +268,7 @@ async def test_the_approval_log_names_a_music_job_not_a_check_back(home, monkeyp
         ctx = make_ctx(home, service)
         ctx._event_loop = asyncio.get_running_loop()
         with caplog.at_level(logging.INFO, logger=core_tools.log.name):
-            out = await call(registry_for(ctx), ctx, "music_propose_job", params=from_text())
+            out = await call(registry_for(ctx), ctx, "music_propose_job", type="generate_from_text", params=from_text())
         assert "nobody answered" in out, out
         text = "\n".join(r.getMessage() for r in caplog.records if r.name == core_tools.log.name)
         assert "music_job approval requested" in text and "music_job approval timed out" in text, text

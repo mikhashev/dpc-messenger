@@ -21,6 +21,7 @@
     declineModelDownload,
     resetModelDownloadDecline,
     getModelDownloadStatus,
+    cancelModelDownload,
     installOptionalExtra,
   } from '$lib/services/modelDownload';
   import type { ModelDownloadRequiredEvent, ModelDownloadStatusEntry, ModelDownloadProgressEvent } from '$lib/types';
@@ -40,6 +41,9 @@
     restartText,
     type OptionalExtraNotice,
   } from '$lib/utils/optionalExtraDownload';
+  import { untrack } from 'svelte';
+  import { get } from 'svelte/store';
+  import { finishedDownloads, formatSize, missingBytes, missingFilesText, rateAfter, stateLine, type RateSample } from '$lib/utils/downloadProgress';
   import ModelDownloadDialog from '$lib/components/ModelDownloadDialog.svelte';
   import Toast from '$lib/components/Toast.svelte';
 
@@ -65,6 +69,12 @@
   // and the notice below keeps the bar.
   let progressMap = $state<Record<string, ModelDownloadProgressEvent>>({});
   let runningModels = $state<string[]>([]);
+  // model_name -> whether the running download can be cancelled (from the started event or the status).
+  let cancellableMap = $state<Record<string, boolean>>({});
+  // model_name -> Cancel was pressed and the download has not ended yet ("Cancelling…", button disabled).
+  let cancellingMap = $state<Record<string, boolean>>({});
+  // model_name -> the speed worked out from its progress events (downloadProgress.ts nextRate).
+  let rateMap = $state<Record<string, RateSample>>({});
 
   let showModelDownloadToast = $state(false);
   let modelDownloadToastMessage = $state('');
@@ -91,8 +101,16 @@
       const result = await getModelDownloadStatus(sendCommand);
       if (result && result.models) {
         statusMap = result.models;
+        for (const name of finishedDownloads(runningModels, result.models)) {
+          finishRunning(name);
+          clearStarted(name);
+        }
         // A download that was running before this UI (re)connected.
         for (const [name, entry] of Object.entries(result.models)) {
+          // Also for a download the progress event listed first: its Cancel must not vanish after a reconnect.
+          if (entry.state === 'downloading' && entry.cancellable && !cancellableMap[name]) {
+            cancellableMap = { ...cancellableMap, [name]: true };
+          }
           if (entry.state === 'downloading' && !runningModels.includes(name)) {
             runningModels = [...runningModels, name];
             if (entry.bytes_done != null) {
@@ -101,6 +119,8 @@
                 bytes_done: entry.bytes_done,
                 total_bytes: entry.total_bytes ?? null,
                 progress_percent: entry.progress_percent ?? null,
+                stage: entry.stage, host: entry.host, attempt: entry.attempt, max_attempts: entry.max_attempts,
+                file: entry.file, file_index: entry.file_index, file_count: entry.file_count ?? undefined,
               } };
             }
           }
@@ -164,32 +184,62 @@
     }
   });
 
-  // Update download status when download starts
+  // Only the event is tracked: reading runningModels tracked re-ran this with the old event when a finished
+  // download left the list, and put it back as a notice stuck on «Starting…» (Anti, team chat 759).
   $effect(() => {
     const payload = $modelDownloadStarted;
-    if (payload) {
-      console.log('[ModelDownload] Download started:', payload);
-      isDownloadingModel = true;
-      if (!runningModels.includes(payload.model_name)) {
-        runningModels = [...runningModels, payload.model_name];
-      }
-    }
+    if (payload) untrack(() => recordStarted(payload.model_name, !!payload.cancellable));
   });
 
+  function recordStarted(modelName: string, cancellable: boolean = false) {
+    console.log('[ModelDownload] Download started:', modelName);
+    cancellableMap = { ...cancellableMap, [modelName]: cancellable };
+    // The open dialog turns to its progress only for its own download, not for another one starting.
+    if (current?.model_name === modelName) isDownloadingModel = true;
+    if (!runningModels.includes(modelName)) {
+      runningModels = [...runningModels, modelName];
+    }
+  }
+
+  // A finished download's started event is done with (get_state reads it as «downloading»).
+  function clearStarted(modelName: string) {
+    if (get(modelDownloadStarted)?.model_name === modelName) modelDownloadStarted.set(null);
+  }
+
+  // Only the event is tracked: the effect writes progressMap and runningModels, and reading them tracked
+  // re-ran it on its own write until Svelte stopped it (effect_update_depth_exceeded), so the bar stayed
+  // empty (THE-DOWNLOAD-NOTICE-NEVER-SHOWS-A-PERCENT-BECAUSE-ITS-PROGRESS-EFFECT-LOOPS-ON-ITS-OWN-WRITE).
   $effect(() => {
     const payload = $modelDownloadProgress;
-    if (payload) {
-      progressMap = { ...progressMap, [payload.model_name]: payload };
-      if (!runningModels.includes(payload.model_name)) {
-        runningModels = [...runningModels, payload.model_name];
-      }
-    }
+    if (payload) untrack(() => recordProgress(payload));
   });
+
+  function recordProgress(payload: ModelDownloadProgressEvent) {
+    progressMap = { ...progressMap, [payload.model_name]: payload };
+    rateMap = { ...rateMap, [payload.model_name]: rateAfter(rateMap[payload.model_name], Date.now(), payload) };
+    if (!runningModels.includes(payload.model_name)) {
+      runningModels = [...runningModels, payload.model_name];
+    }
+  }
+
+  // The name people see for a download: its display_name from the request or the status, else the key.
+  function shownName(modelName: string): string {
+    return rememberedInfo[modelName]?.display_name || statusMap[modelName]?.display_name || modelName;
+  }
 
   function finishRunning(modelName: string) {
     runningModels = runningModels.filter((n) => n !== modelName);
     const { [modelName]: _done, ...rest } = progressMap;
     progressMap = rest;
+    const { [modelName]: _rate, ...rates } = rateMap;
+    rateMap = rates;
+    // Called from effects: the read and the write stay out of their tracking (see the effects below).
+    untrack(() => {
+      const { [modelName]: _can, ...cans } = cancellableMap;
+      cancellableMap = cans;
+      const { [modelName]: _cancelling, ...rest2 } = cancellingMap;
+      cancellingMap = rest2;
+    });
   }
 
   // Close dialog and show success toast when download completes
@@ -198,8 +248,9 @@
     if (payload) {
       console.log('[ModelDownload] Download completed:', payload);
       const info = rememberedInfo[payload.model_name];
-      isDownloadingModel = false;
+      if (current?.model_name === payload.model_name) isDownloadingModel = false;
       finishRunning(payload.model_name);
+      clearStarted(payload.model_name);
       if (current?.model_name === payload.model_name) {
         showModelDownloadDialog = false;
         current = null;
@@ -209,7 +260,10 @@
         if (!restartNeeded.includes(payload.model_name)) restartNeeded = [...restartNeeded, payload.model_name];
         extraNotices = extraNotices.filter((n) => n.extra !== payload.model_name);
       } else {
-        modelDownloadToastMessage = completedToastText(info, payload);
+        modelDownloadToastMessage = completedToastText(
+          { purpose: info?.purpose ?? '', strata_model: info?.strata_model, display_name: shownName(payload.model_name) },
+          payload,
+        );
         modelDownloadToastType = 'info';
         modelDownloadToastCommand = null;
         showModelDownloadToast = true;
@@ -223,16 +277,27 @@
   $effect(() => {
     const payload = $modelDownloadFailed;
     if (payload) {
-      console.error('[ModelDownload] Download failed:', payload);
-      isDownloadingModel = false;
+      if (payload.cancelled) console.log('[ModelDownload] Download cancelled:', payload.model_name);
+      else console.error('[ModelDownload] Download failed:', payload);
+      if (current?.model_name === payload.model_name) isDownloadingModel = false;
       finishRunning(payload.model_name);
+      clearStarted(payload.model_name);
+      if (payload.cancelled) {
+        // The person stopped it: no notice asks again in this session (its engine settings row still offers
+        // Download; Mike, 2026-12-19: the notice after a Cancel hung on).
+        untrack(() => { quietModels = [...quietModels.filter((n) => n !== payload.model_name), payload.model_name]; });
+        if (current?.model_name === payload.model_name) {
+          showModelDownloadDialog = false;
+          current = null;
+        }
+      }
       const notice = noticeForFailedEvent(payload);
       if (notice) {
         // A missing extra, or its own install that failed: a notice that offers Install (again)
         // with the terminal command, kept until acted on.
         extraNotices = [...extraNotices.filter((n) => n.extra !== notice.extra), notice];
       } else {
-        const toast = modelDownloadFailedToast(payload);
+        const toast = modelDownloadFailedToast(payload, shownName(payload.model_name));
         modelDownloadToastMessage = toast.message;
         modelDownloadToastType = toast.type;
         modelDownloadToastCommand = toast.command;
@@ -280,24 +345,66 @@
     refreshStatus();
   }
 
-  // "Ask again" — for a declined model, clear the decline server-side (which
-  // re-asks if still missing); for a merely-missing one (dialog dismissed,
-  // nothing persisted), just re-open the dialog we already have data for.
-  function handleAskAgain(modelName: string, state: string) {
+  // Show on a running download's notice: its dialog again, with the progress (only for a download asked
+  // for in this UI session: after a reconnect there is no request to show).
+  function showDownload(modelName: string) {
+    const payload = rememberedInfo[modelName];
+    if (!payload) return;
+    current = payload;
+    isDownloadingModel = true;
+    showModelDownloadDialog = true;
+  }
+
+  function clearCancelling(modelName: string) {
+    const { [modelName]: _cancelling, ...rest } = cancellingMap;
+    cancellingMap = rest;
+  }
+
+  // Cancel on the dialog or a running notice: the backend stops the download at its next chunk and
+  // answers with model_download_failed (cancelled), which the effect above turns into the closed dialog.
+  async function handleCancel(modelName: string) {
+    if (cancellingMap[modelName]) return;   // a second press would only be told "nothing to cancel"
+    cancellingMap = { ...cancellingMap, [modelName]: true };
+    try {
+      const answer = await cancelModelDownload(modelName, sendCommand);
+      // No answer (the socket was down): nothing was asked, so the button comes back (Anti, team chat 819).
+      if (!answer) clearCancelling(modelName);
+      else if (answer.cancelled === false) {
+        modelDownloadToastMessage = `Not cancelled: ${answer.reason ?? 'nothing to cancel'}`;
+        modelDownloadToastType = 'warning';
+        modelDownloadToastCommand = null;
+        showModelDownloadToast = true;
+        refreshStatus();
+        clearCancelling(modelName);
+      }
+    } catch (e) {
+      console.error('[ModelDownload] cancel_model_download failed:', e);
+      clearCancelling(modelName);
+    }
+  }
+
+  // "Ask again" — declined or missing, the backend asks again (it clears a decline first), so the dialog
+  // carries what is missing now and works after a reload, when this UI holds no request (Anti, team chat 759).
+  // The request remembered here is the fallback for a model the backend has no request for.
+  async function handleAskAgain(modelName: string) {
     if (isOptionalExtraDownload(modelName)) {
       // Through the Install command, so DPC checks again that it can run uv here.
       // A notice already on screen for it keeps its text and command if the press fails.
       handleInstallExtra(noticeForAskAgain(modelName, extraNotices));
       return;
     }
-    if (state === 'declined') {
-      seenModels.delete(modelName);
-      resetModelDownloadDecline(modelName, sendCommand).then(refreshStatus);
-    } else {
-      const payload = rememberedInfo[modelName];
-      if (payload && !queue.some((p) => p.model_name === modelName) && current?.model_name !== modelName) {
-        queue = [...queue, payload];
-      }
+    seenModels.delete(modelName);
+    let reAsked = false;
+    try {
+      reAsked = !!(await resetModelDownloadDecline(modelName, sendCommand))?.re_asked;
+    } catch (e) {
+      console.error('[ModelDownload] reset_model_download_decline failed:', e);
+    }
+    await refreshStatus();
+    const payload = rememberedInfo[modelName];
+    if (!reAsked && payload && statusMap[modelName]?.state === 'missing'
+        && !queue.some((p) => p.model_name === modelName) && current?.model_name !== modelName) {
+      queue = [...queue, payload];
     }
   }
 
@@ -345,9 +452,12 @@
 
   // Models worth a compact "ask again" notice: declined or missing, and not
   // already the one being shown or queued.
+  // Downloads whose ask-again notice the person closed (✕) or cancelled, for this session.
+  let quietModels = $state<string[]>([]);
   let askAgainModels = $derived(
     Object.entries(statusMap).filter(([name, entry]) =>
       (entry.state === 'declined' || entry.state === 'missing') &&
+      !quietModels.includes(name) &&
       name !== STRATA_MODEL_DOWNLOAD &&
       current?.model_name !== name &&
       !runningModels.includes(name) &&
@@ -360,6 +470,8 @@
 <ModelDownloadDialog
   open={showModelDownloadDialog}
   modelName={current?.model_name || ''}
+  displayName={current?.display_name || ''}
+  source={current?.source || ''}
   purpose={current?.purpose || ''}
   consequenceIfDeclined={current?.consequence_if_declined || ''}
   sizeBytes={current?.size_bytes ?? null}
@@ -371,10 +483,13 @@
   installedBytesMin={current?.installed_bytes_min ?? null}
   providerAlias={current?.provider_alias ?? null}
   licence={current?.licence ?? null}
+  missingFiles={current?.missing_files ?? []}
   downloading={isDownloadingModel}
-  progressPercent={current ? (progressMap[current.model_name]?.progress_percent ?? null) : null}
-  bytesDone={current ? (progressMap[current.model_name]?.bytes_done ?? null) : null}
-  totalBytes={current ? (progressMap[current.model_name]?.total_bytes ?? null) : null}
+  cancellable={current ? !!cancellableMap[current.model_name] : false}
+  cancelling={current ? !!cancellingMap[current.model_name] : false}
+  on:cancel={() => current && handleCancel(current.model_name)}
+  progress={current ? (progressMap[current.model_name] ?? null) : null}
+  rate={current ? (rateMap[current.model_name]?.rate ?? null) : null}
   on:download={handleModelDownload}
   on:decline={handleModelDecline}
   on:close={handleModelClose}
@@ -410,24 +525,42 @@
     {#if visibleRunning.length > 0}
       {#each visibleRunning as name (name)}
         {@const p = progressMap[name]}
-        <div class="model-download-notice running">
-          <span class="notice-text">
-            Downloading <strong>{name}</strong>{p?.progress_percent != null ? ` — ${p.progress_percent.toFixed(0)}%` : '…'}
-          </span>
-          <div class="notice-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow={p?.progress_percent ?? undefined}>
-            <div class="notice-fill" style="width: {p?.progress_percent ?? 0}%"></div>
+        {@const line = stateLine(p, rateMap[name]?.rate ?? null)}
+        <div class="model-download-notice running" class:warn={line.tone === 'warn'} data-download-notice>
+          <div class="notice-top">
+            <span class="notice-text"><strong>{shownName(name)}</strong></span>
+            <span class="notice-links">
+              {#if cancellableMap[name]}<button type="button" class="notice-link" data-cancel-download disabled={!!cancellingMap[name]} onclick={() => handleCancel(name)}>{cancellingMap[name] ? 'Cancelling…' : 'Cancel'}</button>{/if}
+              {#if rememberedInfo[name]}<button type="button" class="notice-link" onclick={() => showDownload(name)}>Show</button>{/if}
+            </span>
           </div>
+          <div class="notice-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow={p?.progress_percent ?? undefined}>
+            <div class="notice-fill" class:indeterminate={line.indeterminate} style="width: {line.indeterminate ? 30 : p?.progress_percent ?? 0}%"></div>
+          </div>
+          <span class="notice-state">{line.text}</span>
         </div>
       {/each}
     {/if}
     {#each askAgainModels as [name, entry] (name)}
-      <div class="model-download-notice">
+      {@const partly = missingFilesText(entry.missing_files, entry.file_count)}
+      <div class="model-download-notice" class:incomplete={!!partly}>
         <span class="notice-text">
-          {rememberedInfo[name]?.purpose || 'A feature'} is off: <strong>{name}</strong> not downloaded
+          {#if partly}
+            <strong>{shownName(name)}</strong>: {partly}
+          {:else if entry.display_name}
+            <!-- A named package: its name says what it is; the purpose with its VRAM note was a paragraph here. -->
+            <strong>{shownName(name)}</strong> not downloaded
+          {:else}
+            {rememberedInfo[name]?.purpose || 'A feature'} is off: <strong>{shownName(name)}</strong> not downloaded
+          {/if}
         </span>
-        <button class="notice-action" disabled={installingExtras.includes(name)} onclick={() => handleAskAgain(name, entry.state)}>
-          Download…
-        </button>
+        <span class="notice-buttons">
+          <button type="button" class="notice-action" disabled={installingExtras.includes(name)} onclick={() => handleAskAgain(name)}>
+            {partly ? `Download ${formatSize(missingBytes(entry.missing_files))}` : 'Download…'}
+          </button>
+          <button type="button" class="notice-action" aria-label="Dismiss" title="Hide this notice for now"
+            onclick={() => { quietModels = [...quietModels, name]; }}>✕</button>
+        </span>
       </div>
     {/each}
   </div>
@@ -497,6 +630,53 @@
     height: 100%;
     background: #4a9eff;
     transition: width 0.4s ease;
+  }
+
+  .notice-fill.indeterminate {
+    animation: notice-slide 1.4s ease-in-out infinite;
+  }
+
+  @keyframes notice-slide {
+    0% { margin-left: -30%; }
+    100% { margin-left: 100%; }
+  }
+
+  .model-download-notice.running.warn {
+    border-left-color: #e2c08d;
+  }
+
+  .model-download-notice.running.warn .notice-fill {
+    background: #e2c08d;
+  }
+
+  .model-download-notice.incomplete {
+    border-left-color: #e2c08d;
+  }
+
+  .notice-top {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 10px;
+  }
+
+  .notice-state {
+    color: #9a9ea6;
+    font-size: 0.8rem;
+  }
+
+  .notice-links {
+    display: flex;
+    gap: 10px;
+  }
+
+  .notice-link {
+    background: transparent;
+    border: none;
+    color: #4a9eff;
+    font-size: 0.8rem;
+    cursor: pointer;
+    padding: 0;
   }
 
   .notice-action {

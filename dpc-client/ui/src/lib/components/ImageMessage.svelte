@@ -12,6 +12,7 @@
 
   import { convertFileSrc } from '@tauri-apps/api/core';
   import { pickImageSrc } from '$lib/utils/attachmentSrc';
+  import { imageVlBadge, showsVisionResult } from '$lib/utils/imageVlStatus';
 
   interface ImageAttachment {
     type: 'image' | 'file' | 'voice';  // Accept union type from parent (v0.13.0: added voice)
@@ -19,8 +20,10 @@
     thumbnail?: string;  // Base64 data URL (optional for backward compat)
     file_path?: string;  // Full-size image file path (for P2P file transfers)
     dimensions?: { width: number; height: number };
-    vision_analyzed?: boolean;  // AI chat only
-    vision_result?: string;  // AI chat only
+    vision_analyzed?: boolean;
+    vision_result?: string;
+    vision_verified?: boolean;
+    vision_error?: string;
     size_bytes?: number;
     size_mb?: number;
     mime_type?: string;
@@ -39,9 +42,13 @@
   interface Props {
     attachment: ImageAttachment;
     conversationId: string;
+    hideInfo?: boolean;
+    messageText?: string;
+    describing?: boolean;
+    isForeign?: boolean;
   }
 
-  let { attachment, conversationId }: Props = $props();
+  let { attachment, conversationId, hideInfo = false, messageText = '', describing = false, isForeign = false }: Props = $props();
 
   // Modal state
   let showFullImage = $state(false);
@@ -55,7 +62,6 @@
   }
 
   // Check if this is an AI conversation
-  const isAIChat = $derived(conversationId === 'local_ai' || conversationId.startsWith('ai_'));
 
   // Set once the asset URL failed to load (403 from the asset scope, deleted file).
   let assetFailed = $state(false);
@@ -70,10 +76,11 @@
   function onImageError() {
     assetFailed = true;
   }
+  const vlBadge = $derived(imageVlBadge(attachment, { conversationId, messageText, describing, isForeign }));
 </script>
 
 <div class="image-message">
-  {#if attachment.thumbnail || attachment.file_path}
+  {#if imageSrc}
     <!-- Thumbnail with click to expand -->
     <div class="image-thumbnail-container">
       <button
@@ -98,16 +105,30 @@
     </div>
   {/if}
 
-  <!-- Filename and size -->
-  <div class="image-info">
-    <span class="filename">{attachment.filename}</span>
-    {#if attachment.size_mb}
-      <span class="file-size">({attachment.size_mb} MB)</span>
-    {/if}
-  </div>
+  <!-- Filename and size (hidden when embedded inside a file row that already displays them) -->
+  {#if !hideInfo}
+    <div class="image-info">
+      <span class="filename">{attachment.filename}</span>
+      {#if attachment.size_mb}
+        <span class="file-size">({attachment.size_mb} MB)</span>
+      {/if}
+    </div>
+  {/if}
 
-  <!-- Vision analysis result (AI chat only) -->
-  {#if isAIChat && attachment.vision_analyzed && attachment.vision_result}
+  {#if vlBadge}
+    <div
+      class="vl-status-badge"
+      class:vl-status-described={vlBadge.state === 'described'}
+      class:vl-status-describing={vlBadge.state === 'describing'}
+      class:vl-status-error={vlBadge.state === 'not_described' && !!vlBadge.reason}
+      class:vl-status-none={vlBadge.state === 'not_described' && !vlBadge.reason}
+    >
+      {vlBadge.label}
+    </div>
+  {/if}
+
+  <!-- Vision analysis result (Group, Agent, and AI chats when described for agents / VL) -->
+  {#if showsVisionResult(attachment, isForeign)}
     <div class="vision-result">
       <div class="vision-result-header">
         <span class="vision-icon">🔍</span>
@@ -121,7 +142,7 @@
 </div>
 
 <!-- Full Image Modal -->
-{#if showFullImage && (attachment.thumbnail || attachment.file_path)}
+{#if showFullImage && imageSrc}
   <div
     class="full-image-overlay"
     role="presentation"
@@ -219,6 +240,39 @@
 
   .file-size {
     color: #999;
+  }
+
+  .vl-status-badge {
+    font-size: 0.78rem;
+    line-height: 1.35;
+    padding: 2px 8px;
+    border-radius: 4px;
+    align-self: flex-start;
+    overflow-wrap: anywhere;
+  }
+
+  .vl-status-described {
+    background: #e8f5e9;
+    color: #2e7d32;
+    border: 1px solid #c8e6c9;
+  }
+
+  .vl-status-describing {
+    background: #f3e5f5;
+    color: #6b4fd0;
+    border: 1px solid #e1bee7;
+  }
+
+  .vl-status-error {
+    background: #fdecea;
+    color: #b3261e;
+    border: 1px solid #f5c2c0;
+  }
+
+  .vl-status-none {
+    background: #f5f5f5;
+    color: #666;
+    border: 1px solid #e0e0e0;
   }
 
   /* Vision Result */

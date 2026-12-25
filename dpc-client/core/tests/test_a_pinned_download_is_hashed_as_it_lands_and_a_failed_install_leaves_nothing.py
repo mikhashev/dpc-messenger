@@ -53,7 +53,7 @@ def _serve(monkeypatch, payloads: dict) -> list:
         asked.append(url)
         return _FakeResponse(payloads[url.rsplit("/", 1)[1]])
 
-    monkeypatch.setattr(pin.urllib.request, "urlopen", _urlopen)
+    monkeypatch.setattr(pin, "_open", _urlopen)
     return asked
 
 
@@ -82,7 +82,7 @@ def test_the_download_hashes_the_whole_stream_and_reports_progress(tmp_path, mon
     # The fake server hands out the payload three bytes at a time; the hash
     # must still be of the whole stream, and progress must see every byte.
     monkeypatch.setattr(
-        pin.urllib.request, "urlopen", lambda url, timeout: _FakeResponse(b"payload", 3)
+        pin, "_open", lambda url, timeout: _FakeResponse(b"payload", 3)
     )
     seen = []
     pin.download_asset(
@@ -104,7 +104,7 @@ def test_progress_across_two_assets_is_one_rising_count_that_ends_at_their_sum(t
     def _urlopen(url, timeout):
         return _FakeResponse({"one.zip": first, "two.zip": second}[url.rsplit("/", 1)[1]], 64)
 
-    monkeypatch.setattr(pin.urllib.request, "urlopen", _urlopen)
+    monkeypatch.setattr(pin, "_open", _urlopen)
     seen = []
     pin.install_with_staging_swap(
         tmp_path / "plat", assets, "https://example.test/rel", {"tag": "v1"},
@@ -121,7 +121,7 @@ def test_a_sha256_mismatch_leaves_no_destination_and_no_part_file(tmp_path, monk
     asset = {"name": "x.zip", "sha256": _sha(b"pinned"), "size": 6}
     dest = tmp_path / "x.zip"
     monkeypatch.setattr(
-        pin.urllib.request, "urlopen", lambda url, timeout: _FakeResponse(b"tampered")
+        pin, "_open", lambda url, timeout: _FakeResponse(b"tampered")
     )
     with pytest.raises(ValueError, match="sha256 mismatch"):
         pin.download_asset("https://example.test/x.zip", asset, dest, None)

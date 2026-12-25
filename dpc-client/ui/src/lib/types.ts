@@ -16,6 +16,14 @@ export type Mention = {
   end: number;
 };
 
+/** What became of a file this node sent (core: sent_file_status.py). */
+export type SentFileStatus = {
+  status?: string;             // waiting | sending | delivered | not_delivered; 'completed' on an older record
+  reason?: string;             // not_delivered: the FILE_CANCEL word, or a local one
+  denial_reason?: string;      // The receiver's own sentence, when it sent one
+  transfer_id?: string;
+};
+
 export type MessageAttachment = {
   type: 'file' | 'image' | 'voice';
   filename: string;
@@ -26,6 +34,9 @@ export type MessageAttachment = {
   mime_type?: string;
   transfer_id?: string;
   status?: string;
+  reason?: string;             // Why a sent file was not delivered (SentFileStatus)
+  denial_reason?: string;
+  member_status?: Record<string, SentFileStatus>;  // A sent group file, per member node id
   available?: boolean;         // false: the record names a file that is not on this node (synced from another)
   data_url?: string;           // Base64 data URL (used in ChatPanel image preview)
   duration_seconds?: number;   // An audio file's length when the record knows it; else the player measures it
@@ -35,10 +46,12 @@ export type MessageAttachment = {
   // "Open in player" shows only when track_id is set.
   music?: { track_id?: string; take_id?: string; job_id?: string };
   thumbnail?: string;          // Base64 thumbnail data URL
-  // Image-specific fields (Phase 2.4):
+  // Image-specific fields (Phase 2.4 / VL descriptions across AI, Agent, and Group chats):
   dimensions?: { width: number; height: number };
-  vision_analyzed?: boolean;   // AI chat only: was vision API used?
-  vision_result?: string;      // AI chat only: vision analysis text
+  vision_analyzed?: boolean;   // Was vision analysis attached to this image?
+  vision_result?: string;      // Per-image vision description text
+  vision_verified?: boolean;   // Set by this node's backend when the author's signed description verified on receipt
+  vision_error?: string;       // Display-only reason when describe_for_agents (VL) failed
   // Voice-specific fields (v0.13.0):
   voice_metadata?: {
     duration_seconds: number;
@@ -298,6 +311,8 @@ export interface NodeStatus {
 
 export interface P2PMessage {
     message_id: string;
+    conversation_id?: string;
+    msg_index?: number;
     sender_node_id: string;
     sender_name?: string;
     text: string;
@@ -305,6 +320,8 @@ export interface P2PMessage {
     attachments?: MessageAttachment[];
     /** A received file that completed a record already here: its place in that record's attachments. */
     attachment_index?: number;
+    /** Live multi-attachment bundle arrival that merges into the existing bubble. */
+    merge_attachment?: boolean;
 }
 
 // --- Knowledge Commit ---
@@ -476,6 +493,14 @@ export interface FileTransferOfferEvent {
     awaiting_permission?: boolean; // No rule names the sender: the dialog asks "allow files from X?"
     sender_node_id?: string;       // A group file's author as the offer claims it (unsigned); node_id is the hop
     kind?: 'file' | 'image' | 'voice';  // Sent with awaiting_permission
+    text?: string;                 // What the sender wrote with the file
+    // An offer that waits for the person:
+    answer_seconds_left?: number;
+    bundle_message_id?: string;    // The message the file belongs to
+    attachment_index?: number;
+    attachment_count?: number;
+    /** Every file its message is about to offer; absent from a sender before DPTP 1.23. */
+    attachment_list?: { attachment_index: number; filename: string; size_bytes: number; mime_type: string }[];
 }
 
 export interface FileTransferProgressEvent {
@@ -505,12 +530,15 @@ export interface FileTransferCancelledEvent {
     group_id?: string;
     /** The receiver's own sentence behind `firewall_denied`; absent from an older peer. */
     denial_reason?: string;
+    /** The sent message already shows what became of the file. */
+    status_noted?: boolean;
 }
 
 export interface FilePreparationStartedEvent {
     filename: string;
     size_mb: number;
     transfer_id?: string;
+    conversation_id?: string;
 }
 
 export interface FilePreparationProgressEvent {
@@ -518,12 +546,14 @@ export interface FilePreparationProgressEvent {
     phase: string;
     percent: number;
     transfer_id?: string;
+    conversation_id?: string;
 }
 
 export interface FilePreparationCompletedEvent {
     filename: string;
     hash: string;
     transfer_id?: string;
+    conversation_id?: string;
 }
 
 // --- Whisper Model Event Payloads ---
@@ -572,6 +602,14 @@ export interface ModelDownloadRequiredEvent {
     // The weights' licence, shown before the person agrees (a music engine's model files);
     // absent for a download that states none.
     licence?: DownloadLicence | null;
+    // The name shown instead of model_name, which stays the key, and where the files come from
+    // (`<repo> — <file>, <file>`); a music engine's model files only (Mike's call, team chat 742).
+    display_name?: string | null;
+    source?: string | null;
+    // The files still to fetch with their sizes, and how many the download is when whole (a music engine's
+    // model files; team chat 751). Fewer missing than the count: a package that lost a file.
+    missing_files?: { name: string; size_bytes: number }[] | null;
+    file_count?: number | null;
 }
 
 export interface DownloadLicence {
@@ -582,6 +620,8 @@ export interface DownloadLicence {
 
 export interface ModelDownloadStartedEvent {
     model_name: string;
+    // The download can be stopped (cancel_model_download); false for Hugging Face and other modules.
+    cancellable?: boolean;
 }
 
 export interface ModelDownloadCompletedEvent {
@@ -597,6 +637,8 @@ export interface ModelDownloadFailedEvent {
     extra?: 'voice-memory' | 'graph-ner';
     // Also set alone when an optional extra's own install failed (model_name is the extra).
     command?: string;
+    // The person cancelled it: nothing failed, the .part is kept and the next Download continues from it.
+    cancelled?: boolean;
 }
 
 // At most one per 0.5 s per download (model_download_service.py,
@@ -607,6 +649,15 @@ export interface ModelDownloadProgressEvent {
     bytes_done: number;
     total_bytes: number | null;
     progress_percent: number | null;
+    // What it is doing, when the download says (model_download_service.PROGRESS_DETAIL_KEYS; a music
+    // engine's model files, team chat 751); absent otherwise.
+    stage?: 'connecting' | 'receiving' | 'retrying' | 'verifying' | 'unpacking';
+    host?: string;
+    attempt?: number;
+    max_attempts?: number;
+    file?: string;
+    file_index?: number;
+    file_count?: number;
 }
 
 export type ModelDownloadStatusState = 'cached' | 'missing' | 'downloading' | 'failed' | 'declined';
@@ -614,10 +665,23 @@ export type ModelDownloadStatusState = 'cached' | 'missing' | 'downloading' | 'f
 export interface ModelDownloadStatusEntry {
     state: ModelDownloadStatusState;
     error?: string;
+    // While state is 'downloading': whether cancel_model_download can stop it.
+    cancellable?: boolean;
     // Present while state is 'downloading' and a progress report has arrived.
     bytes_done?: number;
     total_bytes?: number | null;
     progress_percent?: number | null;
+    // As on ModelDownloadRequiredEvent: so a notice drawn from the status alone shows the name and a package
+    // that lost a file reads as such; while downloading, the progress event's fields as well.
+    display_name?: string | null;
+    missing_files?: { name: string; size_bytes: number }[] | null;
+    file_count?: number | null;
+    stage?: ModelDownloadProgressEvent['stage'];
+    host?: string;
+    attempt?: number;
+    max_attempts?: number;
+    file?: string;
+    file_index?: number;
 }
 
 // --- Group Chat Event Payloads ---
@@ -659,6 +723,8 @@ export interface GroupFileEvent {
     attachments?: MessageAttachment[];
     /** A received file that completed a record already here: its place in that record's attachments. */
     attachment_index?: number;
+    /** Live multi-attachment bundle arrival that merges into the existing bubble. */
+    merge_attachment?: boolean;
 }
 
 /** `group_invite_received`: the whole group record after `apply_sync`, plus the creator's name. */

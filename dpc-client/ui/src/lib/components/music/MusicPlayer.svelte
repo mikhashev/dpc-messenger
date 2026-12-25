@@ -52,10 +52,13 @@
   import { confirmAsync } from '$lib/utils/dialog';
   import MusicLyrics from './MusicLyrics.svelte';
   import MusicCreate from './MusicCreate.svelte';
+  import MusicSettings from './MusicSettings.svelte';
+  import type { MusicSettingsSection } from '$lib/utils/musicSettingsAutosave';
   import MusicComments from './MusicComments.svelte';
   import MusicEvolution from './MusicEvolution.svelte';
   import MusicSimilar from './MusicSimilar.svelte';
-  import type { SongMode, SongSource } from '$lib/utils/musicSimilar';
+  import { coverFormFromJob, coverJobSourceId, type SimilarForm, type SongMode, type SongSource } from '$lib/utils/musicSimilar';
+  import type { MusicJob } from '$lib/utils/musicCreate';
   import MusicWaveform from './MusicWaveform.svelte';
   import MarqueeText from '../MarqueeText.svelte';
   import { revealItemInDir } from '@tauri-apps/plugin-opener';
@@ -75,11 +78,9 @@
     musicExportStatus,
   } from '$lib/services/musicExports';
   import {
-    loadMusicSettings,
-    musicSettings,
-    saveMusicSettingsForm,
+    musicJobs,
+    proposeSeparateVocals,
   } from '$lib/services/musicJobs';
-  import { emptyMusicSettings, type MusicSettings } from '$lib/utils/musicSettings';
   import {
     EXPORT_PRESETS,
     exportChip,
@@ -134,6 +135,7 @@
     type MiniPosition,
     type Playlist,
   } from '$lib/utils/musicPlayer';
+  import { trackDetailsText } from '$lib/utils/trackDetails';
   import {
     addFolder,
     clearNotice,
@@ -231,50 +233,41 @@
 
   // Listen is the default view; Create is opened from the controls row, Listen from the header.
   let view = $state<'listen' | 'create'>('listen');
+  /** Opens the Create panel: the title bar's Create and the controls row's Create both call this. */
+  function openCreate() {
+    view = 'create';
+  }
   // The generate-similar dialog's mode while it is open on the current track (null: closed).
   let similarMode = $state<SongMode | null>(null);
+  // "Open in form" on a cover job: the dialog opens on that job's source track with the form filled from its parameters.
+  let coverFromJob = $state<{ source: SongSource; form: SimilarForm; n: number } | null>(null);
+  let coverFromJobCount = 0;
 
-  // -- the player's settings (config-parity card, order 7) --------------------------------
+  // -- the music settings (config-parity card, order 7) ------------------------------------
   //
   // A small affordance in the header (beside minimise and close — the window's own
   // controls, the least intrusive spot; the ⋯ menus are per-track and wrong for node-level
-  // keys) opening one card of the player's [music] keys: the export folder and the Linux
-  // stream question are live, the stream port and the library poll apply after the next
-  // backend start. The draft and the save are the music jobs service's, shared with the
-  // Create panel's engine form, so the two never rewrite each other's keys.
+  // keys) opening one card of every music setting, in four sections: Player, Engines, Lyrics,
+  // Describe (MusicSettings.svelte). They save as they change. Create's "Engine settings…"
+  // opens the card at Engines; `settingsJump` makes a second press scroll there again.
   let settingsOpen = $state(false);
-  let settingsDraft = $state<MusicSettings>(emptyMusicSettings());
-  let settingsBusy = $state(false);
-  let settingsError = $state('');
-  let settingsSaved = $state(false);
-  let settingsLoadedRef: MusicSettings | null = null;
+  let settingsSection = $state<MusicSettingsSection | null>(null);
+  let settingsJump = $state(0);
 
-  $effect(() => {
-    const loaded = $musicSettings;
-    if (loaded !== settingsLoadedRef) {
-      settingsLoadedRef = loaded;
-      settingsDraft = { ...loaded };
-      settingsSaved = false;
-      settingsError = '';
-    }
-  });
+  let settingsCard: { close(): Promise<void> } | undefined = $state();
 
   function toggleSettings() {
+    settingsSection = null;
+    // Closing goes through the card's own Close: a focused field's edit is sent first and the card stays open,
+    // with the refusal beside the field, when the core refuses it (collapsing would drop the edit unseen).
+    if (settingsOpen && settingsCard) { void settingsCard.close(); return; }
     settingsOpen = !settingsOpen;
-    if (settingsOpen) void loadMusicSettings();
   }
 
-  async function savePlayerSettings() {
-    settingsBusy = true;
-    settingsError = '';
-    settingsSaved = false;
-    try {
-      const a = await saveMusicSettingsForm(settingsDraft);
-      if (!a.ok) settingsError = a.message;
-      else settingsSaved = true;
-    } finally {
-      settingsBusy = false;
-    }
+  function openSettings(section: MusicSettingsSection) {
+    settingsOpen = true;
+    settingsSection = section;
+    settingsJump += 1;
   }
 
   // Each opening takes the remembered boxes, fitted to the viewport as it is now.
@@ -301,11 +294,21 @@
     });
   });
 
-  function close() {
+  /** Closes the settings card through its own Close first (a focused field's edit is sent, and the card stays open
+   *  with the refusal beside the field when the core refuses it); true when the card is gone or was never open. */
+  async function settingsClosedFirst(): Promise<boolean> {
+    if (settingsOpen && settingsCard) await settingsCard.close();
+    return !settingsOpen;
+  }
+
+  async function close() {
+    if (!(await settingsClosedFirst())) return;
     open = false;
   }
 
-  function toggleMinimised() {
+  async function toggleMinimised() {
+    // Minimising or closing would drop the card with an edit the core refused, unseen: it stays open instead.
+    if (!minimised && !(await settingsClosedFirst())) return;
     minimised = !minimised;
   }
 
@@ -798,7 +801,63 @@
   function openSimilar(mode: SongMode) {
     if (minimised) toggleMinimised();
     view = 'listen';
+    coverFromJob = null;
     similarMode = mode;
+  }
+
+  function openCoverFromJob(job: MusicJob) {
+    const id = coverJobSourceId(job);
+    const entry = id ? $musicEntriesById.get(id) : null;
+    if (!entry) return;
+    const source: SongSource = {
+      id: entry.id, title: entry.title, kind: entry.source?.kind ?? 'local', durationS: entry.duration_s ?? null,
+      hashState: entry.hash_state ?? null,
+    };
+    if (minimised) toggleMinimised();
+    view = 'listen';
+    coverFromJob = { source, form: coverFormFromJob(source, job), n: ++coverFromJobCount };
+    similarMode = 'cover';
+  }
+
+  let sepBusy = $state(false);
+  let sepError = $state('');
+  let sepCap = $derived($musicJobs.capabilities?.job_types?.separate_vocals);
+  // The job that made a generated track, while the jobs list holds it (its style and variant count for the row's tooltip).
+  let jobsById = $derived(new Map($musicJobs.jobs.map((j) => [j.id, j])));
+  function jobOf(entry: LibraryEntry) {
+    const id = entry.source?.lineage?.job_id;
+    return id ? jobsById.get(id) ?? null : null;
+  }
+  let sepDisabled = $derived(
+    !cur || cur.source?.kind === 'web' || sepBusy || (sepCap !== undefined && sepCap.status !== 'supported')
+  );
+  let sepTitle = $derived(
+    !cur
+      ? 'Pick a track first'
+      : cur.source?.kind === 'web'
+        ? 'Vocal separation needs a local audio file (not a web stream)'
+        : sepCap && sepCap.status !== 'supported'
+          ? sepCap.reason
+          : sepCap && sepCap.status === 'supported' && sepCap.uses_card === false
+            ? "Separate vocals and accompaniment into 2 FLAC stems (Mel-Band RoFormer on the CPU — slow, several times the track's length)"
+            : 'Separate vocals and accompaniment into 2 FLAC stems (Mel-Band RoFormer)'
+  );
+
+  async function separateVocals() {
+    if (!cur || sepDisabled) return;
+    sepBusy = true;
+    sepError = '';
+    try {
+      const a = await proposeSeparateVocals(cur.id);
+      if (!a.ok) {
+        sepError = a.message;
+        return;
+      }
+      if (minimised) toggleMinimised();
+      view = 'create';
+    } finally {
+      sepBusy = false;
+    }
   }
   let curComments = $derived($musicComments[cur?.id ?? ''] ?? []);
   $effect(() => {
@@ -1111,13 +1170,21 @@
             >Listen</button>
           {/if}
         {/if}
+        {#if !minimised && view !== 'create'}
+          <button
+            type="button"
+            class="view-btn create-btn"
+            onclick={openCreate}
+            title="Create a new song from your own text: opens the Create panel"
+          >Create</button>
+        {/if}
         {#if !minimised}
           <button
             type="button"
             class="mp-button"
             onclick={toggleSettings}
-            aria-label="Music player settings (export folder, track stream, library poll)"
-            title="Player settings: export folder, track stream, library poll"
+            aria-label="Music settings (player, engines, lyrics, describe)"
+            title="Music settings: player, engines, lyrics, describe"
             aria-pressed={settingsOpen}
           >⚙</button>
         {/if}
@@ -1156,50 +1223,11 @@
         </div>
 
         {#if settingsOpen}
-          <section class="card player-settings" aria-labelledby="mp-settings-label">
-            <div class="section-head">
-              <span id="mp-settings-label" class="section-label">PLAYER SETTINGS</span>
-              <button type="button" class="small-btn" onclick={() => (settingsOpen = false)} aria-label="Close the player settings">Close</button>
-            </div>
-            <div class="form-row">
-              <div class="field">
-                <label class="field-label" for="mps-export-dir">Export folder</label>
-                <input id="mps-export-dir" class="text-input" type="text" placeholder="(<DPC home>/exports/music)" bind:value={settingsDraft.export_dir} />
-                <span class="muted tiny">Where Export puts its MP3 and Opus copies. A full path, never a drive root; empty means the default folder. Applies at once.</span>
-              </div>
-              <div class="field">
-                <label class="field-label" for="mps-stream-port">Stream port</label>
-                <input id="mps-stream-port" class="text-input" type="number" min="0" max="65535" step="1" bind:value={settingsDraft.stream_port} />
-                <span class="muted tiny">The port on this computer the player reads tracks from. Applies after the next backend restart. Keep 9996: another port works only after the app itself is rebuilt.</span>
-              </div>
-              <div class="field">
-                <label class="field-label" for="mps-poll">Library check (seconds)</label>
-                <input id="mps-poll" class="text-input" type="number" min="1" step="1" bind:value={settingsDraft.poll_interval_s} />
-                <span class="muted tiny">How often the library looks for new files in its folders. Applies after the next backend restart.</span>
-              </div>
-            </div>
-            <div class="form-row">
-              <label class="check">
-                <input type="checkbox" bind:checked={settingsDraft.stream_ranges_linux} />
-                <span class="small">Track stream: byte ranges on Linux</span>
-              </label>
-              <span class="muted tiny">Applies at once. On by default. Off sends Linux the whole file in one answer, the older mode, in which a large FLAC may not play. Windows and macOS are not affected.</span>
-            </div>
-            {#if settingsError}
-              <p class="field-error" role="alert">{settingsError}</p>
-            {:else if settingsSaved}
-              <p class="muted tiny" role="status">Saved. The export folder and the Linux stream question apply at once; the stream port and the library check after the next backend restart.</p>
-            {/if}
-            <div class="form-row">
-              <button type="button" class="small-btn primary" onclick={savePlayerSettings} disabled={settingsBusy}>
-                {settingsBusy ? 'Saving…' : 'Save player settings'}
-              </button>
-            </div>
-          </section>
+          <MusicSettings bind:this={settingsCard} section={settingsSection} jump={settingsJump} onjumped={() => (settingsSection = null)} onclose={() => (settingsOpen = false)} />
         {/if}
 
         {#if view === 'create'}
-          <MusicCreate />
+          <MusicCreate onopensettings={openSettings} onopencover={openCoverFromJob} />
         {:else}
         <div class="mp-columns">
           <div class="col-player">
@@ -1219,9 +1247,12 @@
                       title="A new song in the style of this track">Same style…</button>
                     <button type="button" class="small-btn" onclick={() => openSimilar('cover')}
                       title="The same melody and lyrics, a new arrangement">Cover…</button>
+                    <button type="button" class="small-btn" onclick={separateVocals}
+                      disabled={sepDisabled} title={sepTitle}>{sepBusy ? 'Separating…' : 'Separate vocals'}</button>
                   </span>
                 {/if}
               </div>
+              {#if sepError}<p class="field-error" role="alert">{sepError}</p>{/if}
               {#if curProblem}<p class="muted small">{curProblem.reason}</p>{/if}
               <div class="seek-row">
                 <span class="time">{formatTime(loaded ? p.currentTime : 0)}</span>
@@ -1250,7 +1281,7 @@
                 {@render transport(false)}
                 <div class="modes">{@render modeButtons(false)}</div>
                 <button type="button" class="small-btn" onclick={() => (commentSignal += 1)} disabled={!cur} title="Comment at the current position (C)">Comment</button>
-                <button type="button" class="small-btn" onclick={() => (view = 'create')} title="Make a song from your own text">Create</button>
+                <button type="button" class="small-btn" onclick={openCreate} title="Make a song from your own text">Create</button>
                 <button type="button" class="small-btn" onclick={() => cur && exportTrackFile(cur.id, cur.title)} disabled={!cur || cur.missing || exportRunning(cur?.id)}
                   title="Save this track as {exportFormatName($musicExportPreset)} in the export folder ({presetShortLabel($musicExportPreset)}; {$musicExportLimit ? 'limited to −1 dBTP when it peaks above' : 'peaks not limited'})">Export</button>
                 {@render presetSelect('Export preset for this track')}
@@ -1263,8 +1294,11 @@
               <p class="muted tiny">Space play/pause · N next · P previous · Shift+S shuffle · Shift+R repeat · ← → seek · C comment · R region · L loop selection · S spectrogram</p>
             </section>
 
-            {#if similarMode && similarSource}
-              <MusicSimilar source={similarSource} mode={similarMode} region={draftRegion} onclose={() => (similarMode = null)} />
+            {#if similarMode && (coverFromJob?.source ?? similarSource)}
+              {#key coverFromJob?.n ?? 0}
+                <MusicSimilar source={(coverFromJob?.source ?? similarSource)!} mode={similarMode} region={draftRegion}
+                  initial={coverFromJob?.form ?? null} onclose={() => { similarMode = null; coverFromJob = null; }} />
+              {/key}
             {/if}
 
             <MusicLyrics entry={cur} currentTime={loaded ? p.currentTime : 0} duration={shownDuration} {loaded} />
@@ -1397,7 +1431,7 @@
                       class="row-main"
                       onclick={() => playRow(row)}
                       disabled={!!problem}
-                      title={problem?.reason ?? 'Play from here'}
+                      title={row.entry ? trackDetailsText(row.entry, jobOf(row.entry), problem?.reason ?? 'Click to play from here') : (problem?.reason ?? 'Play from here')}
                     >
                       <span class="track-title">{row.entry?.title ?? 'Not in the library'}</span>
                       {#if row.entry && trackSubtitle(row.entry)}<span class="muted tiny">{trackSubtitle(row.entry)}</span>{/if}
@@ -1620,6 +1654,8 @@
   }
   .view-btn:hover { background: #1d2a3d; }
   .view-btn.on { background: #1d2a3d; }
+  .view-btn.create-btn { background: #58a6ff; border-color: #58a6ff; color: #0d1117; font-weight: 600; margin-right: 4px; padding: 3px 10px; font-size: 12px; }
+  .view-btn.create-btn:hover { background: #79b8ff; }
   .view-btn:focus-visible, .mp-button:focus-visible { outline: 2px solid #58a6ff; outline-offset: 1px; }
   .mp-button {
     width: 40px;
@@ -1897,20 +1933,6 @@
   .small { font-size: 13px; }
   .tiny { font-size: 12px; }
   p.muted { margin: 0; }
-
-  /* The player-settings card (config-parity card, order 7): the Create panel's form-row
-     shapes, local to this card so the listening columns' own rows are untouched. */
-  .player-settings { gap: 8px; }
-  .player-settings .form-row { display: flex; gap: 12px; align-items: flex-start; flex-wrap: wrap; }
-  .player-settings .field { display: flex; flex-direction: column; gap: 4px; flex: 1 1 200px; min-width: 0; }
-  .player-settings .field-label { font-size: 13px; color: #c9d1d9; }
-  .player-settings .field-error { margin: 0; font-size: 12px; color: #f5a5a5; }
-  .player-settings .check { display: flex; align-items: center; gap: 6px; cursor: pointer; }
-  /* The card's own inputs: the row toolbars' .text-input basis would be a height in
-     this column, and .num is the list's track-number column, not an input. */
-  .player-settings .text-input { flex: 0 0 auto; width: 100%; min-width: 0; box-sizing: border-box; }
-  .player-settings input[type='number'] { width: 9rem; color-scheme: dark; }
-  .player-settings p { margin: 0; }
 
   .sr-only {
     position: absolute;

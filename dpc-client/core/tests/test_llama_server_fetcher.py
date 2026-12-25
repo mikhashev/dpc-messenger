@@ -70,8 +70,8 @@ def test_an_installed_pin_resolves_only_when_the_marker_matches_the_tag(tmp_path
 def test_a_sha256_mismatch_aborts_and_leaves_no_install(tmp_path, monkeypatch):
     monkeypatch.setattr(fetcher, "DPC_HOME", tmp_path)
     monkeypatch.setattr(
-        pin_fetcher.urllib.request,
-        "urlopen",
+        pin_fetcher,
+        "_open",
         lambda url, timeout: _FakeResponse(b"these are not the bytes we pinned"),
     )
     with pytest.raises(ValueError, match="sha256 mismatch"):
@@ -132,8 +132,8 @@ def _serve_zip(monkeypatch, members):
     monkeypatch.setitem(fetcher.PLATFORM_ASSETS, fetcher.platform_tag(), [asset])
     seen = []
     monkeypatch.setattr(
-        pin_fetcher.urllib.request,
-        "urlopen",
+        pin_fetcher,
+        "_open",
         lambda url, timeout: seen.append(url) or _FakeResponse(payload),
     )
     return seen

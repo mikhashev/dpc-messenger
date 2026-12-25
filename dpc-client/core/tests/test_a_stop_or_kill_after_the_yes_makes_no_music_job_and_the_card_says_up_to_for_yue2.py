@@ -71,7 +71,7 @@ async def test_a_stop_or_kill_arriving_with_the_yes_makes_no_job(home, which):
         service = StopsWithTheYes(home, rig, Person(True), event)
         ctx = make_ctx(home, service)
         setattr(ctx, which, event)
-        out = await call(registry_for(ctx), ctx, "music_propose_job", params=from_text())
+        out = await call(registry_for(ctx), ctx, "music_propose_job", type="generate_from_text", params=from_text())
         assert out == STOPPED, out
         assert rig.store.list_jobs() == []
         assert getattr(ctx, "_music_turns", {}) == {}
@@ -89,7 +89,7 @@ async def test_a_kill_only_the_process_registry_knows_makes_no_job_after_the_yes
 
     async with Rig(home, start_runner=False) as rig:
         ctx = make_ctx(home, KillsWithTheYes(home, rig, Person(True)))
-        out = await call(registry_for(ctx), ctx, "music_propose_job", turn="turn-killed", params=from_text())
+        out = await call(registry_for(ctx), ctx, "music_propose_job", type="generate_from_text", turn="turn-killed", params=from_text())
         assert out == STOPPED, out
         assert rig.store.list_jobs() == []
 
@@ -110,7 +110,7 @@ async def test_a_stop_during_the_call_that_makes_the_job_takes_the_job_back_and_
         seen = {}
         ctx = make_ctx(home, StopsInTheCall(home, rig, Person(True)))
         ctx.turn_stop_event = stop
-        out = await call(registry_for(ctx), ctx, "music_propose_job", params=from_text())
+        out = await call(registry_for(ctx), ctx, "music_propose_job", type="generate_from_text", params=from_text())
         assert seen["registered"] == {"turn-1": "agent-a"}
         assert out.startswith("⚠️ The turn was stopped while the music job was being made; the job was "
                               "cancelled (job_"), out
@@ -123,7 +123,7 @@ async def test_a_turn_that_is_not_stopped_proposes_as_before(home):
     async with Rig(home, start_runner=False) as rig:
         ctx = make_ctx(home, MusicService(home, rig, Person(True)))
         ctx.turn_stop_event = asyncio.Event()
-        out = await call(registry_for(ctx), ctx, "music_propose_job", params=from_text())
+        out = await call(registry_for(ctx), ctx, "music_propose_job", type="generate_from_text", params=from_text())
         assert out.startswith("Proposed (approved by the person)."), out
         [job] = rig.store.list_jobs()
         assert job["state"] == js.QUEUED
@@ -159,10 +159,10 @@ async def test_the_line_after_a_yue2_proposal_says_up_to(home, monkeypatch):
         ctx = make_ctx(home, MusicService(home, rig, Person(True)))
         monkeypatch.setattr(js, "music_expected_s", lambda params: 120.0)
         monkeypatch.setattr(music_tools, "_eta_is_upper_bound", lambda params: True)
-        out = await call(registry_for(ctx), ctx, "music_propose_job", params=from_text())
+        out = await call(registry_for(ctx), ctx, "music_propose_job", type="generate_from_text", params=from_text())
         assert "expected time on the card: up to 120 s once it starts" in out, out
         monkeypatch.setattr(music_tools, "_eta_is_upper_bound", lambda params: False)
-        out = await call(registry_for(ctx), ctx, "music_propose_job", turn="turn-2", params=from_text(style="b"))
+        out = await call(registry_for(ctx), ctx, "music_propose_job", type="generate_from_text", turn="turn-2", params=from_text(style="b"))
         assert "expected time on the card: about 120 s once it starts" in out or "turn already proposed" in out, out
 
 

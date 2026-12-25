@@ -780,7 +780,7 @@ def reasoning_effort_error(config: Dict[str, Any]) -> Optional[str]:
     words, default = found
     if word in words or FLEET_TO_TEMPLATE.get(word) in words:
         return None
-    sent = default if default in words else ("xhigh" if "xhigh" in words else None)
+    sent = default if default in words else None
     return (
         f"reasoning_effort: {word!r} is not a word the model's chat template accepts "
         f"({'/'.join(words)}); the provider would drop it and send "

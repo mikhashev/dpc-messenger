@@ -89,16 +89,49 @@ def _short(value: Any, limit: int = _SHORT) -> Optional[str]:
     return value[:limit] if isinstance(value, str) else None
 
 
+def _local_audiocpp_models(models: Dict[str, Dict[str, Any]], backbone: str, precision: str) -> Dict[str, Dict[str, Any]]:
+    """Recompute audio.cpp model licence entries from THIS node's own table (ADR-054 D8), never
+    trusting any licence field carried by a peer's passport."""
+    from . import audiocpp as ac
+    from .capabilities import yue2_audiocpp_model_entry
+    out: Dict[str, Dict[str, Any]] = {}
+    precs = ac.YUE2_PRECISIONS.get(backbone)
+    chosen = precs.get(precision) if isinstance(precs, Mapping) else None
+    for role, item in models.items():
+        clean = {k: item[k] for k in ("file", "sha256", "bytes", "choice") if k in item}
+        clean["size_bytes"] = clean.get("bytes")
+        fname = clean.get("file")
+        if role == "model" and chosen is not None and fname == chosen.package.name:
+            clean.update(yue2_audiocpp_model_entry(backbone, precision, fname))
+        elif role == "vae" and chosen is not None and fname == ac.YUE2_STOCK_VAE.name:
+            from ..managers import music_model_fetcher as mmf
+            pinned = mmf.for_package(ac.YUE2_FAMILY, backbone).COMPANIONS[ac.YUE2_STOCK_VAE.as_posix()]
+            clean.update({"name": "YuE2 VAE",
+                          "source_url": f"https://huggingface.co/{pinned.repo}/blob/{pinned.revision}/{pinned.name}",
+                          "licence_url": ac.package_licence_url(ac.YUE2_FAMILY, backbone),
+                          "licence": ac.package_licence(ac.YUE2_FAMILY, backbone)})
+        else:
+            clean["licence"] = prov.LICENCE_UNKNOWN
+        out[role] = clean
+    return out
+
+
 def passport_identity(passport: Mapping[str, Any]) -> Dict[str, Any]:
-    """The identity `build_yue2_record` reads, from a passport's names and hashes (never paths)."""
+    """The identity `build_yue2_record` / `build_yue2_audiocpp_record` reads, from a passport's names
+    and hashes (never paths)."""
+    engine = passport.get("engine") if passport.get("engine") in ("yue2.cpp", "audio.cpp") else "yue2.cpp"
     models: Dict[str, Dict[str, Any]] = {}
     for m in passport.get("models") or []:
         if isinstance(m, Mapping) and isinstance(m.get("role"), str):
             models[m["role"][:32]] = {k: m.get(k) for k in ("file", "sha256", "bytes", "choice") if m.get(k) is not None}
+    if engine == "audio.cpp":
+        backbone = _short(passport.get("backbone"), 32) or ""
+        precision = _short(passport.get("precision"), 32) or ""
+        models = _local_audiocpp_models(models, backbone, precision)
     version = passport.get("engine_version")
     commit = passport.get("engine_commit")
     out: Dict[str, Any] = {
-        "engine": "yue2.cpp",
+        "engine": engine,
         "version": version if isinstance(version, str) and version != prov.NOT_STORED else None,
         "commit": commit if isinstance(commit, str) and commit != prov.NOT_STORED else None,
         "binaries": passport.get("engine_binaries") if isinstance(passport.get("engine_binaries"), list) else None,
@@ -127,17 +160,28 @@ def _reported_licence(licence: Any) -> Optional[Dict[str, Any]]:
 def remote_take_facts(node_id: str, passport: Mapping[str, Any]) -> Dict[str, Any]:
     """What a take made on `node_id` adds to its record (D8): `computed_on`, `asserted_by` (the owner's
     licence words beside this node's own), the owner's device, and the backbone the passport names
-    (the licence is read from it). Raises `RemoteCallFailed` for a passport that is not a yue2.cpp one."""
-    if passport.get("engine") != "yue2.cpp":
+    (the licence is read from it locally). Raises `RemoteCallFailed` for a passport that is neither
+    yue2.cpp nor audio.cpp."""
+    engine = passport.get("engine")
+    if engine not in ("yue2.cpp", "audio.cpp"):
         raise RemoteCallFailed(f"node {node_id[:20]} returned an output whose passport names "
-                               f"{_short(passport.get('engine'), 48)!r}, not yue2.cpp")
+                               f"{_short(engine, 48)!r}, not yue2.cpp or audio.cpp")
     sent = passport.get("sent")
-    if not (isinstance(sent, Mapping) and isinstance(sent.get("style"), str)
-            and all(isinstance(sent.get(k), int) and not isinstance(sent.get(k), bool) for k in ("seed", "lm_seed"))):
-        raise RemoteCallFailed(f"node {node_id[:20]} returned an output whose passport lacks the request it ran")
+    if engine == "audio.cpp":
+        req = sent.get("request") if isinstance(sent, Mapping) else None
+        opts = req.get("options") if isinstance(req, Mapping) else None
+        if not (isinstance(sent, Mapping) and isinstance(req, Mapping) and isinstance(opts, Mapping)
+                and isinstance(opts.get("style"), str)
+                and isinstance(req.get("seed"), int) and not isinstance(req.get("seed"), bool)):
+            raise RemoteCallFailed(f"node {node_id[:20]} returned an output whose passport lacks the request it ran")
+    else:
+        if not (isinstance(sent, Mapping) and isinstance(sent.get("style"), str)
+                and all(isinstance(sent.get(k), int) and not isinstance(sent.get(k), bool) for k in ("seed", "lm_seed"))):
+            raise RemoteCallFailed(f"node {node_id[:20]} returned an output whose passport lacks the request it ran")
     device = passport.get("device") if isinstance(passport.get("device"), Mapping) else None
     backbone = _short(passport.get("backbone"), 32) or prov.NOT_STORED
-    return {
+    facts: Dict[str, Any] = {
+        "engine": engine,
         "computed_on": {"kind": js.COMPUTE_REMOTE_NODE, "node_id": node_id},
         "asserted_by": {"node_id": node_id, "reported_licences": _reported_licence(passport.get("licence"))},
         "device": dict(device) if device else {"gpu": prov.NOT_STORED, "driver": prov.NOT_STORED},
@@ -148,6 +192,9 @@ def remote_take_facts(node_id: str, passport: Mapping[str, Any]) -> Dict[str, An
         if isinstance(passport.get("engine_output"), Mapping) else None,
         "identity": passport_identity(passport),
     }
+    if engine == "audio.cpp":
+        facts["precision"] = _short(passport.get("precision"), 32) or "q8_0"
+    return facts
 
 
 class RemoteMusicEngine:
@@ -165,7 +212,7 @@ class RemoteMusicEngine:
     async def yue2_synth(self, params: Mapping[str, Any], *, seed: int, variant: int, dest: Path,
                          check: Optional[Callable[[], Awaitable[None]]] = None,
                          requested_by: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
-        """One variant on the node's yue2.cpp; `{passport, path, bytes}` or `RemoteCallFailed`."""
+        """One variant on the node's YuE2 (audio.cpp, or yue2.cpp on an older DPC); `{passport, path, bytes}` or `RemoteCallFailed`."""
         answer = await self.coordinator.request_music_call(
             self.node_id, kind=YUE2_SYNTH, params=call_params_of(params), seed=seed, variant=variant, dest=dest,
             timeout_s=self.wait_s, check=check, requested_by=dict(requested_by) if requested_by else None)

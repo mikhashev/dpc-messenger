@@ -105,7 +105,7 @@ class TestTheStartupLine:
             b"\n[comfyui]\nidle_unload_s = 1\napi_url = http://127.0.0.1:8188\nqueue_poll_s = 5\n"
             b"install_dir =\npython =\nextra_args =\n"
             b"\n[knowledge_graph]\ngliner_idle_unload_s = 1\n"
-            b"\n[background_models]\nmodel_child = false\nwhisper_idle_s = 30\ngliner_idle_s = 30\nembedding_idle_s = 30\n"
+            b"\n[background_models]\nmodel_child = false\ngliner_idle_s = 30\nembedding_idle_s = 30\n"
             b"\n[local_engines]\nmin_free_ram_mib = 2048\nmin_free_commit_mib = 4096\nmin_free_cpu_cores = 1\n"
             b"\n[dpc_agent]\nunbacked_claim_return_round = true\n")
         with caplog.at_level(logging.INFO, logger="dpc_client_core.settings"):

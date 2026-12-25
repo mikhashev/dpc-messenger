@@ -13,26 +13,37 @@ from typing import List, Optional
 
 SIGNOFF = re.compile(r"^Signed-off-by:\s*(.+?)\s*<([^<>\s]+@[^<>\s]+)>\s*$", re.MULTILINE)
 BOT_SUFFIX = "[bot]@users.noreply.github.com"
+NOREPLY_SUFFIX = "@users.noreply.github.com"
 
 
-def refusal(author_email: str, message: str, committer_email: str = "") -> Optional[str]:
+def refusal(author_email: str, message: str, committer_email: str = "",
+            author_name: str = "") -> Optional[str]:
     """Why this commit fails the check, or None when it passes.
 
     The sign-off has to name the commit's author or committer e-mail: a line
     copied from someone else's commit certifies nothing about this one, and
-    DCO 1.1 (b)/(c) lets the one who passes a change on sign it. Bots
-    (Dependabot) are not people and certify nothing, so they are not asked.
+    DCO 1.1 (b)/(c) lets the one who passes a change on sign it. A commit made
+    in GitHub's web editor carries the account's private noreply address as its
+    author while its author writes their real address in the sign-off; there the
+    sign-off passes when its name is the author's name. Bots (Dependabot) are
+    not people and certify nothing, so they are not asked.
     """
     author = (author_email or "").strip().lower()
     committer = (committer_email or "").strip().lower()
     if author.endswith(BOT_SUFFIX):
         return None
-    emails = [m.group(2).lower() for m in SIGNOFF.finditer(message or "")]
-    if not emails:
+    signoffs = [(m.group(1).strip().lower(), m.group(2).lower())
+                for m in SIGNOFF.finditer(message or "")]
+    if not signoffs:
         return "no Signed-off-by line"
-    if author not in emails and (not committer or committer not in emails):
-        return f"Signed-off-by does not name the author e-mail <{author_email}>"
-    return None
+    emails = [email for _, email in signoffs]
+    if author in emails or (committer and committer in emails):
+        return None
+    name = " ".join((author_name or "").split()).lower()
+    if author.endswith(NOREPLY_SUFFIX) and name and any(
+            " ".join(n.split()) == name for n, _ in signoffs):
+        return None
+    return f"Signed-off-by does not name the author e-mail <{author_email}>"
 
 
 def _git(*args: str) -> str:
@@ -48,9 +59,9 @@ def main(argv: List[str]) -> int:
     shas = _git("rev-list", "--no-merges", f"{base}..{head}").split()
     failed = []
     for sha in shas:
-        email, committer = _git("log", "-1", "--format=%ae%n%ce", sha).splitlines()[:2]
+        email, committer, name = _git("log", "-1", "--format=%ae%n%ce%n%an", sha).splitlines()[:3]
         body = _git("log", "-1", "--format=%B", sha)
-        why = refusal(email, body, committer)
+        why = refusal(email, body, committer, name)
         if why:
             subject = body.splitlines()[0] if body else ""
             failed.append(f"  {sha[:10]} {subject[:60]}: {why}")

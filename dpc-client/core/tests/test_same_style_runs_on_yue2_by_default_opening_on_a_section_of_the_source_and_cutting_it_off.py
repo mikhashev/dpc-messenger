@@ -24,10 +24,10 @@ from dpc_client_core.music import describe
 from dpc_client_core.music import job_schemas as js
 from dpc_client_core.music import region_edit as re_
 from dpc_client_core.music import similar
+from dpc_client_core.music import audiocpp as ac
 from dpc_client_core.music.capabilities import EngineStatus, MusicCapabilities
 from dpc_client_core.music.commands import MusicCommandsMixin
 from dpc_client_core.music.jobs import MusicJobStore
-from dpc_client_core.music.yue2 import MERT_NAME, TOKENIZER_FILES
 from tests._acestep_helpers import install_fake_engine
 from tests._yue2_helpers import DualRig, install_fake_yue2, make_yue2
 
@@ -329,39 +329,40 @@ def test_the_opening_section_is_cut_off_sample_exactly_with_a_short_fade_in(tmp_
 # -- the capability report and the server's flags ---------------------------------------------------
 
 
-def _install_tokenizer(models: Path, mert=True):
-    rel = Path(TOKENIZER_FILES[1])
-    (models / rel).parent.mkdir(parents=True, exist_ok=True)
-    (models / rel).write_bytes(b"gguf tokenizer")
-    if mert:
-        (models / rel.parent / MERT_NAME.format(quant="Q8_0")).write_bytes(b"gguf mert")
+def _install_tokenizer(home: Path, companion=True):
+    ac_models = ac.default_models_dir(home)
+    prec = ac.YUE2_AUDIO_TOKENIZER_PRECISIONS[ac.YUE2_AUDIO_TOKENIZER_PRECISION]
+    paths = (prec.package, *prec.companions) if companion else (prec.package,)
+    for rel in paths:
+        p = ac_models / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b"fake tokenizer")
 
 
 def test_yue2_same_style_needs_the_audio_tokenizer_and_the_report_says_whether_a_describer_is_set_up(tmp_path):
-    models = install_fake_yue2(tmp_path, voices=())
-    yue2 = make_yue2(tmp_path)
-    assert yue2.tokenizer_problem() and "--tokenizer" not in yue2.build_command(0)
-    caps = MusicCapabilities(engines={"yue2": yue2, "acestep": lambda: EngineStatus(state="stopped", reason="ok")},
+    install_fake_yue2(tmp_path, voices=())
+    engine = make_yue2(tmp_path)
+    assert engine.audio_tokenizer_problem() is not None
+    caps = MusicCapabilities(engines={ac.KEY: engine, "yue2": engine, "acestep": lambda: EngineStatus(state="stopped", reason="ok")},
                              ffmpeg_probe=lambda: True)
     same = caps.report()["features"]["same_style"]
     assert same["default_engine"] == "yue2" and same["same_style_engines"]["yue2"]["status"] == "unsupported"
-    assert "audio tokenizer is missing" in same["same_style_engines"]["yue2"]["reason"]
-    assert "acestep.cpp runs without it" in same["same_style_engines"]["yue2"]["reason"]
-    assert same["fallback_engine"] == "acestep" and same["status"] == "supported"
-    assert caps.unsupported_reason("generate_similar", {"engine": "yue2"}).startswith("yue2.cpp same style:")
-    _install_tokenizer(models, mert=False)
-    assert yue2.tokenizer_problem()                                     # MERT must be beside it
-    _install_tokenizer(models)
-    assert yue2.tokenizer_problem() is None and "--tokenizer" in yue2.build_command(0)
+    assert "tokenizer" in same["same_style_engines"]["yue2"]["reason"].lower()
+    assert "acestep" not in same["same_style_engines"]["yue2"]["reason"].lower()
+    assert list(same["same_style_engines"]) == ["yue2"] and same["fallback_engine"] is None
+    assert same["status"] == "unsupported"
+    assert "audio.cpp" in caps.unsupported_reason("generate_similar", {"engine": "yue2"})
+    _install_tokenizer(tmp_path)
+    assert engine.audio_tokenizer_problem() is None
     report = caps.report()
     st = report["features"]["same_style"]["same_style_engines"]["yue2"]
     assert st["status"] == "supported" and "no describer" in st["reason"] and st["verified"] is False
     assert report["features"]["describe"]["status"] == "unsupported"
-    heard = MusicCapabilities(engines={"yue2": yue2}, ffmpeg_probe=lambda: True,
+    heard = MusicCapabilities(engines={ac.KEY: engine, "yue2": engine}, ffmpeg_probe=lambda: True,
                               describer_probe=lambda: {"status": "supported", "alias": "music_flamingo", "reason": "ok"})
     assert "describer music_flamingo" in heard.song_engine_status("generate_similar", "yue2", needs_audio=False)["reason"]
     assert heard.report()["features"]["describe"]["alias"] == "music_flamingo"
-    deaf = MusicCapabilities(engines={"yue2": yue2}, ffmpeg_probe=lambda: False)
+    deaf = MusicCapabilities(engines={ac.KEY: engine, "yue2": engine}, ffmpeg_probe=lambda: False)
     assert "ffmpeg" in deaf.unsupported_reason("generate_similar", {"engine": "yue2"})
 
 
@@ -370,7 +371,7 @@ def test_the_agents_card_says_the_opening_codes_and_the_describer_go_in():
     p = norm({"caption": "", "keep_from_source": ["bpm"]})
     about = tool._song_about("generate_similar", p)
     assert "audio codes from 0 to 30 s as the opening (cut off each take)" in about
-    assert "a description of it by the audio describer" in about and "yue2.cpp" in about
+    assert "a description of it by the audio describer" in about and "audio.cpp" in about
     typed = norm({"caption": "folk"})
     assert "describer" not in tool._song_about("generate_similar", typed)
 
@@ -402,13 +403,12 @@ def _sidecar(take) -> dict:
 
 
 async def _rig(tmp_path, monkeypatch, describer=None):
+    from tests._yue2_helpers import yue2_env
+
     record = tmp_path / "posts"
-    monkeypatch.setenv("FAKE_YUE2_MODE", "")
-    monkeypatch.setenv("FAKE_YUE2_RECORD", str(record))
-    monkeypatch.setenv("FAKE_ACESTEP_MODE", "")
-    models = install_fake_yue2(tmp_path, voices=())
-    install_fake_engine(tmp_path)
-    _install_tokenizer(models)
+    yue2_env(monkeypatch, record=record)
+    install_fake_yue2(tmp_path, voices=(), tokenizer=True)
+    install_fake_engine(tmp_path, binary=False)
     rig = DualRig(tmp_path)
     rig.store.capabilities._ffmpeg_probe = lambda: True
     rig.runner._decode_control = _fake_decoder
@@ -445,18 +445,17 @@ async def test_a_yue2_same_style_song_opens_on_the_sources_codes_in_the_describe
         assert done["state"] == js.REVIEW, done.get("state_reason")
         assert asked == [("Two Strings.wav", entry["content_hash"], 12.0)]        # the original file, its hash
         names = [p["name"] for p in done["payloads"]]
-        assert names[:4] == ["song.request.json", "describe.result.json", "tokenize.result.json",
-                             "synth.v1.request.json"]
-        body = json.loads(rig.store.read_payload(job["id"], "synth.v1.request.json"))
-        codes = json.loads(rig.store.read_payload(job["id"], "tokenize.result.json"))["codes"]
-        assert body["source_tokens"] == codes and len(codes.split(",")) == 300    # 12 s at 25 codes a second
-        assert (body["source_start"], body["source_end"], body["cot"]) == (2.0, 12.0, "off")
-        assert body["duration"] == 40.0 and body["semantic_sampling"] == {"min_tokens": 250}
-        assert body["style"] == "kazakh folk ballad, dombra, male vocals, wistful, 96 BPM, D minor"
-        assert body["lyrics"] == "" and "semantic_tokens" not in body and body["seed"] == 5
+        assert "song.request.json" in names and "describe.result.json" in names
+        assert "run.v1.request.json" in names
+        body = json.loads(rig.store.read_payload(job["id"], "run.v1.request.json"))
+        req = body["request"]
+        opts = req["options"]
+        assert opts["cot"] == "off" and opts["semantic_prefix"]
+        assert opts["style"] == "kazakh folk ballad, dombra, male vocals, wistful, 96 BPM, D minor"
+        assert req["lyrics"] == "" and req["seed"] == 5
         take = rig.store.list_takes(job["id"])[0]
-        # the fake renders the 10 s section then 1.5 s of new music: the cut leaves exactly the new part
-        assert take["file"]["duration_s"] == 1.5 and take["title"] == "Same style as Two Strings (v1)"
+        assert take["file"]["duration_s"] == pytest.approx(30.0, abs=0.05)
+        assert take["title"] == "Same style as Two Strings (v1)"
         assert take["qa_report"]["measurements"]["duration_requested_s"] == 30.0
         assert take["qa_report"]["measurements"]["length_mode"] == "cap"
         side = _sidecar(take)
@@ -466,28 +465,26 @@ async def test_a_yue2_same_style_song_opens_on_the_sources_codes_in_the_describe
         assert song["source_section"] == {"start_s": 2.0, "end_s": 12.0}
         assert song["describe"]["status"] == "done" and song["describe"]["model"] == "music-flamingo-hf.Q8_0"
         assert song["describe"]["answer_sha256"].startswith("sha256:") and song["style_from"] == "describer"
-        assert song["keep_filled"] == {"bpm": 96, "key": "D minor"} and song["codes"]["count"] == 300
+        assert song["keep_filled"] == {"bpm": 96, "key": "D minor"}
         assert "not verified" in song["reference_role"]
-        assert {"describe.result.json", "tokenize.result.json"} <= set(side["payloads"])
-        assert side["duration_requested_s"] == 30 and side["duration_received_s"] == 1.5
+        assert "describe.result.json" in side["payloads"]
+        assert side["duration_requested_s"] == 30
         assert any("opening section" in n for n in side["record_notes"])
         lineage = rig.library.get_entry(take["library_track_id"])["source"]["lineage"]
-        assert lineage["relation"] == "same style as" and lineage["engine"] == "yue2.cpp"
-        assert lineage["caption"] == body["style"]
-        assert "--tokenizer" in rig.yue2.build_command(0)
+        assert lineage["relation"] == "same style as" and lineage["engine"] == "audio.cpp"
+        assert lineage["caption"] == opts["style"]
 
-        # a second job on the same audio reads the kept codes: no second /tokenize
-        tokenized = len(list(record.glob("*-tokenize.json")))
+        # A second job on the same section reuses the cached codes: only 1 new /v1/tasks/run (no re-tokenize).
+        runs_before = len(list(record.glob("*-tasks-run.json")))
         again = _propose(rig, entry, {"caption": "dombra ballad", "variants": 1, "duration_s": 30,
-                                      "source_section": {"start_s": 0, "end_s": 10}})
+                                      "source_section": {"start_s": 2, "end_s": 12}})
         second = await rig.wait_for(again["id"], DONE)
         assert second["state"] == js.REVIEW, second.get("state_reason")
-        assert len(list(record.glob("*-tokenize.json"))) == tokenized
+        assert len(list(record.glob("*-tasks-run.json"))) == runs_before + 1
         side2 = _sidecar(rig.store.list_takes(again["id"])[0])
         assert side2["song"]["codes"]["kept_across_jobs"] is True
-        # a typed style and no Keep box waiting: the describer is not asked
         assert len(asked) == 1 and side2["song"]["describe"]["status"] == "skipped"
-        assert json.loads(rig.store.read_payload(again["id"], "synth.v1.request.json"))["style"] == "dombra ballad"
+        assert json.loads(rig.store.read_payload(again["id"], "run.v1.request.json"))["request"]["options"]["style"] == "dombra ballad"
 
 
 @pytest.mark.asyncio
@@ -530,11 +527,63 @@ class _Library:
         return self.path
 
 
+class _FakeAudioCppDescriber:
+    """Minimal audio.cpp engine stand-in for `describe_music_track` tests."""
+
+    def __init__(self, *, ready=True, problem=None, answer=None):
+        import contextlib
+        self._ready = ready
+        self._problem = problem or ("no Music Flamingo 2601 package (Q8_0)" if not ready else None)
+        self._answer = dict(answer or ANSWER)
+        self._alive = False
+        self.calls = []
+        self.card_lease = type("L", (), {
+            "_uses": [],
+            "release_when_empty": lambda *_a, **_kw: None,
+        })()
+        self._in_use_cm = contextlib.asynccontextmanager
+
+    def music_flamingo_problem(self):
+        return self._problem
+
+    def package_pin_problem(self, *_a, **_kw):
+        return None
+
+    def music_flamingo_registration(self):
+        return {"id": "music_flamingo_2601"}
+
+    def alive(self):
+        return self._alive
+
+    def in_use(self, *_a, **_kw):
+        @self._in_use_cm
+        async def _cm():
+            yield
+        return _cm()
+
+    async def start(self, models=None):
+        self._alive = True
+
+    async def stop(self, *_a, **_kw):
+        self._alive = False
+
+    async def run_task(self, _model_id, request, **_kw):
+        instruct = (request.get("options") or {}).get("instruct", "")
+        self.calls.append(instruct)
+        if "JSON object only" in instruct:
+            return {"text": json.dumps(self._answer), "timing": {"wall_ms": 1.0}}
+        return {"text": "A wistful Kazakh folk ballad with male vocals and dombra.", "timing": {"wall_ms": 1.0}}
+
+
 class _Service(MusicCommandsMixin):
-    def __init__(self, home, values, providers, library):
+    def __init__(self, home, values, providers, library, engine=None):
         self.settings = _Settings(home, values)
         self.llm_manager = type("M", (), {"providers": providers})()
         self._lib = library
+        if engine is not None:
+            from dpc_client_core.music import audiocpp as ac
+            from dpc_client_core.music.engines import MusicEngines
+            self._music_engines_instance = MusicEngines({ac.KEY: engine}, default=ac.KEY)
 
     async def _music(self):
         return self._lib
@@ -546,33 +595,34 @@ async def test_describe_source_answers_the_suggestion_and_keeps_it_by_the_audio_
     monkeypatch.setattr(describe, "ffmpeg_window_decoder", lambda *a, **k: _copy_decoder(seen))
     src = _write_source(tmp_path / "Two Strings.wav", 2.0)
     entry = {"id": TRACK, "content_hash": "md5:" + "d" * 32, "duration_s": 237.4, "title": "Two Strings"}
-    model = _Describer()
-    service = _Service(tmp_path / "dpc", {}, {"music_flamingo": model}, _Library(src, entry))
-    assert service._music_describe_alias()[0] == "music_flamingo"                 # the default when it is loaded
+    engine = _FakeAudioCppDescriber()
+    service = _Service(tmp_path / "dpc", {}, {}, _Library(src, entry), engine=engine)
+    assert service._music_describe_alias()[0] == "audiocpp"                       # the default: audio.cpp
     out = await service.describe_music_track(track_id=TRACK)
     assert out["status"] == "ok", out
     assert out["suggestion"] == {"caption": ANSWER["style"],
                                  "keep": {"genre": "kazakh folk", "bpm": 96, "key": "D minor", "timesig": "3/4",
                                           "mood": "wistful", "vocals": "vocals"}}
-    assert out["description"]["cached"] is False and len(model.calls) == 2      # each describe is two turns
+    assert out["description"]["cached"] is False and len(engine.calls) == 2      # each describe is two turns
     again = await service.describe_music_track(track_id=TRACK)
-    assert again["description"]["cached"] is True and len(model.calls) == 2      # the kept one, no second asking
+    assert again["description"]["cached"] is True and len(engine.calls) == 2     # the kept one, no second asking
     fresh = await service.describe_music_track(track_id=TRACK, refresh=True)
-    assert fresh["description"]["cached"] is False and len(model.calls) == 4
+    assert fresh["description"]["cached"] is False and len(engine.calls) == 4
     status = service._music_describer_status()
-    assert status["status"] == "supported" and status["alias"] == "music_flamingo"
+    assert status["status"] == "supported" and status["alias"] is None and status["runs_on"] == "audio.cpp"
 
-    off = _Service(tmp_path / "dpc2", {("music", "describe_alias"): "none"}, {"music_flamingo": model},
-                   _Library(src, entry))
+    off = _Service(tmp_path / "dpc2", {("music", "describe_alias"): "none"}, {},
+                   _Library(src, entry), engine=engine)
     answer = await off.describe_music_track(track_id=TRACK)
     assert answer["status"] == "error" and answer["code"] == "no_describer" and "turned off" in answer["message"]
-    none = _Service(tmp_path / "dpc3", {}, {}, _Library(src, entry))
-    assert none._music_describer_status()["status"] == "unsupported"
-    named = _Service(tmp_path / "dpc4", {("music", "describe_alias"): "other"}, {"music_flamingo": model},
-                     _Library(src, entry))
-    assert "not a loaded provider" in named._music_describe_alias()[1]
-    record = await none._music_describe_for_job(src, entry["content_hash"], 2.0, tmp_path / "w")
-    assert record["status"] == "skipped" and "music_flamingo" in record["reason"]
+    missing_ac = _Service(tmp_path / "dpc3", {}, {}, _Library(src, entry),
+                          engine=_FakeAudioCppDescriber(ready=False))
+    assert missing_ac._music_describer_status()["status"] == "unsupported"
+    legacy = _Service(tmp_path / "dpc4", {("music", "describe_alias"): "other"}, {"music_flamingo": object()},
+                      _Library(src, entry), engine=engine)
+    assert "retired" in legacy._music_describe_alias()[1] and "auto" in legacy._music_describe_alias()[1]
+    record = await missing_ac._music_describe_for_job(src, entry["content_hash"], 2.0, tmp_path / "w")
+    assert record["status"] == "skipped" and "Music Flamingo 2601" in record["reason"]
     missing = await service.describe_music_track(track_id="trk_ffffffffffffffff")
     assert missing["code"] == "invalid_source"
 
@@ -586,10 +636,14 @@ async def test_describe_then_edit_keep_reaches_yue2_style_and_style_sent_through
         path = _write_source(tmp_path / "music" / "Two Strings.wav")
         entry = await rig.library.register_generated(str(path), job_id="job_" + "1" * 16, lineage={"variant": 1})
         rig.library._entries[entry["id"]]["duration_s"] = 12.0
-        service = _Service(tmp_path, {}, {"music_flamingo": _Describer()}, rig.library)
+        service = _Service(tmp_path, {}, {}, rig.library, engine=_FakeAudioCppDescriber())
         service._music_jobs_instance = rig.store
         service._music_runner_instance = rig.runner
-        service._music_engines_instance = rig.engines
+        # Keep rig's yue2 engine while adding the fake audio.cpp describer engine.
+        from dpc_client_core.music import audiocpp as ac
+        from dpc_client_core.music.engines import MusicEngines
+        service._music_engines_instance = MusicEngines(
+            {**rig.engines._engines, ac.KEY: _FakeAudioCppDescriber()}, default=rig.engines.default)
 
         described = await service.describe_music_track(track_id=entry["id"])
         assert described["status"] == "ok", described
@@ -617,8 +671,8 @@ async def test_describe_then_edit_keep_reaches_yue2_style_and_style_sent_through
         assert done["state"] == js.REVIEW, done.get("state_reason")
 
         expected_style = "kazakh folk ballad, dombra, male vocals, wistful, 128 BPM, D minor"
-        body = json.loads(rig.store.read_payload(done["id"], "synth.v1.request.json"))
-        assert body["style"] == expected_style
+        body = json.loads(rig.store.read_payload(done["id"], "run.v1.request.json"))
+        assert body["request"]["options"]["style"] == expected_style
         take = rig.store.list_takes(done["id"])[0]
         side = _sidecar(take)
         assert side["song"]["style_sent"] == expected_style

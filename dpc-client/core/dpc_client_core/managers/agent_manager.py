@@ -22,7 +22,7 @@ import sys
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from ..dpc_agent.agent import DpcAgent, AgentConfig, TELEGRAM_OWNER_MESSAGE_SOURCE
-from ..dpc_agent.loop import stop_note_text, without_tag_calls
+from ..dpc_agent.loop import research_limit_rounds, stop_note_text, without_tag_calls
 from ..dpc_agent.run_gate import RunGate, StoppedWhileWaiting, _RUN_GATES, get_run_gate, hold, turn_title  # noqa: F401
 from ..providers.base import ModelNotCachedError
 from .llama_server_supervisor import leave_card_queue, runs_on_a_local_engine
@@ -265,6 +265,7 @@ class DpcAgentManager:
         agent_config = AgentConfig(
             budget_usd=self.config.get("budget_usd"),
             max_rounds=self.config.get("max_rounds", 200),
+            research_limit_rounds=research_limit_rounds(self.config),
             enable_task_queue=False,
             **self._billing_kwargs(),
         )
@@ -458,6 +459,7 @@ class DpcAgentManager:
         agent_config = AgentConfig(
             budget_usd=self.config.get("budget_usd"),
             max_rounds=self.config.get("max_rounds", 200),
+            research_limit_rounds=research_limit_rounds(self.config),
             enable_task_queue=self.config.get("enable_task_queue", True),
             **self._billing_kwargs(),
             embedding_model=_mem_cfg_for_agent.embedding_model,
@@ -1569,7 +1571,8 @@ class DpcAgentManager:
         image_base64: Optional[str] = None,
         image_mime: str = "image/png",
         image_caption: Optional[str] = None,
-        # Attachment metadata for the history record (the image itself travels in image_base64)
+        images: Optional[List[Dict[str, Any]]] = None,
+        # Attachment metadata for the history record (the image itself travels in image_base64/images)
         attachments: Optional[List[Dict[str, Any]]] = None,
         # Phase 3: Per-agent provider selection
         agent_llm_provider: Optional[str] = None,
@@ -1759,6 +1762,7 @@ class DpcAgentManager:
                     image_base64=image_base64,
                     image_mime=image_mime,
                     image_caption=image_caption,
+                    images=images,
                     reply_telegram_chat_id=telegram_chat_id,
                     message_source=message_source,
                     sender_node_id=sender_node_id,
@@ -2411,6 +2415,12 @@ class DpcAgentManager:
             self._agent.set_compute_host(new_config.get("compute_host", ""))
         for alias, cached in getattr(self, "_agents", {}).items():
             cached.set_compute_host(self._host_of_alias(alias))
+        # The limit reaches the next turn of every agent object this manager holds.
+        limit = research_limit_rounds(new_config)
+        for held in {id(a): a for a in [self._agent, *getattr(self, "_agents", {}).values()]
+                     if a is not None}.values():
+            if getattr(held, "config", None) is not None:
+                held.config.research_limit_rounds = limit
         for conversation_id, monitor in self._agent_monitors.items():
             self._set_monitor_window(conversation_id, monitor)
         return self._resolve_context_window()

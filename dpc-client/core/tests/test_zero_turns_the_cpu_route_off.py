@@ -97,7 +97,7 @@ class TestTheRoute:
         assert p.last_route["route"] == "line"
         assert p.last_route["why"].startswith(f"CPU route off: {key} is 0")
         assert any(f"CPU route off: {key} is 0" in r.getMessage() for r in caplog.records)
-        assert twin.ran == [] and p._cpu_twin is twin and not twin.model_loaded
+        assert twin.ran == [] and p._cpu_twin is twin and not twin.is_model_loaded()
         over.set()
         await asyncio.wait_for(turn, BOUND)
         await nothing_left()
@@ -107,7 +107,7 @@ class TestTheRoute:
         host_ram(monkeypatch, 64_000)
         l12_settings(monkeypatch, cpu_max_s=0)
         p = gpu_whisper(monkeypatch)
-        assert await asyncio.wait_for(transcribe_with_route(p, "f", **ask(p, 30.0)), BOUND) == {"text": "f"}
+        assert (await asyncio.wait_for(transcribe_with_route(p, "f", **ask(p, 30.0)), BOUND))["text"] == "f"
         assert p.last_route["route"] == "gpu"
         await nothing_left()
 

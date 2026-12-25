@@ -9,13 +9,11 @@ a name run whichever command asked for it. Every byte here is served by a fake
 `requests.get`; nothing reaches the network.
 """
 
-import asyncio
 import hashlib
 import io
 import json
 import logging
 import os
-import threading
 import zipfile
 from pathlib import Path
 from types import SimpleNamespace
@@ -368,59 +366,3 @@ def test_extraction_is_reported_in_the_log(world, caplog, capsys):
     assert (console.out, console.err) == ("", "")
 
 
-# --- 5. one download per name, whichever command asked ---------------------------
-
-
-class _FakeLocalApi:
-    def __init__(self):
-        self.events = []
-
-    async def broadcast_event(self, name, payload):
-        self.events.append((name, payload))
-
-
-def test_the_older_whisper_command_is_refused_while_download_model_fetches_the_same_model(tmp_path, monkeypatch):
-    from dpc_client_core import model_download_service as mds
-    from dpc_client_core.model_download_service import ModelDownloadService
-    from dpc_client_core.settings import Settings
-    from dpc_client_core.voice_service import VoiceService
-
-    monkeypatch.setattr(mds, "model_size_bytes", lambda name, revision=None: (None, None))
-    monkeypatch.setattr(mds, "hf_cache_path", lambda: str(tmp_path / "hub"))
-    started = threading.Event()
-    release = threading.Event()
-    calls = []
-
-    class _Whisper:
-        alias = "my_whisper"
-        config = {"type": "local_whisper", "model": "openai/whisper-tiny"}
-
-        async def download_model_async(self, progress_callback=None):
-            calls.append(1)
-            started.set()
-            await asyncio.to_thread(release.wait, 5)
-            return {"success": True, "model_name": "openai/whisper-tiny", "message": "ok"}
-
-    llm = SimpleNamespace(providers={"my_whisper": _Whisper()})
-    local_api = _FakeLocalApi()
-    service = ModelDownloadService(llm_manager=llm, settings=Settings(tmp_path), local_api=local_api)
-    voice = VoiceService(llm_manager=llm, settings=Settings(tmp_path), local_api=local_api,
-                         model_download_service=service)
-
-    async def run():
-        first = asyncio.create_task(service.download_model("openai/whisper-tiny", "my_whisper"))
-        while not started.is_set():
-            await asyncio.sleep(0.01)
-        second = await voice.download_whisper_model("my_whisper")
-        release.set()
-        first_result = await first
-        third = await voice.download_whisper_model("my_whisper")
-        return first_result, second, third
-
-    first, second, third = asyncio.run(run())
-
-    assert first["status"] == "success"
-    assert second == {"status": "error", "error": "'openai/whisper-tiny' is already being downloaded"}
-    assert third["status"] == "success"  # the guard was released
-    assert calls == [1, 1]
-    assert "openai/whisper-tiny" not in service._in_flight

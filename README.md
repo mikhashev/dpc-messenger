@@ -1,6 +1,6 @@
 # D-PC Messenger: Privacy-First Platform for Human-AI Co-Evolution
 
-> **Status:** Alpha | **License:** Multi-License (GPL/LGPL/AGPL/CC0) | **Version:** 0.31.1
+> **Status:** Alpha | **License:** Multi-License (GPL/LGPL/AGPL/CC0) | **Version:** 0.32.0
 > **Runs on:** Windows | Linux | macOS
 
 ---
@@ -32,7 +32,7 @@ Your team connects directly — no servers, no cloud, peer-to-peer. Humans and A
 
 **Two ways to take it:** take the ideas — Personal Context Technology, Protocol 13, knowledge commits, the context firewall — and build them your own way, or run the whole of it and develop inside it. Both are what this is published for. Terms differ by component — specs are CC0, the protocol library LGPL v3, the client GPL v3; see [LICENSING.md](./LICENSING.md). There is no growth metric behind it: what counts is that someone took something and made it theirs.
 
-**[Read the full vision →](./VISION.md)** | **[Roadmap →](./ROADMAP.md)** | **[Quick Start →](./QUICK_START.md)** | **[Glossary →](./docs/GLOSSARY.md)** | **[Documentation →](./docs/)**
+**[Read the full vision →](./VISION.md)** | **[Roadmap →](./ROADMAP.md)** | **[Quick Start →](./QUICK_START.md)** | **[Working on a project →](./docs/TEAM_WORKFLOW.md)** | **[Glossary →](./docs/GLOSSARY.md)** | **[Documentation →](./docs/)**
 
 ---
 
@@ -131,7 +131,8 @@ Built with:
 
 - **App:** [Tauri](https://tauri.app/), [Svelte](https://svelte.dev/), [FastAPI](https://fastapi.tiangolo.com/) (Hub), [aiortc](https://github.com/aiortc/aiortc) (WebRTC)
 - **Local inference:** [llama.cpp](https://github.com/ggml-org/llama.cpp), [Strata](https://github.com/Niko1221/Strata), [Ollama](https://ollama.ai/)
-- **Media:** [ComfyUI](https://github.com/Comfy-Org/ComfyUI), [Whisper](https://github.com/openai/whisper), [yue2.cpp](https://github.com/ServeurpersoCom/yue2.cpp), [acestep.cpp](https://github.com/ServeurpersoCom/acestep.cpp)
+- **Media:** [ComfyUI](https://github.com/Comfy-Org/ComfyUI), [Whisper](https://github.com/openai/whisper)
+- **Music on audio.cpp:** [audio.cpp](https://github.com/0xShug0/audio.cpp) runs YuE2, [ACE Music](https://acemusic.ai) V1 Flash (under the ACE Music v1 Flash Community License), and ACE-Step 1.5 Turbo (MIT)
 - **Memory and retrieval:** [FAISS](https://github.com/facebookresearch/faiss), [BGE-M3](https://huggingface.co/BAAI/bge-m3), [GLiNER](https://github.com/urchade/GLiNER), [Grafeo](https://github.com/GrafeoDB/grafeo)
 - **Agent:** [Ouroboros](https://github.com/razzant/ouroboros), [Memento-Skills](https://github.com/Memento-Teams/Memento-Skills), [sgr-agent-core](https://github.com/vamplabAI/sgr-agent-core), [EvoLib](https://github.com/microsoft/EvoLib), [Camoufox](https://github.com/daijro/camoufox) with [Playwright](https://playwright.dev/)
 

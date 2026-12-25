@@ -18,7 +18,10 @@ stays `queued` with `state_reason` "waiting for the card: X holds it" (SPEC §5,
 decision 32).
 
 **`generate_from_text` engines** (SPEC §12 decision 40, Mike #198 2026-11-21: YuE2 is the
-default engine). `params.engine` is `"yue2"` (the default) or `"acestep"`. Records written
+default engine). `params.engine` is `"yue2"` (the default), `"acestep"` or `"acemusic"` (ACE Music
+V1 Flash on the audio.cpp server, ADR-058 decision 4; text to music only, no song job type runs on
+it, and it is never `[music] default_engine`, which also names the song jobs' engine:
+`DEFAULT_ENGINE_CHOICES`). Records written
 before 2026-11-21 carry the constant `"ace-step-1.5:text2music"` (`LEGACY_ACESTEP_ENGINE`),
 which still loads and means acestep; a record with no `engine` at all is read as acestep
 too, since every job before YuE2 ran there. The stored value is kept verbatim (the store
@@ -30,14 +33,17 @@ converts to FLAC.
 
 - acestep (SPEC §12 decisions 33-34): duration 10-600 s (default 120), ACE-Step turbo Q8,
   8 steps.
+- acemusic (ADR-058 decision 4): duration 10-600 s (default 120; audio.cpp takes 0.08-600 s and the model
+  "can end earlier", docs/models/ace_music.md), one `/v1/tasks/run` per variant with seed `seed + i`;
+  `vocal_language` as on acestep (audio.cpp's `language`; left out, the model's plan and its language
+  classifier choose); the yue2 keys are refused.
 - yue2 [P]: `duration_s` is a cap, not a length: the model ends the song on its own, and a
   30 s cap gave an intro without vocals in the trial, so the default is 180 s, from 30 to
-  360 (the engine's own ceiling). `backbone` `stock` (default) or `rs-tw`; `cot` `full`
+  360 (the engine's own ceiling). `backbone` `stock` (default; `rs-tw` was retired for new jobs); `cot` `full`
   (default), `melody` or `off`; `adapters` `[{name, music, sound}]`, at most 4, each
   strength 0-2, default music 0.45 / sound 0.35 (Ruach's voice README); `{name, scale}` is
-  short for both halves at `scale`. yue2.cpp takes one strength per adapter file, so DPC
-  splits a two-half adapter into a music (AR) and a sound (NAR) file and stacks both
-  (`music/yue2.py`). Whether a named adapter exists
+  short for both halves at `scale`. audio.cpp takes one AR and one NAR adapter per session
+  (`music/yue2_adapters.py`). Whether a named adapter exists
   is the capabilities' check at propose time (`MusicCapabilities.check_params`), since it
   depends on the files present. Batch 1 per variant (the CUDA flash-attention mask bug at
   batch > 1 in ggml ef4555b7): variant i runs alone with seed and lm_seed `seed + i`.
@@ -103,14 +109,16 @@ record without them is valid against both shapes:
   beside `model`, `runtime` and `rubric`, and `model`/`runtime` are null while no judge ran;
   `scores` and `confidence` are null unless the judge is `done`; `stage1` is the stage-1
   summary (`qa.qa_summary`); `lyrics_wer` the advisory WER entry (`status` measured or
-  not_measured, never a gate); `caveat` the line the UI shows; `assembled_at`. QC never accepts
-  or rejects a take: no key here is a decision.
+  not_measured, never a gate); `lyrics_heard` the share of the job's lyric words Whisper heard in
+  a same-style take on YuE2 (`status` measured or not_measured; `value` 0-1; the takes of such a
+  job are ranked by it, Mike's call, DPC Project team chat 410, 2026-12-17); `caveat` the line the UI
+  shows; `assembled_at`. QC never accepts or rejects a take: no key here is a decision.
 - `mp.take/1`: `loudness`, `{lufs_i, lra, true_peak_dbtp, measured_by, measured_at}` or
   null: the ffmpeg ebur128 measurement the level-matched A/B needs (decision 37,
   `loudness.py`). It is not `qa`, because a loudness-only record is not a valid `mp.qa/1`
   (every field required, no extras). Advisory, never a gate (decision 29).
-- `mp.take/1`: `engine` (the engine id that made it, `yue2.cpp` or `acestep.cpp`) and
-  `lm_seed` (the seed of the token draw, which yue2.cpp takes apart from the noise seed),
+- `mp.take/1`: `engine` (the engine id that made it: `audio.cpp`, or `yue2.cpp` / `acestep.cpp` in older takes) and
+  `lm_seed` (the seed of the token draw, which yue2.cpp took apart from the noise seed),
   both optional, so takes written before 2026-11-21 still load.
 """
 
@@ -119,7 +127,7 @@ from __future__ import annotations
 import json
 import math
 import re
-from typing import Any, Dict, Iterable, List, Mapping, Optional
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
 
 from .schemas import SchemaError
 
@@ -132,12 +140,15 @@ TAKE_ID_RE = re.compile(r"^tak_[0-9a-f]{16}$")
 
 JOB_TYPES = (
     "edit", "generate_similar", "cover", "generate_from_lyrics", "transcribe", "qc",
-    "generate_from_melody", "voice_clone", "generate_from_text",
+    "generate_from_melody", "voice_clone", "generate_from_text", "separate_vocals",
 )
 GENERATE_FROM_TEXT = "generate_from_text"
+SEPARATE_VOCALS = "separate_vocals"
 # Job types whose results are new-track takes chosen by the person's A/B (SPEC §5).
 NEW_TRACK_TYPES = ("generate_similar", "generate_from_lyrics", "cover", "generate_from_melody",
-                   "voice_clone", "generate_from_text")
+                   "voice_clone", "generate_from_text", "separate_vocals")
+STEM_VOCAL, STEM_ACCOMPANIMENT = "vocal", "accompaniment"
+STEMS = (STEM_VOCAL, STEM_ACCOMPANIMENT)
 
 QUEUED, RUNNING, REVIEW = "queued", "running", "review"
 ACCEPTED, REJECTED, FAILED, CANCELLED, UNSUPPORTED = "accepted", "rejected", "failed", "cancelled", "unsupported"
@@ -185,11 +196,18 @@ MAX_REASON_TEXT = 2000
 
 # generate_from_text engines (SPEC §12 decision 40).
 ENGINE_YUE2, ENGINE_ACESTEP = "yue2", "acestep"
-FROM_TEXT_ENGINES = (ENGINE_YUE2, ENGINE_ACESTEP)
+# ACE Music V1 Flash on the audio.cpp server (ADR-058 decision 4, music/audiocpp.py): text to music only.
+ENGINE_ACEMUSIC = "acemusic"
+FROM_TEXT_ENGINES = (ENGINE_YUE2, ENGINE_ACESTEP, ENGINE_ACEMUSIC)
 DEFAULT_FROM_TEXT_ENGINE = ENGINE_YUE2             # Mike #198, 2026-11-21
 LEGACY_ACESTEP_ENGINE = "ace-step-1.5:text2music"  # the one value before 2026-11-21
 FROM_TEXT_ENGINE = LEGACY_ACESTEP_ENGINE           # the old name, kept for callers
-ENGINE_IDS = {ENGINE_YUE2: "yue2.cpp", ENGINE_ACESTEP: "acestep.cpp"}
+ENGINE_IDS = {ENGINE_YUE2: "audio.cpp", ENGINE_ACESTEP: "audio.cpp", ENGINE_ACEMUSIC: "audio.cpp"}
+
+# The words a capability report's `runs_on*` field takes for the program that does the work (one vocabulary:
+# `engines.acestep.runs_on_by_job[job].engine`, `features.describe.runs_on`).
+RUNS_ON_AUDIOCPP = "audio.cpp"
+RUNS_ON_ENGINES = (RUNS_ON_AUDIOCPP,)
 
 # Both engines.
 VARIANTS_MIN, VARIANTS_MAX, VARIANTS_DEFAULT = 1, 4, 2
@@ -215,15 +233,32 @@ ACESTEP_VOCAL_LANGUAGES = (
     "sv", "sw", "ta", "te", "th", "tl", "tr", "uk", "ur", "vi", "yue", "zh", VOCAL_LANGUAGE_UNKNOWN,
 )
 
+# ACE Music on audio.cpp: the model takes 0.08-600 s (model_specs/ace_music.json `duration_sec`); DPC's floor is
+# acestep's, so a take is long enough for the length gate to judge (qa.LENGTH_CAP_MIN_S).
+ACEMUSIC_DURATION_MIN_S, ACEMUSIC_DURATION_MAX_S, ACEMUSIC_DURATION_DEFAULT_S = 10, 600, 120
+# Its caption and lyrics share one prompt of at most 4096 characters with their headings; an empty lyrics is
+# `[Instrumental]` there (src/models/ace_music/session.cpp `plan_song`).
+ACEMUSIC_PROMPT_MAX_CHARS = 4096
+
+
+def acemusic_prompt_chars(style: str, lyrics: Optional[str]) -> int:
+    """The length of ACE Music's prompt for this style and lyrics, counted as audio.cpp counts it (code points)."""
+    return len("# Caption\n" + style + "\n\n# Lyric\n" + (lyrics or "[Instrumental]") + "\n")
+
 # yue2.cpp [P] (decision 40): the duration is a cap.
 YUE2_DURATION_MIN_S, YUE2_DURATION_MAX_S, YUE2_DURATION_DEFAULT_S = 30, 360, 180
-YUE2_BACKBONES = ("stock", "rs-tw")
+# The backbones YuE2 runs on audio.cpp (`music/audiocpp.py` YUE2_PRECISIONS): `stock` (3B, with adapters) and
+# RS-FTW (4.6B, no adapters; `check_audiocpp_backbone`).
+YUE2_STOCK = "stock"
+LEGACY_YUE2_BACKBONES = ("rs-tw",)   # historical: accepted only when reading stored jobs/takes from disk
+YUE2_AUDIOCPP_BACKBONES = ("rs-ftw-4.6b-v2", "rs-ftw-4.6b")
+YUE2_BACKBONES = (YUE2_STOCK,) + YUE2_AUDIOCPP_BACKBONES
 YUE2_BACKBONE_DEFAULT = "stock"
 YUE2_COT_MODES = ("full", "melody", "off")
 YUE2_COT_DEFAULT = "full"
 YUE2_STEPS = 32
 YUE2_PEAK_CLIP = 10
-YUE2_ADAPTERS_MAX = 4
+YUE2_ADAPTERS_MAX = 2
 # The lyrics and the style of a text job together, in UTF-8 bytes. Both go into the engine request
 # that is written to disk before it is sent (`jobs.MAX_PAYLOAD_BYTES`, 8 MiB); JSON turns a control
 # character into six bytes, so a text under this bound always fits (6 x 1 MiB is under 8 MiB). A real
@@ -235,14 +270,26 @@ YUE2_ADAPTER_SCALE_MIN, YUE2_ADAPTER_SCALE_MAX = 0.0, 2.0
 YUE2_ADAPTER_MUSIC_DEFAULT = 0.45
 YUE2_ADAPTER_SOUND_DEFAULT = 0.35
 YUE2_ADAPTER_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._ -]{0,127}$")
-# The short-cap estimate (the trial: six sung lines needed about 70 s; a 30 s cap was all
-# intro). An estimate for a warning, never a refusal.
-YUE2_SECONDS_PER_LINE = 10.0
-YUE2_INTRO_S = 20.0
+# The short-cap estimate. An estimate for a warning, never a refusal, kept a little long rather than short.
+# Measured 2026-12-21 on the synced lyrics and take lengths DPC stored for YuE2 takes from text: a take that
+# ended by itself needed 4.5-8.6 s per sung line in all (its length over its sung lines, intro and tail
+# included; yue2.cpp 4.5-8.6, audio.cpp 6.7-7.0), and the audio.cpp job that reached its cap (two takes) had
+# its sung lines 7.7-7.9 s apart (median) after a 22-23 s intro. The pace is the largest of those paces, 7.9 s,
+# rounded up to 8 s; the intro is the largest first-line start measured, 22.9 s, rounded up to 5 s. Before:
+# 10 s and 20 s (the first trial, six lines in about 70 s). A text of many short lines ends sooner than this
+# says (49 lines took 235 s); a text of long lines does not.
+YUE2_SECONDS_PER_LINE = 8.0
+YUE2_INTRO_S = 25.0
+# Upper-bound GPU ETA pair (for `music_expected_s` / "up to N s on the GPU"), kept conservative so
+# the displayed bound stays above the largest measured pace (8.6 s per sung line including intro and
+# tail). The short-cap cut-off warning keeps the measured (8, 25) pair above.
+YUE2_ETA_SECONDS_PER_LINE = 10.0
+YUE2_ETA_INTRO_S = 20.0
 
 DURATION_LIMITS = {
     ENGINE_ACESTEP: (DURATION_MIN_S, DURATION_MAX_S, DURATION_DEFAULT_S),
     ENGINE_YUE2: (YUE2_DURATION_MIN_S, YUE2_DURATION_MAX_S, YUE2_DURATION_DEFAULT_S),
+    ENGINE_ACEMUSIC: (ACEMUSIC_DURATION_MIN_S, ACEMUSIC_DURATION_MAX_S, ACEMUSIC_DURATION_DEFAULT_S),
 }
 
 _PARAMS_FROM_TEXT_KEYS = ("lyrics", "style", "variants", "duration_s", "seed", "lyrics_prep", "engine",
@@ -285,7 +332,7 @@ SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 
 _TAKE_REQUIRED = ("schema", "id", "kind", "job_id", "track_id", "base_version_id", "region", "file", "qa", "decision")
 _TAKE_KEYS = set(_TAKE_REQUIRED) | {
-    "variant", "source_track_id", "title", "qc", "simulated", "created_at",
+    "variant", "source_track_id", "title", "qc", "simulated", "created_at", "stem",
     # extensions, see the module docstring
     "seed", "synth_batch_size", "synth_batch_index", "payload", "duration_requested_s",
     "library_track_id", "reason_text", "reason_class", "decided_at", "loudness",
@@ -319,11 +366,13 @@ QC_SCORE_KEYS = ("style_match", "mood", "vocal_clarity", "artifacts", "structure
 JUDGE_ABSENT, JUDGE_DONE, JUDGE_FAILED = "absent", "done", "failed"
 JUDGE_STATUSES = (JUDGE_ABSENT, JUDGE_DONE, JUDGE_FAILED)
 _QC_REQUIRED = ("schema", "take_id", "flow", "deterministic", "judge", "scores", "issues", "reasons", "confidence")
-_QC_KEYS = set(_QC_REQUIRED) | {"simulated", "stage1", "lyrics_wer", "caveat", "assembled_at", "last_attempt"}
+_QC_KEYS = set(_QC_REQUIRED) | {"simulated", "stage1", "lyrics_wer", "lyrics_heard", "caveat", "assembled_at",
+                                 "last_attempt"}
 _QC_ATTEMPT_KEYS = {"status", "error", "at", "alias"}
 _QC_JUDGE_KEYS = {"status", "model", "runtime", "rubric", "alias", "error", "judged_at"}
 _QC_ISSUE_KEYS = {"t_start", "t_end", "kind", "note", "expected_pronunciation"}
 _QC_WER_KEYS = {"status", "value", "raw", "reason", "advisory", "transcription"}
+_QC_HEARD_KEYS = {"status", "value", "heard", "total", "reason", "advisory", "transcription"}
 
 
 class ParamsError(ValueError):
@@ -550,7 +599,7 @@ def _check_range(schema: str, value: Any, where: str) -> None:
 
 
 def engine_of(params: Any) -> str:
-    """The engine word (`yue2` or `acestep`) of a `generate_from_text` job's params. The
+    """The engine word (`yue2`, `acestep` or `acemusic`) of a `generate_from_text` job's params. The
     legacy constant and a missing `engine` (a record from before YuE2) are acestep."""
     raw = params.get("engine") if isinstance(params, Mapping) else None
     if raw is None or raw == LEGACY_ACESTEP_ENGINE:
@@ -558,17 +607,73 @@ def engine_of(params: Any) -> str:
     return raw if raw in FROM_TEXT_ENGINES else ENGINE_ACESTEP
 
 
+def duration_is_cap(take: Any, params: Any) -> bool:
+    """Whether a take's `duration_s` was a cap rather than the length asked for: YuE2 ends a song itself, on
+    yue2.cpp (an older take's engine) and on audio.cpp (the take's engine `audio.cpp` in a job whose engine is `yue2`;
+    ACE Music there makes the length asked for). A take that names no engine is taken at the length asked for."""
+    engine = str(take.get("engine") or "") if isinstance(take, Mapping) else ""
+    if engine.startswith("yue2"):
+        return True
+    return engine == "audio.cpp" and isinstance(params, Mapping) and params.get("engine") == ENGINE_YUE2
+
+
 def estimate_yue2_seconds(lyrics: Optional[str]) -> float:
     """About how long YuE2 needs to sing these lyrics: `YUE2_INTRO_S` plus
     `YUE2_SECONDS_PER_LINE` per sung line (section tags such as [verse] and blank lines do
     not count). An instrumental (None) is the intro alone: that is the short-cap warning's figure (an
-    instrumental gets no warning); the queue's ETA for an instrumental counts the nominal length
-    instead (`music_expected_s`). An estimate, never a refusal."""
+    instrumental gets no warning); the queue's ETA uses the conservative upper-bound pair
+    (`estimate_yue2_eta_seconds`) and counts the nominal length for an instrumental (`music_expected_s`).
+    An estimate, never a refusal."""
     if not lyrics:
         return YUE2_INTRO_S
+    return YUE2_INTRO_S + YUE2_SECONDS_PER_LINE * yue2_sung_lines(lyrics)
+
+
+def estimate_yue2_eta_seconds(lyrics: Optional[str]) -> float:
+    """Conservative upper-bound audio length estimate for YuE2 GPU ETA (`music_expected_s`, shown as
+    "up to N s on the GPU"): `YUE2_ETA_INTRO_S` plus `YUE2_ETA_SECONDS_PER_LINE` per sung line."""
+    if not lyrics:
+        return YUE2_ETA_INTRO_S
+    return YUE2_ETA_INTRO_S + YUE2_ETA_SECONDS_PER_LINE * yue2_sung_lines(lyrics)
+
+
+def yue2_sung_lines(lyrics: str) -> int:
+    """How many lines of these lyrics are sung: the non-blank ones that are not a section tag."""
     lines = [ln.strip() for ln in lyrics.splitlines()]
-    sung = [ln for ln in lines if ln and not (ln.startswith("[") and ln.endswith("]"))]
-    return YUE2_INTRO_S + YUE2_SECONDS_PER_LINE * len(sung)
+    return len([ln for ln in lines if ln and not (ln.startswith("[") and ln.endswith("]"))])
+
+
+# The cap that fits a text is asked for in steps of this many seconds (the form's duration field).
+YUE2_CAP_STEP_S = 10
+
+
+def yue2_cap_warning(job_type: str, params: Any) -> Optional[Dict[str, Any]]:
+    """The short-cap warning's figures for a YuE2 job whose lyrics need more than its `duration_s` cap,
+    else None: `{sung_lines, estimate_s, cap_s, cap_that_fits_s}`. YuE2 stops at the cap, so the lines
+    past it are never sung. `cap_that_fits_s` is the estimate rounded up to `YUE2_CAP_STEP_S`, or None
+    when even `YUE2_DURATION_MAX_S` is below it. Only the jobs whose `duration_s` is the song's own
+    length cap are looked at: a song from text, from a track's lyrics and a same-style song (a cover
+    is as long as its source). ACE-Step and ACE Music make the length asked for, so they have no
+    such warning. An estimate, never a refusal (`estimate_yue2_seconds`)."""
+    if job_type not in (GENERATE_FROM_TEXT, GENERATE_FROM_LYRICS, GENERATE_SIMILAR):
+        return None
+    if not isinstance(params, Mapping) or engine_of(params) != ENGINE_YUE2:
+        return None
+    lyrics = params.get("lyrics")
+    if isinstance(lyrics, list):   # a song job's lines (`normalize_params_song`)
+        lyrics = "\n".join(str(x) for x in lyrics)
+    if not isinstance(lyrics, str) or not lyrics.strip():
+        return None
+    try:
+        cap = float(params.get("duration_s") or YUE2_DURATION_DEFAULT_S)
+    except (TypeError, ValueError):
+        return None
+    estimate = estimate_yue2_seconds(lyrics)
+    if estimate <= cap:
+        return None
+    fits = math.ceil(estimate / YUE2_CAP_STEP_S) * YUE2_CAP_STEP_S
+    return {"sung_lines": yue2_sung_lines(lyrics), "estimate_s": estimate, "cap_s": cap,
+            "cap_that_fits_s": fits if fits <= YUE2_DURATION_MAX_S else None}
 
 
 # YuE2's wall time for a song: a fixed overhead plus the audio divided by a rate (ADR-052 L10; slice S4
@@ -596,9 +701,11 @@ def yue2_wall_s(audio_s: float) -> float:
 
 def music_expected_s(params: Any) -> Optional[float]:
     """How long a `generate_from_text` job that has not started will hold the card, in wall seconds,
-    an estimate, or None for unknown (ADR-052 L10, "a job that has not started"): YuE2's text estimate
-    per variant (`estimate_yue2_seconds`, never more than the duration cap, which the song cannot
-    outrun), as wall time by `yue2_wall_s` (a fixed overhead plus the audio over a rate), times the variants.
+    an estimate, or None for unknown (ADR-052 L10, "a job that has not started"): YuE2's upper-bound
+    text estimate per variant (`estimate_yue2_eta_seconds`, the conservative (10, 20) pair so "up to"
+    stays an upper bound, while the short-cap cut-off warning keeps the measured (8, 25) pair in
+    `estimate_yue2_seconds`; never more than the duration cap, which the song cannot outrun), as wall
+    time by `yue2_wall_s` (a fixed overhead plus the audio over a rate), times the variants.
     An instrumental (no lyrics) has no lines to count: its song is the nominal length, the cap the job
     carries (`duration_s`, the form's value, `YUE2_DURATION_DEFAULT_S` = 180 s when absent; the
     instrumental adapter's README says "3-5 minutes"), not the intro alone (Mike, 2026-11-24, group #33).
@@ -613,7 +720,7 @@ def music_expected_s(params: Any) -> Optional[float]:
     lyrics = params.get("lyrics")
     if isinstance(lyrics, list):   # a song job's lines (`normalize_params_song`)
         lyrics = "\n".join(str(x) for x in lyrics)
-    audio_s = min(estimate_yue2_seconds(lyrics), cap) if lyrics else cap
+    audio_s = min(estimate_yue2_eta_seconds(lyrics), cap) if lyrics else cap
     return yue2_wall_s(audio_s) * variants
 
 
@@ -621,7 +728,10 @@ def _normalize_adapters(raw: Any) -> list:
     if not isinstance(raw, list):
         raise ParamsError("adapters", "adapters must be a list of {name, music, sound}")
     if len(raw) > YUE2_ADAPTERS_MAX:
-        raise ParamsError("adapters", f"at most {YUE2_ADAPTERS_MAX} adapters, got {len(raw)}")
+        raise ParamsError(
+            "adapters",
+            f"at most {YUE2_ADAPTERS_MAX} adapters (1 music/AR + 1 sound/NAR on audio.cpp), got {len(raw)}",
+        )
     out, seen = [], set()
     for i, item in enumerate(raw):
         if not isinstance(item, Mapping) or not set(item) <= {"name", "music", "sound", "scale"} \
@@ -650,7 +760,9 @@ def _normalize_adapters(raw: Any) -> list:
 def check_vocal_language(params: Mapping[str, Any], engine: str, instrumental: bool) -> Optional[str]:
     """The person's `vocal_language` of a job, trimmed and lower case, or None when they left it empty (the key is
     then not stored, so a record written before the param still normalizes to itself; `runner.vocal_language_for`
-    says what is sent). acestep.cpp only, one of `ACESTEP_VOCAL_LANGUAGES`; an instrumental takes `unknown` alone."""
+    says what is sent). acestep.cpp and ACE Music only (audio.cpp passes any code through as the model's `language`,
+    src/models/ace_music/lyric_language.cpp), one of `ACESTEP_VOCAL_LANGUAGES`; an instrumental takes `unknown`
+    alone."""
     raw = params.get("vocal_language")
     if raw is None or (_is_str(raw) and not raw.strip()):
         return None
@@ -658,16 +770,17 @@ def check_vocal_language(params: Mapping[str, Any], engine: str, instrumental: b
     if value not in ACESTEP_VOCAL_LANGUAGES:
         raise ParamsError("vocal_language", f"vocal_language must be one of {', '.join(ACESTEP_VOCAL_LANGUAGES)}, "
                                             f"or left out, got {raw!r}")
-    if engine != ENGINE_ACESTEP:
-        raise ParamsError("vocal_language", "vocal_language is an acestep param; yue2.cpp takes no language input "
-                                            "(leave it out, or name engine acestep)")
+    if engine not in (ENGINE_ACESTEP, ENGINE_ACEMUSIC):
+        raise ParamsError("vocal_language", "vocal_language is an acestep or acemusic param; YuE2 on audio.cpp takes no "
+                                            "language input (leave it out, or name engine acestep or acemusic)")
     if instrumental and value != VOCAL_LANGUAGE_UNKNOWN:
         raise ParamsError("vocal_language", "an instrumental has no vocal language; leave vocal_language out")
     return value
 
 
 def normalize_params_from_text(
-    params: Any, *, missing_engine: str = DEFAULT_FROM_TEXT_ENGINE, check_context: bool = True
+    params: Any, *, missing_engine: str = DEFAULT_FROM_TEXT_ENGINE, check_context: bool = True,
+    allow_legacy_backbone: bool = False,
 ) -> Dict[str, Any]:
     """The params of a `generate_from_text` job with the defaults filled in, or
     `ParamsError` naming the first param that breaks a rule.
@@ -676,7 +789,7 @@ def normalize_params_from_text(
     means: the store reads old records with `acestep`), `variants` 2, `duration_s` the
     engine's (yue2 180, acestep 120), `seed` null (the runner draws one), `lyrics_prep` {}
     (the generate dialog fills it); for yue2 also `backbone` `stock`, `cot` `full`,
-    `adapters` []. The yue2 keys are refused on an acestep job, and `vocal_language`
+    `adapters` []. The yue2 keys are refused on an acestep or acemusic job, and `vocal_language`
     (`check_vocal_language`, kept only when given) on a yue2 job. `lyrics` and `style` must
     be given. The lyrics are kept verbatim: nothing is stripped or normalised, so U+0301
     stress marks and the person's line breaks stay. The engine value is kept as given, so
@@ -749,15 +862,20 @@ def normalize_params_from_text(
     if language is not None:
         out["vocal_language"] = language
 
-    if key == ENGINE_ACESTEP:
+    if key in (ENGINE_ACESTEP, ENGINE_ACEMUSIC):
         given = [k for k in _YUE2_ONLY_KEYS if k in params]
         if given:
-            raise ParamsError(given[0], f"{given[0]} is a yue2 param; acestep takes none of "
+            raise ParamsError(given[0], f"{given[0]} is a yue2 param; {key} takes none of "
                                         f"{', '.join(_YUE2_ONLY_KEYS)}")
+        if key == ENGINE_ACEMUSIC and acemusic_prompt_chars(style, lyrics) > ACEMUSIC_PROMPT_MAX_CHARS:
+            raise ParamsError("lyrics", f"ACE Music takes the style and the lyrics together up to "
+                                        f"{ACEMUSIC_PROMPT_MAX_CHARS} characters; these are "
+                                        f"{acemusic_prompt_chars(style, lyrics)}: shorten them")
         return out
 
     backbone = params.get("backbone", YUE2_BACKBONE_DEFAULT)
-    if backbone not in YUE2_BACKBONES:
+    allowed_backbones = YUE2_BACKBONES + LEGACY_YUE2_BACKBONES if allow_legacy_backbone else YUE2_BACKBONES
+    if backbone not in allowed_backbones:
         raise ParamsError("backbone", f"backbone must be one of {', '.join(YUE2_BACKBONES)}, got {backbone!r}")
     out["backbone"] = backbone
     cot = params.get("cot", YUE2_COT_DEFAULT)
@@ -765,6 +883,7 @@ def normalize_params_from_text(
         raise ParamsError("cot", f"cot must be one of {', '.join(YUE2_COT_MODES)}, got {cot!r}")
     out["cot"] = cot
     out["adapters"] = _normalize_adapters(params.get("adapters", []))
+    check_audiocpp_backbone(backbone, adapters=out["adapters"])
     # The context is shared with the frames the cap lets run: the same budget a song job gets
     # (`normalize_params_song`), on the text as the body will carry it. The run checks it again.
     # An instrumental (lyrics null) runs with the adapter's tag as its lyrics (`runner.build_yue2_body`): the door
@@ -799,12 +918,42 @@ def fallback_params_from_text(params: Mapping[str, Any], engine: str) -> Dict[st
 
 GENERATE_SIMILAR, COVER, GENERATE_FROM_LYRICS = "generate_similar", "cover", "generate_from_lyrics"
 SONG_TYPES = (GENERATE_SIMILAR, COVER, GENERATE_FROM_LYRICS)
+# Same style and a song from a track's lyrics are withdrawn from ACE-Step (Mike's call, 2026-12-21: their quality is
+# poor): YuE2 makes them, and it is the default song engine. A cover, a song from text and the region edits stay on
+# ACE-Step. `SONG_ENGINES` is what a stored job record may name (old records stay readable); what the door takes and the
+# report offers is `song_engines_offered`. acestep.cpp is retired; ACE-Step runs on audio.cpp only.
+ACESTEP_WITHDRAWN_SONG_TYPES = (GENERATE_SIMILAR, GENERATE_FROM_LYRICS)
+ACESTEP_WITHDRAWN_WORDS = ("ACE-Step no longer makes a same-style song or a song from a track's lyrics (their quality "
+                           "is poor): YuE2 makes them, and it is the default song engine (engine yue2)")
 SONG_ENGINES = {GENERATE_SIMILAR: (ENGINE_YUE2, ENGINE_ACESTEP), GENERATE_FROM_LYRICS: (ENGINE_YUE2, ENGINE_ACESTEP),
                 COVER: (ENGINE_YUE2, ENGINE_ACESTEP)}
-# Mike 2026-11-26: a cover runs on yue2.cpp's score chain by default; acestep.cpp `cover` is the second choice. The
+
+
+def acestep_withdrawn(job_type: str, engine: Any) -> bool:
+    """Whether `engine` is ACE-Step and `job_type` one it no longer makes (`ACESTEP_WITHDRAWN_SONG_TYPES`)."""
+    return engine == ENGINE_ACESTEP and job_type in ACESTEP_WITHDRAWN_SONG_TYPES
+
+
+def song_engines_offered(job_type: str) -> Tuple[str, ...]:
+    """The engines a new `job_type` job may name: `SONG_ENGINES` less what was withdrawn from it."""
+    return tuple(k for k in SONG_ENGINES[job_type] if not acestep_withdrawn(job_type, k))
+
+
+def refuse_withdrawn_song(job_type: str, params: Any) -> None:
+    """`ParamsError` on `engine` when a new song job names ACE-Step for a type withdrawn from it
+    (`ACESTEP_WITHDRAWN_WORDS`). The door asks it; a stored record is not refused (`check_params_song`)."""
+    if isinstance(params, Mapping) and job_type in SONG_ENGINES and acestep_withdrawn(job_type, params.get("engine")):
+        raise ParamsError("engine", ACESTEP_WITHDRAWN_WORDS)
+
+
+# Mike 2026-11-26: a cover runs on YuE2's score chain by default; ACE-Step's `cover` is the second choice. The
 # same day, for Same style too: "For Cover or Same style add the choice of engine. We have two and YuE2 is the
 # default" (a continuation of a section of the source, music/similar.py; acestep.cpp text2music is the second).
 SONG_DEFAULT_ENGINE = {GENERATE_SIMILAR: ENGINE_YUE2, GENERATE_FROM_LYRICS: ENGINE_YUE2, COVER: ENGINE_YUE2}
+# What `[music] default_engine` may name: it is the song jobs' default engine too (`capabilities.report`), so only an
+# engine every song job type runs on (acemusic runs text to music only, ADR-058 decision 4). A type ACE-Step was
+# withdrawn from (`ACESTEP_WITHDRAWN_SONG_TYPES`) takes `SONG_DEFAULT_ENGINE` when the setting names ACE-Step.
+DEFAULT_ENGINE_CHOICES = tuple(k for k in FROM_TEXT_ENGINES if all(k in v for v in SONG_ENGINES.values()))
 SONG_RELATIONS = {GENERATE_SIMILAR: "same style as", COVER: "cover of",
                   GENERATE_FROM_LYRICS: "new song from the lyrics of"}
 SONG_DEFAULT_LYRICS_MODE = {GENERATE_SIMILAR: "none", GENERATE_FROM_LYRICS: "reuse", COVER: "reuse"}
@@ -819,6 +968,13 @@ COVER_STRENGTH_DEFAULT = 1.0     # acestep.cpp's `audio_cover_strength` default 
 COVER_COT_MODES = ("full", "melody")
 # CC, after Ruach's choice of default (reimplemented, no code copied): the lead melody by default.
 COVER_COT_DEFAULT = "melody"
+# Where a YuE2 cover's vocal line comes from (the owner compares the two, 2026-12-19): SheetSage2's own score, or that
+# score with its Vocal voice written from ROSVOT's notes (`music/rosvot_score.py`). Mike's word, team chat 904, 2026-12-20.
+VOCAL_NOTES_PARAM = "vocal_notes"
+VOCAL_NOTES_SHEETSAGE2 = "sheetsage2"
+VOCAL_NOTES_ROSVOT = "rosvot"
+VOCAL_NOTES_WORDS = (VOCAL_NOTES_SHEETSAGE2, VOCAL_NOTES_ROSVOT)
+VOCAL_NOTES_DEFAULT = VOCAL_NOTES_SHEETSAGE2
 # A cover is as long as its source; each engine's real floor and ceiling, read in its source (ADR-051 B5):
 # acestep.cpp 973517b src/pipeline-synth-ops.cpp:152,316 (1920-sample latent frames at 48 kHz); yue2.cpp
 # e646d52 src/sheetsage.h:1094 (1025 samples at 24 kHz), src/prompt.h:29 and src/generate.h:80 (the context
@@ -877,7 +1033,7 @@ def song_caption_sent(caption: Any, theme: Optional[str]) -> str:
     return f"{text}, lyrics about {theme}" if theme else text
 
 
-# What a yue2.cpp request sends as its lyrics for an Instrumental job that runs the instrumental adapter (its README's
+# What a YuE2 request sends as its lyrics for an Instrumental job that runs the instrumental adapter (its README's
 # bare form: the model picks the structure). One source: `yue2.INSTRUMENTAL_LYRICS` (the request body) and the door's
 # count (`normalize_params_from_text` via `yue2_text_overflow`) both read it, so they cannot drift (follow-up 23,
 # Zcode #214).
@@ -885,7 +1041,7 @@ YUE2_INSTRUMENTAL_LYRICS = "[instrumental]"
 
 
 def song_text_sent(style: str, lyrics: Optional[str]) -> str:
-    """The text part of a yue2.cpp prompt as the run counts it: the style, a newline, the lyrics."""
+    """The text part of a YuE2 prompt as the run counts it: the style, a newline, the lyrics."""
     return style + "\n" + (lyrics or "")
 
 
@@ -895,7 +1051,7 @@ def yue2_context_left(budget: int, prompt_tokens: int) -> int:
 
 
 def yue2_cover_door_max_s(text_bytes: int) -> float:
-    """The longest source a cover on yue2.cpp is taken at the door, with the context shared with the text and
+    """The longest source a cover on YuE2 is taken at the door, with the context shared with the text and
     with a score of `YUE2_SCORE_TOKENS_PER_S` a second (a score is not known before it is transcribed):
     frames (`yue2_cover_frames`) + score + text + the end token fit the context."""
     fixed = YUE2_CONTEXT - 1 - YUE2_FRAME_RATE - 1 - YUE2_PROMPT_FIXED_TOKENS - math.ceil(
@@ -918,7 +1074,7 @@ def yue2_cover_tag_reserve_bytes(source_s: float) -> int:
 
 
 def yue2_song_context(sent_bytes: int, duration_s: float, abc_bytes: int = 0) -> Dict[str, int]:
-    """The context numbers of a yue2.cpp `/synth` whose text is `sent_bytes` and whose `duration` is
+    """The context numbers of a YuE2 request whose text is `sent_bytes` and whose `duration` is
     `duration_s` (the semantic budget the body carries, `yue2_semantic_budget`): `left` is negative when the
     prompt, the budget and the end token do not fit (src/generate.h:77-83)."""
     budget = yue2_semantic_budget({"duration": duration_s})
@@ -928,9 +1084,9 @@ def yue2_song_context(sent_bytes: int, duration_s: float, abc_bytes: int = 0) ->
 
 
 def yue2_text_overflow(style: str, lyrics: Optional[str], duration_s: float) -> Optional[str]:
-    """Why the text of a `generate_from_text` job on yue2.cpp does not fit the context with the frames its
+    """Why the text of a `generate_from_text` job on YuE2 does not fit the context with the frames its
     `duration_s` cap lets run and the end token (no score), or None when it fits. The text counted is the exact
-    text the `/synth` body carries (`song_text_sent` of the style and the lyrics, nothing collapsed); the door
+    text the request carries (`song_text_sent` of the style and the lyrics, nothing collapsed); the door
     (`normalize_params_from_text`) and the run (`runner._yue2_payloads`) both ask this one function (follow-up 22,
     Zcode #211)."""
     sent = len(song_text_sent(style, lyrics).encode("utf-8"))
@@ -939,7 +1095,7 @@ def yue2_text_overflow(style: str, lyrics: Optional[str], duration_s: float) -> 
         return None
     return (f"the style and the lyrics are {sent} bytes as sent, about {room['prompt_tokens_est']} tokens; with the "
             f"{room['budget_tokens']} music positions a {duration_s:g} s cap asks for and the end token that is "
-            f"{-room['left']} over yue2.cpp's {YUE2_CONTEXT}-position context (shorten the lyrics or the cap, or "
+            f"{-room['left']} over YuE2's {YUE2_CONTEXT}-position context (shorten the lyrics or the cap, or "
             "use acestep)")
 
 
@@ -955,16 +1111,21 @@ _SONG_KEYS = ("source_track_id", "source_kind", "source_title", "source_content_
               "keep", "caption", "caption_basis", "source_caption", "lyrics_mode", "lyrics", "lyrics_source",
               "lyrics_theme",
               "reference", "reference_uri", "variants", "duration_s", "engine", "seed", "vocal_language")
-_SONG_COVER_KEYS = ("kept", "melody_source", "cover_strength", "vocal_only", "lyrics_times")
-# Same style on yue2.cpp (Mike 2026-11-26, option 3 "both"): Music Flamingo describes the source and a section of the
-# source's own semantic codes opens the song (yue2.cpp `source_tokens`, `source_start`, `source_end`; e646d52
-# src/pipeline.h:352-411). `source_section` `{start_s, end_s}` is that section, on whole frames (25 a second, the
+_SONG_COVER_KEYS = ("kept", "melody_source", "cover_strength", "vocal_only", "lyrics_times", VOCAL_NOTES_PARAM)
+# Same style on YuE2 (Mike 2026-11-26, option 3 "both"): Music Flamingo describes the source and a section of the
+# source's own semantic codes opens the song (audio.cpp `options.semantic_prefix`). `source_section` `{start_s, end_s}` is that section, on whole frames (25 a second, the
 # engine rounds the bounds to frames), 10 to 60 s long, the source's first 30 s by default. The section opens the
 # take and is rendered in it, and the requested length counts it (the engine's own rule), so the run asks for
 # section + `duration_s` and cuts the section off each take (`similar._same_style_on_yue2`); `duration_s` is the
 # length of the new part. `keep_from_source` names the kept attributes whose value the describer fills (a Keep box
-# checked with no value typed). The section and the target together stay under yue2.cpp's 9000-frame semantic cap.
-_SONG_SIMILAR_YUE2_KEYS = ("source_section", "keep_from_source")
+# checked with no value typed). The section and the target together stay under YuE2's 9000-frame semantic cap.
+# `section_words_first` (Mike's call, DPC Project team chat 410, 2026-12-17; on by default): Whisper's words of the
+# section open the lyrics sent, under a `[verse]` tag, so the model sings the section's own words there and goes on
+# to the job's lines (`similar._section_words`). A record written before the switch has no key, reads as written and
+# runs with it off (`check_params_song`, `similar.section_words_first_of`).
+_SONG_SIMILAR_YUE2_KEYS = ("source_section", "keep_from_source", "section_words_first")
+SECTION_WORDS_FIRST = "section_words_first"
+SECTION_WORDS_FIRST_DEFAULT = True
 SIMILAR_SECTION_MIN_S = 10.0
 SIMILAR_SECTION_MAX_S = 60.0
 SIMILAR_SECTION_DEFAULT_S = 30.0
@@ -1075,13 +1236,13 @@ def _song_lyrics(job_type: str, engine: str, params: Mapping[str, Any]) -> Dict[
         if lines is not None:
             raise ParamsError("lyrics", "lyrics_mode none sends no lyrics; leave lyrics null")
         if job_type == COVER and engine == ENGINE_YUE2:
-            raise SongParamsError("missing_lyrics", "lyrics", "a cover on yue2.cpp sings the source's melody "
+            raise SongParamsError("missing_lyrics", "lyrics", "a cover on YuE2 (audio.cpp) sings the source's melody "
                                   "from its score with the original lyrics: without them it cannot run (a technical "
-                                  "limit; a cover on acestep.cpp works without lyrics)")
+                                  "limit; a cover on ACE-Step (audio.cpp) works without lyrics)")
     elif mode == "reuse" and lines is None:
         if job_type == COVER and engine == ENGINE_YUE2:
-            raise SongParamsError("missing_lyrics", "lyrics", "a cover on yue2.cpp sings the source's melody with its "
-                                  "lyrics, and the track has none stored (a technical limit; a cover on acestep.cpp "
+            raise SongParamsError("missing_lyrics", "lyrics", "a cover on YuE2 (audio.cpp) sings the source's melody with its "
+                                  "lyrics, and the track has none stored (a technical limit; a cover on ACE-Step (audio.cpp) "
                                   "works without lyrics)")
         raise ParamsError("lyrics", "lyrics_mode reuse needs the track's lyrics lines; the track has none stored")
     if mode != "new" and theme is not None:
@@ -1108,10 +1269,10 @@ def _song_duration(job_type: str, engine: str, params: Mapping[str, Any], src_s:
                    text_bytes: int = 0, *, section_s: float = 0.0, check_context: bool = True) -> float:
     dmin, dmax, ddefault = DURATION_LIMITS[engine]
     if section_s:
-        # Same style on yue2.cpp: `duration_s` is the new part, asked for with the section (`_similar_section`).
+        # Same style on YuE2: `duration_s` is the new part, asked for with the section (`_similar_section`).
         return _similar_duration(params, src_s, section_s, dmin)
     if job_type == COVER:
-        # acestep.cpp takes the length from the source (docs/ARCHITECTURE.md, Cover); yue2.cpp is asked for it
+        # ACE-Step takes the length from the source (docs/ARCHITECTURE.md, Cover); YuE2 is asked for it
         # (music/similar.py `yue2_cover_length`).
         if src_s is None:
             raise SongParamsError("track_not_ready", "track_id", "the source's length is not known yet; propose the "
@@ -1130,12 +1291,12 @@ def _song_duration(job_type: str, engine: str, params: Mapping[str, Any], src_s:
         if check_context and engine == ENGINE_YUE2 and ceiling < YUE2_COVER_MIN_S:
             raise SongParamsError("context_exceeded", "lyrics",
                                   f"the caption and the lyrics, with what the run may add (the tempo, section tags), "
-                                  f"are {text_bytes} bytes; with the score a cover on yue2.cpp needs, they leave no "
+                                  f"are {text_bytes} bytes; with the score a cover on YuE2 needs, they leave no "
                                   f"room in its {YUE2_CONTEXT}-position context for the music (shorten the text, or "
                                   "cover on acestep)")
         if src_s > ceiling:
-            why = (f"DPC's {dmax} s bound for acestep.cpp" if engine == ENGINE_ACESTEP else
-                   f"yue2.cpp's {YUE2_CONTEXT}-position context is shared: {YUE2_FRAME_RATE} frames a second of music, "
+            why = (f"DPC's {dmax} s bound for ACE-Step (audio.cpp)" if engine == ENGINE_ACESTEP else
+                   f"YuE2's {YUE2_CONTEXT}-position context is shared: {YUE2_FRAME_RATE} frames a second of music, "
                    f"{YUE2_SCORE_TOKENS_PER_S} tokens a second reserved for the score and about "
                    f"{YUE2_PROMPT_FIXED_TOKENS + math.ceil(text_bytes * YUE2_TEXT_TOKENS_PER_BYTE)} for the text")
             raise SongParamsError("source_too_long", "track_id", f"the source is {src_s:g} s; a cover on "
@@ -1151,7 +1312,7 @@ def _song_duration(job_type: str, engine: str, params: Mapping[str, Any], src_s:
 
 
 def _similar_duration(params: Mapping[str, Any], src_s: Optional[float], section_s: float, dmin: float) -> float:
-    """The new part's length of a same-style song on yue2.cpp: from `dmin` up to what the semantic cap leaves after
+    """The new part's length of a same-style song on YuE2: from `dmin` up to what the semantic cap leaves after
     the section (`SIMILAR_YUE2_MAX_TOTAL_S`); by default the source's length, held to that."""
     dmax = SIMILAR_YUE2_MAX_TOTAL_S - section_s
     fallback = min(max(math.ceil(src_s or 0), dmin), math.floor(dmax))
@@ -1159,7 +1320,7 @@ def _similar_duration(params: Mapping[str, Any], src_s: Optional[float], section
     if not _is_number(duration) or not dmin <= duration <= dmax:
         raise ParamsError("duration_s", f"duration_s (the new part, after the {section_s:g} s section that opens it) "
                                         f"must be from {dmin:g} to {dmax:g} s: the section and the new part together "
-                                        f"stay within yue2.cpp's {SIMILAR_YUE2_MAX_TOTAL_S:g} s, got {duration!r}")
+                                        f"stay within YuE2's {SIMILAR_YUE2_MAX_TOTAL_S:g} s, got {duration!r}")
     return duration
 
 
@@ -1183,7 +1344,7 @@ def _song_cover(engine: str, mode: str, params: Mapping[str, Any]) -> Dict[str, 
 
 
 def _cover_score_choice(params: Mapping[str, Any]) -> Dict[str, Any]:
-    """A yue2 cover's `vocal_only` (the score's Vocal voice alone; with `cot` melody) and `lyrics_times` (each
+    """A yue2 cover's `vocal_notes` (where the Vocal voice comes from: `VOCAL_NOTES_WORDS`, default SheetSage2), `vocal_only` (the score's Vocal voice alone; with `cot` melody) and `lyrics_times` (each
     lyrics line's start in the source, seconds or null, from the track's synced lyrics; the cover matches the
     lyrics' blocks to the score's sections with them, music/cover_score.py)."""
     vocal_only = params.get("vocal_only", False)
@@ -1198,19 +1359,41 @@ def _cover_score_choice(params: Mapping[str, Any]) -> Dict[str, Any]:
                 t is None or (_is_number(t) and t >= 0) for t in times):
             raise ParamsError("lyrics_times", "lyrics_times must be one start time in seconds (or null) per lyrics "
                                               "line, or null")
-    return {"vocal_only": vocal_only, "lyrics_times": times}
+    notes = params.get(VOCAL_NOTES_PARAM, VOCAL_NOTES_DEFAULT)
+    if notes not in VOCAL_NOTES_WORDS:
+        raise ParamsError(VOCAL_NOTES_PARAM, f"{VOCAL_NOTES_PARAM} must be one of {', '.join(VOCAL_NOTES_WORDS)}")
+    return {"vocal_only": vocal_only, "lyrics_times": times, VOCAL_NOTES_PARAM: notes}
 
 
-def _song_yue2(job_type: str, params: Mapping[str, Any]) -> Dict[str, Any]:
+def check_audiocpp_backbone(backbone: str, *, job_type: str = GENERATE_FROM_TEXT, adapters: Any = ()) -> None:
+    """`ParamsError` when a YuE2 job names a backbone audio.cpp runs (`YUE2_AUDIOCPP_BACKBONES`) for what it does not
+    run there yet: a job type other than from text, from lyrics, a cover and same style (a cover takes SheetSage2's
+    score on audio.cpp and uses no adapter; same style takes its codes from the audio tokenizer on audio.cpp), or an
+    adapter (audio.cpp takes one AR and one NAR adapter per session, and the 3B adapters need their layers remapped
+    for RS-FTW's 38)."""
+    if backbone not in YUE2_AUDIOCPP_BACKBONES:
+        return
+    if job_type not in (GENERATE_FROM_TEXT, GENERATE_FROM_LYRICS, COVER, GENERATE_SIMILAR):
+        raise ParamsError("backbone", f"backbone {backbone} runs on audio.cpp, which makes songs from text, from "
+                                      f"lyrics, covers and same-style songs only in this DPC; a {job_type} job on YuE2 "
+                                      f"uses backbone {YUE2_STOCK}")
+    if adapters:
+        raise ParamsError("adapters", f"backbone {backbone} runs on audio.cpp, which takes no adapter in this DPC; "
+                                      f"leave the adapters out, or use backbone {YUE2_STOCK}")
+
+
+def _song_yue2(job_type: str, params: Mapping[str, Any], *, allow_legacy_backbone: bool = False) -> Dict[str, Any]:
     backbone = params.get("backbone", YUE2_BACKBONE_DEFAULT)
-    if backbone not in YUE2_BACKBONES:
+    allowed_backbones = YUE2_BACKBONES + LEGACY_YUE2_BACKBONES if allow_legacy_backbone else YUE2_BACKBONES
+    if backbone not in allowed_backbones:
         raise ParamsError("backbone", f"backbone must be one of {', '.join(YUE2_BACKBONES)}, got {backbone!r}")
+    check_audiocpp_backbone(backbone, job_type=job_type)
     if job_type == GENERATE_SIMILAR:
         # A continuation sent without a score renders without one whatever the mode (e646d52 src/pipeline.h:461-466:
         # a score planned now is not the one the codes follow), so `off` is what runs and the only value taken.
         cot = params.get("cot", "off")
         if cot != "off":
-            raise ParamsError("cot", f"same style on yue2.cpp continues the source's codes with no score: cot is off, "
+            raise ParamsError("cot", f"same style on YuE2 (audio.cpp) continues the source's codes with no score: cot is off, "
                                      f"got {cot!r}")
         return {"backbone": backbone, "cot": cot}
     modes = COVER_COT_MODES if job_type == COVER else YUE2_COT_MODES
@@ -1221,20 +1404,20 @@ def _song_yue2(job_type: str, params: Mapping[str, Any]) -> Dict[str, Any]:
 
 
 def _on_frames(seconds: float) -> float:
-    """Seconds on whole frames of yue2.cpp's 25 a second (the engine rounds a bound to the nearest frame)."""
+    """Seconds on whole frames of YuE2's 25 a second (the engine rounds a bound to the nearest frame)."""
     return round(round(float(seconds) * YUE2_FRAME_RATE) / YUE2_FRAME_RATE, 3)
 
 
 def _similar_section(raw: Any, src_s: Optional[float]) -> Dict[str, float]:
-    """The section of the source that opens a same-style song on yue2.cpp, `{start_s, end_s}` on whole frames:
+    """The section of the source that opens a same-style song on YuE2, `{start_s, end_s}` on whole frames:
     the first `SIMILAR_SECTION_DEFAULT_S` by default, a given one within the source and `SIMILAR_SECTION_MIN_S` to
     `SIMILAR_SECTION_MAX_S` long. `source_too_short` for a source shorter than the shortest section."""
     if src_s is None:
         raise SongParamsError("track_not_ready", "track_id", "the source's length is not known yet; same style on "
-                              "yue2.cpp opens on a section of it once the track is read")
+                              "YuE2 (audio.cpp) opens on a section of it once the track is read")
     if src_s < SIMILAR_SECTION_MIN_S:
-        raise SongParamsError("source_too_short", "track_id", f"the source is {src_s:g} s; same style on yue2.cpp opens "
-                              f"on a section of at least {SIMILAR_SECTION_MIN_S:g} s of it (use acestep)")
+        raise SongParamsError("source_too_short", "track_id", f"the source is {src_s:g} s; same style on YuE2 (audio.cpp) opens "
+                              f"on a section of at least {SIMILAR_SECTION_MIN_S:g} s of it")
     whole = math.floor(src_s * YUE2_FRAME_RATE) / YUE2_FRAME_RATE
     if raw is None:
         return {"start_s": 0.0, "end_s": _on_frames(min(SIMILAR_SECTION_DEFAULT_S, whole))}
@@ -1269,8 +1452,21 @@ def _keep_from_source(raw: Any, keep: Mapping[str, Any]) -> List[str]:
     return [k for k in KEEP_KEYS if k in raw]
 
 
+def _section_words_first(raw: Any) -> bool:
+    """Same style on YuE2's `section_words_first`: true or false, the words `true` / `false` in any case (an
+    agent's tool call may send them as text), `SECTION_WORDS_FIRST_DEFAULT` when left out."""
+    if raw is None:
+        return SECTION_WORDS_FIRST_DEFAULT
+    if isinstance(raw, bool):
+        return raw
+    if _is_str(raw) and raw.strip().lower() in ("true", "false"):
+        return raw.strip().lower() == "true"
+    raise ParamsError(SECTION_WORDS_FIRST, f"{SECTION_WORDS_FIRST} must be true or false, got {raw!r}")
+
+
 def normalize_params_song(job_type: str, params: Any, *, track_id: Optional[str] = None,
-                          source: Optional[Mapping[str, Any]] = None, check_context: bool = True) -> Dict[str, Any]:
+                          source: Optional[Mapping[str, Any]] = None, check_context: bool = True,
+                          allow_legacy_backbone: bool = False) -> Dict[str, Any]:
     """The params of a `generate_similar`, `cover` or `generate_from_lyrics` job with every key filled
     in, or `ParamsError` naming the first param that breaks a rule (`SongParamsError` for
     `missing_lyrics` and `track_not_ready`). `source` is the library's `{kind, content_hash,
@@ -1293,7 +1489,7 @@ def normalize_params_song(job_type: str, params: Any, *, track_id: Optional[str]
         raise ParamsError("engine", f"a {job_type} job runs on {' or '.join(SONG_ENGINES[job_type])}, got {engine!r}")
     similar_yue2 = job_type == GENERATE_SIMILAR and engine == ENGINE_YUE2
     caption = params.get("caption", "" if similar_yue2 else None)
-    # Same style on yue2.cpp may leave the style to the describer (`describe.py`): an empty caption is its
+    # Same style on YuE2 may leave the style to the describer (`describe.py`): an empty caption is its
     # `caption_basis` `describer`, and the run fails with the reason when no description comes.
     if not _is_str(caption) or (not caption.strip() and not (similar_yue2 and caption == "")):
         what = "the target style" if job_type == COVER else "the style description"
@@ -1323,12 +1519,12 @@ def normalize_params_song(job_type: str, params: Any, *, track_id: Optional[str]
     if job_type == COVER and params.get("reference", "audio") != "audio":
         raise ParamsError("reference", "a cover always uses the source's audio (reference audio)")
     if similar_yue2 and params.get("reference", "audio") != "audio":
-        raise ParamsError("reference", "same style on yue2.cpp always opens on a section of the source's own audio "
-                                       "codes (reference audio); a description alone runs on acestep")
+        raise ParamsError("reference", "same style on YuE2 (audio.cpp) always opens on a section of the source's own audio "
+                                       "codes (reference audio)")
     if reference not in REFERENCES:
         raise ParamsError("reference", f"reference must be one of {', '.join(REFERENCES)}, got {reference!r}")
     if reference == "audio" and engine == ENGINE_YUE2 and not always_audio:
-        raise ParamsError("reference", "yue2.cpp takes no reference audio for a new song; use acestep or "
+        raise ParamsError("reference", "YuE2 (audio.cpp) takes no reference audio for a new song; use "
                                        "reference description")
     out["reference"] = reference
     if reference == "audio" and job_type != COVER:
@@ -1338,7 +1534,7 @@ def normalize_params_song(job_type: str, params: Any, *, track_id: Optional[str]
                                   "goes to the engine only once the track is read")
         if src_s > REFERENCE_AUDIO_MAX_S:
             raise SongParamsError("source_too_long", "track_id", f"the source is {src_s:g} s; a reference audio takes "
-                                  f"at most {REFERENCE_AUDIO_MAX_S:g} s (acestep.cpp's longest song, {DURATION_MAX_S} s, "
+                                  f"at most {REFERENCE_AUDIO_MAX_S:g} s (ACE-Step's longest song, {DURATION_MAX_S} s, "
                                   f"plus {SOURCE_AUDIO_MARGIN_S:g} s)")
     out["reference_uri"] = song_source_uri(out["source_track_id"]) if reference == "audio" else None
     if params.get("reference_uri") not in (None, out["reference_uri"]):
@@ -1354,12 +1550,13 @@ def normalize_params_song(job_type: str, params: Any, *, track_id: Optional[str]
         out["source_section"] = _similar_section(params.get("source_section"), out["source_duration_s"])
         section_s = round(out["source_section"]["end_s"] - out["source_section"]["start_s"], 3)
         out["keep_from_source"] = _keep_from_source(params.get("keep_from_source"), out["keep"])
+        out[SECTION_WORDS_FIRST] = _section_words_first(params.get(SECTION_WORDS_FIRST))
     out["duration_s"] = _song_duration(job_type, engine, params, out["source_duration_s"],
                                        sent_bytes + YUE2_COVER_TEMPO_RESERVE_BYTES, section_s=section_s,
                                        check_context=check_context)
     if check_context and engine == ENGINE_YUE2 and job_type != COVER:
-        # A new song on yue2.cpp shares the context too: its text, the frames its duration cap lets run and the
-        # end token (no score). The run checks it again before /synth (`similar.check_song_context`). Same style
+        # A new song on YuE2 shares the context too: its text, the frames its duration cap lets run and the
+        # end token (no score). The run checks it again before it is sent (`similar.check_song_context`). Same style
         # asks for its section and its new part together (the section is in the prompt and counts in the length);
         # its style is not known before the describer answers, so the door counts the caption as typed and the run
         # counts the merged style again before the bodies are written.
@@ -1368,8 +1565,8 @@ def normalize_params_song(job_type: str, params: Any, *, track_id: Optional[str]
             raise SongParamsError("context_exceeded", "lyrics", f"the caption and the lyrics are {sent_bytes} bytes as "
                                   f"sent, about {room['prompt_tokens_est']} tokens; with the {room['budget_tokens']} "
                                   f"music positions a {out['duration_s']:g} s cap asks for and the end token that is "
-                                  f"{-room['left']} over yue2.cpp's {YUE2_CONTEXT}-position context (shorten the "
-                                  "lyrics or the cap, or use acestep)")
+                                  f"{-room['left']} over YuE2's {YUE2_CONTEXT}-position context (shorten the "
+                                  "lyrics or the cap)")
     seed = params.get("seed")
     if seed is not None and (not _is_int(seed) or not SEED_MIN <= seed <= SEED_MAX):
         raise ParamsError("seed", f"seed must be a whole number from {SEED_MIN} to {SEED_MAX}, or null to draw one")
@@ -1378,14 +1575,15 @@ def normalize_params_song(job_type: str, params: Any, *, track_id: Optional[str]
         out.update(_song_cover(engine, out["lyrics_mode"], params))
     for k in _SONG_COVER_KEYS:
         if k not in out and k in params:
-            where = {"cover_strength": " on acestep", "vocal_only": " on yue2", "lyrics_times": " on yue2"}.get(k, "")
+            where = {"cover_strength": " on acestep", "vocal_only": " on yue2", "lyrics_times": " on yue2",
+                     VOCAL_NOTES_PARAM: " on yue2"}.get(k, "")
             raise ParamsError(k, f"{k} is a cover param{where}")
     if not similar_yue2:
         given = [k for k in _SONG_SIMILAR_YUE2_KEYS if k in params]
         if given:
-            raise ParamsError(given[0], f"{given[0]} is a param of same style on yue2.cpp")
+            raise ParamsError(given[0], f"{given[0]} is a param of same style on YuE2 (audio.cpp)")
     if engine == ENGINE_YUE2:
-        out.update(_song_yue2(job_type, params))
+        out.update(_song_yue2(job_type, params, allow_legacy_backbone=allow_legacy_backbone))
     else:
         given = [k for k in ("backbone", "cot") if k in params]
         if given:
@@ -1395,12 +1593,66 @@ def normalize_params_song(job_type: str, params: Any, *, track_id: Optional[str]
     return out
 
 
+_SEPARATE_VOCALS_SOURCE_KINDS = ("local",)
+_SEPARATE_VOCALS_KEYS = ("source_track_id", "source_kind", "source_title", "source_content_hash", "source_duration_s")
+
+
+def normalize_params_separate_vocals(params: Any, *, track_id: Optional[str] = None,
+                                     source: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
+    """Normalize params for a `separate_vocals` job (always 2 stems: vocal and accompaniment)."""
+    if not isinstance(params, Mapping):
+        raise ParamsError("params", "params must be an object")
+    if "variants" in params:
+        raise ParamsError("variants", "separate_vocals takes no variants: it always produces vocal and accompaniment stems")
+    extra = sorted(set(params) - set(_SEPARATE_VOCALS_KEYS))
+    if extra:
+        raise ParamsError(extra[0], f"unknown param(s) for separate_vocals: {', '.join(extra)}")
+    tid = params.get("source_track_id", track_id)
+    if track_id is not None and tid != track_id:
+        raise ParamsError("source_track_id", "source_track_id must be the job's track_id")
+    if not _is_str(tid) or not tid:
+        raise ParamsError("source_track_id", "a separate_vocals job needs its source track (track_id)")
+    facts = dict(source) if isinstance(source, Mapping) else {
+        "kind": params.get("source_kind"),
+        "content_hash": params.get("source_content_hash"),
+        "duration_s": params.get("source_duration_s"),
+        "title": params.get("source_title"),
+    }
+    kind = facts.get("kind")
+    if kind not in _SEPARATE_VOCALS_SOURCE_KINDS:
+        raise ParamsError("source_kind", "separate_vocals only works on local tracks")
+    if source is not None and params.get("source_kind") not in (None, kind):
+        raise ParamsError("source_kind", f"the source track is a {kind} track, not {params.get('source_kind')!r}")
+    title, ch, dur = facts.get("title"), facts.get("content_hash"), facts.get("duration_s")
+    return {
+        "source_track_id": tid,
+        "source_kind": kind,
+        "source_title": " ".join(title.split())[:200] if _is_str(title) and title.strip() else tid,
+        "source_content_hash": ch if _is_str(ch) and ch else None,
+        "source_duration_s": float(dur) if _is_number(dur) and dur > 0 else None,
+    }
+
+
+def check_params_separate_vocals(params: Any) -> Optional[str]:
+    """Why stored `separate_vocals` params are not normalized, or None."""
+    try:
+        normalized = normalize_params_separate_vocals(params)
+    except ParamsError as exc:
+        return exc.message
+    return None if normalized == dict(params) else "params of separate_vocals must carry every key, normalized"
+
+
 def check_params_song(job_type: str, params: Any, *, check_context: bool = True) -> Optional[str]:
     """Why stored song-job params are not a normalized record, or None (`validate_job`)."""
     try:
-        normalized = normalize_params_song(job_type, params, check_context=check_context)
+        normalized = normalize_params_song(job_type, params, check_context=check_context,
+                                           allow_legacy_backbone=True)
     except ParamsError as exc:
         return exc.message
+    if isinstance(params, Mapping) and SECTION_WORDS_FIRST not in params:
+        normalized.pop(SECTION_WORDS_FIRST, None)     # a same-style record written before the switch (2026-12-17)
+    if isinstance(params, Mapping) and VOCAL_NOTES_PARAM not in params:
+        normalized.pop(VOCAL_NOTES_PARAM, None)       # a cover stored before the param (2026-12-20)
     return None if normalized == dict(params) else f"params of {job_type} must carry every key, normalized"
 
 
@@ -1523,7 +1775,8 @@ def validate_job(job: Any) -> None:
                 "a generate_from_text job has track_id and base_version_id null")
         # A record without `engine` predates YuE2: it ran on acestep and is read so.
         try:
-            normalized = normalize_params_from_text(job["params"], missing_engine=ENGINE_ACESTEP, check_context=False)
+            normalized = normalize_params_from_text(job["params"], missing_engine=ENGINE_ACESTEP,
+                                                    check_context=False, allow_legacy_backbone=True)
         except ParamsError as exc:
             _fail(s, f"params: {exc.message}")
         if isinstance(job["params"], Mapping) and "engine" not in job["params"]:
@@ -1537,6 +1790,11 @@ def validate_job(job: Any) -> None:
                 f"a {job['type']} job has string track_id and base_version_id")
     if job["type"] in SONG_TYPES:
         problem = check_params_song(job["type"], job["params"], check_context=False)
+        _expect(s, problem is None, f"params: {problem}")
+        _expect(s, job["params"].get("source_track_id") == job["track_id"],
+                "params.source_track_id must be the job's track_id")
+    elif job["type"] == SEPARATE_VOCALS:
+        problem = check_params_separate_vocals(job["params"])
         _expect(s, problem is None, f"params: {problem}")
         _expect(s, job["params"].get("source_track_id") == job["track_id"],
                 "params.source_track_id must be the job's track_id")
@@ -1726,6 +1984,8 @@ def validate_take(take: Any) -> None:
     for k in ("library_track_id", "decided_at", "created_at"):
         if k in take:
             _expect(s, take[k] is None or _is_str(take[k]), f"'{k}' must be a string or null")
+    if "stem" in take:
+        _expect(s, take["stem"] is None or take["stem"] in STEMS, f"'stem' must be one of {STEMS} or null")
     if "simulated" in take:
         _expect(s, isinstance(take["simulated"], bool), "'simulated' must be a boolean")
     if take.get("loudness") is not None:
@@ -1915,6 +2175,17 @@ def check_qc(qc: Any, schema: str = TAKE) -> None:
         if wer.get("status") == "measured":
             _expect(schema, _is_number(wer.get("value")) and 0 <= wer["value"] <= 1,
                     "'qc.lyrics_wer.value' must be a number from 0 to 1")
+    if "lyrics_heard" in qc:
+        heard = qc["lyrics_heard"]
+        _expect(schema, isinstance(heard, Mapping) and set(heard) <= _QC_HEARD_KEYS,
+                f"'qc.lyrics_heard' keys must be within {sorted(_QC_HEARD_KEYS)}")
+        _expect(schema, heard.get("status") in ("measured", GATE_NOT_MEASURED),
+                "'qc.lyrics_heard.status' must be 'measured' or 'not_measured'")
+        if heard.get("status") == "measured":
+            _expect(schema, _is_number(heard.get("value")) and 0 <= heard["value"] <= 1,
+                    "'qc.lyrics_heard.value' must be a number from 0 to 1")
+            for k in ("heard", "total"):
+                _expect(schema, _is_int(heard.get(k)) and heard[k] >= 0, f"'qc.lyrics_heard.{k}' must be a count")
     for k in ("caveat", "assembled_at"):
         if k in qc:
             _expect(schema, _is_str(qc[k]) and bool(qc[k]), f"'qc.{k}' must be text")

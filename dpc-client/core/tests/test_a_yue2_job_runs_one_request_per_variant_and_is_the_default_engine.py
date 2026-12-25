@@ -18,7 +18,7 @@ import pytest
 from dpc_client_core.music import job_schemas as js
 from dpc_client_core.music.jobs import MusicJobError, MusicJobStore
 from dpc_client_core.music.capabilities import MusicCapabilities
-from dpc_client_core.music.runner import build_yue2_body, variant_seed
+from dpc_client_core.music.runner import build_yue2_audiocpp_body, variant_seed
 from tests._acestep_helpers import fake_flac, wait_until
 from tests._music_jobs_helpers import installed_probe
 from tests._yue2_helpers import VOICES, DualRig, install_both, yue2_env, yue2_params
@@ -52,7 +52,7 @@ def test_yue2_is_the_default_engine_with_its_own_limits():
 
 def test_the_short_cap_estimate_counts_sung_lines_and_the_intro():
     lyrics = "[verse]\none\ntwo\n\n[chorus]\nthree\nfour\nfive\nsix\n"
-    assert js.estimate_yue2_seconds(lyrics) == js.YUE2_INTRO_S + 6 * js.YUE2_SECONDS_PER_LINE == 80
+    assert js.estimate_yue2_seconds(lyrics) == js.YUE2_INTRO_S + 6 * js.YUE2_SECONDS_PER_LINE == 73
     assert js.estimate_yue2_seconds(None) == js.YUE2_INTRO_S
 
 
@@ -77,11 +77,10 @@ def test_old_jobs_with_the_legacy_engine_or_none_still_load_as_acestep(tmp_path)
 
 def test_a_variant_body_is_batch_one_with_both_seeds():
     params = js.normalize_params_from_text(yue2_params())
-    body = json.loads(build_yue2_body(params, variant_seed(42, 1)))
-    assert body["seed"] == body["lm_seed"] == 43
-    assert body["lm_batch_size"] == body["synth_batch_size"] == 1
-    assert body["output_format"] == "wav24" and body["cot"] == "full" and body["duration"] == 60.0
-    assert "adapters" not in body
+    body = json.loads(build_yue2_audiocpp_body(params, variant_seed(42, 1)))
+    req = body["request"]
+    assert req["seed"] == 43 and req["options"]["cot"] == "full"
+    assert req["options"]["export_semantic"] is True
     assert variant_seed(js.SEED_MAX, 1) == 0
 
 
@@ -97,40 +96,37 @@ async def test_a_default_job_runs_on_yue2_one_request_per_variant_and_records_ea
         assert job["params"]["engine"] == "yue2" and job["state"] == "queued"
         job = await rig.wait_for(job["id"], ("review", "failed"))
         assert job["state"] == "review", job["state_reason"]
-        assert not rig.ace.alive()
 
         names = [p["name"] for p in job["payloads"]]
-        assert names[:2] == ["synth.v1.request.json", "synth.v2.request.json"]
-        assert {"synth.v1.result.json", "synth.v2.result.json"} <= set(names)
-        sent = sorted(record.glob("*-synth.json"))
+        assert names[:2] == ["run.v1.request.json", "run.v2.request.json"]
+        assert {"run.v1.result.json", "run.v2.result.json"} <= set(names)
+        sent = sorted(record.glob("*-tasks-run.json"))
         assert len(sent) == 2
         for v, path in enumerate(sent, start=1):
-            assert path.read_bytes() == rig.store.read_payload(job["id"], f"synth.v{v}.request.json")
+            assert json.loads(path.read_bytes()) == json.loads(
+                rig.store.read_payload(job["id"], f"run.v{v}.request.json"))
             body = json.loads(path.read_bytes())
-            assert body["seed"] == body["lm_seed"] == 41 + v
-            assert body["lm_batch_size"] == body["synth_batch_size"] == 1
+            assert body["request"]["seed"] == 41 + v
 
         takes = rig.store.list_takes(job["id"])
-        assert [(t["variant"], t["seed"], t["lm_seed"], t["synth_batch_size"], t["synth_batch_index"], t["engine"],
-                 t["payload"]) for t in takes] == [
-            (1, 42, 42, 1, 0, "yue2.cpp", "synth.v1.request.json"),
-            (2, 43, 43, 1, 0, "yue2.cpp", "synth.v2.request.json")]
+        assert [(t["variant"], t["seed"], t["engine"], t["payload"]) for t in takes] == [
+            (1, 42, "audio.cpp", "run.v1.request.json"),
+            (2, 43, "audio.cpp", "run.v2.request.json")]
         assert all(t["library_track_id"] and t["duration_requested_s"] == 60 for t in takes)
         assert len(rig.library.list_entries()) == 2
 
         out = home / "music" / "generated" / job["id"]
         sidecar = json.loads((out / "indie-rock-male-vocal_v2.json").read_text(encoding="utf-8"))
         assert sidecar["schema"] == "mp.provenance/1"
-        assert sidecar["engine"] == "yue2.cpp" and sidecar["engine_commit"] == "e646d52"
-        backbone = next(m for m in sidecar["models"] if m["role"] == "backbone")
-        assert backbone["choice"] == "stock" and backbone["sha256"].startswith("sha256:")
+        assert sidecar["engine"] == "audio.cpp"
+        backbone = next(m for m in sidecar["models"] if m["role"] == "model")
+        assert backbone["sha256"].startswith("sha256:")
         assert sidecar["backbone"] == "stock" and sidecar["adapters"] == []
-        assert (sidecar["seed"], sidecar["variant_seed"], sidecar["lm_seed"]) == (42, 43, 43)
-        assert sidecar["synth_batch_size"] == 1 and sidecar["lm_batch_size"] == 1
+        assert (sidecar["seed"], sidecar["variant_seed"]) == (42, 43)
         assert sidecar["cot"] == "full" and sidecar["duration_requested_s"] == 60
-        assert sidecar["duration_received_s"] > 0 and sidecar["semantic_tokens_count"] == 25
+        assert sidecar["duration_received_s"] > 0
         assert sidecar["take_id"] == takes[1]["id"] and str(tmp_path) not in json.dumps(sidecar)
-        assert fake_flac.calls[-1]["DPC_ENGINE"] == "yue2.cpp" and fake_flac.calls[-1]["DPC_LM_SEED"] == "43"
+        assert fake_flac.calls[-1]["DPC_ENGINE"] == "audio.cpp"
         assert sorted(p.name for p in out.iterdir() if p.suffix == ".part") == []
 
 
@@ -145,10 +141,13 @@ async def test_voice_adapters_are_sent_as_two_split_halves_and_recorded(tmp_path
             variants=1, adapters=[{"name": VOICES[1], "music": 0.45, "sound": 0.35}]))
         job = await rig.wait_for(job["id"], ("review", "failed"))
         assert job["state"] == "review", job["state_reason"]
-        (path,) = record.glob("*-synth.json")
-        assert json.loads(path.read_bytes())["adapters"] == [
-            {"name": f"{VOICES[1]}-music.safetensors", "scale": 0.45},
-            {"name": f"{VOICES[1]}-sound.safetensors", "scale": 0.35}]
+        start = json.loads((record / "000-start.json").read_text(encoding="utf-8"))
+        model_cfg = next(m for m in start["config"]["models"] if m["family"] == "yue2")
+        sess = model_cfg["session_options"]
+        assert Path(sess["yue2.ar_lora"]).name == f"{VOICES[1]}-music.safetensors"
+        assert float(sess["yue2.ar_lora_scale"]) == 0.45
+        assert Path(sess["yue2.nar_lora"]).name == f"{VOICES[1]}-sound.safetensors"
+        assert float(sess["yue2.nar_lora_scale"]) == 0.35
         out = home / "music" / "generated" / job["id"]
         sidecar = json.loads(next(out.glob("*_v1.json")).read_text(encoding="utf-8"))
         (a,) = sidecar["adapters"]
@@ -175,7 +174,7 @@ def test_a_job_on_an_engine_that_is_not_installed_is_unsupported_and_the_other_s
     install_fake_engine(home)  # acestep only
     rig = DualRig(home, start_runner=False)
     yue = rig.propose(yue2_params())
-    assert yue["state"] == "unsupported" and "yue2.cpp server binary is missing" in yue["state_reason"]
+    assert yue["state"] == "unsupported" and "no YuE2 model package is installed for audio.cpp" in yue["state_reason"]
     ace = rig.propose(yue2_params(engine="acestep", duration_s=30))
     assert ace["state"] == "queued"
     report = rig.store.capabilities.report()
@@ -196,13 +195,13 @@ async def test_cancel_stops_the_variant_in_flight(tmp_path, monkeypatch):
     install_both(home)
     async with DualRig(home) as rig:
         job = rig.propose(yue2_params())
-        await wait_until(lambda: list(record.glob("*-synth.json")))
+        await wait_until(lambda: list(record.glob("*-tasks-run.json")))
         rig.store.cancel_job(job["id"])
         rig.runner.wake()
-        await wait_until(lambda: list(record.glob("*-cancel.txt")))
+        await wait_until(lambda: not rig.yue2.alive())
         await wait_until(lambda: rig.runner.current_job_id is None)
         assert rig.store.get_job(job["id"])["state"] == "cancelled"
-        assert len(list(record.glob("*-synth.json"))) == 1   # variant 2 was never sent
+        assert len(list(record.glob("*-tasks-run.json"))) == 1   # variant 2 was never sent
         assert rig.store.list_takes(job["id"]) == []
 
 
@@ -214,4 +213,4 @@ async def test_a_failed_variant_fails_the_job_with_the_engine_log(tmp_path, monk
     async with DualRig(home) as rig:
         job = rig.propose(yue2_params())
         job = await rig.wait_for(job["id"], ("failed", "review"))
-        assert job["state"] == "failed" and "yue2.cpp /synth job" in job["state_reason"]
+        assert job["state"] == "failed" and "POST /v1/tasks/run answered 400" in job["state_reason"]

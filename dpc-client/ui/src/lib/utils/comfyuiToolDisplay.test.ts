@@ -28,3 +28,17 @@ describe('ADR-057 S2a UI: comfyui_capabilities replaces comfyui_queue_status in 
         expect(getToolCategory('comfyui_queue_status')).toBe('comfyui');
     });
 });
+
+describe('comfyui_cancel_job in permissions and tool display', () => {
+    it('sits in the ComfyUI Tools group and shows the job it names, or all queued', () => {
+        const start = panel.indexOf("name: 'ComfyUI Tools");
+        const group = panel.slice(start, panel.indexOf(']', start));
+        expect(group).toContain("key: 'comfyui_cancel_job'");
+        expect(getToolLabel('comfyui_cancel_job')).toBe('ComfyUI cancel job');
+        expect(getToolCategory('comfyui_cancel_job')).toBe('comfyui');
+        expect(getToolArgPreview('comfyui_cancel_job', JSON.stringify({ prompt_id: 'comfy_aaaaaaaaaaaa' }))).toBe('comfy_aaaaaaaaaaaa');
+        expect(getToolArgPreview('comfyui_cancel_job', JSON.stringify({ all_queued: true }))).toBe('all queued');
+        expect(getToolArgPreview('comfyui_cancel_job', JSON.stringify({ all_queued: 'true' }))).toBe('all queued');
+        expect(getToolArgPreview('comfyui_cancel_job', JSON.stringify({ all_queued: false }))).toBe('');
+    });
+});

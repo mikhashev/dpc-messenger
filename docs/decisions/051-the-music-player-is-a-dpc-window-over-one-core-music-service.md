@@ -15,6 +15,8 @@ session: "AI Studio group chat (group-60aff6110f02), 2026-11-19 03:17-05:33 — 
 
 # ADR-051 — The music player is a DPC window over one core music service
 
+> *2026-12-25: acestep.cpp, yue2.cpp and the transformers Whisper named below are retired; the engines run on audio.cpp ([ADR-058](058-dpcs-audio-models-run-on-one-engine-audio-cpp.md)).*
+
 > **Proposed 2026-11-19, accepted. Built and on `origin/dev` as of 2026-11-22 (checked at
 > `1fa73a26`): Phase 0 and the listener part of Phase 1, and the first creative slice (own text
 > to takes, review, hide/delete, MP3 export, provenance, comments, waveform). Not built: the
@@ -1625,7 +1627,7 @@ everything on Linux and macOS except playback.
 | B3: THE-MUSIC-PLAYER-HAS-NO-DPC-COMPONENT-SO-COMMENTS-LYRICS-TAKES-AND-AB-REVIEW-EXIST-ONLY-IN-THE-PROTOTYPE | Mostly built, on `origin/dev`: the Music Player button beside AGENTS MAP, a floating window that minimises to a mini-player with its own width and place (`ui/src/lib/components/music/MusicPlayer.svelte`), comments, waveform, takes and the plain A/B (rows above), lyrics. Since `9bb7599d` any library track plays through the N8 stream. **Not built:** a region comment that becomes an edit job, a seam A/B, accepting a take as a new version `v2` (a take is Kept as a new track, not a version of the source), the version tree | `32900e82`, `8bebfb6a`, `ec79687d`, `2457aa7c`, `2208a803` |
 | Byte serving (N8, D28; 2026-11-20, no card) | Built, on `origin/dev`: a loopback track stream with `Range`, a per-process token and an `Origin` allowlist, keyed by `track_id` (`core/dpc_client_core/music/stream.py`, `get_music_stream_info`, CSP `media-src http://127.0.0.1:9996`); Linux plays every track from it (no-`Range` whole-file by default, preload, wait for a duration before play), Windows and macOS the files outside `~/.dpc`. Tests plus the Linux node's log; the Linux special case is a LOW card | `9bb7599d`, `ff48a730`, `89123e1d`, `05549c35`, `012d8c0b`, `36a4777a` |
 | Lyrics: A-TRACK-HAS-NO-LYRICS-CHAIN-SO-TAGS-LRC-LRCLIB-AND-TRANSCRIBE-ARE-NOT-TRIED-IN-ORDER | Built, on `origin/dev`: sidecar `.lrc`, then tags (through ffprobe: USLT yes, SYLT no), then the local LRCLIB cache, with lrclib.net only on an explicit lookup (D6 note); manual lyrics; Transcribe only when the person asks, with `provider.transcribe(..., release_if_loaded_here=True)` and provider and model recorded (`music/lyrics.py`, `MusicLyrics.svelte`). Transcribe is a card-lease client in ADR-052 S3 (pending) | `cb9af8a1`, `74c2de84`, `a94c7943` (chain); `3672ee23`, `7fd6a407` (Transcribe) |
-| Transcribe quality (2026-11-20): TRANSCRIBED-LYRICS-CARRY-WHISPER-HALLUCINATIONS-AND-MERGE-LONG-SEGMENTS-INTO-ONE-LINE | Built, not heard live (CC's proposal, not a decision): `music/lyrics_filter.py` drops known credit phrases, sound tags, silence and loops and splits a segment over 7 s or 80 characters at word times (proportionally when there are none); the music call asks Whisper for word timestamps (`with_detail`); the stored lyrics carry `transcription.filter`, the unfiltered result stays in `<track_id>.transcribe-raw.json`. Not built: vocal separation (Demucs), the quiet-window check by ffmpeg astats | — |
+| Transcribe quality (2026-11-20): TRANSCRIBED-LYRICS-CARRY-WHISPER-HALLUCINATIONS-AND-MERGE-LONG-SEGMENTS-INTO-ONE-LINE | Built, not heard live (CC's proposal, not a decision): `music/lyrics_filter.py` drops known credit phrases, sound tags, silence and loops and splits a segment over 7 s or 80 characters at word times (proportionally when there are none); the music call asks Whisper for word timestamps (`with_detail`); the stored lyrics carry `transcription.filter`, the unfiltered result stays in `<track_id>.transcribe-raw.json`. A credit Whisper appended to sung words is now cut off and the sung words stay, instead of the whole segment going (`trim_credit`, FILTER_VERSION 3, 2026-12-17). Not built: vocal separation (Demucs), the quiet-window check by ffmpeg astats | — |
 | Stress and meter (2026-11-21, D39): A-VOCAL-JOB-SENDS-THE-AUTHORS-LYRICS-TO-THE-ENGINE-UNCHECKED-SO-SYLLABLE-METER-AND-RUSSIAN-STRESS-ARE-LEFT-TO-CHANCE | Built on `dev`, not pushed, not tried by Mike in the app (CC, 2026-11-25; the rules are CC's proposal, no ADR or SPEC text fixes the numbers): `music/lyrics_prep.py` counts syllables per line (Cyrillic vowel letters, a heuristic for Latin words), checks the meter per section (a line more than `max(2, ceil(0.25 * typical))` syllables from the median of the sung lines of its section is flagged; sections under 3 sung lines are not checked), audits the author's U+0301 marks (six kinds) and resolves the stress of Russian words from the Zaliznyak `forms.sqlite` under `<model files folder>/lyrics/stress/ru/` (one stress gets the mark, a homograph is listed and never guessed, an unknown word is counted); without the file it says `dictionary missing` and still checks meter and marks. The read-only command `prepare_music_lyrics` and the Create panel's "Prepare lyrics" (per-line syllables, meter flags, per-word status, a click on an ambiguous word picks its reading, "Use marked lyrics" with Undo) are built; the check is kept as `params.lyrics_prep` only while it describes the text and engine sent. The engine gets marks only when the person uses the marked lyrics, and only YuE2 is offered them (D39; the effect on the sung result is not established). Not built: the per-song and the person's own dictionary of the D39 chain, a second installed dictionary, a blocking pre-run gate, numbers to words, English stress, forced alignment of stress. Commits `72952177`, `6cfebf93` Follow-up 15 (review #180): the dictionary's sha256 is taken once per process for a given size and mtime; a hyphenated word is audited for `contradicts_dictionary` whole, or part by part when the dictionary does not hold it whole; Undo of "Use marked lyrics" lasts past the person's typing and takes out only the marks it added. The YuE2 ETA keeps its constants (`YUE2_OVERHEAD_S`, `YUE2_AUDIO_S_PER_WALL_S`) with no recalibration: decided not built in this pass (Zcode rated it P4; `music_expected_s` is a pure function with many callers and no store). The design when it is built: fit `wall_s = a + audio_s / b` from the finished YuE2 jobs in the store once there are at least 5, store the fit and name its source in the ETA text, keep the constants as the default below 5 (Ruach Studio's `lab/waitguard.py` `_h3_rate` does the same from the last six runs with a measured default). Follow-up 17 (Zcode #191): Undo of "Use marked lyrics" related the texts by common prefix and suffix, so after two separate edits the added marks between them stayed; a character diff (Myers) now follows each added mark and removes it only where the diff keeps it and the text still holds U+0301 (a changed letter only where it still stands); a mark the person deleted, moved or typed over stays theirs; past 4000 edits Undo is not offered (`musicLyricsPrep.undoInsertedMarks`, `keptIndexes`). | `72952177`, `6cfebf93`; `98562034`, `e0cfebdb` (follow-up 15); `f7405a15` (follow-up 17) |
 | Own adapters (2026-11-21): DPC-CANNOT-TRAIN-ITS-OWN-YUE2-ADAPTERS-SO-VOICES-STYLES-AND-INSTRUMENTS-COME-ONLY-FROM-OTHERS | Not built (LOW) | — |
 | Lineage graph (2026-11-21, D29): NO-LINEAGE-GRAPH-EXISTS-SO-HOW-A-SONG-EVOLVED-FROM-ITS-TAKES-AND-REJECTIONS-CANNOT-BE-SEEN | Built on `dev`, not pushed, not tried by Mike in the app (CC, 2026-11-25; the graph's shape is CC's proposal [P], EVOLUTION.md section 14 is still open): `music/lineage.py` builds `mp.lineage/1` read-only from the job and take store (and the library entry's provenance ids): nodes are the intent of a generate job, each take (engine, params summary, stage-1 QA verdict, keep / discard / pending with the reason and failure class) and a source node for an imported file an edit started from; edges are `generate` and `edit` (`op`, `region`, the takes of one edit job are siblings), and an edge into a discarded take carries the reason; events are the person's Keep (with the takes it was picked over, the A/B pick) and Discard. `validate_lineage` is the schema. The read-only command `get_music_lineage` answers it for a track or a job, and `write_music_lineage_files` writes `lineage.json` and a self-contained static `lineage.html` beside the job's generated folder on request. The UI has the Evolution card (`MusicEvolution.svelte`: an SVG branch graph, QA badge, kept / discarded / pending and the reason on rejected edges, a click plays the take); it is **not mounted in the player shell yet** (one line in `MusicPlayer.svelte`). Not built, waiting on Mike's rulings: the `prefer` event of a plain A/B without a Keep, `delta` / `N_delta` and the clone / mutate `edge_kind` on an edge, the graph joining jobs into one song beyond the edit chain, the library entry kept as `rejected`, agent notes as nodes. Commits `43deabab`, `fd9da8ce` Follow-up 15 (review #180): the Evolution card plays a discarded (hidden) take in the player without unhiding it and offers "Restore to library"; a branch parent is the stored source track before the content hash; a loop in the stored records is broken with a "Cycle broken:" note and the rest of the graph is drawn, the card showing that note as a warning. Follow-up 17 (Zcode #191 on 4.2): the content-hash fallback was store-global, so a relinked, deleted or cleaned track could attach a take of another song and seeding by the track dropped the branch; the component is now built from stored source tracks only, and a hash match is accepted only when exactly one take has that hash and its job is already in the graph; otherwise the branch stays at its source node and a note (`lineage.HASH_NOTE`) names the take(s) it matched. A relinked track's edit asked for alone now shows a source node with that note instead of the original take. Follow-up 19 (Zcode #199 finding 4): the hash parent only worked when the parent's job was already in the graph, so a graph seeded by the descendant itself always said "outside this graph". Under the same rule (exactly one take of the store has the hash) the link now joins the two jobs into one graph from either end (`_Index.hash_parent_jobs`, read by `_component`), so the descendant's graph pulls in the parent's job and what hangs off it, and the parent's graph pulls in the descendant. A hash two takes share still guesses no parent and joins nothing. This reverses the follow-up 17 test line that kept the other song out; the uniqueness rule is what keeps it from joining another song. Residual: a unique match whose take belongs to a job with no lineage (a note-only edit) stays outside, with the note. | `43deabab`, `fd9da8ce`; `82e1df62`, `bd65887b` (follow-up 15); `5f1447a0` (follow-up 17); `a2744ba7` (follow-up 19) |
@@ -1937,6 +1939,12 @@ Each item is Mike's to decide. Reviewer positions are arguments, not decisions.
 
 ## Amendment 2026-12-12 — DPC installs the music engines: it builds their programs and pins their model files
 
+> **Programs part withdrawn 2026-12-17 by ADR-058:** DPC's audio models move to audio.cpp, which
+> publishes its own builds for the three systems; DPC pins them instead of building yue2.cpp and
+> acestep.cpp in its CI. The model-file part (pins, consent, licence) stands. Until an upstream
+> release carries DPC's changes, DPC builds and publishes its own audio.cpp for the three systems
+> (ADR-058 amendment of 2026-12-17), so a DPC CI build returns, for audio.cpp alone.
+
 Mike's call (DPC Project #150, #160, #165), on CC's option (A) in #158. D30's "built from source,
 Windows only" ends: a new user installs yue2.cpp and acestep.cpp from DPC on Windows, Linux and
 macOS, through the same consent, pin and download mechanism as llama.cpp and Strata
@@ -1964,3 +1972,59 @@ A-NEW-USER-CANNOT-INSTALL-THE-MUSIC-ENGINES-OR-THEIR-WEIGHTS-FROM-DPC-SO-THE-MUS
 - **Rejected:** (B) building on the person's machine with the upstream scripts, which needs a
   compiler, cmake and a CUDA toolkit a new user does not have; (C) the author's prebuilt
   Windows folder, which is temporary, unpinned and Windows-only.
+
+## Amendment 2026-12-17 — Same style on YuE2 sings the section's words first, cuts each take at the lyrics' first line and ranks the takes by the words heard
+
+Mike's call (DPC Project team chat 410), option (c) of team chat 409, after three rounds of
+measurement (2026-12-16/17; backlog A-YUE2-SAME-STYLE-TAKE-SINGS-ITS-RUSSIAN-LYRICS-IN-NO-RECOGNISABLE-LANGUAGE,
+which also covers A-YUE2-SAME-STYLE-TAKE-STILL-OPENS-WITH-THE-SOURCES-MUSIC-AFTER-ITS-PROMPT-SECTION-IS-CUT).
+The model continues a sung section by singing the section's own words, so row B5's takes sang
+the job's lyrics in no recognisable language; the missing score was not the cause.
+
+- **Guidance.** Every same-style `/synth` carries `cfg_scale` 2.0 (yue2.cpp reads it,
+  `ec23c8f` `src/request.cpp:160`; without it a `cot` off request is guided by 1.01,
+  `src/prompt.h:135`). The sung section stays the opening (default 0-30 s).
+- **`section_words_first`**, a job parameter, on by default: DPC's local Whisper (the provider
+  Transcribe uses, never a remote one) hears the section in windows of at most 12 s, its
+  subtitle-credit hallucinations are dropped (`lyrics_filter`), and the lines heard go first in
+  the lyrics sent under a `[verse]` tag (payload `section_words.result.json`). Off, or no words
+  heard, the lyrics go as they are, and the take's `song.section_words` says which. The form has
+  a checkbox for it and the agent's `music_propose_job` takes the same parameter. A job written
+  before the parameter has no key and runs with it off.
+- **The cut.** Each take is heard by Whisper after its section before it is stored: it is cut
+  0.3 s before the first place where two heard words in a row are two words in a row of the
+  lyrics' first line (a first word more than 2 s before the next one is placed 2 s before it),
+  with the 10 ms fade; nothing found, at the section's length. `song.prompt_cut` records the
+  measured cut and `fell_back`.
+- **Ranking.** The share of the lyrics' distinct words Whisper hears in each cut take (case,
+  punctuation and the Russian yo/ye spelling ignored) is the take's QC `lyrics_heard`, in both modes, and the job's takes
+  are shown best first (`qc.ranking_state_for`), whatever the judge setting.
+- Whisper runs inside the job's own use of the card: the engine is stopped with the grant kept
+  and Whisper is granted beside it, as for the auto-align of a vocal take (`runner.py`, step 12).
+- **Seen live 2026-12-17:** one job on yue2.cpp build-ec23c8f (a 30 s sung section, two takes): six
+  section lines went first, both takes were cut at 30.0 s on the lyrics' first line, the takes heard
+  93% and 87% of the lyrics' words and were ranked so; the owner listened and approved them.
+
+## Amendment 2026-12-17 — The person chooses each engine's model and precision
+
+Mike's call (DPC Project team chat 487, 489, 490). A person may install any model and any
+quantisation an engine supports and their hardware can run; on a machine that allows it, the
+maximum quality. A precision fixed in code is not acceptable: the choice is free.
+
+- **The choice is per engine, not a file name in code.** Today the YuE2 backbone and ACE-Step's LM
+  and DiT are found only as their Q8_0 files (`music/yue2.py` `BACKBONE_FILES`, `music/acestep.py`),
+  and the model fetcher pins those files alone. Each engine gets a setting naming its model and
+  precision, mirrored in `config.ini` `[music]` and in the player's engine settings, and the
+  fetcher pins every variant it offers (repository, revision, sha256, size), as the amendment of
+  2026-12-12 pins one.
+- **The person sees what fits.** The choice lists each variant with its size on disk and its
+  expected peak VRAM, and says when a variant is larger than the card; DPC does not choose a
+  lower precision on the person's behalf.
+- **Downloads stay the person's**: each variant comes through the consent dialog with its
+  licence, as before.
+- **On the owner's node the owner chooses by ear.** Engine comparisons are made at full precision
+  as well, and the variant kept is the one the owner picks after listening: for ACE Music V1 Flash,
+  Q8_0, after the A/B of Q8_0 against BF16 on the same seeds found no audible gain (Mike, team chat
+  496 and 500, 2026-12-17).
+- Backlog: YUE2-RUNS-ONLY-ITS-Q8-0-BACKBONE-AND-NOBODY-HAS-HEARD-BF16-AGAINST-IT and
+  A-MUSIC-ENGINE-LOADS-ONLY-THE-PRECISION-ITS-CODE-NAMES-SO-THE-PERSON-CANNOT-CHOOSE-ANOTHER.

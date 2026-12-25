@@ -29,6 +29,9 @@
     default_sample_rate: '48000', default_channels: '1', default_codec: 'opus', auto_transcribe: true,
   };
 
+  // Local Whisper aliases whose settings say something other than what hears them (another model, a translation).
+  let localWhisperNotes: { alias: string; why: string }[] = [];
+
   let loading = false;
   let loadError = '';
   let vtBusy = false, ltBusy = false, vmBusy = false;
@@ -49,6 +52,7 @@
         sendCommand('get_voice_messages_config', {}),
       ]);
       if (vt?.status === 'success') {
+        localWhisperNotes = Array.isArray(vt.local_whisper_notes) ? vt.local_whisper_notes : [];
         // The get answers the cache switch as `cache_enabled`; the save writes the
         // config.ini key `cache_transcriptions`, which is what the draft holds.
         vtDraft = {
@@ -61,6 +65,8 @@
           cache_transcriptions: vt.cache_enabled !== false,
           fallback_to_openai: vt.fallback_to_openai !== false,
         };
+      } else if (vt?.status === 'error') {
+        localWhisperNotes = [];   // a get that failed knows nothing of the notes: none are better than a stale one
       }
       if (lt?.status === 'success') {
         ltDraft = {
@@ -93,6 +99,7 @@
       vtSaved = ltSaved = vmSaved = false;
       vtError = ltError = vmError = '';
     } catch (error) {
+      localWhisperNotes = [];
       loadError = `Error: ${error}`;
     } finally {
       loading = false;
@@ -317,6 +324,11 @@
             Who transcribes a voice message and how the attempt is made. Read live by the running
             backend: a save takes effect without a restart.
           </p>
+          {#each localWhisperNotes as note (note.alias)}
+            <p class="section-hint" data-testid="local-whisper-note">
+              <strong>Local Whisper '{note.alias}':</strong> {note.why}
+            </p>
+          {/each}
           {#if vtError}
             <p class="section-error">{vtError}</p>
           {:else if vtSaved}
@@ -368,7 +380,8 @@
           <h3>Local transcription</h3>
           <p class="section-hint">
             The local Whisper route's gates (ADR-052). Read live by the running backend: a save
-            takes effect without a restart. The Whisper model itself is chosen in AI Providers.
+            takes effect without a restart. The model is always Whisper large-v3-turbo; the device and
+            the language are set in AI Providers.
           </p>
           {#if ltError}
             <p class="section-error">{ltError}</p>

@@ -48,7 +48,7 @@ class _Engine:
     """An engine whose lease use is granted; with `while_waiting`, the use first runs its check as a
     waiter in the card line would."""
 
-    KEY = "yue2"
+    KEY = "audiocpp"
     busy = False
     state = "stopped"
 
@@ -66,6 +66,9 @@ class _Engine:
                 await check()
             yield
         return use()
+
+    def yue2_precision(self, _backbone):
+        return SimpleNamespace(vram_mib=4852)
 
     def alive(self):
         return False
@@ -95,9 +98,9 @@ class Door:
         monkeypatch.setattr(card_lease, "why_a_peer_may_not_have_the_card", lambda lease: None)
         monkeypatch.setattr(peer_calls, "rebuild_call", lambda *_a: ({}, b'{"lm_seed": 1}', 1))
         monkeypatch.setattr(peer_calls, "run_yue2_synth", self._run)
-        monkeypatch.setattr(peer_calls, "engine_output_of", lambda wav, _l: {"sha256": WAV_SHA})
+        monkeypatch.setattr(peer_calls, "engine_output_of", lambda wav, _l, **_kw: {"sha256": WAV_SHA})
         monkeypatch.setattr(prov, "device_identity", lambda *a, **k: {"gpu": "test"})
-        monkeypatch.setattr(prov, "build_passport", lambda **_kw: ({"engine": "yue2.cpp", "backbone": "stock"}, ""))
+        monkeypatch.setattr(prov, "build_passport", lambda **_kw: ({"engine": "audio.cpp", "backbone": "stock"}, ""))
 
         async def send(_to, message):
             if self.drop is not None and self.drop(message):
@@ -190,7 +193,7 @@ async def test_an_output_the_peer_did_not_take_is_held_and_sent_again_without_th
     await asyncio.wait_for(first, 10)
     record = door.record()
     assert record["state"] == "done" and record["output"] == "output.wav"
-    assert record["media"]["sha256"] == WAV_SHA and record["passport"] == {"engine": "yue2.cpp", "backbone": "stock"}
+    assert record["media"]["sha256"] == WAV_SHA and record["passport"] == {"engine": "audio.cpp", "backbone": "stock"}
     assert 23.9 < _hours_from_now(record) <= 24
     assert sorted(p.name for p in door.folder.for_call(PEER, "call-1").iterdir()) == ["call.json", "output.wav"]
 
@@ -543,7 +546,7 @@ async def test_the_owner_finishes_a_call_its_peer_lost_and_the_peer_fetches_it_a
             assert done["state"] == js.REVIEW, done.get("state_reason")
             [take] = n.peer_node.store.list_takes(job["id"])
             assert len(requests) == 2 and requests[0] == requests[1]       # the same request, the same id
-            assert len(list(n.saw.glob("*-synth.json"))) == 1              # the engine ran once
+            assert len(list(n.saw.glob("*-tasks-run.json"))) == 1              # the engine ran once
             assert len(list(n.owner._ledger.rows())) == 1 and len(list(n.peer._ledger.rows())) == 1
             assert folder.entries() == []                                  # taken: the owner's copy goes
             assert n.net.payloads("MUSIC_CALL_ACK")[-1]["status"] == "received"

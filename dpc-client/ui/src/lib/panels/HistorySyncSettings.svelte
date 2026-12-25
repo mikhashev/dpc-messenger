@@ -37,7 +37,7 @@
     error = '';
     saved = false;
     try {
-      const r = await saveHistorySyncConfig({ config: { reject_unsigned: rejectUnsigned } });
+      const r = await saveHistorySyncConfig({ reject_unsigned: rejectUnsigned });
       if (r?.status === 'success') {
         saved = true;
       } else {

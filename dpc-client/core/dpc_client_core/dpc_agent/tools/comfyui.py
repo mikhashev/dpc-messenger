@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+from datetime import datetime, timezone
 import inspect
 import json
 import logging
@@ -142,20 +143,42 @@ _OBJECT_INFO_CACHE: Dict[str, dict] = {}
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 
 
-async def _fetch_object_info(client: httpx.AsyncClient, api_url: str) -> dict:
+def _looks_like_object_info(data: Any) -> bool:
+    """True when `data` looks like ComfyUI's `{class_type: {input: ...}}` schema map,
+    not an unrelated endpoint's `{queue_running: ...}` or error payload."""
+    if not isinstance(data, dict) or not data:
+        return False
+    return any(
+        isinstance(v, dict) and ("input" in v or "input_order" in v or "output" in v)
+        for v in data.values()
+    )
+
+
+async def _fetch_object_info(
+    client: httpx.AsyncClient,
+    api_url: str,
+    *,
+    allow_fetch: bool = True,
+    force_refresh: bool = False,
+) -> dict:
     """Fetch + memoize ComfyUI /object_info (map class_type -> node schema).
 
-    Returns {} on failure so callers can fall back to the whitelist converter.
+    Returns {} on failure or when `allow_fetch=False` and the cache is empty,
+    so callers can degrade cleanly. `force_refresh=True` bypasses the cache once
+    (e.g. when a graph references a custom node installed after DPC started).
     """
     key = api_url.rstrip("/")
-    cached = _OBJECT_INFO_CACHE.get(key)
-    if cached:
-        return cached
+    if not force_refresh:
+        cached = _OBJECT_INFO_CACHE.get(key)
+        if cached:
+            return cached
+    if not allow_fetch:
+        return {}
     try:
         resp = await client.get(f"{key}/object_info", timeout=30.0)
         resp.raise_for_status()
         data = resp.json()
-        if isinstance(data, dict) and data:
+        if _looks_like_object_info(data):
             _OBJECT_INFO_CACHE[key] = data
             return data
     except Exception as e:  # noqa: BLE001 - degraded mode, not fatal
@@ -194,7 +217,9 @@ async def _fetch_logs(client: httpx.AsyncClient, api_url: str, keyword: str = ""
 # exotic custom widget type whose type-spec[0] is a string NOT in this set would
 # be misread as a link. IMAGEUPLOAD (LoadImage file picker) is included; if a
 # future node uses another bare widget-type string, add it here.
-_WIDGET_SCALAR_TYPES = frozenset({"INT", "FLOAT", "STRING", "BOOLEAN", "COMBO", "IMAGEUPLOAD"})
+_WIDGET_SCALAR_TYPES = frozenset(
+    {"INT", "FLOAT", "STRING", "BOOLEAN", "COMBO", "IMAGEUPLOAD", "COMFY_DYNAMICCOMBO_V3"}
+)
 _SKIP_UI_TYPES = frozenset({"Reroute", "Note", "MarkdownNote", "PrimitiveNode"})
 
 
@@ -233,6 +258,163 @@ def _ordered_input_names(node_def: dict) -> List[str]:
         names += list((inp.get("required") or {}).keys())
         names += list((inp.get("optional") or {}).keys())
     return names
+
+
+def _required_input_names(node_def: dict) -> List[str]:
+    """Ordered required input names from `input_order.required` plus `input.required`."""
+    names: List[str] = []
+    seen = set()
+    order = node_def.get("input_order")
+    if isinstance(order, dict):
+        for n in order.get("required", []) or []:
+            if isinstance(n, str) and n not in seen:
+                seen.add(n)
+                names.append(n)
+    inp_req = (node_def.get("input") or {}).get("required") or {}
+    if isinstance(inp_req, dict):
+        for n in inp_req:
+            if isinstance(n, str) and n not in seen:
+                seen.add(n)
+                names.append(n)
+    return names
+
+
+def _dynamic_combo_options(spec: Any) -> List[dict]:
+    """Options list for a `COMFY_DYNAMICCOMBO_V3` input spec, or [] otherwise."""
+    if not isinstance(spec, list) or len(spec) < 2:
+        return []
+    if spec[0] != "COMFY_DYNAMICCOMBO_V3" or not isinstance(spec[1], dict):
+        return []
+    opts = spec[1].get("options")
+    if not isinstance(opts, list):
+        return []
+    return [o for o in opts if isinstance(o, dict)]
+
+
+def _format_missing_input_hint(spec: Any) -> str:
+    """Short non-filling hint naming valid choices for combo/dynamic-combo inputs."""
+    dyn_opts = _dynamic_combo_options(spec)
+    if dyn_opts:
+        keys = [str(o.get("key")) for o in dyn_opts if o.get("key") is not None]
+        if keys:
+            shown = ", ".join(keys[:6]) + (", ..." if len(keys) > 6 else "")
+            return f" (options: {shown})"
+        return ""
+    if isinstance(spec, list) and spec and isinstance(spec[0], list):
+        choices = [str(c) for c in spec[0] if isinstance(c, (str, int, float, bool))]
+        if choices:
+            shown = ", ".join(choices[:6]) + (", ..." if len(choices) > 6 else "")
+            if len(shown) <= 100:
+                return f" (choices: {shown})"
+    return ""
+
+
+def _validate_graph_against_object_info(graph: Dict[str, Any], object_info: dict) -> List[str]:
+    """Check every API-graph node against `/object_info` without mutating `graph`.
+
+    Catches unknown node classes and missing `required` inputs (including
+    nested required inputs selected by a `COMFY_DYNAMICCOMBO_V3` value such as
+    SaveVideo `format`) before queueing so ComfyUI cannot accept a graph that
+    fails at the end of a long render. Never fills defaults (Mike's call).
+    """
+    errors: List[str] = []
+    for node_id, node in graph.items():
+        if not isinstance(node, dict):
+            continue
+        ct = node.get("class_type")
+        if not ct or not isinstance(ct, str):
+            errors.append(f"node {node_id}: missing class_type")
+            continue
+        node_def = object_info.get(ct)
+        if not isinstance(node_def, dict):
+            errors.append(
+                f"node {node_id} ({ct}): unknown node class (not in /object_info — custom node not installed?)"
+            )
+            continue
+        raw_inputs = node.get("inputs")
+        if raw_inputs is None:
+            inputs: Dict[str, Any] = {}
+        elif not isinstance(raw_inputs, dict):
+            errors.append(f"node {node_id} ({ct}): 'inputs' must be an object")
+            continue
+        else:
+            inputs = raw_inputs
+
+        inp_req = (node_def.get("input") or {}).get("required") or {}
+        for req_name in _required_input_names(node_def):
+            spec = inp_req.get(req_name) if isinstance(inp_req, dict) else None
+            # IMAGEUPLOAD is a synthetic UI button widget paired with LoadImage.image.
+            if isinstance(spec, list) and spec and spec[0] == "IMAGEUPLOAD":
+                continue
+            val = inputs.get(req_name)
+            if req_name not in inputs or val is None:
+                errors.append(
+                    f"node {node_id} ({ct}): missing required input '{req_name}'"
+                    + _format_missing_input_hint(spec)
+                )
+                continue
+            dyn_opts = _dynamic_combo_options(spec)
+            if dyn_opts and not isinstance(val, list):
+                matched = next((o for o in dyn_opts if o.get("key") == val), None)
+                if matched is not None:
+                    sub_req = (matched.get("inputs") or {}).get("required") or {}
+                    if isinstance(sub_req, dict):
+                        for sub_name, sub_spec in sub_req.items():
+                            if isinstance(sub_spec, list) and sub_spec and sub_spec[0] == "IMAGEUPLOAD":
+                                continue
+                            flat_ok = sub_name in inputs and inputs[sub_name] is not None
+                            dotted_key = f"{req_name}.{sub_name}"
+                            dotted_ok = dotted_key in inputs and inputs[dotted_key] is not None
+                            if not (flat_ok or dotted_ok):
+                                errors.append(
+                                    f"node {node_id} ({ct}): missing required input '{sub_name}' "
+                                    f"(required when {req_name}={val!r})"
+                                    + _format_missing_input_hint(sub_spec)
+                                )
+    return errors
+
+
+def _format_validation_refusal(val_errors: Sequence[str]) -> str:
+    """Consistent refusal message for both submit-time and dispatch-time validation."""
+    return (
+        "Graph validation failed (nothing queued; no defaults were filled):\n  "
+        + "\n  ".join(val_errors)
+        + "\nFix the graph and call comfyui_submit again; nothing ran."
+    )
+
+
+async def validate_graph_live(
+    client: httpx.AsyncClient,
+    api_url: str,
+    graph: Dict[str, Any],
+    *,
+    allow_fetch: bool = True,
+    allow_refresh_on_error: Optional[bool] = None,
+) -> Tuple[Optional[str], Optional[str]]:
+    """Validate `graph` against cached/live `/object_info`, returning `(refusal, warning)`.
+
+    Refreshes `/object_info` at most once when an error occurs against a previously
+    cached schema so newly installed custom nodes do not stick as stale unknowns.
+    """
+    key = api_url.rstrip("/")
+    was_cached = bool(_OBJECT_INFO_CACHE.get(key))
+    object_info = await _fetch_object_info(client, api_url, allow_fetch=allow_fetch)
+    if not object_info:
+        warn = (
+            "ComfyUI is starting and /object_info is not cached yet — required-input validation did not run."
+            if not allow_fetch else
+            "/object_info was unreachable — required-input validation did not run."
+        )
+        return None, warn
+    val_errors = _validate_graph_against_object_info(graph, object_info)
+    can_refresh = (was_cached if allow_refresh_on_error is None else allow_refresh_on_error) and allow_fetch
+    if val_errors and can_refresh:
+        fresh = await _fetch_object_info(client, api_url, allow_fetch=True, force_refresh=True)
+        if fresh:
+            val_errors = _validate_graph_against_object_info(graph, fresh)
+    if val_errors:
+        return _format_validation_refusal(val_errors), None
+    return None, None
 
 
 def _convert_ui_to_api_schema(wf: dict, object_info: dict) -> Tuple[dict, List[str]]:
@@ -292,10 +474,31 @@ def _convert_ui_to_api_schema(wf: dict, object_info: dict) -> Tuple[dict, List[s
                 continue
             if wi >= len(wv):
                 break
-            inputs[name] = wv[wi]
+            val = wv[wi]
+            inputs[name] = val
             wi += 1
             if _has_control_after_generate(spec) and wi < len(wv):
                 wi += 1  # skip phantom control_after_generate value
+            dyn_opts = _dynamic_combo_options(spec)
+            if dyn_opts:
+                matched = next((o for o in dyn_opts if o.get("key") == val), None)
+                if matched is not None:
+                    sub_groups = matched.get("inputs") or {}
+                    for group_key in ("required", "optional"):
+                        sub_dict = sub_groups.get(group_key) or {}
+                        if not isinstance(sub_dict, dict):
+                            continue
+                        for sub_name, sub_spec in sub_dict.items():
+                            if not _is_widget_input(sub_spec):
+                                continue
+                            if sub_name in inputs or f"{name}.{sub_name}" in inputs:
+                                continue
+                            if wi >= len(wv):
+                                break
+                            inputs[sub_name] = wv[wi]
+                            wi += 1
+                            if _has_control_after_generate(sub_spec) and wi < len(wv):
+                                wi += 1
         # NB: leftover widgets_values here is NOT a reliable "unknown widget type"
         # signal — a widget converted-to-input keeps its stale default in
         # widgets_values while we (correctly) take the link, so the slot is left
@@ -802,6 +1005,53 @@ def cancel_comfyui_jobs_of_stopped_turn(ctx: Optional[ToolContext], turn_id: str
     return count
 
 
+def _owner_stop_tool_message(job: Any) -> str:
+    """Tool answer matching the owner-stop wake prompt so waiting calls do not auto-resubmit."""
+    from ...managers.comfyui_card import owner_cancel_words
+
+    jid = getattr(job, "job_id", "") or ""
+    suffix = f"; job_id={jid}" if jid else ""
+    return (
+        f"Cancelled by the owner ({owner_cancel_words(getattr(job, 'error', None))}{suffix}). "
+        "The owner stopped this ComfyUI render from DPC. Do not re-submit it automatically; "
+        "report the stop to the user."
+    )
+
+
+def _agent_cancel_tool_message(job: Any) -> str:
+    jid = getattr(job, "job_id", "") or ""
+    return f"Cancelled by you (comfyui_cancel_job; job_id={jid})."
+
+
+def _is_stopped_from_dpc(job: Any) -> bool:
+    """Whether the owner or the job's agent asked DPC to stop `job`."""
+    return job is not None and (
+        getattr(job, "cancelled_by", None) in ("owner", "agent")
+        or bool(getattr(job, "_owner_stop_requested", False))
+        or bool(getattr(job, "_owner_stop_sent", False))
+    )
+
+
+def _cancel_all_flag(value: Any) -> bool:
+    """`all_queued` as the model may send it: a bool, or "true" / "1" / "yes"."""
+    if isinstance(value, str):
+        return value.strip().lower() in ("true", "1", "yes")
+    return value is True
+
+
+def _end_stopped_from_dpc(job: Any, may_write: bool) -> str:
+    """The answer for a job DPC was asked to stop and that ComfyUI ended; `may_write` (the
+    caller owns the job) records the end if the coordinator has not yet."""
+    from ...managers.comfyui_card import _mark_cancelled_from_dpc
+
+    if may_write and getattr(job, "state", None) in _UNFINISHED_STATES:
+        _mark_cancelled_from_dpc(job)
+    # Before the coordinator records the end, the stop's asker says who (Anti's review).
+    if (getattr(job, "cancelled_by", None) or getattr(job, "_stop_requested_by", None)) == "agent":
+        return _agent_cancel_tool_message(job)
+    return _owner_stop_tool_message(job)
+
+
 def _terminal_job_message(job: Any) -> Optional[str]:
     """Format terminal ComfyUIJob state (`done` / `failed` / `cancelled`), or None if unfinished."""
     state = getattr(job, "state", None)
@@ -813,6 +1063,10 @@ def _terminal_job_message(job: Any) -> Optional[str]:
     if state == "failed":
         return f"Error: {getattr(job, 'error', None) or 'ComfyUI job failed.'}"
     if state == "cancelled":
+        if getattr(job, "cancelled_by", None) == "owner":
+            return _owner_stop_tool_message(job)
+        if getattr(job, "cancelled_by", None) == "agent":
+            return _agent_cancel_tool_message(job)
         return f"Cancelled: {getattr(job, 'error', None) or 'cancelled before execution.'}"
     return None
 
@@ -855,8 +1109,9 @@ def _gated_file(ctx: ToolContext, path: str, write: bool) -> pathlib.Path:
 # ComfyUI queue, history and server log are not shown, whoever asks and whatever the chat's
 # audience mark says. A job started in this chat stays checkable by its id.
 _ROOM_CLOSED_TOOLS = frozenset({"comfyui_check", "comfyui_wait", "comfyui_capabilities",
-                                "comfyui_diagnose"})
-_ROOM_OWN_JOB_TOOLS = frozenset({"comfyui_check", "comfyui_wait", "comfyui_diagnose"})
+                                "comfyui_diagnose", "comfyui_cancel_job"})
+_ROOM_OWN_JOB_TOOLS = frozenset({"comfyui_check", "comfyui_wait", "comfyui_diagnose",
+                                 "comfyui_cancel_job"})
 
 
 def _job_of_this_chat(ctx: ToolContext, prompt_id: str, api_url: str) -> bool:
@@ -883,9 +1138,10 @@ def _room_refusal(ctx: ToolContext, tool: str, prompt_id: str = "",
     if tool in _ROOM_OWN_JOB_TOOLS and _job_of_this_chat(ctx, prompt_id, api_url):
         return None
     log.info("%s refused: a node that is not the owner's is in this room", tool)
+    verb = "cancelled" if tool == "comfyui_cancel_job" else "checked"
     return (f"⚠️ {tool} was not run: another person's node is in this chat, and the owner's "
             f"ComfyUI queue, history and server log are not shown here, whoever asks. A job "
-            f"started in this chat can be checked by its id.")
+            f"started in this chat can be {verb} by its id.")
 
 
 async def _is_prompt_in_queue(client: httpx.AsyncClient, api_url: str, prompt_id: str) -> Optional[bool]:
@@ -927,26 +1183,33 @@ def _load_workflow(ctx: ToolContext, workflow: str, workflow_json: Any) -> Tuple
 
 
 async def _prepare_graph(
-    client: httpx.AsyncClient, api_url: str, wf_data: dict, prompt: str, save_prefix: str
+    client: httpx.AsyncClient, api_url: str, wf_data: dict, prompt: str, save_prefix: str,
+    *, starting: bool = False,
 ) -> Tuple[Optional[Dict[str, Any]], str, List[str], Optional[str]]:
-    """`(graph in API format with str keys, effective-params note, conversion warnings, error)`.
+    """`(graph in API format with str keys, effective-params note, warnings, error)`.
 
     UI/graph format -> API format: the generic /object_info-driven converter (any installed
     custom node), or the fixed whitelist converter when object_info is unreachable. Then the
-    prompt goes into the positive prompt source and `save_prefix` onto every save node. The
-    graph given is copied first: two batch items may be the same object, and each keeps its own
+    prompt goes into the positive prompt source and `save_prefix` onto every save node, and
+    the resulting API graph is validated against memoized `/object_info` (when available) so
+    missing required inputs and unknown node classes fail before any GPU time. The graph
+    given is copied first: two batch items may be the same object, and each keeps its own
     prompt and prefix."""
     graph = copy.deepcopy(wf_data)
     conv_warnings: List[str] = []
+    had_cache_before = bool(_OBJECT_INFO_CACHE.get(api_url.rstrip("/")))
+    ui_fetched = False
+    ui_object_info: dict = {}
     if _is_ui_format(graph):
-        object_info = await _fetch_object_info(client, api_url)
-        if object_info:
-            graph, conv_warnings = _convert_ui_to_api_schema(graph, object_info)
+        ui_fetched = True
+        ui_object_info = await _fetch_object_info(client, api_url, allow_fetch=not starting)
+        if ui_object_info:
+            graph, conv_warnings = _convert_ui_to_api_schema(graph, ui_object_info)
         else:
             try:
                 graph = _convert_ui_to_api(graph)
             except ValueError as e:
-                return None, "", conv_warnings, str(e)
+                return None, "", conv_warnings, str(e) + (_STARTING_CONVERT_HINT if starting else "")
     if prompt:
         inject_warn = _inject_prompt(graph, prompt)
         if inject_warn:
@@ -956,6 +1219,24 @@ async def _prepare_graph(
         if sp_warn:
             conv_warnings.append(sp_warn)
     wf_str_keys = {str(k): v for k, v in graph.items()}
+    if ui_fetched and not ui_object_info:
+        conv_warnings.append(
+            "ComfyUI is starting and /object_info is not cached yet — required-input validation did not run."
+            if starting else
+            "/object_info was unreachable — required-input validation did not run."
+        )
+    else:
+        val_err, val_warn = await validate_graph_live(
+            client,
+            api_url,
+            wf_str_keys,
+            allow_fetch=not starting,
+            allow_refresh_on_error=had_cache_before and not starting,
+        )
+        if val_err is not None:
+            return None, "", conv_warnings, val_err
+        if val_warn:
+            conv_warnings.append(val_warn)
     return wf_str_keys, _effective_params(wf_str_keys), conv_warnings, None
 
 
@@ -1016,12 +1297,12 @@ def comfyui_submit(ctx: ToolContext, workflow: str = "", prompt: str = "", workf
                 return _unreachable(api_url, server.message)
             starting = server.state == "starting"
             wf_str_keys, effective_params, conv_warnings, prep_error = await _prepare_graph(
-                client, api_url, wf_data, prompt, save_prefix
+                client, api_url, wf_data, prompt, save_prefix, starting=starting
             )
             if prep_error is not None:
-                return f"Error: {prep_error}" + (_STARTING_CONVERT_HINT if starting else "")
+                return f"Error: {prep_error}"
             warnings_suffix = (
-                "\nConversion warnings:\n  " + "\n  ".join(conv_warnings)
+                "\nWarnings:\n  " + "\n  ".join(conv_warnings)
                 if conv_warnings else ""
             )
 
@@ -1090,6 +1371,10 @@ def comfyui_submit(ctx: ToolContext, workflow: str = "", prompt: str = "", workf
                     stop_event=getattr(ctx, "turn_stop_event", None),
                     kill_event=getattr(ctx, "turn_kill_event", None),
                 )
+                owner_kw = _job_owner_kwargs(ctx)
+                if job.state == "cancelled" and job.cancelled_by == "owner":
+                    coordinator.mark_job_observed(job.job_id, **owner_kw)
+                    return _owner_stop_tool_message(job)
                 if job.prompt_id:
                     return (
                         f"Queued. prompt_id={job.prompt_id} (job_id={job.job_id}). "
@@ -1097,7 +1382,6 @@ def comfyui_submit(ctx: ToolContext, workflow: str = "", prompt: str = "", workf
                         + effective_params
                         + warnings_suffix
                     )
-                owner_kw = _job_owner_kwargs(ctx)
                 if job.state == "failed":
                     coordinator.mark_job_observed(job.job_id, **owner_kw)
                     if str(job.error or "").startswith("ComfyUI unreachable"):
@@ -1126,7 +1410,7 @@ def comfyui_submit(ctx: ToolContext, workflow: str = "", prompt: str = "", workf
                 if node_errs:
                     parts.append(_format_node_errors(node_errs))
                 if conv_warnings:
-                    parts.append("Conversion warnings:\n  " + "\n  ".join(conv_warnings))
+                    parts.append("Warnings:\n  " + "\n  ".join(conv_warnings))
                 return "\n".join(parts)
 
             prompt_id = data.get("prompt_id")
@@ -1179,15 +1463,14 @@ def _submit_batch(ctx: ToolContext, loop: Any, batch: Any, api_url: str) -> str:
             for n, (item, wf_data) in enumerate(loaded, 1):
                 graph, note, warns, err = await _prepare_graph(
                     client, api_url, wf_data, str(item.get("prompt") or ""),
-                    str(item.get("save_prefix") or ""),
+                    str(item.get("save_prefix") or ""), starting=starting,
                 )
                 if err is not None:
                     prep_errors.append(f"  item {n}: {err}")
                 else:
                     prepared.append((item, graph, note, warns))
             if prep_errors:
-                return ("Error: nothing queued; fix these batch items:\n" + "\n".join(prep_errors)
-                        + (_STARTING_CONVERT_HINT if starting else ""))
+                return "Error: nothing queued; fix these batch items:\n" + "\n".join(prep_errors)
 
             from ...managers.comfyui_card import (
                 COMFYUI_MAX_WAKE_DEPTH,
@@ -1468,6 +1751,12 @@ def comfyui_wait(ctx: ToolContext, prompt_id: str, timeout: int = 300, api_url: 
                 while time.monotonic() < deadline:
                     if _turn_stopped(ctx):
                         return "Stopped while waiting for ComfyUI."
+                    if job is not None:
+                        terminal = _terminal_job_message(job)
+                        if terminal is not None:
+                            if coordinator is not None and is_owner:
+                                coordinator.mark_job_observed(job.job_id, **owner_kw)
+                            return terminal
 
                     resp = await client.get(f"{api_url.rstrip('/')}/history/{resolved_id}")
                     resp.raise_for_status()
@@ -1479,6 +1768,15 @@ def comfyui_wait(ctx: ToolContext, prompt_id: str, timeout: int = 300, api_url: 
 
                         if status_str == "error":
                             msgs = status_info.get("messages", [])
+                            interrupted = any(
+                                isinstance(m, list) and m and m[0] == "execution_interrupted"
+                                for m in msgs
+                            )
+                            if interrupted and _is_stopped_from_dpc(job):
+                                answer = _end_stopped_from_dpc(job, is_owner)
+                                if coordinator is not None and job is not None and is_owner:
+                                    coordinator.mark_job_observed(job.job_id, **owner_kw)
+                                return answer
                             if coordinator is not None and job is not None and is_owner:
                                 coordinator.mark_job_observed(job.job_id, **owner_kw)
                             return f"Error: workflow failed: {msgs}"
@@ -1498,6 +1796,11 @@ def comfyui_wait(ctx: ToolContext, prompt_id: str, timeout: int = 300, api_url: 
                     else:
                         in_queue = await _is_prompt_in_queue(client, api_url, resolved_id)
                         if in_queue is False:
+                            if _is_stopped_from_dpc(job):
+                                answer = _end_stopped_from_dpc(job, is_owner)
+                                if coordinator is not None and job is not None and is_owner:
+                                    coordinator.mark_job_observed(job.job_id, **owner_kw)
+                                return answer
                             if (
                                 is_owner
                                 and job is not None
@@ -1535,6 +1838,98 @@ def comfyui_wait(ctx: ToolContext, prompt_id: str, timeout: int = 300, api_url: 
 
     future = asyncio.run_coroutine_threadsafe(_wait(), loop)
     return future.result(timeout=timeout + 10)
+
+
+_CANCEL_REFUSED_WORDS = {
+    "empty_id": "no id was given",
+    "unknown": ("no job of yours in this chat has this id (only jobs you queued through DPC in "
+                "this chat can be cancelled)"),
+    "not_yours": ("no job of yours in this chat has this id (only jobs you queued through DPC in "
+                  "this chat can be cancelled)"),
+}
+
+
+def _cancel_answer(result: Dict[str, Any], terminal_words: Dict[str, str], all_queued: bool) -> str:
+    """The tool's answer from `ComfyUICardCoordinator.cancel_jobs`: what was cancelled, what not, why."""
+    from ...managers.comfyui_card import CANCEL_RUNNING_WAIT_S
+
+    done = result.get("cancelled") or []
+    refused = result.get("not_cancelled") or []
+    lines: List[str] = []
+    if done:
+        lines.append(f"Cancelled {len(done)} job(s): "
+                     + ", ".join(f"{r['job_id']} (was {r.get('was')})" for r in done)
+                     + ". You get no wake for them; do not re-submit unless the person asks.")
+    elif all_queued and not refused:
+        lines.append("Nothing to cancel: none of your jobs in this chat is still queued in DPC.")
+    if refused:
+        lines.append("Not cancelled:")
+    for r in refused:
+        jid = r.get("job_id") or "(none)"
+        reason = r.get("reason", "")
+        if reason == "finished":
+            why = f"already finished: {terminal_words.get(jid, r.get('state'))}"
+        elif reason == "cannot_stop":
+            why = f"ComfyUI cannot stop only this render: {r.get('message', '')}"
+        elif reason == "stopping":
+            why = (f"the stop was sent and ComfyUI had not ended it after {int(CANCEL_RUNNING_WAIT_S)} s; "
+                   f"check it with comfyui_check")
+        else:
+            why = _CANCEL_REFUSED_WORDS.get(reason, reason)
+        lines.append(f"- {jid}: {why}")
+    return "\n".join(lines)
+
+
+def comfyui_cancel_job(ctx: ToolContext, prompt_id: str = "", all_queued: Any = False,
+                       api_url: str = "") -> str:
+    """Cancel a ComfyUI job this agent queued through DPC in this chat, or all of them still queued."""
+    api_url = _resolve_api_url(api_url)
+    all_queued = _cancel_all_flag(all_queued)
+    # "All queued" names no job of this chat, so a room with another person's node refuses it
+    # even when an id of this chat rides along (ADR-049 Decision 9; Anti's review).
+    room = _room_refusal(ctx, "comfyui_cancel_job", "" if all_queued else str(prompt_id or ""), api_url)
+    if room:
+        return room
+    from ...managers.comfyui_card import is_local_comfyui_url
+
+    if not is_local_comfyui_url(api_url):
+        return (f"Not cancelled: {api_url} is not this node's ComfyUI, and only jobs queued through "
+                f"DPC on this node's own ComfyUI can be cancelled.")
+    ident = str(prompt_id or "").strip()
+    if not ident and not all_queued:
+        return ("Error: nothing was cancelled. Pass prompt_id (the job_id comfy_... or prompt_id "
+                "comfyui_submit gave), or all_queued=true for all your jobs still queued in DPC.")
+    loop = ctx.agent_event_loop
+    if loop is None:
+        return "Error: no event loop available (agent_event_loop not set)."
+    owner_kw = _job_owner_kwargs(ctx)
+
+    async def _cancel() -> str:
+        from ...managers.comfyui_card import get_comfyui_coordinator
+
+        coordinator = get_comfyui_coordinator()
+        result = await coordinator.cancel_jobs(
+            "agent", [ident] if ident else [], all_queued=bool(all_queued), **owner_kw)
+        terminal_words: Dict[str, str] = {}
+        for row in result.get("not_cancelled") or []:
+            job = coordinator.get_job(row.get("job_id") or "") if row.get("reason") == "finished" else None
+            if job is not None:
+                terminal_words[row["job_id"]] = _terminal_job_message(job) or job.state
+                coordinator.mark_job_observed(job.job_id, **owner_kw)
+        return _cancel_answer(result, terminal_words, bool(all_queued))
+
+    import concurrent.futures
+
+    try:
+        return asyncio.run_coroutine_threadsafe(_cancel(), loop).result(timeout=25)
+    except concurrent.futures.TimeoutError:
+        # The cancel goes on after this answer (Zcode's review): say so, not a bare TimeoutError.
+        log.warning("comfyui_cancel_job: no answer within 25 s; the cancel goes on")
+        return ("The cancel is still going on: ComfyUI did not answer within 25 s. Call comfyui_check "
+                "with the id before you submit the job again.")
+    except Exception as e:
+        log.warning("comfyui_cancel_job failed: %s", e)
+        return f"Error: {e or type(e).__name__}"
 
 
 def _queue_item_label(item) -> tuple:
@@ -2144,6 +2539,7 @@ def _format_progress_timing(samples: list, api_url: str, prompt_id: str = "") ->
     """
     if not samples:
         return ""
+    api_url = (api_url or "").rstrip("/")  # the one key; `comfyui_card._last_progress_of` reads it so
     cur_step, cur_max, cur_t = samples[-1]
     rate = None  # seconds per step
     if len(samples) >= 2:
@@ -2409,11 +2805,99 @@ def _format_history_entry(prompt_id: str, entry: dict) -> str:
     return "\n".join(lines)
 
 
+def _format_utc_ts(ts: Optional[float]) -> Optional[str]:
+    if ts is None:
+        return None
+    try:
+        return datetime.fromtimestamp(float(ts), tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _format_dpc_job_diagnosis(job: "ComfyUIJob", reason: str) -> str:
+    """Format a post-run diagnosis from DPC's saved `ComfyUIJob` record."""
+    job_state = getattr(job, "state", "unknown") or "unknown"
+    prompt_id_val = getattr(job, "prompt_id", None)
+    job_id_val = getattr(job, "job_id", "?")
+    workflow_label = getattr(job, "workflow_label", "")
+    started_at = getattr(job, "started_at", None)
+    finished_at = getattr(job, "finished_at", None)
+    dur = getattr(job, "execution_duration_s", None)
+    failed_node_id = getattr(job, "failed_node_id", None)
+    failed_node_type = getattr(job, "failed_node_type", None)
+    exception_type = getattr(job, "exception_type", None)
+    exception_message = getattr(job, "exception_message", None)
+    error_val = getattr(job, "error", None)
+    state_reason = getattr(job, "state_reason", None)
+    outputs = getattr(job, "outputs", None) or []
+
+    status_map = {
+        "done": "done (success)",
+        "failed": "failed (error)",
+        "cancelled": "cancelled",
+    }
+    status_label = status_map.get(job_state, job_state)
+    lines: List[str] = [
+        f"## Execution {prompt_id_val or job_id_val}",
+        f"source=DPC saved job record ({reason})",
+    ]
+    meta = [
+        f"job_id={job_id_val}",
+        f"prompt_id={prompt_id_val}" if prompt_id_val else "prompt_id=(not assigned)",
+    ]
+    if workflow_label:
+        meta.append(f"workflow={workflow_label}")
+    lines.append(" ".join(meta))
+    lines.append(f"status={status_label} completed={job_state == 'done'}")
+
+    started_iso = _format_utc_ts(started_at)
+    finished_iso = _format_utc_ts(finished_at)
+    if started_iso:
+        lines.append(f"started_at={started_iso}")
+    if finished_iso:
+        lines.append(f"finished_at={finished_iso}")
+
+    if dur is None and started_at is not None and finished_at is not None:
+        raw_dur = finished_at - started_at
+        if raw_dur >= 0:
+            dur = raw_dur
+    if dur is not None:
+        lines.append(f"duration={dur:.2f}s")
+
+    if job_state == "failed" or (error_val and job_state != "cancelled"):
+        lines.append("")
+        lines.append("### Error")
+        has_structured = False
+        if failed_node_id is not None or failed_node_type:
+            lines.append(f"failed_node={failed_node_id or '?'} ({failed_node_type or '?'})")
+            has_structured = True
+        if exception_type:
+            lines.append(f"exception_type={exception_type}")
+            has_structured = True
+        if exception_message:
+            lines.append(f"exception={exception_message}")
+            has_structured = True
+        if error_val and not has_structured:
+            lines.append(f"error={error_val}")
+    elif job_state == "cancelled":
+        lines.append("(execution interrupted/cancelled)")
+        if error_val:
+            lines.append(f"error={error_val}")
+
+    if job_state in _UNFINISHED_STATES and state_reason:
+        lines.append(f"state_reason={state_reason}")
+
+    if outputs:
+        lines.append(f"outputs={', '.join(outputs)}")
+    return "\n".join(lines)
+
+
 def comfyui_diagnose(ctx: ToolContext, prompt_id: str = "", include_logs: bool = True,
                      log_keyword: str = "", api_url: str = "") -> str:
     """Post-failure diagnosis: parse a prompt's execution history (exception,
-    failed node, traceback, timing) + optionally tail the server logs. Call after
-    a render fails — NOT in a poll loop (comfyui_check is the fast poller)."""
+    failed node, traceback, timing) + optionally tail the server logs. Falls back
+    to DPC's saved job record without starting ComfyUI when the server is stopped
+    or has restarted and cleared its in-memory history."""
     api_url = _resolve_api_url(api_url)
     room = _room_refusal(ctx, "comfyui_diagnose", prompt_id, api_url)
     if room:
@@ -2428,26 +2912,82 @@ def comfyui_diagnose(ctx: ToolContext, prompt_id: str = "", include_logs: bool =
     if loop is None:
         return "Error: no event loop available (agent_event_loop not set)."
 
+    from ...managers.comfyui_card import get_comfyui_coordinator
+    coord = get_comfyui_coordinator()
+    normalized_url = api_url.rstrip("/")
+    job = coord.get_job(prompt_id) if prompt_id else None
+    if job is not None:
+        job_url = getattr(job, "api_url", None)
+        if job_url and str(job_url).rstrip("/") != normalized_url:
+            job = None
+    job_prompt_id = getattr(job, "prompt_id", None) if job is not None else None
+    job_state = getattr(job, "state", None) if job is not None else None
+    lookup_pid = (job_prompt_id or prompt_id) if job is not None else prompt_id
+
     async def _diag():
         out: List[str] = []
         client = _get_client()
-        try:
-            path = f"/history/{prompt_id}" if prompt_id else "/history"
-            resp = await client.get(f"{api_url.rstrip('/')}{path}")
-            resp.raise_for_status()
-            hist = resp.json()
-            if not hist:
-                out.append(f"No history for prompt {prompt_id}." if prompt_id else "No execution history.")
-            elif prompt_id and prompt_id in hist:
-                out.append(_format_history_entry(prompt_id, hist[prompt_id]))
-            else:
-                pid, entry = list(hist.items())[-1]  # most recent execution
-                out.append(_format_history_entry(pid, entry))
-        except httpx.ConnectError:
-            return await _not_answering(api_url)
-        except Exception as e:  # noqa: BLE001
-            log.warning("comfyui_diagnose history failed: %s", e)
-            out.append(f"Error reading history: {e}")
+        latest_fn = getattr(coord, "latest_finished_job", None)
+
+        if job is not None and not job_prompt_id and job_state in {"done", "failed", "cancelled"}:
+            out.append(_format_dpc_job_diagnosis(job, "job ended before ComfyUI assigned a prompt_id"))
+        else:
+            try:
+                path = f"/history/{lookup_pid}" if lookup_pid else "/history"
+                resp = await client.get(f"{normalized_url}{path}")
+                resp.raise_for_status()
+                hist = resp.json()
+                if isinstance(hist, dict) and lookup_pid and lookup_pid in hist:
+                    out.append(_format_history_entry(lookup_pid, hist[lookup_pid]))
+                elif isinstance(hist, dict) and not lookup_pid and hist:
+                    pid, entry = list(hist.items())[-1]  # most recent execution
+                    out.append(_format_history_entry(pid, entry))
+                else:
+                    fallback_job = (
+                        job
+                        if job is not None
+                        else (latest_fn(api_url=normalized_url) if not prompt_id and callable(latest_fn) else None)
+                    )
+                    if fallback_job is not None:
+                        out.append(
+                            _format_dpc_job_diagnosis(
+                                fallback_job,
+                                "ComfyUI has no history for this prompt — likely restarted",
+                            )
+                        )
+                    elif hist and isinstance(hist, dict) and job is None and prompt_id:
+                        pid, entry = list(hist.items())[-1]
+                        out.append(_format_history_entry(pid, entry))
+                    else:
+                        out.append(f"No history for prompt {prompt_id}." if prompt_id else "No execution history.")
+            except httpx.ConnectError:
+                fallback_job = (
+                    job
+                    if job is not None
+                    else (latest_fn(api_url=normalized_url) if not prompt_id and callable(latest_fn) else None)
+                )
+                if fallback_job is not None:
+                    out.append(_format_dpc_job_diagnosis(fallback_job, "ComfyUI is not running; not started"))
+                    if include_logs:
+                        out.append("")
+                        out.append("(Server logs unavailable while ComfyUI is stopped; ComfyUI was not started.)")
+                    elif logs_withheld:
+                        out.append("")
+                        out.append("(Server logs not shown: another person's node is in this chat, and the "
+                                   "log is the whole server's.)")
+                    return "\n".join(out)
+                detail = (
+                    f"ComfyUI is not running and DPC has no saved record for '{prompt_id}'; ComfyUI was not started"
+                    if prompt_id
+                    else "ComfyUI is not running and DPC has no saved job record; ComfyUI was not started"
+                )
+                return _unreachable(api_url, detail)
+            except Exception as e:  # noqa: BLE001
+                log.warning("comfyui_diagnose history failed: %s", e)
+                out.append(f"Error reading history: {e}")
+                if job is not None:
+                    out.append("")
+                    out.append(_format_dpc_job_diagnosis(job, f"ComfyUI history error: {e}"))
 
         if include_logs:
             try:
@@ -2457,6 +2997,9 @@ def comfyui_diagnose(ctx: ToolContext, prompt_id: str = "", include_logs: bool =
                     out.append("")
                     out.append(header)
                     out.append(logs)
+            except httpx.ConnectError:
+                out.append("")
+                out.append("(Server logs unavailable while ComfyUI is stopped; ComfyUI was not started.)")
             except Exception as e:  # noqa: BLE001
                 out.append(f"(log fetch failed: {e})")
         elif logs_withheld:
@@ -2651,6 +3194,51 @@ def get_tools() -> List[ToolEntry]:
             owner_approval_for_others=True,  # ADR-053: was owner_only (ADR-051 D43)
         ),
         ToolEntry(
+            name="comfyui_cancel_job",
+            schema={
+                "name": "comfyui_cancel_job",
+                "description": (
+                    "Cancel a ComfyUI job you queued through DPC in this chat: by its id, or all of "
+                    "your jobs still queued in DPC (all_queued=true). A job still waiting in DPC's "
+                    "card queue is taken out at once; one already in ComfyUI is stopped by its own "
+                    "prompt_id only, never anything else on the server. Only your own jobs from "
+                    "this chat: another agent's job, a job from another chat and a job not queued "
+                    "through DPC are never touched. The answer lists what was cancelled and what "
+                    "was not, and why. You get no wake for a job you cancelled."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "prompt_id": {
+                            "type": "string",
+                            "description": "The job_id (comfy_...) or prompt_id returned by comfyui_submit.",
+                        },
+                        "all_queued": {
+                            "type": "boolean",
+                            "description": (
+                                "Cancel all your jobs of this chat still queued in DPC (not yet "
+                                "handed to ComfyUI); a running render is left alone."
+                            ),
+                        },
+                        "api_url": {
+                            "type": "string",
+                            "description": api_url_doc,
+                        },
+                    },
+                    "required": [],
+                },
+            },
+            handler=comfyui_cancel_job,
+            is_code_tool=False,
+            timeout_sec=30,
+            is_core=False,
+            # Mike's call, DPC Project team chat 309, 2026-12-16: on by default, an exception to
+            # the S148 rule. It touches only the calling agent's own jobs in its own chat, so an
+            # agent can take back its own mistake at once.
+            default_enabled=True,
+            owner_approval_for_others=True,  # ADR-053, as its siblings
+        ),
+        ToolEntry(
             name="comfyui_capabilities",
             schema={
                 "name": "comfyui_capabilities",
@@ -2795,18 +3383,20 @@ def get_tools() -> List[ToolEntry]:
             schema={
                 "name": "comfyui_diagnose",
                 "description": (
-                    "Diagnose a ComfyUI execution after it fails. Parses the prompt's "
+                    "Diagnose a ComfyUI execution after it finishes or fails. Parses the prompt's "
                     "history into a readable report: status, duration, cached nodes, and on "
                     "failure the exception type/message, which node failed, and the Python "
-                    "traceback. Optionally tails the server logs (keyword-filterable). Call "
-                    "once after comfyui_check/comfyui_wait returns an error — not in a poll loop."
+                    "traceback. Optionally tails the server logs (keyword-filterable). If "
+                    "ComfyUI has stopped or restarted and cleared its history, answers from "
+                    "DPC's saved job record without starting ComfyUI. Call once after "
+                    "comfyui_check/comfyui_wait returns an error — not in a poll loop."
                 ),
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "prompt_id": {
                             "type": "string",
-                            "description": "prompt_id to diagnose. Omit to use the most recent execution.",
+                            "description": "prompt_id or DPC job_id (comfy_...) to diagnose. Omit to use the most recent execution.",
                         },
                         "include_logs": {
                             "type": "boolean",
@@ -2877,8 +3467,9 @@ def _comfyui_approval(name: str = "", cost: str = ""):
     def check(ctx: ToolContext, args: Dict[str, Any]):
         from ..owner_approval import Ask, Refuse, default_details
         # The room before any card: a card would ask the owner for what is not shown here.
-        refusal = (_room_refusal(ctx, name, str(args.get("prompt_id") or ""),
-                                 _resolve_api_url(args.get("api_url")))
+        room_id = ("" if name == "comfyui_cancel_job" and _cancel_all_flag(args.get("all_queued"))
+                   else str(args.get("prompt_id") or ""))
+        refusal = (_room_refusal(ctx, name, room_id, _resolve_api_url(args.get("api_url")))
                    or _comfyui_foreign_refusal(ctx, args))
         if refusal:
             return Refuse(refusal)

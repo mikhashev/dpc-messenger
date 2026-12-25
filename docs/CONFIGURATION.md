@@ -1,6 +1,6 @@
 # DPC-Client Configuration Guide
 
-> **Version:** 0.31.1
+> **Version:** 0.32.0
 > **Last Updated:** 2026-09-18 — reconciled against `settings.py`; the key
 > reference below that date line is generated, not hand-maintained
 
@@ -61,7 +61,8 @@ mv ~/.dpc/.dpc_access.json ~/.dpc/privacy_rules.json
 
 ## Default Configuration
 
-On first run the client writes **33 sections and 167 keys** into `~/.dpc/config.ini`.
+On first run the client writes every section and key the code has a default for into
+`~/.dpc/config.ini`.
 The four below are the ones most people touch; the rest are in
 [the complete reference](#complete-reference-every-key-the-code-writes), which is
 generated from the code rather than maintained by hand.
@@ -750,7 +751,7 @@ As of schema version **1.1**, device context includes a `special_instructions` b
 
 <!-- BEGIN GENERATED CONFIG REFERENCE -->
 
-Every section and key `_create_default_config` writes into a fresh `~/.dpc/config.ini`: **35 sections, 182 keys**. Generated from `settings.py` by `tools/config_reference.py` — edit the code, then re-run it; do not hand-edit between the markers.
+Every section and key `_create_default_config` writes into a fresh `~/.dpc/config.ini`: **35 sections, 181 keys**. Generated from `settings.py` by `tools/config_reference.py` — edit the code, then re-run it; do not hand-edit between the markers.
 
 An empty default means the key is written blank and the feature stays off until you fill it in. Every key also accepts an environment variable named `DPC_<SECTION>_<KEY>` in upper case.
 
@@ -771,8 +772,7 @@ An empty default means the key is written blank and the feature stays off until 
 
 | Key | Default | Notes |
 |---|---|---|
-| `model_child` | `false` | Run background models (Whisper, GLiNER and bge-m3) in an isolated child process that exits when idle to return memory (ADR-055); false keeps the in-process path |
-| `whisper_idle_s` | `30` | Exit an idle Whisper model child (and its CPU twin unless cpu_idle_unload_s is set) after this many seconds without calls (ADR-055 D2); 0 = never |
+| `model_child` | `false` | Run background models (GLiNER and bge-m3) in an isolated child process that exits when idle to return memory (ADR-055); false keeps the in-process path |
 | `gliner_idle_s` | `30` | Exit an idle GLiNER model child after this many seconds without calls (ADR-055 D2); the card child exits when its stint ends; 0 = never |
 | `embedding_idle_s` | `30` | Exit an idle embedding model (bge-m3) child after this many seconds without calls (ADR-055 D2); the card child exits when its stint ends; 0 = never |
 
@@ -947,7 +947,7 @@ An empty default means the key is written blank and the feature stays off until 
 | `fallback_to_openai` | `true` | Fallback to OpenAI API if local fails |
 | `max_file_size_mb` | `25` | Deprecated fallback when max_duration_seconds is empty: max audio file size in MB for local transcription |
 | `max_duration_seconds` | *(empty)* | Max audio duration in seconds for local Whisper; 0 = unlimited, empty = legacy max_file_size_mb |
-| `idle_unload_s` | `300` | Unload the model (frees VRAM) after this many idle seconds; 0 = never |
+| `idle_unload_s` | `300` | Stop the audio.cpp server of local Whisper (frees VRAM) after this many idle seconds; 0 = never |
 | `queue_wait_s` | `600` | How long a person's transcription may wait in line for the GPU; 0 = do not wait |
 | `cpu_max_s` | `600` | The CPU takes a transcription only when its estimate is within this many seconds; 0 = never use the CPU |
 | `cpu_max_audio_s` | `300` | Audio longer than this never goes to the CPU; 0 = never use the CPU |
@@ -991,24 +991,24 @@ An empty default means the key is written blank and the feature stays off until 
 | `peer_result_hold_h` | `24` | Hours a peer's music call stays held on this node once it is no longer running (ADR-054 D5, D7): an output the peer did not take, or a failure, so the same request is answered again and never run twice. A positive number; a bad value falls back to 24 with a warning |
 | `lrclib_enabled` | `true` | Allow the explicit "Find on LRCLIB" lookup (sends artist, title, album and duration to lrclib.net); false hides it. The automatic lyrics chain never goes online |
 | `default_engine` | `yue2` | Default music generation engine for new jobs (yue2 or acestep) |
-| `auto_align_lyrics` | `true` | Align generated vocal takes' known lyrics to audio with local Whisper when available (writes synced .lrc + library lyrics) |
-| `acestep_binary` | *(empty)* | The acestep.cpp server DPC starts for music jobs (ADR-051 D30). Empty = <DPC home>/engines/acestep.cpp/build/ace-server(.exe), or the first one found a few folders down in that build folder |
-| `acestep_models_dir` | *(empty)* | The ACE-Step GGUF folder. Empty = <DPC home>/models/music/ace-step. Needs acestep-5Hz-lm-4B-Q8_0, acestep-v15-turbo-Q8_0, Qwen3-Embedding-0.6B-Q8_0 and vae-BF16 (.gguf) |
-| `acestep_port` | `9995` | The loopback port of the acestep.cpp server (always 127.0.0.1). 0 = a free port at each start |
-| `acestep_idle_stop_s` | `300` | Stop the acestep.cpp server after this many idle seconds to free the GPU card; 0 = as soon as a job ends |
-| `acestep_device` | *(empty)* | Passed to acestep.cpp as --device (CUDA0, Vulkan0, MTL0, CPU). Empty = the engine picks the best device |
-| `yue2_binary` | *(empty)* | The yue2.cpp server DPC starts for music jobs, the default engine (ADR-051 D35). Empty = <DPC home>/engines/yue2.cpp/build/yue-server(.exe), or the first one found a few folders down |
-| `yue2_models_dir` | *(empty)* | The YuE2 weights folder. Empty = <DPC home>/models/music/yue2. Needs serveurperso/YuE2-3B-Q8_0.gguf (or rs-tw/YuE2-3B-RS-TW-2.0x0.75-Q8_0.gguf) and serveurperso/YuE2-Vae-F32.gguf |
-| `yue2_backbone` | `stock` | The backbone a start by hand loads: stock or rs-tw. A job names its own |
-| `yue2_port` | `9994` | The loopback port of the yue2.cpp server (always 127.0.0.1). 0 = a free port at each start |
-| `yue2_idle_stop_s` | `300` | Stop the yue2.cpp server after this many idle seconds to free the GPU card; 0 = as soon as a job ends |
-| `yue2_adapters_dir` | *(empty)* | The LoRA adapters folder (one level: .safetensors files, or folders holding one). Empty = <yue2_models_dir>/loras/ruach-voices/voices. DPC splits each into music and sound halves under <yue2_models_dir>/loras/.split |
-| `yue2_instrumental_adapter` | *(empty)* | The adapter an Instrumental job on YuE2 runs with (a name in the adapters folder or <yue2_models_dir>/loras, read after it). Empty = YuE2-instrumental-cot-full-loras; none = no adapter. Without it Instrumental jobs go to acestep.cpp |
-| `yue2_device` | *(empty)* | Passed to yue2.cpp as --device (CUDA0, Vulkan0, MTL0, CPU). Empty = the engine picks the best device |
-| `yue2_max_seq` | `0` | Passed as --max-seq when above 0 (KV cache size; less VRAM, shorter songs). 0 = the model context |
+| `auto_align_lyrics` | `true` | Align generated vocal takes' known lyrics to audio, on the transcriber [music] lyrics_transcriber names: GigaAM v4 on audio.cpp when chosen and able (Russian and English lyrics), else local Whisper when its audio.cpp package is here (writes synced .lrc + library lyrics) |
+| `lyrics_transcriber` | `whisper` | What the music player's lyrics Transcribe recognises the words with: whisper (the voice provider; a local one is Whisper on audio.cpp), qwen3_asr (Qwen3-ASR on audio.cpp) or gigaam_asr (GigaAM v4 on audio.cpp, Russian and English). With qwen3_asr or gigaam_asr the track's vocals are separated first (Mel-Band RoFormer on audio.cpp), and a missing server or package is a refusal, never a Whisper run behind your back. With gigaam_asr, Align, Auto-align and same-style's section words and takes also hear on GigaAM (word times, Russian and English lyrics only; another language, a missing package, or a model that answers a text with no word times goes to Whisper as before, and a silent answer is `no_speech`); qwen3_asr never serves them (its word times need a forced aligner). Read at every call; it governs only the player's lyrics, not chat or voice transcription. |
+| `yue2_models_dir` | *(empty)* | Legacy YuE2 folder kept for in-place reuse of pinned audio tokenizer / MERT files, default loras/ parent, and audio.cpp adapter split cache (.split-audiocpp). Empty = <DPC home>/models/music/yue2 |
+| `yue2_adapters_dir` | *(empty)* | The LoRA adapters folder (one level: .safetensors files, or folders holding one). Empty = <yue2_models_dir>/loras/ruach-voices/voices. DPC splits each into music and sound halves under <yue2_models_dir>/loras/.split-audiocpp (audio.cpp) |
+| `yue2_instrumental_adapter` | *(empty)* | The adapter an Instrumental job on YuE2 runs with (a name in the adapters folder or <yue2_models_dir>/loras, read after it). Empty = YuE2-instrumental-cot-full-loras; none = no adapter. Without it Instrumental jobs go to ACE-Step 1.5 on audio.cpp |
+| `audiocpp_binary` | *(empty)* | The audio.cpp server (audiocpp_server) DPC starts (ADR-058), with model management off (its packages are registered at each start). Empty = the build DPC downloads after consent, <DPC home>/bin/audio.cpp/<tag>/<platform>/audiocpp_server(.exe); another path is an override, logged once and never replaced |
+| `audiocpp_port` | `9993` | The loopback port of the audio.cpp server (always 127.0.0.1). 0 = a free port at each start |
+| `audiocpp_idle_stop_s` | `300` | Stop the audio.cpp server after this many idle seconds; letting go of the card unloads its model earlier. 0 = as soon as a job ends |
+| `audiocpp_models_dir` | *(empty)* | The audio.cpp model packages folder, one folder per package (the server's models_root). Empty = <DPC home>/models/audio-cpp. Vocal separation runs on audio.cpp when the chosen Mel-Band RoFormer package is in it; the song engine acemusic is offered when the chosen ACE Music package is |
+| `audiocpp_mel_band_roformer_precision` | `f16` | The Mel-Band RoFormer package audio.cpp separates vocals with: f16 (456.5 MB, peak VRAM 1.75 GiB measured) or q8_0 (251.7 MB, VRAM unmeasured). Read at every job; downloaded with its Download button in the Music Player's engine settings |
+| `audiocpp_ace_music_precision` | `q8_0` | The ACE Music V1 Flash package audio.cpp makes songs with: q4_0 (4.89 GB, VRAM unmeasured), q8_0 (6.77 GB, peak VRAM 9.3 GiB for 60 s) or f16 (10.30 GB, VRAM unmeasured). Read at every job; downloaded with its Download button in the Music Player's engine settings |
+| `audiocpp_ace_step_precision` | `bf16` | The ACE-Step 1.5 Turbo package audio.cpp makes songs, covers and region edits with: bf16 (10.09 GB, VRAM unmeasured) or q8_0 (6.19 GB, VRAM unmeasured; audio.cpp grades its Q8_0 planner as one whose sampling can fail). Read at every job; downloaded with its Download button in the Music Player's engine settings |
+| `audiocpp_qwen3_asr_precision` | `q8_0` | The Qwen3-ASR 1.7B package audio.cpp recognises speech with: q8_0 (2.47 GB, VRAM unmeasured) or f16 (4.09 GB, VRAM unmeasured). Downloaded with its Download button in the Music Player's engine settings; the lyrics' Transcribe runs on it when [music] lyrics_transcriber says so |
+| `audiocpp_gigaam_asr_precision` | `f16` | The GigaAM v4 package audio.cpp recognises speech with: f16 (489.3 MB, VRAM unmeasured) or q8_0 (270.9 MB, VRAM unmeasured). Downloaded with its Download button in the Music Player's engine settings; the lyrics' Transcribe runs on it when [music] lyrics_transcriber says so |
+| `audiocpp_yue2_precision` | `q8_0` | The precision of the YuE2 packages audio.cpp makes songs with (backbones stock, rs-ftw-4.6b-v2 and rs-ftw-4.6b): q8_0 (stock 4.53 GB, peak VRAM 4.7 GiB for 60 s; an rs-ftw one 5.60 GB, 6.3 GiB for 60 s with v2) or bf16 (stock 7.53 GB, an rs-ftw one 9.54 GB, VRAM unmeasured). Read at every job; downloaded with its Download button in the Music Player's engine settings |
 | `agent_queue_max` | `2` | An agent's music jobs queued or running at once, read at every propose |
 | `turn_jobs_max` | `1` | An agent's music jobs per turn, read at every propose |
-| `describe_alias` | `auto` | The provider that describes a same-style song's source (auto = music_flamingo when loaded; none = off) |
+| `describe_alias` | `auto` | Whether to describe a same-style song's source with Music Flamingo 2601 on audio.cpp: auto (on; audiocpp is accepted as an alias for auto) or none (off; "", off, false, 0 also turn it off). The llama-server describer has been retired; any legacy provider alias leaves Describe disabled until set to auto |
 | `export_dir` | *(empty)* | The MP3/Opus export root. Empty = <DPC home>/exports/music; an absolute path, never a filesystem root |
 
 #### `[oauth]`
@@ -1125,16 +1125,83 @@ is set (`0` or positive seconds), local Whisper checks audio duration (falling b
 (`openai` / `openai_compatible`, including fallback). When `max_duration_seconds` is empty,
 `[voice_messages] max_size_mb` bounds the voice transcription request before provider routing.
 
-**Background model child (`[background_models]` and per-provider `local_whisper` timeouts):**
-`[background_models] model_child` defaults to `false` (keep the in-process
-path unless enabled in `config.ini` or Sidebar -> Background Models). When enabled,
-`[background_models] whisper_idle_s` (`30` s by default, `0` = never) controls idle child
-exit for both the Whisper alias child and its CPU twin unless `cpu_idle_unload_s` is set on
-the provider entry in `providers.json`. Per-provider child RPC timeouts can be overridden
-on a `local_whisper` entry with `load_timeout_s` (default `300` s, minimum `1` s) and
-`transcribe_timeout_s` (default `max(600.0, audio_s * 6.0 + 300.0)` s, minimum `1` s).
+**Voice transcription on audio.cpp (`local_whisper`; Mike's calls, team chat 936-942, 2026-12-20, and 1190, 2026-12-23):**
+every call of a `local_whisper` alias, on every platform, is heard by Whisper large-v3-turbo (Q8_0) on an
+`audiocpp_server` of the alias's own. The transformers and mlx Whisper are gone, and there is no fallback to them. A
+call needs three things:
 
-The same switch moves GLiNER, the knowledge graph's entity model (ADR-055 S3). Small work
+- the audio.cpp server: DPC's own build (below) or `[music] audiocpp_binary`;
+- its Whisper package, download `audiocpp-whisper-large-v3-turbo-models` (repository
+  `amx-community/whisper-large-v3-turbo-GGUF`, MIT, 0.93 GB, one precision, so no `[music]` key chooses it);
+- ffmpeg on `PATH`.
+
+A missing server or package refuses the call and opens the download consent dialog, the server first. These are refused
+with their reason and no dialog: an `audiocpp_binary` that is not there, a machine DPC has no build for (build audio.cpp
+yourself and name it in `audiocpp_binary`), no ffmpeg, a file ffmpeg cannot read. A Whisper model an earlier DPC
+downloaded from Hugging Face is no longer used and is not deleted.
+
+*The server* is separate from the music server: its own card lease `whisper:<alias>:audio.cpp` (kind `transcription`),
+its own config, log (`logs/audiocpp-whisper-<alias>.log`), identity cache and temp folder, and a free port. It is
+stopped, not only unloaded, after `[local_transcription] idle_unload_s` without calls (0 = never; `idle_unload_s` on the
+alias wins), when it yields the card, and on cancel. The lease declares the package's measured peak (1400 MiB; 1364 MiB
+measured with the CUDA context), so a voice message is heard beside a running song when the card holds both and waits
+for it when it does not. The CPU twin runs the same server with `--backend cpu`, holds no lease and stops after 60 s
+without calls (`cpu_idle_unload_s` on the alias). On one desktop processor of 32 threads it
+heard 30 s of speech in about 4.5 s and 56 s in 18 s, with 2.2 GB of RAM; a weaker processor is slower. DPC starts from
+those figures and uses what it measures once a call has run.
+
+*The device* picks the server's backend. `cpu` is always the CPU. On DPC's own build every other word is what that build
+runs on here (the table below), the CPU where it can use no card. On a binary of your own, `mps` and `mlx` are Metal,
+`cuda` is the server's default (CUDA), and `auto` is Metal on a Mac, the default where an NVIDIA card is seen, else the CPU.
+
+*A voice recording* goes whole, with no voice-activity detection (Mike's call, team chat 942). *A song*, the music
+player's word-timestamp call, is heard in windows of up to 29.5 s, and a text that comes back without word times is an
+error. The language is the alias's `language`; `auto` (the default) lets the model detect it, which only DPC's own
+audio.cpp build supports. A build that refuses `auto` gets an explanation that names the cause and suggests DPC's build,
+and the call is never retried without a language, because that would turn other speech into an English translation; set a
+language on the alias (for example `ru`) to use such a build.
+
+*Old settings of an alias.* A `model` other than large-v3-turbo is heard by large-v3-turbo all the same, with one
+WARNING; the provider form and the voice settings say so (`local_whisper_notes`). `task` = `translate` is refused with
+its reason, on the alias or on a call. `temperature`, `temperature_fallback`, `compression_ratio_threshold`,
+`logprob_threshold`, `no_speech_threshold`, `condition_on_prev_tokens`, `batch_size`, `chunk_length_s`, `compile_model`,
+`use_flash_attention`, `lazy_loading` and `model_child` mean nothing to audio.cpp and are ignored.
+
+*When audio.cpp fails at a call* (the server does not start, times out, answers an error or something malformed), the
+server is stopped and the error is the call's; the voice cascade (`[voice_transcription] provider_priority`) goes on to
+the next provider as for any error. An answer with no text is an error, not an empty transcript; a text of nothing is
+"no speech".
+
+**DPC's own audio.cpp server (ADR-058):** with `[music] audiocpp_binary` empty, DPC runs the build it
+publishes itself, release `v0.9.8-dpc.1` of [mikhashev/audio.cpp](https://github.com/mikhashev/audio.cpp/releases/tag/v0.9.8-dpc.1).
+The person installs it with "Download audio.cpp server" in the Music Player's engine settings, beside the audio.cpp
+fields: the consent dialog shows the size, the free space and the licence (Apache-2.0), and nothing is fetched before
+the person agrees. The archives are checked against a sha256 held in code and installed into
+`<DPC home>/bin/audio.cpp/<tag>/<platform>/`. The music engines and the voice transcription run the same server. While it
+is missing, a start is refused with that hint, and local Whisper refuses the same way, with the download offered. A path in
+`audiocpp_binary` always wins and is never replaced: clear the field to use DPC's build.
+
+| This machine | Build | Download / on disk | Runs on |
+|---|---|---|---|
+| Windows x64 | `windows-x64-cuda13.3` and its CUDA runtime | 0.86 / 1.13 GB | CUDA with an NVIDIA card of the RTX 20 series or newer and driver 580 or newer, else the CPU |
+| macOS, Apple Silicon | `macos-arm64-metal` | 0.05 / 0.12 GB | Metal. Cross-built, not yet run on a real Mac |
+| macOS, Intel | `macos-x64-cpu` | 0.05 / 0.13 GB | the CPU. Built with the instruction set of the build machine, so an older Mac may not run it |
+| Linux x64 | `ubuntu-x64-vulkan-portable` | 0.09 / 0.25 GB | Vulkan where an NVIDIA card is seen, else the CPU. Needs glibc 2.38 (Ubuntu 24.04, Debian 13, Fedora 39), `libgomp1`, and for a card `libvulkan1` |
+
+The release has no CUDA server for Linux that runs on an ordinary machine; to use CUDA there, build audio.cpp and
+name it in `audiocpp_binary`. Any other machine gets the reason instead of a Download.
+
+**The audio.cpp server's API key (ADR-058):** every `audiocpp_server` DPC starts, the music server and each Whisper server of an alias, runs with a fresh `secrets.token_urlsafe(32)` key made at that start and written as the top-level `api_key` of the JSON config DPC writes for it (never on the command line, which is logged and shown in the process list); every call DPC makes sends `Authorization: Bearer <key>` (`GET /health` needs none). So another local process, or a web page open in a browser (a request with an `Origin` header is refused), cannot use the server. After the start DPC asks `GET /v1/models` with no key once: 401 is the answer of a build that enforces the key (the fork branch `feat/server-api-key`); a 200 is an older build that ignores the field, which gets one WARNING in the log, and the server runs as before. `get_music_engine_status` says which in `server_args.api_key_enforced` (true, false, or null when there is no server up or no answer); the key is in no log, error, record or status.
+
+**The files the audio.cpp server may read:** a request to `audiocpp_server` names files for it to open (`audio`, `source_audio`, `artifacts[].path`, options called `*_file`, `*_path`, `*_dir`, `semantic_prefix_audio`), and with no read folders the server opens any file the process can, so a request that got past the API key could read `node.key`. DPC therefore writes `read_folders` in the config of each server it starts, naming one folder and nothing else: that server's own input folder, `<DPC home>/temp/audio-cpp/` for the music server and `<DPC home>/temp/audio-cpp-whisper-<alias>/` for a Whisper server. DPC never sends a file in place: a track from a music library, a stem, or a voice message in a conversation's folder is first converted by ffmpeg into a WAV in that folder (and a file DPC cuts itself, the same-style section, is written in a scratch folder inside it), so no library, conversation or DPC-home folder is ever opened to the server. Every path in a request is absolute, and DPC refuses before sending a request that names a file outside the folder. The key is written only for a build whose `audiocpp_server --help` lists `--read-folder` (the fork's `feat/server-read-folders`); an earlier build would ignore it, so DPC leaves it out and logs one WARNING per binary saying the server may read any file a request names. `get_music_engine_status` says which in `server_args.read_folders_enforced` (true when a post-start probe naming a nonexistent file outside the input folder returned 400 with the refusal phrase, false when the build lacks `--read-folder` or did not reject the probe, or null before a start has probed it; builds without `--read-folder` are never sent the probe so they never load a model).
+
+**Background model child (`[background_models]`):**
+`[background_models] model_child` defaults to `false` (keep the in-process path unless enabled in `config.ini` or
+Sidebar -> Background Models). Local Whisper is not among these models: it always runs in an audio.cpp server process of
+its own, stopped by `[local_transcription] idle_unload_s`. A `whisper_idle_s`, `load_timeout_s` or
+`transcribe_timeout_s` left from an earlier version is ignored.
+
+The switch moves GLiNER, the knowledge graph's entity model (ADR-055 S3). Small work
 runs in a CPU child started with the card hidden (`CUDA_VISIBLE_DEVICES=-1`), which exits
 after `[background_models] gliner_idle_s` seconds without calls (`30` by default, `0` =
 never); `[knowledge_graph] gliner_idle_unload_s` then applies only to the in-process path. A
@@ -1519,7 +1586,7 @@ chmod 600 ~/.dpc/config.ini
 ## Reference: Environment Variables
 
 **Every key in every section has one.** The name is built mechanically —
-`DPC_<SECTION>_<KEY>`, upper case — so all 167 keys in the reference above can be set
+`DPC_<SECTION>_<KEY>`, upper case — so every key in the reference above can be set
 from the environment without appearing in any list. That includes the secrets this page
 tells you to keep out of version control: `DPC_TELEGRAM_BOT_TOKEN`, `DPC_TURN_USERNAME`,
 `DPC_TURN_CREDENTIAL`.
@@ -1764,29 +1831,16 @@ Phase 6 introduces a 6-tier connection fallback hierarchy for near-universal P2P
 
 ### Connection Strategy Settings (`[connection]`)
 
-Configure which connection strategies are enabled and their timeouts.
+Configure UDP hole punching and the timeouts of the strategies.
 
-#### `enable_ipv6`
-- **Description:** Try IPv6 direct connections (Priority 1)
-- **Default:** `true`
-- **Values:** `true`, `false`
-- **Example:**
-  ```ini
-  enable_ipv6 = true
-  ```
+**Only hole punching has a switch here.** The other five strategies have none: each is tried
+in its order where it applies, and Hub WebRTC only while the Hub is connected
+(`[hub] auto_connect`, `false` by default). The older keys `enable_ipv6`, `enable_ipv4`,
+`enable_hub_webrtc`, `enable_relays` and `enable_gossip` are read by nothing: a file that
+still carries them loads, and they change nothing.
 
-#### `enable_ipv4`
-- **Description:** Try IPv4 direct connections (Priority 2)
-- **Default:** `true`
-- **Values:** `true`, `false`
-
-#### `enable_hub_webrtc`
-- **Description:** Try Hub WebRTC with STUN/TURN (Priority 3)
-- **Default:** `false` — shipped off since 2026-06-01
-- **Values:** `true`, `false`
-- **Note:** Requires a Hub connection. Turning it on also means WebRTC will look for a
-  TURN relay, and `[turn]` is empty by default — supply your own credentials rather
-  than relying on a public relay
+WebRTC looks for a TURN relay, and `[turn]` is empty by default: supply your own credentials
+rather than relying on a public relay.
 
 #### `enable_hole_punching`
 - **Description:** Try DHT-coordinated UDP hole punching (Priority 4)
@@ -1795,18 +1849,6 @@ Configure which connection strategies are enabled and their timeouts.
 - **Success Rate:** 60-70% for cone NAT (fails gracefully for symmetric NAT)
 - **Note:** discovery runs over the DHT, and `[dht] seed_nodes` is empty by default, so
   turning this on alone is not enough — give the DHT something to bootstrap from first
-
-#### `enable_relays`
-- **Description:** Try volunteer relay nodes (Priority 5)
-- **Default:** `true`
-- **Values:** `true`, `false`
-- **Note:** 100% NAT coverage, Hub-independent
-
-#### `enable_gossip`
-- **Description:** Use gossip store-and-forward fallback (Priority 6)
-- **Default:** `true`
-- **Values:** `true`, `false`
-- **Note:** Eventual delivery, not real-time
 
 #### Strategy Timeouts
 
@@ -1872,28 +1914,14 @@ gossip_timeout = 5         # Gossip fallback timeout
   keepalive stays its only check. Read at start-up
 
 **Example Configuration** — this is what a fresh install writes, so copying it changes
-nothing. Two strategies ship off; turn them on deliberately, not by pasting a block.
+nothing. Hole punching ships off; turn it on deliberately, not by pasting a block.
 ```ini
 [connection]
-enable_ipv6 = true
-enable_ipv4 = true
-enable_hub_webrtc = false     # off by default
 enable_hole_punching = false  # off by default, experimental
-enable_relays = true
-enable_gossip = true
 
 ipv6_timeout = 60
 webrtc_timeout = 30
 relay_timeout = 20
-```
-
-**Disable Specific Strategies:**
-```ini
-[connection]
-# Work only with direct connections and WebRTC (disable Hub-independent fallbacks)
-enable_hole_punching = false
-enable_relays = false
-enable_gossip = false
 ```
 
 ---
@@ -2199,8 +2227,17 @@ This section moved here from `CLAUDE.md` on 2026-11-15. Access control file form
   },
   "notifications": {
     "enabled": true,
-    "show_when_focused": false,
-    "allowed_events": ["message_received", "file_received", "peer_connected"]
+    "events": {
+      "new_message": true,
+      "file_offer": true,
+      "file_complete": true,
+      "file_cancelled": true,
+      "knowledge_proposal": true,
+      "knowledge_result": true,
+      "session_proposal": true,
+      "session_result": true,
+      "connection_status": false
+    }
   }
 }
 ```
@@ -2316,9 +2353,21 @@ a sender that has had neither FILE_ACCEPT nor FILE_CANCEL for 180 s frees the up
 itself (`OFFER_ANSWER_DEADLINE_S`, `UNANSWERED_UPLOAD_RELEASE_S` in
 `file_transfer_manager.py`, constants and not settings). Mike's call, 2026-10-25.
 
+"Always allow" also takes the sender's other waiting offers of the kinds an allowed sender
+sends without a question (a voice message, a screenshot, a group file, a requested file); an
+ordinary one-to-one file of another message keeps its own question.
+
+The files of one message are one question, a floating card over any chat: the user takes all
+of them, some or none, and the answer covers the files the sender has not offered yet, each
+exactly as listed (FILE_OFFER `attachment_list`,
+[specs/dptp_v1.md §3.11](../specs/dptp_v1.md#file_offer)). These rules are checked on every
+offer first, so a file they refuse is refused whatever was answered.
+
 ### Agent tools: `default_enabled` is required (S148)
 
 The canonical default for whether an agent tool is enabled in `privacy_rules.json` lives on `ToolEntry.default_enabled` (single source of truth). When you register a new `ToolEntry` in any `dpc_agent/tools/*.py` module, you **must** pass `default_enabled=True|False` explicitly — there is no derived fallback. `True` = safe-by-default (read-only introspection, sandbox-confined reads, etc.); `False` = opt-in (anything destructive, network-egress, restricted, or that touches user-visible state outside the sandbox). The field defaults to `False` (fail-closed) if omitted, so a forgotten tool will be invisible to agents until the user toggles it on in the UI.
+
+An exception is the owner's to make and is recorded on the `ToolEntry`: `comfyui_cancel_job` is `True` though it changes state outside the sandbox, because it touches only the calling agent's own jobs in its own chat (Mike's call, DPC Project team chat 309, 2026-12-16).
 
 On startup, `firewall.py:_seed_missing_tools_into_rules()` walks the registry and auto-adds any tool absent from `dpc_agent.tools` (global) or each `agent_profiles.<id>.tools` block with the registered `default_enabled`. Existing user values are never overwritten. This eliminates the historical drift where new tools landed in code but stayed invisible until manually added to firewall defaults (AGENT-TOOL-FIREWALL-DEFAULT-DRIFT, closed S148).
 
@@ -2438,7 +2487,7 @@ an `abc.ABC`; [ADR-002](decisions/002-provider-abc.md)). This list moved here fr
 - **Remote peer** (`remote_peer_provider.py`): offload inference to a connected peer
   ([REMOTE_INFERENCE.md](REMOTE_INFERENCE.md))
 - **DPC agent** (`dpc_agent_provider.py`): agent-to-agent inference
-- **Whisper** (`whisper_provider.py`): local transcription-only provider
+- **Whisper** (`whisper_provider.py`): local transcription-only provider, on audio.cpp
 
 ### Z.AI
 

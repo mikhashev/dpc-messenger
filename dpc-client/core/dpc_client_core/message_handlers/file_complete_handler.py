@@ -85,12 +85,16 @@ class FileCompleteHandler(MessageHandler):
             message_id = transfer.message_id or (own_description or {}).get("message_id") or hashlib.sha256(
                 f"{self.service.p2p_manager.node_id}:file-send:{transfer_id}:{int(time.time() * 1000)}".encode()
             ).hexdigest()[:16]
+            bundle_id = getattr(transfer, "bundle_message_id", None)
 
             size_mb = round(transfer.size_bytes / (1024 * 1024), 2)
 
-            # Detect if this is an image or voice transfer
-            is_image = (transfer.mime_type and transfer.mime_type.startswith("image/")
-                       and transfer.image_metadata is not None)
+            from ..managers.file_transfer_manager import MAX_VL_DESCRIPTION_CHARS, sanitize_peer_vl_error
+            is_image = bool(
+                transfer.mime_type and transfer.mime_type.startswith("image/")
+                and transfer.image_metadata is not None
+                and transfer.image_metadata.get("source") != "file"
+            )
             is_voice = transfer.voice_metadata is not None
 
             # Build attachment
@@ -119,6 +123,23 @@ class FileCompleteHandler(MessageHandler):
                 if transfer.image_metadata:
                     attachment["dimensions"] = transfer.image_metadata.get("dimensions", {})
                     attachment["thumbnail"] = transfer.image_metadata.get("thumbnail_base64", "")
+                    if transfer.image_metadata.get("vision_analyzed"):
+                        attachment["vision_analyzed"] = True
+                    vr = transfer.image_metadata.get("vision_result")
+                    if isinstance(vr, str) and vr.strip():
+                        attachment["vision_result"] = vr.strip()[:MAX_VL_DESCRIPTION_CHARS]
+                    ve_code = sanitize_peer_vl_error(transfer.image_metadata.get("vision_error"))
+                    if ve_code:
+                        attachment["vision_error"] = ve_code
+            elif transfer.image_metadata and not is_voice:
+                if transfer.image_metadata.get("vision_analyzed"):
+                    attachment["vision_analyzed"] = True
+                vr = transfer.image_metadata.get("vision_result")
+                if isinstance(vr, str) and vr.strip():
+                    attachment["vision_result"] = vr.strip()[:MAX_VL_DESCRIPTION_CHARS]
+                ve_code = sanitize_peer_vl_error(transfer.image_metadata.get("vision_error"))
+                if ve_code:
+                    attachment["vision_error"] = ve_code
 
             # Add voice-specific fields (v0.13.0+)
             if is_voice:
@@ -180,6 +201,8 @@ class FileCompleteHandler(MessageHandler):
                         self.logger.debug(f"Added sent {file_type} to conversation history: {transfer.filename}")
                 else:
                     self.logger.debug(f"Group file UI already shown for {transfer.filename}, skipping duplicate")
+            elif bundle_id and self._sender_record_exists(transfer):
+                self.logger.debug(f"P2P bundle file {transfer.filename} already recorded local-first, skipping echo")
             else:
                 await self.service.local_api.broadcast_event("new_p2p_message", message_event)
 
@@ -253,18 +276,22 @@ class FileCompleteHandler(MessageHandler):
         return None
 
     def _sender_record_exists(self, transfer) -> bool:
-        """Whether this node's group history already holds its own record of the file.
+        """Whether this node's chat history already holds its own record of the file.
 
         Found by the message id the file was offered under, as the receive side
         finds the author's record (`find_file_record`). False when the transfer
         carries no id or the monitor cannot say.
         """
-        if not transfer.message_id:
+        record_id = transfer.message_id or getattr(transfer, "bundle_message_id", None)
+        if not record_id:
             return False
-        monitor = self.service._get_or_create_conversation_monitor(transfer.group_id)
+        monitor_key = transfer.group_id or transfer.node_id
+        if not monitor_key:
+            return False
+        monitor = self.service._get_or_create_conversation_monitor(monitor_key)
         finder = getattr(monitor, "find_file_record", None)
         if not callable(finder):
             return False
         found = finder(self.service.p2p_manager.node_id, transfer.filename,
-                       transfer.size_bytes, transfer.hash, message_id=transfer.message_id)
+                       transfer.size_bytes, transfer.hash, message_id=record_id)
         return isinstance(found, dict)

@@ -22,7 +22,9 @@ session: "DPC Project group chat, 2026-12-12, #159-#243, and CC session of the s
 > **Proposed, 2026-12-12; revised the same day after two reviews** — Zcode (DPC Project #219
 > for Mike, #220 and #221 in detail) and Anti (#231) — **and Mike's answers** (#228, #229,
 > #230, #232, #235-#238, #241); then after the final reviews, Anti (#242) and Zcode (#243).
-> Nothing here is built.
+> Nothing here was built then. *As of 2026-12-25: S1 (`06a1067e`), S2.0 (`87ec35e8`) and S2a
+> (`6e88618f`) are built, and of S2c the cancel and the owner's Stop (`a2cb4209`, `4fed8042`);
+> `comfyui_propose_job` (S2b), S2d and S3 are not.*
 >
 > **This is the Video Player's groundwork** (Mike, #215): the Video Player epic
 > (DPC-HAS-A-MUSIC-PLAYER-THAT-ALSO-GENERATES-AND-NO-VIDEO-PLAYER-OF-THE-SAME-KIND) is a player

@@ -484,7 +484,7 @@ async def test_a_yue2_take_is_judged_against_its_duration_as_a_cap(home):
 async def test_the_real_ffmpeg_flags_the_fake_engines_fifty_milliseconds_as_too_short(home, monkeypatch):
     from dpc_client_core.music.loudness import ffmpeg_loudness_meter
     from dpc_client_core.music.qa import ffmpeg_qa_meter
-    free_env(monkeypatch)
+    free_env(monkeypatch, "short_audio")
     async with Rig(home, converter=ffmpeg_converter(), loudness_meter=ffmpeg_loudness_meter(),
                    qa_meter=ffmpeg_qa_meter()) as rig:
         job = rig.store.create_job("generate_from_text", from_text(variants=1, duration_s=30))

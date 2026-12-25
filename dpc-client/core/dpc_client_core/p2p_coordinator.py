@@ -22,6 +22,8 @@ from dpc_protocol.protocol import (
     PeerRefused,
 )
 
+from .managers.file_transfer_manager import USER_REJECTED_REASON
+from .managers.offer_answers import ACCEPTED, REJECTED
 from .firewall import (
     FILE_TRANSFER_PROVED_CONNECTION_DEFAULT,
     FILE_TRANSFER_PROVED_CONNECTION_KEY,
@@ -36,6 +38,11 @@ from .action_ledger import RepeatCollapser, record_and_log
 from .guest_vendor_quota import guest_vendor_quota_refusal
 
 logger = logging.getLogger(__name__)
+
+# How deep each effort word thinks, shallow to deep. Chat templates list their
+# words in any order (qwen4-35b: xhigh, high, low, off), so a rank is never read
+# from a template's listing.
+_RUNG_DEPTH = {"off": 0, "minimal": 1, "low": 2, "medium": 3, "high": 4, "xhigh": 5, "max": 6}
 
 #: What a row this door writes says about who called, and the word the daily
 #: ceiling counts under. One constant for the writer and the counter: a quota
@@ -131,10 +138,10 @@ def _taken_out_by_owner_cause(error: BaseException) -> bool:
 
 
 def _music_model_of(passport: Dict[str, Any]) -> Optional[str]:
-    """The model a music call's usage row names: the backbone file the passport lists, else None."""
+    """The model a music call's usage row names: the backbone/model file the passport lists, else None."""
     models = passport.get("models") if isinstance(passport, dict) else None
     for item in models if isinstance(models, list) else []:
-        if isinstance(item, dict) and item.get("role") == "backbone" and isinstance(item.get("file"), str):
+        if isinstance(item, dict) and item.get("role") in ("backbone", "model") and isinstance(item.get("file"), str):
             return item["file"][:128]
     return None
 
@@ -451,16 +458,23 @@ class P2PCoordinator:
     def _lower_rung(wanted: str, cap: str, words: Optional[List[str]]) -> Optional[str]:
         """The lower of two rungs, or None when the two cannot be ranked.
 
-        The alias's own ladder first, in the order its model named it; the shared
-        scale otherwise, which is where `xhigh` and `max` meet. Neither: a ceiling
-        this node cannot apply, which is not an open door.
+        Two words of the alias's own ladder are ranked by depth, never by the order
+        the template lists them: both live templates list theirs deepest first
+        (`xhigh, high, low, off`), and reading that as shallow-to-deep let a peer
+        past this node's cap. Any two words of known depth rank the same way; the
+        shared scale only for the rest. Neither: a ceiling this node cannot apply,
+        which is not an open door.
         """
         from .providers.base import REASONING_EFFORTS, REASONING_OFF, normalize_reasoning_effort
 
         if words:
-            ladder = (REASONING_OFF,) + tuple(words)
-            if wanted in ladder and cap in ladder:
-                return wanted if ladder.index(wanted) <= ladder.index(cap) else cap
+            ladder = {REASONING_OFF, *words}
+            if wanted in ladder and cap in ladder and wanted in _RUNG_DEPTH and cap in _RUNG_DEPTH:
+                return wanted if _RUNG_DEPTH[wanted] <= _RUNG_DEPTH[cap] else cap
+        # Two words of known depth rank by depth here too: the shared scale folds
+        # `xhigh` into `high`, which would let `xhigh` pass a `high` cap as a tie.
+        if wanted in _RUNG_DEPTH and cap in _RUNG_DEPTH:
+            return wanted if _RUNG_DEPTH[wanted] <= _RUNG_DEPTH[cap] else cap
         shared = (REASONING_OFF,) + REASONING_EFFORTS
         low, high = normalize_reasoning_effort(wanted), normalize_reasoning_effort(cap)
         if low is None or high is None:
@@ -1895,15 +1909,16 @@ class P2PCoordinator:
         if await self._answer_a_known_music_call(peer_id, request_id):
             return
         try:
+            from .music import audiocpp as ac
             store = await self.service._music_jobs()
             engines = self.service._music_engine_set()
-            engine = engines.find("yue2")
+            engine = engines.find(ac.KEY)
         except Exception:
             logger.error("The music service did not open for a peer's call", exc_info=True)
             engines = engine = store = None
         if engine is None:
             await self._send_music_status(peer_id, request_id, MUSIC_CALL_FAILED,
-                                          error="yue2.cpp is not set up on this node", failure_class=ENGINE_FAILED)
+                                          error="no YuE2 engine is set up on this node", failure_class=ENGINE_FAILED)
             return
         problem = self._music_card_problem(engines, engine)
         if problem is not None:
@@ -2120,15 +2135,20 @@ class P2PCoordinator:
             await self._send_music_status(peer_id, request_id, MUSIC_CALL_FAILED, error=words,
                                           failure_class=failure_class)
 
+        from .music import audiocpp as ac
+        from .music import job_schemas as js
+        backbone = params.get("backbone") or js.YUE2_BACKBONE_DEFAULT
         self._music_calls_served.add(key)
         try:
+            vram_mib = getattr(await asyncio.to_thread(engine.yue2_precision, backbone), "vram_mib", None)
             folder = await asyncio.to_thread(store.open_call, peer_id, request_id, kind)
             with serving_a_peer(peer_id):
                 started_at = datetime.now(timezone.utc)
                 t0 = time.monotonic()
                 try:
+                    lease_kw = {"vram_mib": vram_mib} if vram_mib is not None else {}
                     async with engine.in_use(f"music call of peer {peer_id}", check=the_peer_is_still_there,
-                                             expected_s=expected_s_of(params)):
+                                             expected_s=expected_s_of(params), **lease_kw):
                         # Only now is the call running: a lease refusal above answers busy (Zcode #82).
                         await self._send_music_status(peer_id, request_id, MUSIC_CALL_RUNNING)
                         out = await run_yue2_synth(engines, engine, params, body, folder, timeout_s=wait_s,
@@ -2138,16 +2158,16 @@ class P2PCoordinator:
                     engine.card_lease.release_when_empty("a peer's music call ended with no engine running",
                                                          holds=engine.alive)
                 wav = out["wav"]
-                engine_output = await asyncio.to_thread(engine_output_of, wav, out["latent_sha256"])
+                engine_output = await asyncio.to_thread(engine_output_of, wav, out["latent_sha256"], fmt="wav")
                 size = wav.stat().st_size
                 if size <= 0 or size > MEDIA_MAX_BYTES:
                     raise MusicEngineError("engine_failed", f"the engine's output is {size} bytes")
                 sent = _json.loads(body.decode("utf-8"))
                 device = await asyncio.to_thread(prov.device_identity)
                 passport, _text = prov.build_passport(
-                    engine="yue2.cpp", identity=out["identity"], engine_output=engine_output, device=device,
-                    replay={"sent": sent, "replay": out["replay"], "lm_seed": sent.get("lm_seed"),
-                            "backbone": params.get("backbone") or "stock"})
+                    engine=ac.ENGINE_ID, identity=out["identity"], engine_output=engine_output, device=device,
+                    replay={"sent": sent, "replay": out["replay"], "backbone": backbone,
+                            "precision": out.get("precision")})
                 self._record_music_call(peer_id=peer_id, request_id=request_id, kind=kind, passport=passport,
                                         started_at=started_at, duration_s=card_s)
                 chunks = max(1, -(-size // MEDIA_CHUNK_BYTES))
@@ -2205,7 +2225,7 @@ class P2PCoordinator:
         except MusicEngineError as exc:
             # The engine's own words may hold a path, and its log tail the peer's text: the first line is
             # logged here (the engine's log keeps the rest, D5), nothing of it is sent.
-            logger.warning("Music call %s of %s failed in yue2.cpp (%s): %s", request_id, peer_id, exc.code,
+            logger.warning("Music call %s of %s failed in %s (%s): %s", request_id, peer_id, ac.ENGINE_ID, exc.code,
                            str(exc.message).splitlines()[0][:200] if exc.message else "")
             if exc.code in START_REFUSALS_THAT_ARE_BUSY:
                 # Not enough free memory or the card taken at the start: busy now, the peer tries again (Zcode #91).
@@ -2213,7 +2233,7 @@ class P2PCoordinator:
             elif exc.code == "backend_stopping":
                 await fail("the owner's node is restarting, try again later", OWNER_RESTARTED)
             else:
-                await fail("yue2.cpp failed on this node", ENGINE_FAILED)
+                await fail(f"{ac.ENGINE_ID} failed on this node", ENGINE_FAILED)
         except Exception as exc:
             logger.error("Music call %s of %s failed: %s", request_id, peer_id, exc, exc_info=True)
             await fail("the call failed on this node", ENGINE_FAILED)
@@ -2624,7 +2644,10 @@ class P2PCoordinator:
 
         `remember` is the dialog's "always allow files from this peer" on an
         offer that was put to the user: it writes the sender's node entry and
-        accepts the sender's other offers still waiting on the same question.
+        accepts the sender's other waiting offers that an allowed sender's are
+        taken without a question (`taken_when_allowed`). An ordinary one-to-one
+        file of another message keeps its own question: the person may not have
+        seen it yet, the card shows one message at a time.
         """
         manager = self.service.file_transfer_manager
         transfer = manager.active_transfers.get(transfer_id)
@@ -2646,6 +2669,7 @@ class P2PCoordinator:
                     t for t in manager.active_transfers.values()
                     if t is not transfer and t.direction == "download"
                     and t.node_id == transfer.node_id and t.awaiting_permission
+                    and t.taken_when_allowed
                 ]
             else:
                 result["remember_error"] = message
@@ -2653,15 +2677,102 @@ class P2PCoordinator:
         for accepted in [transfer, *waiting]:
             manager.mark_answered(accepted)  # all of them, before the first send yields
         for accepted in [transfer, *waiting]:
-            accepted.awaiting_permission = False
-            await self.p2p_manager.send_message_to_peer(accepted.node_id, {
-                "command": "FILE_ACCEPT",
-                "payload": {"transfer_id": accepted.transfer_id}
-            })
-            # From here a silence with chunks missing is noticed and re-asked
-            manager.begin_receiving(accepted.transfer_id)
+            await self.start_accepted_download(accepted)
         if waiting:
             result["also_accepted"] = [t.transfer_id for t in waiting]
+        return result
+
+    async def start_accepted_download(self, transfer: Any) -> None:
+        """Send FILE_ACCEPT for an offer the person has taken, and show it as a transfer."""
+        manager = self.service.file_transfer_manager
+        transfer.awaiting_permission = False
+        await self.p2p_manager.send_message_to_peer(transfer.node_id, {
+            "command": "FILE_ACCEPT",
+            "payload": {"transfer_id": transfer.transfer_id}
+        })
+        # From here a silence with chunks missing is noticed and re-asked
+        manager.begin_receiving(transfer.transfer_id)
+        started = {
+            "transfer_id": transfer.transfer_id,
+            "node_id": transfer.node_id,
+            "sender_name": (self.service.peer_metadata.get(transfer.node_id) or {}).get("name") or transfer.node_id,
+            "filename": transfer.filename,
+            "size_bytes": transfer.size_bytes,
+            "direction": "download",
+            "total_chunks": transfer.total_chunks,
+        }
+        if transfer.group_id:
+            started["group_id"] = transfer.group_id
+            if transfer.sender_node_id:
+                started["sender_node_id"] = transfer.sender_node_id
+        await self.service.local_api.broadcast_event("file_transfer_started", started)
+
+    async def answer_file_offers(
+        self, accept: Optional[List[str]] = None, reject: Optional[List[str]] = None,
+        accept_listed: Optional[List[int]] = None, reject_listed: Optional[List[int]] = None,
+        remember: bool = False,
+    ) -> Dict[str, Any]:
+        """The person's one answer to the files of a message.
+
+        `accept` and `reject` are transfer ids of open offers; the `_listed` pair are
+        `attachment_index`es of files the question showed that the sender has not
+        offered yet, answered when their offer comes (managers/offer_answers.py).
+        `remember` is "always allow files from this peer" (`accept_file_transfer`).
+        An offer that lapsed under the click is named in `gone`.
+        """
+        manager = self.service.file_transfer_manager
+
+        def open_offer(transfer_id: str) -> Any:
+            transfer = manager.active_transfers.get(transfer_id)
+            return transfer if transfer is not None and transfer.direction == "download" else None
+
+        accept, reject = list(dict.fromkeys(accept or [])), list(dict.fromkeys(reject or []))
+        gone = [tid for tid in [*accept, *reject] if open_offer(tid) is None]
+        accept = [tid for tid in accept if tid not in gone]
+        reject = [tid for tid in reject if tid not in gone and tid not in accept]
+
+        anchor = next((open_offer(tid) for tid in [*accept, *reject]), None)
+        if anchor is not None:
+            for indexes, answer, open_ids in ((accept_listed, ACCEPTED, accept), (reject_listed, REJECTED, reject)):
+                kept = manager.offer_answers.answer_listed(anchor, list(indexes or []), answer)
+                # Offered between the question's last redraw and the click: the same
+                # file of the same list, so the answer is about this offer.
+                open_ids += [
+                    t.transfer_id for t in manager.active_transfers.values()
+                    if anchor.attachment_list and t.direction == "download"
+                    and t.attachment_index in (indexes or [])
+                    and t.attachment_index not in kept
+                    and (t.node_id, t.group_id, t.bundle_message_id, t.attachment_list)
+                    == (anchor.node_id, anchor.group_id, anchor.bundle_message_id, anchor.attachment_list)
+                    and t.answer_timer is not None and t.transfer_id not in accept + reject]
+        for tid in [*accept, *reject]:
+            manager.mark_answered(open_offer(tid))  # every clock, before the first send yields
+
+        result: Dict[str, Any] = {"status": "success", "accepted": [], "rejected": [], "gone": gone}
+        failed: Dict[str, str] = {}
+        # Refused first: "always allow" also takes this sender's other waiting offers.
+        for tid in reject:
+            try:
+                await self.cancel_file_transfer(tid, USER_REJECTED_REASON)
+                result["rejected"].append(tid)
+            except Exception as e:  # noqa: BLE001 - one file's failure ends only its own answer
+                failed[tid] = str(e)
+        for tid in accept:
+            if tid in result["accepted"]:
+                continue
+            try:
+                answer = await self.accept_file_transfer(tid, remember=remember)
+            except Exception as e:  # noqa: BLE001 - as above
+                failed[tid] = str(e)
+                continue
+            result["accepted"] += [tid, *answer.get("also_accepted", [])]
+            if remember:
+                result["remembered"] = answer["remembered"]
+                if "remember_error" in answer:
+                    result["remember_error"] = answer["remember_error"]
+                remember = False  # written once; the rest are plain accepts
+        if failed:
+            result["failed"] = failed
         return result
 
     async def _allow_files_from(self, node_id: str) -> tuple:
@@ -2701,7 +2812,8 @@ class P2PCoordinator:
                 "filename": transfer.filename,
                 "direction": transfer.direction,
                 "reason": reason,
-                "status": "cancelled"
+                "status": "cancelled",
+                **({"status_noted": True} if transfer.status_noted else {}),
             })
         return {"transfer_id": transfer_id, "status": "cancelled", "reason": reason}
 

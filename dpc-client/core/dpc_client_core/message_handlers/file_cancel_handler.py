@@ -58,7 +58,7 @@ class FileCancelHandler(MessageHandler):
         transfer = file_transfer_manager.active_transfers.get(transfer_id)
 
         # Delegate to FileTransferManager (this will delete the transfer)
-        await file_transfer_manager.handle_file_cancel(sender_node_id, payload)
+        await file_transfer_manager.handle_file_cancel(sender_node_id, payload, denial_reason)
 
         if reason == ALREADY_RECEIVED_REASON:
             # The peer has the file: nothing failed, so nothing is shown. The
@@ -78,6 +78,9 @@ class FileCancelHandler(MessageHandler):
             event["denial_reason"] = denial_reason
         if transfer and transfer.group_id:
             event["group_id"] = transfer.group_id
+        if transfer and transfer.status_noted:
+            # The message itself says what became of the file (sent_file_status.py)
+            event["status_noted"] = True
         await self.service.local_api.broadcast_event("file_transfer_cancelled", event)
 
         return None

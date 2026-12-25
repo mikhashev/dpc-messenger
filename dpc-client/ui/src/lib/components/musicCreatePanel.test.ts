@@ -19,10 +19,10 @@ describe('the Create panel is opened from the controls row and Listen stays the 
         expect(player).toContain("let view = $state<'listen' | 'create'>('listen');");
         expect(player).toContain("view = 'listen';");
         // Mike 2026-11-22: not in the window header beside minimise/close.
-        expect(player).toContain(`onclick={() => (view = 'create')} title="Make a song from your own text">Create</button>`);
+        expect(player).toContain(`onclick={openCreate} title="Make a song from your own text">Create</button>`);
         expect(player).toContain('title="Back to listening"\n            >Listen</button>'.replace(/\n/g, player.includes('\r\n') ? '\r\n' : '\n'));
         expect(player).not.toContain("{view === 'create' ? 'Listen' : 'Create'}");
-        expect(player).toContain('<MusicCreate />');
+        expect(player).toContain('<MusicCreate onopensettings={openSettings} onopencover={openCoverFromJob} />');
     });
 
     it('the window leaves the panel its own keys', () => {
@@ -105,8 +105,12 @@ describe('the form picks the engine, YuE2 by default, and Start / Stop act on it
     });
 
     it('the engine line and its buttons follow the selected engine', () => {
-        expect(create).toContain('startEngine(selectedEngine,');
-        expect(create).toContain('stopEngine(selectedEngine)');
+        // ACE Music, YuE2 RS-FTW and stock with its 3B package and no voice run on the audio.cpp server, so their
+        // buttons act on audio.cpp's engine (ADR-058; `liveEngineKeyOf` is tested in musicCreateRsFtw.test.ts and
+        // musicCreateStockOnAudioCpp.test.ts).
+        expect(create).toContain('liveEngineKeyOf(selectedEngine, $musicCreateDraft.backbone, caps, $musicCreateDraft.voice, $musicCreateDraft.instrumental)');
+        expect(create).toContain('startEngine(liveEngineKey)');
+        expect(create).toContain('stopEngine(liveEngineKey)');
         expect(create).toContain('fromTextSupport(caps, selectedEngine)');
         expect(core).toContain("callMusic(sendCommand, 'start_music_engine', payload)");
         expect(core).toContain("callMusic(sendCommand, 'stop_music_engine', engine ? { engine } : {})");
@@ -138,5 +142,13 @@ describe('Create lists every song job type from the schema and renders caption a
         expect(create).toContain('jobTypeLabel(job)');
         expect(create).toContain('jobDurationText(job)');
         expect(create).not.toContain("job.params?.duration_s ?? '?'");
+    });
+});
+
+describe('Instrumental disables the Voice adapter picker and hides voice strengths', () => {
+    it('disables #mc-voice, hides strength inputs, and explains why in #mc-voice-note', () => {
+        expect(create).toContain('disabled={runsOnAudioCpp($musicCreateDraft.backbone) || $musicCreateDraft.instrumental}');
+        expect(create).toContain('$musicCreateDraft.voice && !runsOnAudioCpp($musicCreateDraft.backbone) && !$musicCreateDraft.instrumental');
+        expect(create).toContain('INSTRUMENTAL_NO_VOICE_TEXT');
     });
 });

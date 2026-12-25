@@ -7,8 +7,7 @@
 
 <script lang="ts">
   import { createEventDispatcher } from 'svelte';
-  import { getConversationSettings, nodeStatus, setConversationPersistHistory, updateGroupTopic } from '$lib/coreService';
-  import { voiceMemoryNote } from '$lib/utils/voiceMemoryExtra';
+  import { getConversationSettings, setConversationPersistHistory, updateGroupTopic } from '$lib/coreService';
   import GroupKnowledgeList from './GroupKnowledgeList.svelte';
   import GroupAudienceSelect from './GroupAudienceSelect.svelte';
   import { logAction } from '$lib/utils/actionLog';
@@ -393,9 +392,6 @@
               </span>
             </label>
           </div>
-          {#if voiceMemoryNote($nodeStatus)}
-            <p class="toggle-hint">{voiceMemoryNote($nodeStatus)}</p>
-          {/if}
         </div>
 
         <!-- Members -->
@@ -920,9 +916,6 @@
     font-size: 0.75rem;
     color: #6c7086;
     font-style: italic;
-  }
-  .section > p.toggle-hint {
-    margin: 0.4rem 0 0;
   }
   .agent-provider-hint {
     font-size: 0.8em;

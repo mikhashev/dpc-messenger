@@ -74,7 +74,7 @@ async def one_job_in_the_owners_chat(home, rig, person, key=None):
     args = {"params": from_text()}
     if key:
         args["idempotency_key"] = key
-    out = await call(registry_for(ctx), ctx, "music_propose_job", **args)
+    out = await call(registry_for(ctx), ctx, "music_propose_job", type="generate_from_text", **args)
     assert out.startswith("Proposed (approved by the person)."), out
     [job] = rig.store.list_jobs()
     assert job["requested_by"]["conversation_id"] == CHAT
@@ -180,14 +180,14 @@ async def test_a_key_used_in_another_chat_is_refused_without_a_word_of_that_job(
         ):
             ctx_b = chat_ctx(home, ctx_a.dpc_service, conv, asker=asker)
             for params in (from_text(), from_text(style="other")):
-                out = await call(registry_for(ctx_b), ctx_b, "music_propose_job", turn="turn-g",
+                out = await call(registry_for(ctx_b), ctx_b, "music_propose_job", type="generate_from_text", turn="turn-g",
                                  params=params, idempotency_key="song-1")
                 assert out == expected, out
                 assert job["id"] not in out
         assert len(person.asked) == 1 and len(rig.store.list_jobs()) == 1
 
         # In its own chat the key still names its job.
-        out = await call(registry_for(ctx_a), ctx_a, "music_propose_job", turn="turn-2",
+        out = await call(registry_for(ctx_a), ctx_a, "music_propose_job", type="generate_from_text", turn="turn-2",
                          params=from_text(), idempotency_key="song-1")
         assert out.startswith("This idempotency_key already names a job") and job["id"] in out, out
 
@@ -222,7 +222,7 @@ async def test_a_foreign_turn_sees_no_queue_count_when_the_agents_queue_is_full(
         owner = chat_ctx(home, service, CHAT)
         reg_owner = registry_for(owner)
         for i in (1, 2):
-            out = await call(reg_owner, owner, "music_propose_job", turn=f"turn-o{i}",
+            out = await call(reg_owner, owner, "music_propose_job", type="generate_from_text", turn=f"turn-o{i}",
                              params=from_text(style=f"song {i}"))
             assert out.startswith("Proposed (approved by the person)."), out
         assert len(person.asked) == 2
@@ -241,14 +241,14 @@ async def test_a_foreign_turn_sees_no_queue_count_when_the_agents_queue_is_full(
         assert len(person.asked) == 2
 
         # The owner still gets the queue count.
-        out = await call(reg_owner, owner, "music_propose_job", turn="turn-o3", params=from_text(style="three"))
+        out = await call(reg_owner, owner, "music_propose_job", type="generate_from_text", turn="turn-o3", params=from_text(style="three"))
         assert out.startswith("⚠️ music_propose_job refused: requester_queue_full: 2 of this agent's music"), out
 
     # Fallback if core returns requester_queue_full (e.g. service without _music_agent_queue_max).
     _fake(monkeypatch, {"status": "error", "code": "requester_queue_full",
                         "message": "2 music job(s) of this agent are queued or running; at most 2 at once"})
     foreign = chat_ctx(home, None, GROUP, asker=FRIEND)
-    out = music_tools.music_propose_job.__wrapped__(foreign, params=from_text())
+    out = music_tools.music_propose_job.__wrapped__(foreign, type="generate_from_text", params=from_text())
     assert out == music_tools.PRE_CARD_REFUSAL_FOR_OTHERS
 
 
@@ -260,7 +260,7 @@ async def test_a_foreign_turn_cannot_probe_stored_lyrics_when_lyrics_mode_is_omi
         service = MusicService(home, rig, person)
         await (await service._music_lyrics()).save_manual(entry["id"], "[00:01.00]secret verse\n[00:05.00]secret chorus")
         owner = chat_ctx(home, service, CHAT)
-        out = await call(registry_for(owner), owner, "music_propose_job", turn="turn-o1",
+        out = await call(registry_for(owner), owner, "music_propose_job", type="generate_from_text", turn="turn-o1",
                          params=from_text(), idempotency_key="taken-key")
         assert out.startswith("Proposed (approved by the person)."), out
         asked_before = len(person.asked)
@@ -288,13 +288,14 @@ async def test_a_foreign_turn_cannot_probe_stored_lyrics_when_lyrics_mode_is_omi
         assert len(rig.store.list_jobs()) == 1
 
         # Explicit non-reuse modes are not caught by the reuse+lyrics guard.
-        new_out = await call(reg, foreign, "music_propose_job", turn="turn-new", type=js.GENERATE_SIMILAR,
+        # (a cover: ACE-Step makes no same-style song or song from lyrics any more, 2026-12-21)
+        new_out = await call(reg, foreign, "music_propose_job", turn="turn-new", type=js.COVER,
                              params={"track_id": entry["id"], "caption": "synthwave", "engine": "acestep",
-                                     "lyrics_mode": "new", "lyrics": "fresh line"})
+                                     "lyrics_mode": "none"})
         assert new_out.startswith("Proposed (approved by the person)."), new_out
         assert len(person.asked) == asked_before + 1
 
-        rewrite_out = await call(reg, foreign, "music_propose_job", turn="turn-rewrite", type=js.GENERATE_SIMILAR,
+        rewrite_out = await call(reg, foreign, "music_propose_job", turn="turn-rewrite", type=js.COVER,
                                  params={"track_id": entry["id"], "caption": "synthwave", "engine": "acestep",
                                          "lyrics_mode": "rewrite", "lyrics": "fresh line"})
         assert rewrite_out == music_tools.PRE_CARD_REFUSAL_FOR_OTHERS, rewrite_out
@@ -334,14 +335,14 @@ async def test_a_foreign_turn_sees_no_paths_or_adapter_presence_from_generate_fr
     # Unsupported engine/model errors on generate_from_text are also masked for foreign turns.
     _fake(monkeypatch, {"status": "error", "code": "unsupported", "message": "yue2.cpp binary is missing"})
     foreign_mock = chat_ctx(home_both, None, GROUP, asker=FRIEND)
-    assert music_tools.music_propose_job.__wrapped__(foreign_mock, params=from_text()) == music_tools.PRE_CARD_REFUSAL_FOR_OTHERS
+    assert music_tools.music_propose_job.__wrapped__(foreign_mock, type="generate_from_text", params=from_text()) == music_tools.PRE_CARD_REFUSAL_FOR_OTHERS
 
 
 @pytest.mark.asyncio
 async def test_a_context_without_a_conversation_id_matches_only_its_own_turn_key_and_fails_closed_across_turns(home):
     async def call_chatless(reg, ctx, turn, **args):
         tc = {"id": "c1", "type": "function",
-              "function": {"name": "music_propose_job", "arguments": json.dumps(args)}}
+              "function": {"name": "music_propose_job", "arguments": json.dumps({"type": "generate_from_text", **args})}}
         out = await asyncio.wait_for(_execute_with_timeout(
             reg, tc, ctx.agent_root / "logs", reg.get_timeout("music_propose_job"), ctx=ctx,
             agent_id=ctx.agent_root.name, session_id="", turn_id=turn), BOUND)
@@ -351,7 +352,7 @@ async def test_a_context_without_a_conversation_id_matches_only_its_own_turn_key
         person = Person(True)
         service = MusicService(home, rig, person)
         ctx_chat = chat_ctx(home, service, CHAT)
-        out_chat = await call(registry_for(ctx_chat), ctx_chat, "music_propose_job", turn="turn-c",
+        out_chat = await call(registry_for(ctx_chat), ctx_chat, "music_propose_job", type="generate_from_text", turn="turn-c",
                               params=from_text(), idempotency_key="chat-key")
         assert out_chat.startswith("Proposed (approved by the person)."), out_chat
 
@@ -386,17 +387,17 @@ async def test_a_legacy_job_without_conversation_id_fails_closed_on_key_and_repe
         assert "conversation_id" not in legacy["requested_by"]
 
         owner = chat_ctx(home, service, CHAT)
-        out_owner = await call(registry_for(owner), owner, "music_propose_job", turn="turn-0",
+        out_owner = await call(registry_for(owner), owner, "music_propose_job", type="generate_from_text", turn="turn-0",
                                params=from_text(style="legacy secret"), idempotency_key="legacy-1")
         assert out_owner == music_tools.KEY_NOT_YOURS_REFUSAL and legacy["id"] not in out_owner, out_owner
 
         foreign = chat_ctx(home, service, GROUP, asker=FRIEND)
-        out_foreign = await call(registry_for(foreign), foreign, "music_propose_job", turn="turn-0",
+        out_foreign = await call(registry_for(foreign), foreign, "music_propose_job", type="generate_from_text", turn="turn-0",
                                  params=from_text(style="legacy secret"), idempotency_key="legacy-1")
         assert out_foreign == music_tools.PRE_CARD_REFUSAL_FOR_OTHERS and legacy["id"] not in out_foreign, out_foreign
 
         # Dropping the key creates a new conversation-scoped job in this chat.
-        fresh = await call(registry_for(owner), owner, "music_propose_job", turn="turn-1",
+        fresh = await call(registry_for(owner), owner, "music_propose_job", type="generate_from_text", turn="turn-1",
                            params=from_text(style="fresh"))
         assert fresh.startswith("Proposed (approved by the person)."), fresh
         assert len(rig.store.list_jobs()) == 2
@@ -406,11 +407,11 @@ async def test_a_legacy_job_without_conversation_id_fails_closed_on_key_and_repe
                   "requested_by": {"kind": js.REQUESTER_AGENT, "agent_id": AGENT, "turn_id": "turn-1"}}
     _fake(monkeypatch, {"status": "ok", "repeat": legacy_job, "params": None})
     owner_ctx = chat_ctx(home, None, CHAT)
-    out_rep_owner = music_tools.music_propose_job.__wrapped__(owner_ctx, params=from_text(), idempotency_key="k")
+    out_rep_owner = music_tools.music_propose_job.__wrapped__(owner_ctx, type="generate_from_text", params=from_text(), idempotency_key="k")
     assert out_rep_owner == music_tools.REPEAT_NOT_YOURS_REFUSAL and "legacy" not in out_rep_owner
 
     foreign_ctx = chat_ctx(home, None, GROUP, asker=FRIEND)
-    out_rep_foreign = music_tools.music_propose_job.__wrapped__(foreign_ctx, params=from_text(), idempotency_key="k")
+    out_rep_foreign = music_tools.music_propose_job.__wrapped__(foreign_ctx, type="generate_from_text", params=from_text(), idempotency_key="k")
     assert out_rep_foreign == music_tools.PRE_CARD_REFUSAL_FOR_OTHERS and "legacy" not in out_rep_foreign
 
 
@@ -477,17 +478,17 @@ OTHER_CHATS_JOB = {"id": "job_0123456789abcdef", "state": js.RUNNING, "result_te
 async def test_a_repeat_core_answers_with_from_another_chat_is_a_neutral_refusal(home, monkeypatch):
     calls = _fake(monkeypatch, {"status": "ok", "repeat": OTHER_CHATS_JOB, "params": None})
     ctx = chat_ctx(home, None, "dm-other")
-    out = music_tools.music_propose_job.__wrapped__(ctx, params=from_text(), idempotency_key="k")
+    out = music_tools.music_propose_job.__wrapped__(ctx, type="generate_from_text", params=from_text(), idempotency_key="k")
     assert out == music_tools.REPEAT_NOT_YOURS_REFUSAL
     assert "propose_music_job" not in calls
 
     ctx_group = chat_ctx(home, None, GROUP)
-    out_group = music_tools.music_propose_job.__wrapped__(ctx_group, params=from_text(), idempotency_key="k")
+    out_group = music_tools.music_propose_job.__wrapped__(ctx_group, type="generate_from_text", params=from_text(), idempotency_key="k")
     assert out_group == music_tools.PRE_CARD_REFUSAL_FOR_OTHERS
     assert "propose_music_job" not in calls
 
     foreign = chat_ctx(home, None, GROUP, asker=FRIEND)
-    out_foreign = music_tools.music_propose_job.__wrapped__(foreign, params=from_text(), idempotency_key="k")
+    out_foreign = music_tools.music_propose_job.__wrapped__(foreign, type="generate_from_text", params=from_text(), idempotency_key="k")
     assert out_foreign == music_tools.PRE_CARD_REFUSAL_FOR_OTHERS
     assert "propose_music_job" not in calls
 
@@ -497,15 +498,15 @@ async def test_an_idempotency_conflict_does_not_name_the_other_job(home, monkeyp
     _fake(monkeypatch, {"status": "error", "code": "idempotency_conflict",
                         "message": "idempotency_key 'k' belongs to job job_0123456789abcdef with other params"})
     ctx = chat_ctx(home, None, "dm-other")
-    out = music_tools.music_propose_job.__wrapped__(ctx, params=from_text(), idempotency_key="k")
+    out = music_tools.music_propose_job.__wrapped__(ctx, type="generate_from_text", params=from_text(), idempotency_key="k")
     assert out == music_tools.KEY_NOT_YOURS_REFUSAL
 
     ctx_group = chat_ctx(home, None, GROUP)
-    out_group = music_tools.music_propose_job.__wrapped__(ctx_group, params=from_text(), idempotency_key="k")
+    out_group = music_tools.music_propose_job.__wrapped__(ctx_group, type="generate_from_text", params=from_text(), idempotency_key="k")
     assert out_group == music_tools.PRE_CARD_REFUSAL_FOR_OTHERS
 
     foreign = chat_ctx(home, None, GROUP, asker=FRIEND)
-    out_foreign = music_tools.music_propose_job.__wrapped__(foreign, params=from_text(), idempotency_key="k")
+    out_foreign = music_tools.music_propose_job.__wrapped__(foreign, type="generate_from_text", params=from_text(), idempotency_key="k")
     assert out_foreign == music_tools.PRE_CARD_REFUSAL_FOR_OTHERS
 
 
@@ -515,7 +516,7 @@ async def test_a_job_core_answers_with_after_the_card_from_another_chat_is_not_s
                   propose_answer={"status": "ok", "job": OTHER_CHATS_JOB})
     monkeypatch.setattr(core_tools, "_await_schedule_approval", lambda ctx, **kw: (True, ""))
     ctx = chat_ctx(home, None, GROUP)
-    out = music_tools.music_propose_job.__wrapped__(ctx, params=from_text(), idempotency_key="k")
+    out = music_tools.music_propose_job.__wrapped__(ctx, type="generate_from_text", params=from_text(), idempotency_key="k")
     assert out == music_tools.REPEAT_NOT_YOURS_REFUSAL and "secret" not in out
     assert calls.count("propose_music_job") == 1
 
@@ -634,7 +635,7 @@ async def _seed_world(tmp_path, monkeypatch, *, start_runner=True):
 async def _populate_world(rig, dpc_home, service):
     # 1. Propose and finish a 1:1 job in ONE_TO_ONE (seed=1)
     ctx_dm = _multi_ctx(dpc_home, service, ONE_TO_ONE, asker=OWNER_ASKER, turn_class=OWNER_TURN)
-    out_dm = await _exec(registry_for(ctx_dm), ctx_dm, "music_propose_job", turn="turn-dm",
+    out_dm = await _exec(registry_for(ctx_dm), ctx_dm, "music_propose_job", type="generate_from_text", turn="turn-dm",
                          params=from_text(style="private 1to1 ballad", variants=1, seed=1))
     assert out_dm.startswith("Proposed (approved by the person)."), out_dm
     job_dm = rig.store.list_jobs()[-1]
@@ -668,7 +669,7 @@ async def _populate_world(rig, dpc_home, service):
 
     # 4. Propose and finish a group job inside FRIENDS_GROUP (seed=2)
     ctx_grp = _multi_ctx(dpc_home, service, FRIENDS_GROUP, asker=OWNER_ASKER, turn_class=OTHER_NODE_TURN)
-    out_grp = await _exec(registry_for(ctx_grp), ctx_grp, "music_propose_job", turn="turn-grp",
+    out_grp = await _exec(registry_for(ctx_grp), ctx_grp, "music_propose_job", type="generate_from_text", turn="turn-grp",
                           params=from_text(style="public group anthem", variants=1, seed=2))
     assert out_grp.startswith("Proposed (approved by the person)."), out_grp
     job_group = next(j for j in rig.store.list_jobs() if j["id"] != job_dm["id"])
@@ -978,7 +979,7 @@ async def test_music_cancel_job_in_multi_node_group_has_no_existence_oracle_and_
 
         # Queued 1:1 job, UI job, and queued multi-node group job
         ctx_dm = _multi_ctx(dpc_home, service, ONE_TO_ONE, asker=OWNER_ASKER, turn_class=OWNER_TURN)
-        out_dm = await _exec(registry_for(ctx_dm), ctx_dm, "music_propose_job", turn="turn-dm",
+        out_dm = await _exec(registry_for(ctx_dm), ctx_dm, "music_propose_job", type="generate_from_text", turn="turn-dm",
                              params=from_text(style="private queued", variants=1, seed=1))
         assert out_dm.startswith("Proposed (approved by the person)."), out_dm
         job_dm_q = rig.store.list_jobs()[-1]
@@ -986,7 +987,7 @@ async def test_music_cancel_job_in_multi_node_group_has_no_existence_oracle_and_
         job_ui_q = rig.store.create_job("generate_from_text", from_text(style="ui queued"))
 
         ctx_grp = _multi_ctx(dpc_home, service, FRIENDS_GROUP, asker=OWNER_ASKER, turn_class=OTHER_NODE_TURN)
-        out_grp = await _exec(registry_for(ctx_grp), ctx_grp, "music_propose_job", turn="turn-grp",
+        out_grp = await _exec(registry_for(ctx_grp), ctx_grp, "music_propose_job", type="generate_from_text", turn="turn-grp",
                               params=from_text(style="group queued", variants=1, seed=2))
         assert out_grp.startswith("Proposed (approved by the person)."), out_grp
         job_grp_q = next(j for j in rig.store.list_jobs() if j["id"] not in (job_dm_q["id"], job_ui_q["id"]))
@@ -1151,7 +1152,7 @@ async def test_owner_turn_in_multi_node_group_sees_no_queue_count_when_1to1_queu
         owner_dm = _multi_ctx(dpc_home, service, ONE_TO_ONE, asker=OWNER_ASKER, turn_class=OWNER_TURN)
         reg_dm = registry_for(owner_dm)
         for i in (1, 2):
-            out = await _exec(reg_dm, owner_dm, "music_propose_job", turn=f"turn-dm{i}",
+            out = await _exec(reg_dm, owner_dm, "music_propose_job", type="generate_from_text", turn=f"turn-dm{i}",
                               params=from_text(style=f"dm track {i}"))
             assert out.startswith("Proposed (approved by the person)."), out
         person.asked.clear()
@@ -1159,24 +1160,24 @@ async def test_owner_turn_in_multi_node_group_sees_no_queue_count_when_1to1_queu
         # Multi-node group on an owner turn (_chat_scoped_music=True) must not leak the 1:1 queue count.
         for cls in (OTHER_NODE_TURN, OWNER_TURN):
             ctx_multi = _multi_ctx(dpc_home, service, FRIENDS_GROUP, asker=OWNER_ASKER, turn_class=cls)
-            out = await _exec(registry_for(ctx_multi), ctx_multi, "music_propose_job", turn=f"turn-m-{cls}",
+            out = await _exec(registry_for(ctx_multi), ctx_multi, "music_propose_job", type="generate_from_text", turn=f"turn-m-{cls}",
                               params=from_text(style="group song"))
             assert out == music_tools.PRE_CARD_REFUSAL_FOR_OTHERS, out
             assert "queued or running" not in out and "requester_queue_full" not in out and "2 of" not in out
 
         ctx_missing = _multi_ctx(dpc_home, service, "group-missing", asker=OWNER_ASKER, turn_class=OWNER_TURN)
-        out_missing = await _exec(registry_for(ctx_missing), ctx_missing, "music_propose_job", turn="turn-miss",
+        out_missing = await _exec(registry_for(ctx_missing), ctx_missing, "music_propose_job", type="generate_from_text", turn="turn-miss",
                                   params=from_text(style="missing group song"))
         assert out_missing == music_tools.PRE_CARD_REFUSAL_FOR_OTHERS, out_missing
         assert person.asked == []
 
         # 1:1 and verified one-node group on owner turn still see the detailed queue count.
-        out_dm = await _exec(reg_dm, owner_dm, "music_propose_job", turn="turn-dm3",
+        out_dm = await _exec(reg_dm, owner_dm, "music_propose_job", type="generate_from_text", turn="turn-dm3",
                              params=from_text(style="dm track 3"))
         assert out_dm.startswith("⚠️ music_propose_job refused: requester_queue_full: 2 of this agent's music"), out_dm
 
         ctx_solo = _multi_ctx(dpc_home, service, SOLO_GROUP, asker=OWNER_ASKER, turn_class=OWNER_TURN)
-        out_solo = await _exec(registry_for(ctx_solo), ctx_solo, "music_propose_job", turn="turn-solo",
+        out_solo = await _exec(registry_for(ctx_solo), ctx_solo, "music_propose_job", type="generate_from_text", turn="turn-solo",
                                params=from_text(style="solo group track"))
         assert out_solo.startswith("⚠️ music_propose_job refused: requester_queue_full: 2 of this agent's music"), out_solo
         assert person.asked == []
@@ -1197,11 +1198,11 @@ async def test_owner_turn_in_multi_node_group_sees_no_queue_count_when_1to1_queu
     _fake(monkeypatch, {"status": "error", "code": "requester_queue_full",
                         "message": "2 music job(s) of this agent are queued or running; at most 2 at once"})
     ctx_multi_fb = _multi_ctx(dpc_home, service_no_limit, FRIENDS_GROUP, asker=OWNER_ASKER, turn_class=OTHER_NODE_TURN)
-    out_multi_fb = music_tools.music_propose_job.__wrapped__(ctx_multi_fb, params=from_text())
+    out_multi_fb = music_tools.music_propose_job.__wrapped__(ctx_multi_fb, type="generate_from_text", params=from_text())
     assert out_multi_fb == music_tools.PRE_CARD_REFUSAL_FOR_OTHERS
 
     ctx_dm_fb = _multi_ctx(dpc_home, service_no_limit, ONE_TO_ONE, asker=OWNER_ASKER, turn_class=OWNER_TURN)
-    out_dm_fb = music_tools.music_propose_job.__wrapped__(ctx_dm_fb, params=from_text())
+    out_dm_fb = music_tools.music_propose_job.__wrapped__(ctx_dm_fb, type="generate_from_text", params=from_text())
     assert "requester_queue_full: 2 music job(s)" in out_dm_fb
 
 
@@ -1215,7 +1216,7 @@ async def test_a_foreign_turn_after_its_turn_job_gets_identical_output_for_taken
 
         foreign = chat_ctx(home, service, GROUP, asker=FRIEND)
         reg = registry_for(foreign)
-        first = await call(reg, foreign, "music_propose_job", turn="turn-f1",
+        first = await call(reg, foreign, "music_propose_job", type="generate_from_text", turn="turn-f1",
                            params=from_text(style="group song"), idempotency_key="group-turn-key")
         assert first.startswith("Proposed (approved by the person)."), first
         group_job = next(j for j in rig.store.list_jobs() if j["id"] != dm_job["id"])
@@ -1223,15 +1224,15 @@ async def test_a_foreign_turn_after_its_turn_job_gets_identical_output_for_taken
         jobs_before = len(rig.store.list_jobs())
 
         # In the same turn after hitting turn_max, taken 1:1 key and free key must return identical output, 0 cards.
-        out_taken = await call(reg, foreign, "music_propose_job", turn="turn-f1",
+        out_taken = await call(reg, foreign, "music_propose_job", type="generate_from_text", turn="turn-f1",
                                params=from_text(style="probe"), idempotency_key="dm-secret-key")
-        out_free = await call(reg, foreign, "music_propose_job", turn="turn-f1",
+        out_free = await call(reg, foreign, "music_propose_job", type="generate_from_text", turn="turn-f1",
                               params=from_text(style="probe"), idempotency_key="unused-probe-key")
-        out_none = await call(reg, foreign, "music_propose_job", turn="turn-f1",
+        out_none = await call(reg, foreign, "music_propose_job", type="generate_from_text", turn="turn-f1",
                               params=from_text(style="probe"))
-        out_taken_bad = await call(reg, foreign, "music_propose_job", turn="turn-f1",
+        out_taken_bad = await call(reg, foreign, "music_propose_job", type="generate_from_text", turn="turn-f1",
                                    params=from_text(variants=99), idempotency_key="dm-secret-key")
-        out_free_bad = await call(reg, foreign, "music_propose_job", turn="turn-f1",
+        out_free_bad = await call(reg, foreign, "music_propose_job", type="generate_from_text", turn="turn-f1",
                                   params=from_text(variants=99), idempotency_key="unused-probe-key")
 
         assert out_taken == out_free == out_none == out_taken_bad == out_free_bad
@@ -1242,11 +1243,11 @@ async def test_a_foreign_turn_after_its_turn_job_gets_identical_output_for_taken
         assert len(rig.store.list_jobs()) == jobs_before
 
         # Repeating this turn's own key still returns this chat/turn's own job; a new turn fails closed on dm key.
-        out_own = await call(reg, foreign, "music_propose_job", turn="turn-f1",
+        out_own = await call(reg, foreign, "music_propose_job", type="generate_from_text", turn="turn-f1",
                              params=from_text(style="group song"), idempotency_key="group-turn-key")
         assert out_own.startswith("This idempotency_key already names a job") and group_job["id"] in out_own
 
-        out_next_turn = await call(reg, foreign, "music_propose_job", turn="turn-f2",
+        out_next_turn = await call(reg, foreign, "music_propose_job", type="generate_from_text", turn="turn-f2",
                                    params=from_text(style="next"), idempotency_key="dm-secret-key")
         assert out_next_turn == music_tools.PRE_CARD_REFUSAL_FOR_OTHERS
         assert len(person.asked) == asked_before
@@ -1260,7 +1261,7 @@ async def test_owner_turn_in_multi_node_group_masks_taken_1to1_key_repeat_and_id
         person = Person(True)
         service = _MultiChatService(dpc_home, rig, person)
         owner_dm = _multi_ctx(dpc_home, service, ONE_TO_ONE, asker=OWNER_ASKER, turn_class=OWNER_TURN)
-        out_dm = await _exec(registry_for(owner_dm), owner_dm, "music_propose_job", turn="turn-dm1",
+        out_dm = await _exec(registry_for(owner_dm), owner_dm, "music_propose_job", type="generate_from_text", turn="turn-dm1",
                              params=from_text(style="private 1to1 song"), idempotency_key="dm-key-1")
         assert out_dm.startswith("Proposed (approved by the person)."), out_dm
         person.asked.clear()
@@ -1269,13 +1270,13 @@ async def test_owner_turn_in_multi_node_group_masks_taken_1to1_key_repeat_and_id
         # on a taken 1:1 idempotency_key instead of leaking KEY_NOT_YOURS_REFUSAL with 0 cards.
         for conv, cls in ((FRIENDS_GROUP, OTHER_NODE_TURN), (FRIENDS_GROUP, OWNER_TURN), ("group-missing", OWNER_TURN)):
             ctx_multi = _multi_ctx(dpc_home, service, conv, asker=OWNER_ASKER, turn_class=cls)
-            out_multi = await _exec(registry_for(ctx_multi), ctx_multi, "music_propose_job", turn=f"turn-{conv}-{cls}",
+            out_multi = await _exec(registry_for(ctx_multi), ctx_multi, "music_propose_job", type="generate_from_text", turn=f"turn-{conv}-{cls}",
                                     params=from_text(style="probe"), idempotency_key="dm-key-1")
             assert out_multi == music_tools.PRE_CARD_REFUSAL_FOR_OTHERS, (conv, cls, out_multi)
 
         # Verified 1-node group on owner turn is not chat-scoped, so it still gets KEY_NOT_YOURS_REFUSAL.
         ctx_solo = _multi_ctx(dpc_home, service, SOLO_GROUP, asker=OWNER_ASKER, turn_class=OWNER_TURN)
-        out_solo = await _exec(registry_for(ctx_solo), ctx_solo, "music_propose_job", turn="turn-solo",
+        out_solo = await _exec(registry_for(ctx_solo), ctx_solo, "music_propose_job", type="generate_from_text", turn="turn-solo",
                                params=from_text(style="probe"), idempotency_key="dm-key-1")
         assert out_solo == music_tools.KEY_NOT_YOURS_REFUSAL, out_solo
         assert person.asked == [] and len(rig.store.list_jobs()) == 1
@@ -1302,26 +1303,26 @@ async def test_owner_turn_in_multi_node_group_masks_taken_1to1_key_repeat_and_id
     _fake(monkeypatch, {"status": "ok", "repeat": OTHER_CHATS_JOB, "params": None})
     for ctx_m in multi_contexts:
         assert music_tools.music_propose_job.__wrapped__(
-            ctx_m, params=from_text(), idempotency_key="k") == music_tools.PRE_CARD_REFUSAL_FOR_OTHERS
+            ctx_m, type="generate_from_text", params=from_text(), idempotency_key="k") == music_tools.PRE_CARD_REFUSAL_FOR_OTHERS
     assert music_tools.music_propose_job.__wrapped__(
-        solo_ctx, params=from_text(), idempotency_key="k") == music_tools.REPEAT_NOT_YOURS_REFUSAL
+        solo_ctx, type="generate_from_text", params=from_text(), idempotency_key="k") == music_tools.REPEAT_NOT_YOURS_REFUSAL
 
     conflict = {"status": "error", "code": "idempotency_conflict",
                 "message": "idempotency_key 'k' belongs to job job_0123456789abcdef with other params"}
     _fake(monkeypatch, conflict)
     for ctx_m in multi_contexts:
         assert music_tools.music_propose_job.__wrapped__(
-            ctx_m, params=from_text(), idempotency_key="k") == music_tools.PRE_CARD_REFUSAL_FOR_OTHERS
+            ctx_m, type="generate_from_text", params=from_text(), idempotency_key="k") == music_tools.PRE_CARD_REFUSAL_FOR_OTHERS
     assert music_tools.music_propose_job.__wrapped__(
-        solo_ctx, params=from_text(), idempotency_key="k") == music_tools.KEY_NOT_YOURS_REFUSAL
+        solo_ctx, type="generate_from_text", params=from_text(), idempotency_key="k") == music_tools.KEY_NOT_YOURS_REFUSAL
 
     _fake(monkeypatch, {"status": "ok", "repeat": None, "params": from_text()}, propose_answer=conflict)
     monkeypatch.setattr(core_tools, "_await_schedule_approval", lambda ctx, **kw: (True, ""))
     for ctx_m in multi_contexts:
         assert music_tools.music_propose_job.__wrapped__(
-            ctx_m, params=from_text(), idempotency_key="k") == music_tools.PRE_CARD_REFUSAL_FOR_OTHERS
+            ctx_m, type="generate_from_text", params=from_text(), idempotency_key="k") == music_tools.PRE_CARD_REFUSAL_FOR_OTHERS
     assert music_tools.music_propose_job.__wrapped__(
-        solo_ctx, params=from_text(), idempotency_key="k") == music_tools.KEY_NOT_YOURS_REFUSAL
+        solo_ctx, type="generate_from_text", params=from_text(), idempotency_key="k") == music_tools.KEY_NOT_YOURS_REFUSAL
 
 
 @pytest.mark.asyncio
@@ -1336,7 +1337,7 @@ async def test_owner_turn_in_multi_node_group_cannot_probe_stored_lyrics_with_re
             entry["id"], "[00:01.00]secret verse\n[00:05.00]secret chorus")
 
         owner_dm = _multi_ctx(dpc_home, service, ONE_TO_ONE, asker=OWNER_ASKER, turn_class=OWNER_TURN)
-        out_dm_seed = await _exec(registry_for(owner_dm), owner_dm, "music_propose_job", turn="turn-dm1",
+        out_dm_seed = await _exec(registry_for(owner_dm), owner_dm, "music_propose_job", type="generate_from_text", turn="turn-dm1",
                                   params=from_text(style="seed"), idempotency_key="taken-dm-key")
         assert out_dm_seed.startswith("Proposed (approved by the person)."), out_dm_seed
         person.asked.clear()
@@ -1382,14 +1383,14 @@ async def test_owner_turn_in_multi_node_group_cannot_probe_stored_lyrics_with_re
             reg_ok = registry_for(ctx_ok)
             out_differ = await _exec(
                 reg_ok, ctx_ok, "music_propose_job", turn=f"turn-{conv}-differ",
-                type=js.GENERATE_SIMILAR,
+                type=js.COVER,
                 params={"track_id": entry["id"], "caption": "synthwave", "engine": "acestep",
                         "lyrics_mode": "reuse", "lyrics": "wrong guess"})
             assert "reuse_lyrics_differ" in out_differ, (conv, out_differ)
 
         out_match = await _exec(
             registry_for(owner_dm), owner_dm, "music_propose_job", turn="turn-dm-match",
-            type=js.GENERATE_SIMILAR,
+            type=js.COVER,
             params={"track_id": entry["id"], "caption": "synthwave", "engine": "acestep",
                     "lyrics_mode": "reuse", "lyrics": "secret verse\nsecret chorus"})
         assert out_match.startswith("Proposed (approved by the person)."), out_match
@@ -1428,14 +1429,14 @@ async def test_post_approval_queue_full_on_scoped_turn_returns_neutral_pre_card_
         _multi_ctx(dpc_home, service, "group-missing", asker=OWNER_ASKER, turn_class=OWNER_TURN),
     ]
     for ctx_scoped in scoped_contexts:
-        out = music_tools.music_propose_job.__wrapped__(ctx_scoped, params=from_text())
+        out = music_tools.music_propose_job.__wrapped__(ctx_scoped, type="generate_from_text", params=from_text())
         assert out == music_tools.PRE_CARD_REFUSAL_FOR_OTHERS, out
         for leaked in ("queue", "full", "requester_queue_full", "2 music job"):
             assert leaked not in out.lower(), (leaked, out)
 
     for conv in (ONE_TO_ONE, SOLO_GROUP):
         ctx_owner = _multi_ctx(dpc_home, service, conv, asker=OWNER_ASKER, turn_class=OWNER_TURN)
-        out_owner = music_tools.music_propose_job.__wrapped__(ctx_owner, params=from_text())
+        out_owner = music_tools.music_propose_job.__wrapped__(ctx_owner, type="generate_from_text", params=from_text())
         assert "requester_queue_full: 2 music job(s)" in out_owner and "No job was made." in out_owner, (
             conv, out_owner
         )

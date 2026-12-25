@@ -359,8 +359,8 @@ class TestStopAndReset:
     async def test_stop_wraps_the_manual_switch(self, tmp_path, monkeypatch):
         seen = []
 
-        async def fake_stop(alias, timeout=None):
-            seen.append(alias)
+        async def fake_stop(alias, timeout=None, force=False):
+            seen.append((alias, force))
             return alias == "flash", None
 
         from dpc_client_core.providers import llamacpp_server_provider as lsp
@@ -369,13 +369,17 @@ class TestStopAndReset:
         out = await CoreService.stop_local_engine(SimpleNamespace(), alias="nobody")
         assert out["status"] == "error" and "nobody" in out["message"]
         assert (await CoreService.stop_local_engine(SimpleNamespace()))["status"] == "error"
-        assert seen == ["flash", "nobody"]
+        assert seen == [("flash", False), ("nobody", False)]
+        # The Agent map's Stop on a busy ComfyUI sends force; it reaches the stop as sent.
+        assert (await CoreService.stop_local_engine(
+            SimpleNamespace(), alias="flash", force=True))["status"] == "success"
+        assert seen[-1] == ("flash", True)
 
     @pytest.mark.asyncio
     async def test_stop_reports_the_drains_own_save_outcome(self, monkeypatch):
         outcome = {"outcome": "saved", "bytes": 5, "ms": 7, "reason": None}
 
-        async def fake_stop(alias, timeout=None):
+        async def fake_stop(alias, timeout=None, force=False):
             return True, outcome
 
         from dpc_client_core.providers import llamacpp_server_provider as lsp

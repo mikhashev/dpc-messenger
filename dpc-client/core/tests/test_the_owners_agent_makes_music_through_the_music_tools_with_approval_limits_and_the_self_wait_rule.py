@@ -170,7 +170,7 @@ async def test_a_refused_approval_leaves_no_job_and_no_job_file(home):
     async with Rig(home, start_runner=False) as rig:
         person = Person(False)
         ctx = make_ctx(home, MusicService(home, rig, person))
-        out = await call(registry_for(ctx), ctx, "music_propose_job", params=from_text())
+        out = await call(registry_for(ctx), ctx, "music_propose_job", type="generate_from_text", params=from_text())
         assert out == "⚠️ The music job was not proposed: the user declined. No job was made."
         assert len(person.asked) == 1
         assert rig.store.list_jobs() == []
@@ -196,11 +196,11 @@ async def test_a_turn_someone_else_asked_for_is_offered_the_tools_and_a_refused_
         assert music_tools.MUSIC_TOOL_NAMES <= offered
         assert reg.owner_only_names() == set()
 
-        out = await call(reg, ctx, "music_propose_job", params=from_text())
+        out = await call(reg, ctx, "music_propose_job", type="generate_from_text", params=from_text())
         assert "No job was made" in out
         assert len(person.asked) == 1 and person.asked[0]["asker"]["name"] == "Miron"
         # The tool's own second line refuses a call nobody approved, called past the registry.
-        assert "only after the owner approves" in music_tools.music_propose_job(ctx, params=from_text())
+        assert "only after the owner approves" in music_tools.music_propose_job(ctx, type="generate_from_text", params=from_text())
         assert rig.store.list_jobs() == []
         assert files_under(home / "music" / "generated") == []
 
@@ -209,20 +209,20 @@ async def test_a_turn_someone_else_asked_for_is_offered_the_tools_and_a_refused_
 
 
 @pytest.mark.asyncio
-async def test_a_local_alias_hold_with_a_queued_job_answers_queued_after_this_turn_at_once(home):
+async def test_a_local_alias_hold_with_a_queued_job_answers_queued_after_this_turn_at_once(home, monkeypatch):
+    waits = []  # "at once" is no pause between polls, not a number of seconds: a loaded machine is slow
+    monkeypatch.setattr(music_tools, "_sleep_watching", lambda ctx, seconds: waits.append(seconds) or True)
     async with Rig(home, start_runner=False) as rig:  # nothing runs the job: it stays queued
         ctx = make_ctx(home, MusicService(home, rig, Person(True)))
         reg = registry_for(ctx)
-        await call(reg, ctx, "music_propose_job", params=from_text())
+        await call(reg, ctx, "music_propose_job", type="generate_from_text", params=from_text())
         [job] = rig.store.list_jobs()
         async with card_held_for("strata-27b", "accepted_request", agent_id=AGENT, conversation_id=CHAT):
-            began = time.monotonic()
             out = await call(reg, ctx, "music_wait", job_id=job["id"], timeout=600)
-            took = time.monotonic() - began
         delay = int(round(music_tools.UNKNOWN_ETA_S + music_tools.CHECK_BACK_COLD_START_S))
         assert out.startswith(f"job {job['id']}: queued; it starts after this turn ends"), out
         assert "'strata-27b'" in out and f"check_back in about {delay} s" in out
-        assert took < 2.0
+        assert waits == []
         assert rig.store.get_job(job["id"])["state"] == js.QUEUED
 
 
@@ -231,7 +231,7 @@ async def test_the_same_hold_with_a_job_in_review_returns_the_result_not_queued(
     async with Rig(home) as rig:
         ctx = make_ctx(home, MusicService(home, rig, Person(True)))
         reg = registry_for(ctx)
-        await call(reg, ctx, "music_propose_job", params=from_text(variants=1))
+        await call(reg, ctx, "music_propose_job", type="generate_from_text", params=from_text(variants=1))
         [job] = rig.store.list_jobs()
         job = await rig.wait_for(job["id"], DONE)
         assert job["state"] == js.REVIEW, job["state_reason"]
@@ -248,7 +248,7 @@ async def test_a_cloud_model_hold_stands_on_no_alias_and_the_wait_runs_to_the_re
     async with Rig(home) as rig:
         ctx = make_ctx(home, MusicService(home, rig, Person(True)))
         reg = registry_for(ctx)
-        await call(reg, ctx, "music_propose_job", params=from_text(variants=1))
+        await call(reg, ctx, "music_propose_job", type="generate_from_text", params=from_text(variants=1))
         [job] = rig.store.list_jobs()
         async with card_held_for(None, "accepted_request", agent_id=AGENT, conversation_id=CHAT):
             out = await call(reg, ctx, "music_wait", job_id=job["id"], timeout=60)
@@ -329,7 +329,7 @@ async def _run_stopped_wait(home, monkeypatch, *, stop_on_poll: bool):
             return _asks("music_wait", {"job_id": job_id, "timeout": 600})
 
         llm = ScriptedLlm(
-            _asks("music_propose_job", {"params": from_text()}),
+            _asks("music_propose_job", {"type": "generate_from_text", "params": from_text()}),
             wait_for_the_job,
             ({"role": "assistant", "content": "Stopped while waiting.", "tool_calls": []}, _usage()),
         )
@@ -388,7 +388,7 @@ async def test_the_wait_budget_of_a_turn_is_refused_once_spent(home, monkeypatch
     async with Rig(home, start_runner=False) as rig:
         ctx = make_ctx(home, MusicService(home, rig, Person(True)))
         reg = registry_for(ctx)
-        await call(reg, ctx, "music_propose_job", params=from_text())
+        await call(reg, ctx, "music_propose_job", type="generate_from_text", params=from_text())
         [job] = rig.store.list_jobs()
         first = await call(reg, ctx, "music_wait", job_id=job["id"], timeout=600)
         assert first.startswith(f"job {job['id']}: queued") and "wait budget is now spent" in first
@@ -409,7 +409,7 @@ async def test_cancelling_a_job_the_agent_did_not_propose_is_refused(home):
         service = MusicService(home, rig, Person(True))
         ctx_a, ctx_b = make_ctx(home, service), make_ctx(home, service, agent="agent-b")
         reg = registry_for(ctx_a)
-        await call(reg, ctx_a, "music_propose_job", params=from_text())
+        await call(reg, ctx_a, "music_propose_job", type="generate_from_text", params=from_text())
         [job] = rig.store.list_jobs()
         ui_job = rig.store.create_job("generate_from_text", from_text(style="from the ui"))
 
@@ -433,15 +433,15 @@ async def test_a_second_propose_in_the_same_turn_returns_the_same_job_and_asks_n
         person = Person(True)
         ctx = make_ctx(home, MusicService(home, rig, person))
         reg = registry_for(ctx)
-        await call(reg, ctx, "music_propose_job", params=from_text())
+        await call(reg, ctx, "music_propose_job", type="generate_from_text", params=from_text())
         [job] = rig.store.list_jobs()
         for params in (from_text(), from_text(style="something else entirely")):
-            out = await call(reg, ctx, "music_propose_job", params=params)
+            out = await call(reg, ctx, "music_propose_job", type="generate_from_text", params=params)
             assert "already proposed 1 music job(s)" in out and f"job {job['id']}: queued" in out
         assert len(person.asked) == 1
         assert [j["id"] for j in rig.store.list_jobs()] == [job["id"]]
         # A new turn may propose again (and is asked again).
-        await call(reg, ctx, "music_propose_job", turn="turn-2", params=from_text(style="next turn"))
+        await call(reg, ctx, "music_propose_job", type="generate_from_text", turn="turn-2", params=from_text(style="next turn"))
         assert len(rig.store.list_jobs()) == 2 and len(person.asked) == 2
 
 
@@ -456,7 +456,7 @@ async def test_a_check_back_to_its_own_queued_job_asks_no_approval_and_another_d
         ctx = make_ctx(home, service)
         ctx._agent = QueueAgent(ctx.agent_root)
         reg = registry_for(ctx)
-        await call(reg, ctx, "music_propose_job", params=from_text())
+        await call(reg, ctx, "music_propose_job", type="generate_from_text", params=from_text())
         [job] = rig.store.list_jobs()
         assert len(person.asked) == 1
 

@@ -39,19 +39,16 @@ from dpc_client_core.music.commands import MusicCommandsMixin
 from dpc_client_core.service import CoreService
 from dpc_client_core.settings import Settings
 
-# The engine form's payload: a value for every START-PER-ENGINE key of yue2.cpp, plus
-# one PER-JOB key — named as config.ini names them (the command writes what it is
+# The engine form's payload: audio.cpp server keys plus the kept YuE2 folder/adapter keys
+# and one PER-JOB key — named as config.ini names them (the command writes what it is
 # given, verbatim).
 ENGINE_FORM = {
-    "yue2_binary": "C:/engines/yue2.cpp/build/yue-server.exe",
+    "audiocpp_binary": "C:/engines/audio.cpp/build/audio-server.exe",
+    "audiocpp_port": 8500,
+    "audiocpp_idle_stop_s": 120,
     "yue2_models_dir": "C:/models/yue2",
-    "yue2_backbone": "rs-tw",
-    "yue2_port": 8500,
-    "yue2_idle_stop_s": 120,
     "yue2_adapters_dir": "C:/models/yue2/loras/ruach-voices/voices",
     "yue2_instrumental_adapter": "none",
-    "yue2_device": "CUDA0",
-    "yue2_max_seq": 8192,
     "agent_queue_max": 3,
 }
 
@@ -99,9 +96,7 @@ class TestTheCommands:
     async def test_the_get_command_answers_the_readers_defaults(self, home, host):
         config = await MusicCommandsMixin.get_music_settings(host)
         assert config["status"] == "ok"
-        assert config["acestep_port"] == 9995 and config["acestep_idle_stop_s"] == 300.0
-        assert config["yue2_port"] == 9994 and config["yue2_backbone"] == "stock"
-        assert config["yue2_max_seq"] == 0
+        assert config["audiocpp_port"] == 9993
         assert config["agent_queue_max"] == 2 and config["turn_jobs_max"] == 1
         assert config["describe_alias"] == "auto"
         assert config["auto_align_lyrics"] is True and config["lrclib_enabled"] is True
@@ -115,19 +110,20 @@ class TestAnEngineFormSave:
         out = await MusicCommandsMixin.save_music_settings(host, config=dict(ENGINE_FORM))
         assert out["status"] == "ok"
         file = Settings(home)
-        assert file.get("music", "yue2_binary") == "C:/engines/yue2.cpp/build/yue-server.exe"
-        assert file.get("music", "yue2_backbone") == "rs-tw"
-        assert file.get("music", "yue2_port") == "8500"
+        assert file.get("music", "audiocpp_binary") == "C:/engines/audio.cpp/build/audio-server.exe"
+        assert file.get("music", "audiocpp_port") == "8500"
+        assert file.get("music", "yue2_models_dir") == "C:/models/yue2"
+        assert file.get("music", "yue2_adapters_dir") == "C:/models/yue2/loras/ruach-voices/voices"
         assert file.get("music", "yue2_instrumental_adapter") == "none"
 
     @pytest.mark.asyncio
     async def test_the_readers_getters_answer_the_new_value(self, home, host):
         await MusicCommandsMixin.save_music_settings(host, config=dict(ENGINE_FORM))
         stored = await MusicCommandsMixin.get_music_settings(host)
-        assert stored["yue2_port"] == 8500
-        assert stored["yue2_backbone"] == "rs-tw"
-        assert stored["yue2_idle_stop_s"] == 120.0
-        assert stored["yue2_max_seq"] == 8192
+        assert stored["audiocpp_port"] == 8500
+        assert stored["audiocpp_idle_stop_s"] == 120.0
+        assert stored["yue2_models_dir"] == "C:/models/yue2"
+        assert stored["yue2_adapters_dir"] == "C:/models/yue2/loras/ruach-voices/voices"
         assert stored["agent_queue_max"] == 3
 
     @pytest.mark.asyncio
@@ -151,27 +147,27 @@ class TestAnEngineFormSave:
         stored = await MusicCommandsMixin.get_music_settings(host)
         assert stored["lrclib_enabled"] is False
         assert stored["auto_align_lyrics"] is True, "untouched"
-        assert stored["yue2_port"] == 9994, "untouched"
+        assert stored["audiocpp_port"] == 9993, "untouched"
 
     @pytest.mark.asyncio
     async def test_an_invalid_port_is_refused_and_the_valid_neighbour_still_passes(self, home, host):
         Settings(home)  # the fresh file is written here, before the snapshot
         before = (home / "config.ini").read_bytes()
         out = await MusicCommandsMixin.save_music_settings(
-            host, config={"yue2_port": 70000, "agent_queue_max": 4})
-        assert out["status"] == "error" and "music.yue2_port" in out["message"]
+            host, config={"audiocpp_port": 70000, "agent_queue_max": 4})
+        assert out["status"] == "error" and "music.audiocpp_port" in out["message"]
         assert (home / "config.ini").read_bytes() == before, \
             "the valid neighbouring key was not written either"
         out = await MusicCommandsMixin.save_music_settings(host, config={"agent_queue_max": 4})
         assert out["status"] == "ok"
         stored = await MusicCommandsMixin.get_music_settings(host)
         assert stored["agent_queue_max"] == 4
-        assert stored["yue2_port"] == 9994, "the refused value"
+        assert stored["audiocpp_port"] == 9993, "the refused value"
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("key", ["yue2_port", "acestep_port", "stream_port"])
+    @pytest.mark.parametrize("key", ["audiocpp_port", "stream_port"])
     async def test_port_zero_is_a_free_port_at_each_start_and_is_written(self, home, host, key):
-        """The three readers take 0 (engine_base.py's port(); `_music_stream_port`), the
+        """The readers take 0 (engine_base.py's port(); `_music_stream_port`), the
         stream server binds 0 and then keeps the port it was given, and the template's own
         comment says so. A person whose fixed port is taken needs that value from the form
         as much as from config.ini. Read from the parser, not through Settings.get: that
@@ -184,17 +180,13 @@ class TestAnEngineFormSave:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("config, key", [
-        ({"yue2_port": 70000}, "music.yue2_port"),
-        ({"acestep_port": "many"}, "music.acestep_port"),
+        ({"audiocpp_port": 70000}, "music.audiocpp_port"),
+        ({"audiocpp_port": "many"}, "music.audiocpp_port"),
         ({"stream_port": 70000}, "music.stream_port"),
-        ({"yue2_backbone": "turbo"}, "music.yue2_backbone"),
-        ({"yue2_idle_stop_s": -5}, "music.yue2_idle_stop_s"),
-        ({"acestep_idle_stop_s": "soon"}, "music.acestep_idle_stop_s"),
+        ({"audiocpp_idle_stop_s": -5}, "music.audiocpp_idle_stop_s"),
+        ({"audiocpp_idle_stop_s": "soon"}, "music.audiocpp_idle_stop_s"),
         ({"poll_interval_s": 0}, "music.poll_interval_s"),
         ({"poll_interval_s": -1}, "music.poll_interval_s"),
-        ({"yue2_device": "cuda"}, "music.yue2_device"),      # the documented set is CUDA0/…
-        ({"acestep_device": "mps"}, "music.acestep_device"),
-        ({"yue2_max_seq": -2}, "music.yue2_max_seq"),
         # `_music_positive_int` replaces a figure below 1 with the default, so the writer
         # refuses it rather than letting a written 0 silently mean 2.
         ({"agent_queue_max": 0}, "music.agent_queue_max"),
@@ -204,7 +196,7 @@ class TestAnEngineFormSave:
         ({"export_dir": "music/exports"}, "music.export_dir"),
         ({"export_dir": "/"}, "music.export_dir"),
         ({"export_dir": "C:/"}, "music.export_dir"),
-        ({"yue2_binary": 5}, "music.yue2_binary"),
+        ({"audiocpp_binary": 5}, "music.audiocpp_binary"),
     ])
     async def test_values_of_the_wrong_kind_are_refused_with_their_key(
             self, home, host, config, key):
@@ -215,7 +207,7 @@ class TestAnEngineFormSave:
     async def test_a_refusal_leaves_config_ini_byte_identical(self, home, host):
         Settings(home)
         before = (home / "config.ini").read_bytes()
-        await MusicCommandsMixin.save_music_settings(host, config={"yue2_backbone": "turbo"})
+        await MusicCommandsMixin.save_music_settings(host, config={"audiocpp_port": 70000})
         assert (home / "config.ini").read_bytes() == before
 
     @pytest.mark.asyncio
@@ -229,39 +221,105 @@ class TestAnEngineFormSave:
 
     @pytest.mark.asyncio
     async def test_a_non_object_config_is_refused(self, home, host):
-        out = await MusicCommandsMixin.save_music_settings(host, config=[("yue2_port", 1)])
+        out = await MusicCommandsMixin.save_music_settings(host, config=[("audiocpp_port", 1)])
         assert out["status"] == "error"
+
+    @pytest.mark.asyncio
+    async def test_config_ini_with_retired_yue2_keys_loads_and_allows_saving(self, tmp_path):
+        home_dir = tmp_path / "legacy_yue2"
+        home_dir.mkdir()
+        (home_dir / "config.ini").write_text(
+            "[music]\n"
+            "yue2_binary = /old/yue-server\n"
+            "yue2_backbone = stock\n"
+            "yue2_port = 9994\n"
+            "yue2_idle_stop_s = 120\n"
+            "yue2_device = CUDA0\n"
+            "yue2_max_seq = 8192\n"
+            "yue2_models_dir = /kept/models\n",
+            encoding="utf-8",
+        )
+        host = _Host(home_dir)
+        got = await MusicCommandsMixin.get_music_settings(host)
+        assert got["status"] == "ok"
+        assert got["yue2_models_dir"] == "/kept/models"
+        for retired in ("yue2_binary", "yue2_backbone", "yue2_port", "yue2_idle_stop_s", "yue2_device", "yue2_max_seq"):
+            assert retired not in got
+        saved = await MusicCommandsMixin.save_music_settings(host, config={"agent_queue_max": 3})
+        assert saved["status"] == "ok", saved
+        assert saved["agent_queue_max"] == 3
+        assert Settings(home_dir).get("music", "agent_queue_max") == "3"
 
 
 class TestTheAliasChecks:
     @pytest.mark.asyncio
-    async def test_a_describe_alias_no_loaded_provider_answers_to_is_refused(self, home, host):
+    @pytest.mark.parametrize("bad", ["ghost", "music_flamingo", "other", ""])
+    async def test_a_retired_or_unknown_describe_alias_is_refused(self, home, host, bad):
         Settings(home)
         before = (home / "config.ini").read_bytes()
         out = await MusicCommandsMixin.save_music_settings(
-            host, config={"describe_alias": "ghost", "turn_jobs_max": 2})
+            host, config={"describe_alias": bad, "turn_jobs_max": 2})
         assert out["status"] == "error" and "music.describe_alias" in out["message"]
         assert (home / "config.ini").read_bytes() == before
-        # The neighbour alone passes; auto and none name no alias and pass too.
+        # The neighbour alone passes.
         out = await MusicCommandsMixin.save_music_settings(host, config={"turn_jobs_max": 2})
         assert out["status"] == "ok"
-        for word in ("auto", "none"):
-            out = await MusicCommandsMixin.save_music_settings(host, config={"describe_alias": word})
-            assert out["status"] == "ok"
-            assert Settings(home).get("music", "describe_alias") == word
 
     @pytest.mark.asyncio
-    async def test_a_loaded_provider_alias_is_written_verbatim(self, home, host):
-        out = await MusicCommandsMixin.save_music_settings(host, config={"describe_alias": "other"})
+    @pytest.mark.parametrize("word, stored", [
+        ("auto", "auto"),
+        ("audiocpp", "auto"),
+        ("AUDIOCPP", "auto"),
+        ("none", "none"),
+        ("off", "none"),
+        ("false", "none"),
+        ("0", "none"),
+    ])
+    async def test_auto_audiocpp_and_off_words_are_saved_normalised(self, home, host, word, stored):
+        out = await MusicCommandsMixin.save_music_settings(host, config={"describe_alias": word})
         assert out["status"] == "ok"
-        assert Settings(home).get("music", "describe_alias") == "other"
+        assert Settings(home).get("music", "describe_alias") == stored
+
+    @pytest.mark.asyncio
+    async def test_a_legacy_describe_alias_is_returned_verbatim_and_kept_when_saving_other_keys(self, home, host):
+        host.settings.set("music", "describe_alias", "music_flamingo")
+        got = await MusicCommandsMixin.get_music_settings(host)
+        assert got["describe_alias"] == "music_flamingo"
+        out = await MusicCommandsMixin.save_music_settings(host, config={"turn_jobs_max": 3})
+        assert out["status"] == "ok"
+        assert Settings(home).get("music", "describe_alias") == "music_flamingo"
+        assert out["describe_alias"] == "music_flamingo"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("ini_body, form_want, alias_want, reason_part", [
+        ("[music]\n", "auto", "audiocpp", "describe_alias auto"),
+        ("[music]\ndescribe_alias =\n", "none", None, "turned off"),
+        ("[system]\nlog_level = INFO\n", "auto", "audiocpp", "describe_alias auto"),
+        ("", "auto", "audiocpp", "describe_alias auto"),
+    ], ids=["missing_key", "empty_key", "missing_music_section", "empty_file"])
+    async def test_missing_and_empty_describe_alias_match_music_describe_alias(
+            self, monkeypatch, tmp_path, ini_body, form_want, alias_want, reason_part):
+        home_dir = tmp_path / "case"
+        home_dir.mkdir()
+        (home_dir / "config.ini").write_text(ini_body, encoding="utf-8")
+        monkeypatch.setenv("DPC_HOME", str(home_dir))
+        monkeypatch.delenv("DPC_MUSIC_DESCRIBE_ALIAS", raising=False)
+        case_host = _Host(home_dir)
+        monkeypatch.setattr(case_host, "_music_describe_audiocpp_problem", lambda: None)
+
+        got = await MusicCommandsMixin.get_music_settings(case_host)
+        alias, reason = case_host._music_describe_alias()
+
+        assert got["describe_alias"] == form_want
+        assert alias == alias_want
+        assert reason_part in reason
 
     @pytest.mark.asyncio
     async def test_an_instrumental_adapter_the_folders_do_not_hold_is_refused(self, home, host):
         Settings(home)
         before = (home / "config.ini").read_bytes()
         out = await MusicCommandsMixin.save_music_settings(
-            host, config={"yue2_instrumental_adapter": "ghost", "yue2_port": 8501})
+            host, config={"yue2_instrumental_adapter": "ghost", "audiocpp_port": 8501})
         assert out["status"] == "error" and "music.yue2_instrumental_adapter" in out["message"]
         assert (home / "config.ini").read_bytes() == before
         # none (no adapter) and empty (the default adapter) pass.

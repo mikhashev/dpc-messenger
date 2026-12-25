@@ -116,7 +116,7 @@ class _Env:
             self.asked.append(url)
             return _FakeResponse(archive)
 
-        self.mp.setattr(pin.urllib.request, "urlopen", _urlopen)
+        self.mp.setattr(pin, "_open", _urlopen)
 
     def _run(self, cmd, **kw):
         env = kw["env"]

@@ -17,12 +17,10 @@ import pytest
 
 from dpc_client_core.managers import card_lease
 
-from dpc_client_core.music.acestep import AceStepServer
-from dpc_client_core.music.yue2 import Yue2Server
+from dpc_client_core.music import audiocpp as ac
 
 from tests._acestep_helpers import free_env, install_fake_engine, make_engine, wait_until
 from tests._card_lease_helpers import BOUND, holding, nothing_left, whisper
-from tests._yue2_helpers import install_fake_yue2, make_yue2, yue2_env
 
 
 @pytest.fixture
@@ -39,15 +37,13 @@ def lease_of(engine):
 
 def test_each_engine_has_one_music_lease_with_its_declared_peak(tmp_path):
     home = tmp_path / "dpc"
-    yue2, ace = make_yue2(home), make_engine(home)
-    assert card_lease.lease_named("music:yue2") is yue2.card_lease
-    assert card_lease.lease_named("music:acestep") is ace.card_lease
-    for engine, peak, display in ((yue2, Yue2Server.VRAM_ESTIMATE_MIB, "yue2.cpp"),
-                                  (ace, AceStepServer.VRAM_ESTIMATE_MIB, "acestep.cpp")):
-        lease = engine.card_lease
-        assert (lease.kind, lease.ENGINE, lease.display, lease.vram_mib) == ("music", engine.ENGINE, display, peak)
-        assert lease.yield_cost == "engine" and lease.waits_for_engines is True and lease.shares_with is None
-        assert lease.state == "free" and not lease.granted
+    audio = make_engine(home)
+    assert card_lease.lease_named("music:audiocpp") is audio.card_lease
+    lease = audio.card_lease
+    assert (lease.kind, lease.ENGINE, lease.display, lease.vram_mib) == (
+        "music", audio.ENGINE, "audio.cpp", ac.AudioCppServer.VRAM_ESTIMATE_MIB)
+    assert lease.yield_cost == "engine" and lease.waits_for_engines is True and lease.shares_with is None
+    assert lease.state == "free" and not lease.granted
 
 
 @pytest.mark.asyncio
@@ -55,7 +51,7 @@ async def test_a_start_takes_the_card_and_a_persons_stop_lets_it_go(ace):
     engine = make_engine(ace)
     try:
         await asyncio.wait_for(engine.start(), 30)
-        assert holding() == ["music:acestep"] and lease_of(engine).state == "running"
+        assert holding() == ["music:audiocpp"] and lease_of(engine).state == "running"
         assert not lease_of(engine)._busy_for_the_card(lease_of(engine).state), "idle: no job"
         assert await engine.stop("ui_stop") is True
         assert holding() == [] and not lease_of(engine).granted
@@ -85,7 +81,7 @@ async def test_a_booting_engine_is_busy_for_the_card(ace, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_the_idle_stop_lets_go(ace):
-    engine = make_engine(ace, settings={"acestep_idle_stop_s": "0.2"})
+    engine = make_engine(ace, settings={"audiocpp_idle_stop_s": "0.2"})
     try:
         await asyncio.wait_for(engine.start(), 30)
         assert lease_of(engine).granted
@@ -125,7 +121,7 @@ async def test_a_child_that_exits_on_its_own_lets_go(ace):
 
 @pytest.mark.asyncio
 async def test_a_failed_start_lets_go(ace, monkeypatch):
-    monkeypatch.setenv("FAKE_ACESTEP_MODE", "exit_at_start")
+    monkeypatch.setenv("FAKE_AUDIOCPP_MODE", "exit_at_start")
     engine = make_engine(ace)
     with pytest.raises(Exception) as err:
         await asyncio.wait_for(engine.start(), 30)
@@ -158,43 +154,6 @@ async def test_a_child_that_exits_under_a_jobs_use_lets_go_and_the_next_start_as
             assert lease_of(engine).granted and lease_of(engine)._grant_no == first + 1, "asked again"
             assert lease_of(engine)._busy_for_the_card(lease_of(engine).state)
         assert engine.alive() and lease_of(engine).granted and not engine.busy, "warm: granted, no use"
-    finally:
-        await engine.shutdown()
-    await nothing_left()
-
-
-@pytest.mark.asyncio
-async def test_a_yue2_restart_for_another_backbone_keeps_the_card(tmp_path, monkeypatch):
-    yue2_env(monkeypatch)
-    home = tmp_path / "dpc"
-    install_fake_yue2(home, backbones=("stock", "rs-tw"))
-    engine = make_yue2(home)
-    w = whisper()
-    seen, waiter = [], []
-    try:
-        await asyncio.wait_for(engine.start(), 30)
-        first = lease_of(engine)._grant_no
-        real_health = engine._health_ok
-
-        async def health(port):
-            # Inside the restart: the old child is gone, the new one boots.
-            seen.append((lease_of(engine).granted, lease_of(engine).state))
-            if not waiter:
-                waiter.append(asyncio.create_task(w.lease.acquire("dictation", wait_s=20)))
-                await asyncio.sleep(0.3)  # the contender's rounds see a booting engine: never asked
-                assert not lease_of(engine)._draining and lease_of(engine)._yield_task is None
-                assert engine._last_exit["why"] == "swap"
-            return await real_health(port)
-
-        monkeypatch.setattr(engine, "_health_ok", health)
-        await asyncio.wait_for(engine.start(backbone="rs-tw"), 30)
-        assert engine.running_backbone == "rs-tw"
-        assert seen and set(seen) == {(True, "starting")}, "nobody took the card between the two children"
-        assert lease_of(engine)._grant_no == first
-        # Once it answers again it is idle, and the waiter asks it to let go.
-        await asyncio.wait_for(waiter[0], 25)
-        assert holding() == ["whisper:turbo"] and not engine.alive()
-        w.lease.release("test")
     finally:
         await engine.shutdown()
     await nothing_left()

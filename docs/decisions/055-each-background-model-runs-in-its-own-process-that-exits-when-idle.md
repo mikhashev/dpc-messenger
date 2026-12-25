@@ -249,3 +249,10 @@ bound (`_RECALL_WAIT_SEC` in `dpc_agent/context.py`) is now 120 s, the child's o
 waiting a minute or more for vector results beats going without them, and the child still
 exits 30 s after it answers (Mike's call, 2026-12-10). The S4 criterion reads "within its
 bound".
+
+## Amendment 2, 2026-12-24: Whisper has no model child any more
+
+S2 is removed with the transformers Whisper (ADR-058, the retirement amendment). Local Whisper runs in an
+`audiocpp_server` process of its own whatever `[background_models] model_child` says, and that process is stopped when
+idle, so D1's purpose holds for it without a child. `[background_models] whisper_idle_s` is gone. The switch, the
+supervisor and the worker stay for GLiNER (S3) and bge-m3 (S4).

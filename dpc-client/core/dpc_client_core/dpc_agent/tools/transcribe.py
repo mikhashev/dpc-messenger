@@ -155,6 +155,20 @@ def _normalise_segments(raw: Any) -> List[dict]:
     return segments
 
 
+async def _offer_the_download(ctx: ToolContext, provider: Any, missing: Any) -> None:
+    """The app's download dialog for what local Whisper lacks, as a voice message opens it; never raises."""
+    downloads = getattr(getattr(ctx, "dpc_service", None), "model_download_service", None)
+    if downloads is None:
+        return
+    try:
+        await downloads.maybe_emit_required(
+            missing.model_name, revision=missing.revision, purpose="Voice transcription",
+            consequence_if_declined="Audio files will not be transcribed.",
+            provider_alias=getattr(provider, "alias", None))
+    except Exception:
+        log.warning("Offering the download of %s failed", missing.model_name, exc_info=True)
+
+
 async def transcribe_audio_file(
     ctx: ToolContext,
     audio_path: str,
@@ -215,6 +229,12 @@ async def transcribe_audio_file(
                                              **({"language": language} if language else {}), **ask)
     except Exception as e:
         log.error("Transcription failed for %s: %s", source, e, exc_info=True)
+        from ...providers.base import ModelNotCachedError
+        if isinstance(e, ModelNotCachedError) or isinstance(e.__cause__, ModelNotCachedError):
+            missing = e if isinstance(e, ModelNotCachedError) else e.__cause__
+            await _offer_the_download(ctx, provider, missing)
+            return (f"⚠️ Transcription failed: {getattr(missing, 'display_name', None) or missing.model_name} is not "
+                    "downloaded yet. The person can confirm the download in the D-PC Messenger app.")
         return f"⚠️ Transcription failed: {e}"
 
     text = (result or {}).get("text", "") or ""
@@ -231,7 +251,7 @@ async def transcribe_audio_file(
             "text": text,
             "language": result.get("language", "unknown"),
             "duration_seconds": duration,
-            "model": getattr(provider, "model_name", "unknown"),
+            "model": result.get("model") or getattr(provider, "model_name", "unknown"),
             "segments": segments,
         }, ensure_ascii=False, indent=2)
     else:
@@ -252,7 +272,7 @@ async def transcribe_audio_file(
         "chars": len(text),
         "format": fmt,
         "segments": len(segments),
-        "model": getattr(provider, "model_name", "unknown"),
+        "model": result.get("model") or getattr(provider, "model_name", "unknown"),
         "preview": text[:_PREVIEW_CHARS],
     }, ensure_ascii=False)
 
@@ -270,7 +290,7 @@ def get_tools() -> List[ToolEntry]:
                 "name": "transcribe_audio_file",
                 "description": (
                     "Transcribe an audio file (wav/mp3/ogg/webm/mp4/opus) to text "
-                    "using the local Whisper model. Runs offline on the GPU, no API "
+                    "using the local Whisper large-v3-turbo (on audio.cpp). Runs offline, no API "
                     "cost. Writes the transcript to a .txt file and returns its path "
                     "plus a short preview — the full text is NOT returned inline "
                     "(a 30-minute recording is ~18 KB). Pass format='srt' or "

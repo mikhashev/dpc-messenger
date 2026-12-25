@@ -506,13 +506,14 @@ Read-only git tools are safe-by-default; mutating ones are opt-in. All accept a 
 
 ### ComfyUI Tools (Phase 1 Forge spike)
 
-Agent-controlled image/video generation via a ComfyUI backend. Opt-in.
+Agent-controlled image/video generation via a ComfyUI backend. Opt-in, except `comfyui_cancel_job`.
 
 | Tool | Description | Default |
 |------|-------------|---------|
 | `comfyui_submit` | Submit a workflow (filename + prompt), or a batch of graphs in one call, to DPC's card queue for ComfyUI | ⛔ opt-in |
 | `comfyui_check` | Check a submitted job's status | ⛔ opt-in |
 | `comfyui_wait` | Wait for a job to finish (agent-controlled timeout) | ⛔ opt-in |
+| `comfyui_cancel_job` | Cancel the agent's own job of this chat by its id, or all its jobs still queued in DPC; a job in ComfyUI is stopped by its own prompt id only | ✅ (Mike's call, team chat 309) |
 | `comfyui_capabilities` | What this node's ComfyUI can do: its state and queue (DPC's jobs and those not queued through DPC marked), version, node types and one class's inputs and outputs, model files, saved workflows, cloud nodes present, limits (took in `comfyui_queue_status`, ADR-057 S2a) | ⛔ opt-in |
 | `comfyui_progress` | One WebSocket snapshot of progress: step, executing node, s/it and ETA | ⛔ opt-in |
 | `comfyui_convert` | Convert an animated WEBP output to MP4 with ffmpeg (fallback when the workflow has no SaveVideo) | ⛔ opt-in |
@@ -551,8 +552,11 @@ How to make and review a song with these, step by step: **[DPC_AGENT_MUSIC.md](.
 
 ### Audio Tools
 
-Local Whisper transcription, offline and free. Requires a provider of type
-`local_whisper` in `~/.dpc/providers.json`.
+Local Whisper transcription (large-v3-turbo on audio.cpp), offline and free. Requires a
+provider of type `local_whisper` in `~/.dpc/providers.json`, the audio.cpp server, its
+Whisper package and ffmpeg. When the server or the package is missing, the call is refused
+naming it and the app offers the owner the download. It transcribes in the language
+spoken; local Whisper does not translate.
 
 | Tool | Description | Default |
 |------|-------------|---------|

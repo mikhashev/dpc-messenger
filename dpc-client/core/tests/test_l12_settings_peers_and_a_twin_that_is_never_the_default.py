@@ -7,14 +7,10 @@
   is S5's), and then only when the twin's estimate fits the guest's 120 s (Mike #17, L13).
 - The twin is never the agent tool's default and never preloaded as if it were the main alias
   (Zcode).
-- The cascade's question `asks_for_the_card` writes nothing on the provider (Ark #44-2); the call
-  keeps its own detection.
-- A GPU load that falls back to the CPU passes L12's RAM check, or is refused with the reason
-  (3.1, Ark #30).
+- The CPU route's RAM check is the server's own need plus the margin (`cpu_ram_check`).
 """
 
 import asyncio
-import types
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -24,8 +20,6 @@ from dpc_client_core.managers.card_lease import LeaseRefusedForPeer
 from dpc_client_core.managers.llama_server_supervisor import serving_a_peer
 from dpc_client_core.providers import whisper_provider
 from dpc_client_core.providers.whisper_provider import (
-    LocalWhisperProvider,
-    asks_for_the_card,
     cpu_ram_check,
     cpu_route_settings,
     transcribe_with_route,
@@ -34,7 +28,7 @@ from dpc_client_core.settings import _SEEDED_KEYS, Settings
 
 from tests._card_lease_helpers import BOUND, fast, hold_open, music, nothing_left, until  # noqa: F401
 from tests._voice_cascade_helpers import busy_music  # noqa: F401
-from tests._whisper_lease_helpers import cpu_twin, gpu_whisper, host_ram, l12_settings
+from tests._whisper_lease_helpers import cpu_twin, gpu_whisper, host_ram, l12_settings, slow_cpu  # noqa: F401
 
 KEYS = {"cpu_max_s": 600.0, "cpu_max_audio_s": 300.0, "cpu_contention_factor": 1.0}
 
@@ -75,7 +69,7 @@ class TestTheSettings:
         assert cpu_route_settings() == {**KEYS, "cpu_max_s": 90.0, "cpu_max_audio_s": 0.0}
 
 
-@pytest.mark.usefixtures("fast")
+@pytest.mark.usefixtures("slow_cpu", "fast")
 class TestAPeer:
     @pytest.mark.asyncio
     async def test_with_the_owners_setting_a_short_file_goes_to_the_twin(self, monkeypatch, busy_music):
@@ -136,67 +130,9 @@ class TestTheTwinIsNeverTheDefault:
         twin.ensure_model_loaded.assert_not_awaited()
 
 
-class TestTheQuestionWritesNothing:
-    def _auto(self, monkeypatch, detected="cuda"):
-        p = LocalWhisperProvider("auto", {"type": "local_whisper", "device": "auto",
-                                          "model": "openai/whisper-small"})
-        seen = []
-        monkeypatch.setattr(p, "_detect_device", lambda: seen.append(1) or detected)
-        return p, seen
-
-    def test_asks_for_the_card_keeps_no_detection(self, monkeypatch):
-        p, seen = self._auto(monkeypatch)
-        assert asks_for_the_card(p) is True
-        assert p._estimate_device is None and p._detected_device is None
-        assert asks_for_the_card(p) is True and seen == [1, 1], "asked again, detected again"
-
-    def test_the_call_keeps_its_detection_and_the_question_reads_it(self, monkeypatch):
-        p, seen = self._auto(monkeypatch)
-        assert p.expected_seconds(30) is not None  # the door's estimate, on the call's path
-        assert p._estimate_device == "cuda" and seen == [1]
-        assert asks_for_the_card(p) is True and seen == [1]
-
-
-class TestACpuFallbackLoad:
-    def _fallback_world(self, monkeypatch):
-        """`_load_model` up to `model.to(device)`, which fails as an uninitialised CUDA does."""
-        import sys
-
-        model = SimpleNamespace(to=lambda device: (_ for _ in ()).throw(RuntimeError("CUDA error: no device"))
-                                if device == "cuda" else None)
-        transformers = types.ModuleType("transformers")
-        transformers.AutoModelForSpeechSeq2Seq = SimpleNamespace(from_pretrained=lambda *a, **k: model)
-        transformers.AutoProcessor = SimpleNamespace(from_pretrained=lambda *a, **k: SimpleNamespace(
-            tokenizer=None, feature_extractor=None))
-        transformers.pipeline = lambda *a, **k: object()
-        torch = types.ModuleType("torch")
-        torch.float16, torch.float32 = "f16", "f32"
-        monkeypatch.setitem(sys.modules, "transformers", transformers)
-        monkeypatch.setitem(sys.modules, "torch", torch)
-        from dpc_client_core.providers import model_sizes
-        monkeypatch.setattr(model_sizes, "hf_cache_path", lambda: str(self.cache))
-        return LocalWhisperProvider("w", {"type": "local_whisper", "device": "cuda",
-                                          "model": "openai/whisper-large-v3-turbo"})
-
-    def test_too_little_ram_refuses_the_fallback_with_the_reason(self, monkeypatch, tmp_path):
-        self.cache = tmp_path
-        p = self._fallback_world(monkeypatch)
-        host_ram(monkeypatch, 1000.0)
-        with pytest.raises(RuntimeError) as failed:
-            p._load_model()
-        assert "the CPU cannot take the model instead (1000 MiB of host RAM available, 5120 MiB needed)" \
-            in str(failed.value)
-        assert not p.model_loaded
-
-    def test_enough_ram_lets_the_fallback_load_on_the_cpu(self, monkeypatch, tmp_path):
-        self.cache = tmp_path
-        p = self._fallback_world(monkeypatch)
-        host_ram(monkeypatch, 64_000)
-        p._load_model()
-        assert p.model_loaded and p._loaded_device == "cpu"
-
+class TestTheRamCheck:
     def test_the_check_needs_the_twin_plus_the_margin(self, monkeypatch):
-        monkeypatch.setattr(whisper_provider, "available_ram_mib", lambda: 5120.0)
+        monkeypatch.setattr(whisper_provider, "available_ram_mib", lambda: 3224.0)
         assert cpu_ram_check()[0] is True
-        monkeypatch.setattr(whisper_provider, "available_ram_mib", lambda: 5119.0)
+        monkeypatch.setattr(whisper_provider, "available_ram_mib", lambda: 3223.0)
         assert cpu_ram_check()[0] is False
