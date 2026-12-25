@@ -291,6 +291,7 @@ async def test_the_send_path_hands_the_depth_to_a_local_agent_it_wakes():
         _get_agent_display_name=lambda aid: {"agent_002": "Muse"}.get(aid, aid),
         get_cc_display_name=lambda: "CC",
         _invoke_agent_in_group_serialized=_invoke,
+        _agent_chain_unlimited=lambda gid: False,
     )
     await CoreService._handle_group_agent_mentions(
         svc, GROUP, "@Muse take it", "Johnny", is_agent_sender=True, mention_depth=1)

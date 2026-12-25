@@ -137,6 +137,7 @@ def _local_service(woken):
         p2p_manager=types.SimpleNamespace(node_id=THIS),
         _get_agent_display_name=lambda aid: {"agent_johnny": "Johnny"}.get(aid, aid),
         _invoke_agent_in_group_serialized=serialized,
+        _agent_chain_unlimited=lambda gid: False,
         get_cc_display_name=lambda: "CC",
         local_api=types.SimpleNamespace(broadcast_event=None),
     )

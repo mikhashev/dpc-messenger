@@ -4217,6 +4217,18 @@ PARTICIPANTS' CULTURAL CONTEXTS:
         settings = self._load_conversation_settings()
         return settings.get("persist_history", self._is_group_conversation())
 
+    @property
+    def agent_chain_unlimited(self) -> bool:
+        """Whether the owner lets this node's agents wake each other here past AGENT_CHAIN_LIMIT."""
+        return self._load_conversation_settings().get("agent_chain_unlimited") is True
+
+    def set_agent_chain_unlimited(self, unlimited: bool) -> bool:
+        """Save the owner's answer; False when it could not be written."""
+        settings = self._load_conversation_settings()
+        settings["agent_chain_unlimited"] = unlimited
+        settings["last_modified"] = datetime.now(timezone.utc).isoformat()
+        return self._save_conversation_settings(settings)
+
     def set_persist_history(self, persist: bool) -> bool:
         """Set whether history should be persisted for this conversation.
 

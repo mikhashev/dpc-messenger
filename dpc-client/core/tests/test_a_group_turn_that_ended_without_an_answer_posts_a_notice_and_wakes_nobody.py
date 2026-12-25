@@ -77,6 +77,8 @@ class _Monitor:
     def get_token_usage(self):
         return {"token_limit": 128000}
 
+    agent_chain_unlimited = False
+
 
 class _Manager:
     """A manager whose run ends the way `trace` says, as process_message leaves it."""
@@ -113,6 +115,7 @@ class _Service:
 
     send_group_agent_message = CoreService.send_group_agent_message
     _handle_group_agent_mentions = CoreService._handle_group_agent_mentions
+    _agent_chain_unlimited = CoreService._agent_chain_unlimited
     _invoke_agent_in_group = CoreService._invoke_agent_in_group
     _signature_fields_for = staticmethod(CoreService._signature_fields_for)
     _names_this_node_may_post_as = CoreService._names_this_node_may_post_as

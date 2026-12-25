@@ -139,6 +139,7 @@ class _Node:
     _signature_fields_for = staticmethod(CoreService._signature_fields_for)
     _names_this_node_may_post_as = CoreService._names_this_node_may_post_as
     _handle_group_agent_mentions = CoreService._handle_group_agent_mentions
+    _agent_chain_unlimited = CoreService._agent_chain_unlimited
     send_group_agent_message = CoreService.send_group_agent_message
 
     async def local_api_command(self, command):

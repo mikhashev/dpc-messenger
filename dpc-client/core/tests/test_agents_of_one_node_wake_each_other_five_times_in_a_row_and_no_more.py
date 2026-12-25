@@ -11,6 +11,9 @@ from types import SimpleNamespace as NS
 
 import pytest
 
+from dpc_client_core.conversation_monitor import ConversationMonitor
+from dpc_client_core.dpc_agent.agent import peer_post_asker
+from dpc_client_core.local_api import ALLOWED_COMMANDS, GROUP_BRIDGE_COMMANDS
 from dpc_client_core.message_handlers.group_handler import GroupTextHandler
 from dpc_client_core.service import AGENT_CHAIN_LIMIT, CoreService, reset_agent_chain
 
@@ -30,6 +33,17 @@ class _Service:
         self.local_api = self
         self.woken = []
         self.reply = reply
+        self.monitor = NS(agent_chain_unlimited=False, set_agent_chain_unlimited=self._save)
+
+    def _save(self, unlimited):
+        self.monitor.agent_chain_unlimited = unlimited
+        return True
+
+    def _get_or_create_conversation_monitor(self, group_id):
+        return self.monitor
+
+    _agent_chain_unlimited = CoreService._agent_chain_unlimited
+    set_group_agent_chain_unlimited = CoreService.set_group_agent_chain_unlimited
 
     def get_group(self, group_id):
         return NS(group_id=group_id, name="Project room", members=[NODE, PEER],
@@ -166,6 +180,61 @@ async def test_only_a_verified_persons_post_from_a_peer_gives_a_new_chain(sender
     await service.agent_says("Ark", "@Muse")
     await _settle()
     assert len(service.woken) - before == (1 if resets else 0)
+
+
+@pytest.mark.asyncio
+async def test_with_the_owners_leave_the_chain_goes_on_and_stops_again_without_it():
+    service = _Service()
+    await service.set_group_agent_chain_unlimited(GROUP, True)
+    for _ in range(3 * AGENT_CHAIN_LIMIT):
+        await service.agent_says("Ark", "@Muse")
+    await _settle()
+    assert len(service.woken) == 3 * AGENT_CHAIN_LIMIT
+    assert service.named("notice_toast") == []
+
+    await service.set_group_agent_chain_unlimited(GROUP, False)
+    for _ in range(3 * AGENT_CHAIN_LIMIT):
+        await service.agent_says("Ark", "@Muse")
+    await _settle()
+    assert len(service.woken) == 4 * AGENT_CHAIN_LIMIT
+
+
+@pytest.mark.asyncio
+async def test_the_owners_leave_does_not_cover_a_chain_a_peer_started():
+    service = _Service()
+    await service.set_group_agent_chain_unlimited(GROUP, True)
+    peer = peer_post_asker(PEER, "Rose", "verified", False, NODE)
+    for _ in range(3 * AGENT_CHAIN_LIMIT):
+        await CoreService._handle_group_agent_mentions(
+            service, GROUP, "@Muse", "Ark", is_agent_sender=True, asker=peer)
+    await _settle()
+    assert len(service.woken) == AGENT_CHAIN_LIMIT
+
+
+@pytest.mark.parametrize("group_id, unlimited", [(GROUP, "yes"), (GROUP, None), ("no-such-group", True)])
+@pytest.mark.asyncio
+async def test_a_bad_answer_or_group_changes_nothing(group_id, unlimited):
+    service = _Service()
+    known = service.get_group
+    service.get_group = lambda gid: known(gid) if gid == GROUP else None
+    result = await service.set_group_agent_chain_unlimited(group_id, unlimited)
+    assert result["status"] == "error"
+    assert service.monitor.agent_chain_unlimited is False
+
+
+def test_the_leave_is_kept_on_disk_beside_the_other_settings(tmp_path, monkeypatch):
+    monitor = ConversationMonitor.__new__(ConversationMonitor)
+    monitor.conversation_id = GROUP
+    monkeypatch.setattr(ConversationMonitor, "_get_conversation_dir", lambda self: tmp_path)
+    assert monitor.agent_chain_unlimited is False
+    assert monitor.set_persist_history(False) and monitor.set_agent_chain_unlimited(True)
+    assert monitor.agent_chain_unlimited is True
+    assert monitor.persist_history is False
+
+
+def test_the_group_bridge_may_not_give_the_leave():
+    assert "set_group_agent_chain_unlimited" in ALLOWED_COMMANDS
+    assert "set_group_agent_chain_unlimited" not in GROUP_BRIDGE_COMMANDS
 
 
 def test_a_reset_of_a_chain_that_never_started_is_nothing():

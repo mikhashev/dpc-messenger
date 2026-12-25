@@ -2273,6 +2273,10 @@ export async function setConversationPersistHistory(conversationId: string, pers
     });
 }
 
+export async function setGroupAgentChainUnlimited(groupId: string, unlimited: boolean): Promise<any> {
+    return sendCommand('set_group_agent_chain_unlimited', { group_id: groupId, unlimited });
+}
+
 export async function updateGroupTopic(groupId: string, topic: string): Promise<any> {
     return sendCommand('update_group_topic', { group_id: groupId, topic });
 }

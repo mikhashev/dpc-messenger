@@ -9253,7 +9253,9 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             mention_all=mention_all, sender_name=sender_lower,
             fallback_allowed=room_kind in (None, "personal_group"),
         )
-        if is_agent_sender and (ordered_agents or woken):
+        # The owner's leave covers what was asked on this node, not a chain a peer started.
+        bounded = is_agent_sender and not (asker.is_owner and self._agent_chain_unlimited(group_id))
+        if bounded and (ordered_agents or woken):
             allowed, step = take_agent_chain_step(self, group_id)
             if not allowed:
                 names = ", ".join(f"@{m}" for m in
@@ -9266,7 +9268,8 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                         "title": "Agents Paused",
                         "message": f"Agents in {getattr(group, 'name', None) or group_id} called "
                                    f"each other {AGENT_CHAIN_LIMIT} times in a row; {names} was "
-                                   f"not started. Write in the group to let them go on.",
+                                   f"not started. Write in the group to let them go on, or "
+                                   f"allow it without you in Group Settings.",
                         "duration": 10000,
                     })
                 return
@@ -9309,6 +9312,24 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                 # Who asked (ADR-053), as an approval card names it; for the bridge to read.
                 "asker": asker.card_fields(),
             })
+
+    def _agent_chain_unlimited(self, group_id: str) -> bool:
+        monitor = self._get_or_create_conversation_monitor(group_id)
+        return monitor.agent_chain_unlimited is True
+
+    async def set_group_agent_chain_unlimited(self, group_id: str, unlimited: bool) -> Dict[str, Any]:
+        """The owner lets this node's agents go on waking each other in a group without a
+        person, or takes it back. Kept on this node only; either way a new chain starts."""
+        if not isinstance(unlimited, bool):
+            return {"status": "error", "message": f"unlimited must be true or false, got {unlimited!r}"}
+        if not (self.group_manager and self.group_manager.get_group(group_id)):
+            return {"status": "error", "message": f"Group {group_id} not found"}
+        if not self._get_or_create_conversation_monitor(group_id).set_agent_chain_unlimited(unlimited):
+            return {"status": "error", "message": "Failed to save settings"}
+        reset_agent_chain(self, group_id)
+        logger.info("Agents in group %s may wake each other %s", group_id,
+                    "without a limit" if unlimited else f"{AGENT_CHAIN_LIMIT} times in a row")
+        return {"status": "success", "agent_chain_unlimited": unlimited}
 
     async def _invoke_agent_in_group_serialized(
         self, group_id: str, text: str, sender_name: str, agent_id: str = None,

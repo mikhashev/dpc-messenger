@@ -7,7 +7,7 @@
 
 <script lang="ts">
   import { createEventDispatcher } from 'svelte';
-  import { getConversationSettings, setConversationPersistHistory, updateGroupTopic } from '$lib/coreService';
+  import { getConversationSettings, setConversationPersistHistory, setGroupAgentChainUnlimited, updateGroupTopic } from '$lib/coreService';
   import GroupKnowledgeList from './GroupKnowledgeList.svelte';
   import GroupAudienceSelect from './GroupAudienceSelect.svelte';
   import { logAction } from '$lib/utils/actionLog';
@@ -41,6 +41,8 @@
 
   let showAddMember = false;
   let persistHistory: boolean = true;  // Groups default to persisting history
+  let agentChainUnlimited: boolean = false;
+  let agentChainError = '';
   let settingsLoaded: boolean = false;
   let editingTopic = false;
   let editTopicValue = '';
@@ -64,6 +66,8 @@
       const result = await getConversationSettings(group.group_id);
       if (result?.status === 'success' && result.settings) {
         persistHistory = result.settings.persist_history ?? true;
+        agentChainUnlimited = result.settings.agent_chain_unlimited === true;
+        agentChainError = '';
         settingsLoaded = true;
       }
     } catch (e) {
@@ -82,6 +86,20 @@
       }
     } catch (e) {
       console.error('Failed to update persistence setting:', e);
+    }
+  }
+
+  async function toggleAgentChainUnlimited(event: Event) {
+    if (!group?.group_id) return;
+    const box = event.currentTarget as HTMLInputElement;
+    agentChainError = '';
+    try {
+      const result = await setGroupAgentChainUnlimited(group.group_id, box.checked);
+      if (result?.status !== 'success') throw new Error(result?.message || 'the backend did not answer');
+      agentChainUnlimited = box.checked;
+    } catch (e) {
+      box.checked = agentChainUnlimited;
+      agentChainError = `Not saved: ${e instanceof Error ? e.message : e}`;
     }
   }
 
@@ -521,6 +539,32 @@
           </div>
           {#if tagError}
             <p class="ext-error">{tagError}</p>
+          {/if}
+        </div>
+
+        <div class="section">
+          <div class="section-header">
+            <h3>Agents without a person</h3>
+          </div>
+          <div class="toggle-row">
+            <label class="toggle-label">
+              <input
+                type="checkbox"
+                checked={agentChainUnlimited}
+                on:change={toggleAgentChainUnlimited}
+              />
+              <span class="toggle-text">
+                Let agents go on without me
+                <span class="toggle-hint">
+                  Off: agents of this node stop after calling each other 5 times in a row, until a
+                  person writes here. On: they go on until you press Stop or turn this off, and
+                  every turn spends tokens.
+                </span>
+              </span>
+            </label>
+          </div>
+          {#if agentChainError}
+            <p class="ext-error">{agentChainError}</p>
           {/if}
         </div>
 

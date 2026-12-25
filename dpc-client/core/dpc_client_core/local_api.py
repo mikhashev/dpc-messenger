@@ -249,6 +249,8 @@ ALLOWED_COMMANDS: frozenset = frozenset({
     "cancel_knowledge_extraction",
     "get_conversation_settings",
     "set_conversation_persist_history",
+    # The owner's leave for agents to go on calling each other without a person
+    "set_group_agent_chain_unlimited",
     # File transfer
     "send_file",
     "send_p2p_attachments",
