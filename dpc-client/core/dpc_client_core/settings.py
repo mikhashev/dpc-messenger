@@ -11,6 +11,8 @@ from typing import Any, FrozenSet, List, Optional, Dict, Tuple
 from urllib.parse import urlparse
 import configparser
 
+from dpc_protocol.crypto import is_valid_node_id
+
 from . import config_file
 
 logger = logging.getLogger(__name__)
@@ -546,6 +548,12 @@ class Settings:
         self._config['hub'] = {
             'url': 'http://localhost:8000',
             'auto_connect': 'false'
+        }
+
+        # Who runs this node day to day. An agent node names the person who answers for it.
+        self._config['node'] = {
+            'agent_node': 'false',  # This node is run by an agent: its external agent may then read and vote on a group's knowledge proposals through the group bridge. Works only with owner_node_id set
+            'owner_node_id': ''  # The node id of the person who answers for an agent node; never this node's own id
         }
 
         self._config['oauth'] = {
@@ -2288,6 +2296,62 @@ class Settings:
             if not isinstance(reject_unsigned, bool):
                 raise ValueError("history.reject_unsigned must be true or false.")
             self.set('history', 'reject_unsigned', 'true' if reject_unsigned else 'false')
+
+    def get_node_settings(self) -> Dict[str, Any]:
+        """`[node] agent_node` and `owner_node_id`, read now: a save applies to the next question."""
+        flag = self.get('node', 'agent_node', 'false').strip().lower()
+        return {"agent_node": flag in ('true', '1', 'yes', 'on'),
+                "owner_node_id": self.get('node', 'owner_node_id', '').strip()}
+
+    def is_agent_node(self) -> bool:
+        """Whether an agent runs this node: the mark is on and names the node of the person who
+        answers for it. A mark without a usable id (a hand edit of config.ini) counts as off."""
+        node = self.get_node_settings()
+        return node["agent_node"] and not self._owner_node_id_problem(node["owner_node_id"])
+
+    def _owner_node_id_problem(self, value: str) -> str:
+        """Why `value` cannot be `[node] owner_node_id`, one sentence, or '' when it can."""
+        if not value:
+            return ("node.owner_node_id must hold the node id of the person who answers for this "
+                    "node before it can be an agent node.")
+        if not is_valid_node_id(value):
+            return ("node.owner_node_id must be a whole node id: dpc-node- and 32 characters "
+                    "0-9 or a-f.")
+        try:
+            own = (self.dpc_home_dir / "node.id").read_text(encoding="utf-8").strip()
+        except OSError:
+            own = ""  # no identity yet: nothing to compare with
+        if value == own:
+            return "node.owner_node_id is this node's own id: name the node of its owner."
+        return ""
+
+    def set_node_settings(self, agent_node: Optional[bool] = None,
+                          owner_node_id: Optional[str] = None) -> None:
+        """Write the two `[node]` keys; a left-out key keeps its stored value.
+
+        ValueError, one sentence, and nothing written, unless `agent_node` is a bool,
+        `owner_node_id` is empty or another node's id, and an agent node ends up with one."""
+        stored = self.get_node_settings()
+        values: Dict[str, str] = {}
+        if agent_node is not None:
+            if not isinstance(agent_node, bool):
+                raise ValueError("node.agent_node must be true or false.")
+            values['agent_node'] = 'true' if agent_node else 'false'
+        if owner_node_id is not None:
+            if not isinstance(owner_node_id, str):
+                raise ValueError("node.owner_node_id must be a node id.")
+            values['owner_node_id'] = owner_node_id.strip()
+        marked = stored["agent_node"] if agent_node is None else agent_node
+        owner = values.get('owner_node_id', stored["owner_node_id"])
+        # Switching the mark off stays possible whatever a hand edit left in the other key.
+        if marked or values.get('owner_node_id'):
+            problem = self._owner_node_id_problem(owner)
+            if problem:
+                raise ValueError(problem)
+        # The owner first, so no moment on disk holds a mark without one.
+        for key in ('owner_node_id', 'agent_node'):
+            if key in values:
+                self.set('node', key, values[key])
 
     def get_hf_settings(self) -> Dict[str, Any]:
         """`[hf] offline_mode` as run_service reads it at process start (its own

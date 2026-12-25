@@ -15,6 +15,7 @@ Responsibilities:
 - get/save of [knowledge] cultural_perspectives_enabled and cold_fallback_provider
   (the Extract Knowledge action)
 - get/save of [history] reject_unsigned (the record gate, live or synced)
+- get/save of [node] agent_node and owner_node_id (who runs this node; Mike's call, 2026-12-26)
 - get/save of [hf] offline_mode (three states: auto / on / off)
 - get/save of [comfyui] api_url, queue_poll_s and idle_unload_s (Mike, DPC Project #173 and
   #182: this node's ComfyUI address is set in the UI, beside the background-model keys), and
@@ -149,6 +150,36 @@ class FeatureSettingsService:
             return {"status": "error", "message": str(e)}
         except Exception as e:
             logger.error("Error saving history sync config: %s", e, exc_info=True)
+            return {"status": "error", "message": str(e)}
+
+    async def get_node_config(self) -> Dict[str, Any]:
+        """Who runs this node (`[node] agent_node`, `owner_node_id`)."""
+        try:
+            return {"status": "success", **self.settings.get_node_settings()}
+        except Exception as e:
+            logger.error("Error getting node config: %s", e, exc_info=True)
+            return {"status": "error", "message": str(e)}
+
+    async def save_node_config(self, config: Dict[str, Any]) -> Dict[str, Any]:
+        """Save who runs this node. A key left out keeps its stored value; an agent node
+        without an owner is refused with its reason and nothing is written."""
+        if not isinstance(config, dict):
+            return {"status": "error", "message": "Node config must be an object of its config.ini keys."}
+        try:
+            unknown = set(config) - {"agent_node", "owner_node_id", "status"}
+            if unknown:
+                return {"status": "error",
+                        "message": f"Unknown node key(s): {', '.join(sorted(unknown))}"}
+            self.settings.set_node_settings(**{k: v for k, v in config.items() if k != "status"})
+            stored = self.settings.get_node_settings()
+            logger.info("Node settings saved: agent_node=%s, owner %s", stored["agent_node"],
+                        "named" if stored["owner_node_id"] else "not named")
+            await self.local_api.broadcast_event("node_config_updated", stored)
+            return {"status": "success", "message": "Node settings saved successfully", **stored}
+        except ValueError as e:
+            return {"status": "error", "message": str(e)}
+        except Exception as e:
+            logger.error("Error saving node config: %s", e, exc_info=True)
             return {"status": "error", "message": str(e)}
 
     async def get_hf_config(self) -> Dict[str, Any]:

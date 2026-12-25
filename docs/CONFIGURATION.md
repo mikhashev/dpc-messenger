@@ -751,7 +751,7 @@ As of schema version **1.1**, device context includes a `special_instructions` b
 
 <!-- BEGIN GENERATED CONFIG REFERENCE -->
 
-Every section and key `_create_default_config` writes into a fresh `~/.dpc/config.ini`: **35 sections, 181 keys**. Generated from `settings.py` by `tools/config_reference.py` — edit the code, then re-run it; do not hand-edit between the markers.
+Every section and key `_create_default_config` writes into a fresh `~/.dpc/config.ini`: **36 sections, 183 keys**. Generated from `settings.py` by `tools/config_reference.py` — edit the code, then re-run it; do not hand-edit between the markers.
 
 An empty default means the key is written blank and the feature stays off until you fill it in. Every key also accepts an environment variable named `DPC_<SECTION>_<KEY>` in upper case.
 
@@ -1010,6 +1010,13 @@ An empty default means the key is written blank and the feature stays off until 
 | `turn_jobs_max` | `1` | An agent's music jobs per turn, read at every propose |
 | `describe_alias` | `auto` | Whether to describe a same-style song's source with Music Flamingo 2601 on audio.cpp: auto (on; audiocpp is accepted as an alias for auto) or none (off; "", off, false, 0 also turn it off). The llama-server describer has been retired; any legacy provider alias leaves Describe disabled until set to auto |
 | `export_dir` | *(empty)* | The MP3/Opus export root. Empty = <DPC home>/exports/music; an absolute path, never a filesystem root |
+
+#### `[node]`
+
+| Key | Default | Notes |
+|---|---|---|
+| `agent_node` | `false` | This node is run by an agent: its external agent may then read and vote on a group's knowledge proposals through the group bridge. Works only with owner_node_id set |
+| `owner_node_id` | *(empty)* | The node id of the person who answers for an agent node; never this node's own id |
 
 #### `[oauth]`
 

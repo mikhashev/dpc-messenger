@@ -32,6 +32,15 @@ export function cachedPeerName(row: CachedPeerRow): string {
   return name || '(no name)';
 }
 
+/** Under the owner's node id: whose node it is by its current name. '' while there is no
+ * whole id or the list was not read, so nothing is claimed about a node not looked up. */
+export function ownerNodeLine(nodeId: string, rows: CachedPeerRow[] | null): string {
+  const id = nodeId.trim();
+  if (!rows || !/^dpc-node-[0-9a-f]{32}$/.test(id)) return '';
+  const row = rows.find((r) => r.node_id === id);
+  return row ? `Now named: ${cachedPeerName(row)}` : 'This node has not met a node with this id.';
+}
+
 /** What the "name + id" button copies: the name and the full node id, one line. */
 export function cachedPeerLine(row: CachedPeerRow): string {
   return `${cachedPeerName(row)} ${row.node_id}`;

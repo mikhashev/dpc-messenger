@@ -31,7 +31,7 @@ has, grep before you coin.
 
 Every term, alphabetically; a leading underscore or backtick is ignored for the order.
 
-**A** — [accepted_request](#accepted_request) · [`ace_step` / `acestep`](#ace_step--acestep) · [`acemusic`](#acemusic) · [action ledger](#action-ledger) · [action row](#action-row) · [Active Recall](#active-recall) · [ADR](#adr) · [agent](#agent) · [agent alias role](#agent-alias-role) · [agent profile](#agent-profile) · [agent_lifetime_tokens](#agent_lifetime_tokens) · [already_received](#already_received) · [`answer_file_offers` / `get_file_offers`](#answer_file_offers--get_file_offers) · [approved origin / moved-off mark](#approved-origin--moved-off-mark) · [`archive_include_groups`](#archive_include_groups) · [asker / who asked](#asker--who-asked) · [`attachment_list`](#attachment_list) · [`audience`](#audience) · [audio.cpp](#audiocpp) · [`audiocpp` / `audiocpp_server`](#audiocpp--audiocpp_server) · [`author_kind`](#author_kind) · [available / content_verified](#available--content_verified) · [awaiting_permission](#awaiting_permission) · [axis](#axis)
+**A** — [accepted_request](#accepted_request) · [`ace_step` / `acestep`](#ace_step--acestep) · [`acemusic`](#acemusic) · [action ledger](#action-ledger) · [action row](#action-row) · [Active Recall](#active-recall) · [ADR](#adr) · [agent](#agent) · [agent alias role](#agent-alias-role) · [agent node](#agent-node) · [agent profile](#agent-profile) · [agent_lifetime_tokens](#agent_lifetime_tokens) · [already_received](#already_received) · [`answer_file_offers` / `get_file_offers`](#answer_file_offers--get_file_offers) · [approved origin / moved-off mark](#approved-origin--moved-off-mark) · [`archive_include_groups`](#archive_include_groups) · [asker / who asked](#asker--who-asked) · [`attachment_list`](#attachment_list) · [`audience`](#audience) · [audio.cpp](#audiocpp) · [`audiocpp` / `audiocpp_server`](#audiocpp--audiocpp_server) · [`author_kind`](#author_kind) · [available / content_verified](#available--content_verified) · [awaiting_permission](#awaiting_permission) · [axis](#axis)
 
 **B** — [background call](#background-call) · [`batch`](#batch) · [`before_message_id`](#before_message_id) · [billing](#billing) · [Block / Unblock](#block--unblock) · [`block_peer` / `unblock_peer`](#block_peer--unblock_peer) · [`blocked_nodes`](#blocked_nodes) · [board / backlog](#board--backlog) · [bridge](#bridge) · [burst](#burst) · [bytes_per_second](#bytes_per_second)
 
@@ -798,6 +798,12 @@ Every term, alphabetically; a leading underscore or backtick is ignored for the 
 - **Met in:** code, rules, screen, wire
 - **Meaning:** One running D-PC client with its own cryptographic identity: a human and their agents on one machine. A container does not change that: one machine runs one node, and a container is a way to run it, never a way to run several (Mike's call, 2026-11-01). Not the XML or DOM sense of the word used in other codebases.
 - **Defined in:** [specs/dptp_v1.md §4](../specs/dptp_v1.md#4-node-identity-system)
+
+### agent node
+
+- **Met in:** code, rules, screen
+- **Meaning:** A **node** whose day-to-day user is an agent, marked so by its owner with `[node] agent_node`; `owner_node_id` holds the node id of the person who answers for it (no name: names change), and a mark without it counts as off. Its external agent votes on a group's knowledge proposals through the group bridge. Not a person's node on which an **external agent** posts under its tag. Other nodes are not told of the mark yet. Mike's call, 2026-12-26.
+- **Defined in:** [agent/EXTERNAL_HARNESS_INTEGRATION_GUIDE.md — Vote on knowledge proposals](agent/EXTERNAL_HARNESS_INTEGRATION_GUIDE.md#vote-on-knowledge-proposals)
 
 ### node_id
 

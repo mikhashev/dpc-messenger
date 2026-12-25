@@ -8,6 +8,7 @@
   import type { CachedPeerRow } from '$lib/utils/cachedPeers';
   import AgentPermissionsPanel from './AgentPermissionsPanel.svelte';
   import InferenceSharingEditor from './InferenceSharingEditor.svelte';
+  import AgentNodeSettings from '$lib/panels/AgentNodeSettings.svelte';
   import type { ComputeRules } from './inferenceSharing';
   import {
     MUSIC_STEP_CHOICES,
@@ -2633,6 +2634,7 @@
                 <span style="color: var(--success-color, #4caf50); font-size: 0.85rem;">Saved</span>
               {/if}
             </div>
+            <AgentNodeSettings />
           </div>
 
           <div class="section">

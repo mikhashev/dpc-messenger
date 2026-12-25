@@ -25,11 +25,12 @@ import asyncio
 import json
 import logging
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 from .consensus_manager import (
-    ConsensusManager, find_commit_file, group_knowledge_dir, is_group_commit,
+    ConsensusManager, _instant, find_commit_file, group_knowledge_dir, is_group_commit,
 )
 from .conversation_monitor import ConversationMonitor, Message as ConvMessage
 from .firewall import get_own_node_group
@@ -177,8 +178,8 @@ class KnowledgeService:
     async def _broadcast_to_peers(self, message: Dict[str, Any]) -> None:
         await self._broadcast_to_peers_func(message)
 
-    async def _broadcast_to_group(self, group_id: str, message: Dict[str, Any]) -> None:
-        await self._broadcast_to_group_func(group_id, message)
+    async def _broadcast_to_group(self, group_id: str, message: Dict[str, Any]) -> Any:
+        return await self._broadcast_to_group_func(group_id, message)
 
     async def _broadcast_context_updated_to_peers(self, context_hash: str) -> None:
         """Broadcast CONTEXT_UPDATED to all connected peers after a commit is applied."""
@@ -242,7 +243,6 @@ class KnowledgeService:
         """Save updated personal context from UI editor."""
         try:
             from dpc_protocol.pcm_core import PersonalContext
-            from datetime import datetime, timezone
 
             current = self.pcm_core.load_context()
             if isinstance(current, dict):
@@ -1657,10 +1657,7 @@ class KnowledgeService:
                         refused["offline"] = list(left_meanwhile)
                         return refused
 
-                await self.local_api.broadcast_event(
-                    "knowledge_commit_proposed",
-                    proposal.to_dict(),
-                )
+                await self._show_proposal(proposal)
 
                 if (
                     conversation_id == "local_ai"
@@ -1685,7 +1682,8 @@ class KnowledgeService:
                     )
 
                     async def _group_broadcast(message: Dict[str, Any], _gid=conversation_id) -> None:
-                        await self._broadcast_to_group(_gid, message)
+                        reached = await self._broadcast_to_group(_gid, message)
+                        self._log_proposal_sent(proposal.proposal_id, _gid, reached)
 
                     await self.consensus_manager.propose_commit(
                         proposal=proposal,
@@ -1721,14 +1719,77 @@ class KnowledgeService:
 
     async def _on_proposal_received_from_peer(self, proposal) -> None:
         """Callback when knowledge proposal received from peer. Broadcasts to UI."""
-        logger.info(
-            "Broadcasting peer proposal to UI: %s (topic: %s)",
-            proposal.proposal_id, proposal.topic,
-        )
-        await self.local_api.broadcast_event(
-            "knowledge_commit_proposed",
-            proposal.to_dict(),
-        )
+        await self._show_proposal(proposal)
+
+    async def _show_proposal(self, proposal) -> None:
+        """Announce a proposal to this node's clients and log who got it: a vote nobody was
+        shown ends in a timeout that looks like silence."""
+        shown = await self.local_api.broadcast_event("knowledge_commit_proposed", proposal.to_dict())
+        if shown:
+            logger.info("Proposal %s in %s shown on this node to: %s",
+                        proposal.proposal_id, proposal.conversation_id, ", ".join(shown))
+        else:
+            logger.warning("Proposal %s in %s was shown to nobody on this node: no window and no "
+                           "listening bridge is connected; the vote ends at %s",
+                           proposal.proposal_id, proposal.conversation_id,
+                           getattr(proposal, "vote_deadline", None) or "its deadline")
+
+    @staticmethod
+    def _log_proposal_sent(proposal_id: str, group_id: str, reached: Any) -> None:
+        """One line per proposal: which members it was sent to and which it was not."""
+        if not isinstance(reached, dict):
+            return
+        sent, away, failed = (reached.get(k) or [] for k in ("sent", "not_connected", "failed"))
+        log = logger.warning if away or failed else logger.info
+        log("Proposal %s in %s sent to %d member(s): %s; not connected: %s; failed: %s",
+            proposal_id, group_id, len(sent), *(
+                ", ".join(n[:20] for n in nodes) or "none" for nodes in (sent, away, failed)))
+
+    def _open_vote(self, session) -> bool:
+        """Still voting and before its deadline. A session a peer opened keeps `voting` until
+        the result comes, so its deadline is read too."""
+        if session.status != "voting":
+            return False
+        ends = getattr(session.proposal, "vote_deadline", None)
+        return not ends or _instant(ends) > datetime.now(timezone.utc)
+
+    def open_proposals(self, group_id: str) -> List[Dict[str, Any]]:
+        """The open proposals of this group, soonest deadline first: the proposal as it
+        travels, the votes counted here, this node's own among them, and the seconds left."""
+        me = getattr(self.p2p_manager, "node_id", None)
+        now = datetime.now(timezone.utc)
+        found = []
+        for session in list(self.consensus_manager.sessions.values()):
+            proposal = session.proposal
+            if proposal.conversation_id != group_id or not self._open_vote(session):
+                continue
+            votes = {node: {"vote": v.vote, "comment": v.comment or ""}
+                     for node, v in (session.votes or {}).items()}
+            ends = proposal.vote_deadline
+            held = self._pending_vote_store().get(proposal.proposal_id)
+            found.append({
+                "proposal": proposal.to_dict(),
+                "votes": votes,
+                "my_vote": (votes.get(me) or {}).get("vote"),
+                # Waiting for the records it judges: not cast yet.
+                "held_vote": held.get("vote") if held else None,
+                "seconds_left": int((_instant(ends) - now).total_seconds()) if ends else None,
+            })
+        return sorted(found, key=lambda row: (row["seconds_left"] is None, row["seconds_left"] or 0))
+
+    def bridge_vote_refusal(self, proposal_id: str, group_id: str, edited: bool) -> Optional[Dict[str, Any]]:
+        """Why a vote the group bridge sent is refused before it is counted, or None. A closed
+        vote is left to `vote_knowledge_commit`, which says how it ended."""
+        if edited:
+            return {"status": "error", "reason": EDIT_REFUSED_REASON,
+                    "message": "the group bridge votes on the text as proposed and cannot edit it"}
+        session = self.consensus_manager.sessions.get(proposal_id)
+        if session is None or session.proposal.conversation_id != group_id:
+            return {"status": "error", "message": f"No proposal {proposal_id} in {group_id}"}
+        if session.status == "voting" and not self._open_vote(session):
+            return {"status": "error", "reason": "deadline_passed",
+                    "message": f"The vote ended at {session.proposal.vote_deadline}; nothing was cast"}
+        return None
 
     async def _on_vote_received(self, vote) -> None:
         """Broadcast a received vote to the UI so the vote panel updates in real time."""

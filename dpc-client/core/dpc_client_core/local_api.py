@@ -313,6 +313,8 @@ ALLOWED_COMMANDS: frozenset = frozenset({
     "save_knowledge_extraction_config",
     "get_history_sync_config",
     "save_history_sync_config",
+    "get_node_config",
+    "save_node_config",
     "get_hf_config",
     "save_hf_config",
     # This node's ComfyUI address and its queue watch (Mike, DPC Project #173, #182)
@@ -346,6 +348,7 @@ ALLOWED_COMMANDS: frozenset = frozenset({
     "set_group_audience",
     # Knowledge
     "vote_knowledge_commit",
+    "get_open_proposals",
     # Group knowledge (ADR-056): a member reads its group's approved commits
     "list_group_knowledge",
     "get_group_knowledge_commit",
@@ -497,6 +500,8 @@ READ_ONLY_COMMANDS: frozenset = frozenset({
     "get_vision_config",
     "get_knowledge_extraction_config",
     "get_history_sync_config",
+    "get_node_config",
+    "get_open_proposals",
     "get_hf_config",
     "get_comfyui_config",
     "get_conversation_transcription",
@@ -629,11 +634,19 @@ def _log_error_under_ok(command: str, result, envelope: str = "OK") -> None:
     )
 
 
-# ADR-049 Amendment 1: the group bridge reads a group's block and posts into it, and needs
-# nothing else; a client that names itself `group_bridge` or `group_bridge:<tag>` is held to
-# these two. The name is the client's own word, so this guards against a mistake or an
-# instruction the bridge picked up, not against code holding the token.
-GROUP_BRIDGE_COMMANDS: frozenset = frozenset({"get_group_chat_context", "send_group_agent_message"})
+# ADR-049 Amendments 1 and 2: the group bridge reads a group's block and posts into it, and on
+# an agent node reads and answers the group's votes; a client that names itself `group_bridge`
+# or `group_bridge:<tag>` is held to these. The name is the client's own word, so this guards
+# against a mistake or an instruction the bridge picked up, not against code holding the token.
+GROUP_BRIDGE_COMMANDS: frozenset = frozenset({
+    "get_group_chat_context", "send_group_agent_message",
+    "get_open_proposals", "vote_knowledge_commit",
+})
+
+# Handlers that ask whether the caller is the bridge. The server says so; the client cannot.
+FROM_BRIDGE_COMMANDS: frozenset = frozenset({
+    "send_group_agent_message", "get_open_proposals", "vote_knowledge_commit",
+})
 
 
 def is_group_bridge_client(client_name: str) -> bool:
@@ -1172,10 +1185,10 @@ class LocalApiServer:
                             )
                             recorded = True
                             raise ValueError(f"the group bridge may not call {command}")
-                        if command == "send_group_agent_message" and isinstance(payload, dict):
+                        if command in FROM_BRIDGE_COMMANDS and isinstance(payload, dict):
                             # Set here and never taken from the client (ADR-049 Amendment 1).
                             payload["from_bridge"] = True
-                    elif command == "send_group_agent_message" and isinstance(payload, dict):
+                    elif command in FROM_BRIDGE_COMMANDS and isinstance(payload, dict):
                         payload.pop("from_bridge", None)
 
                     # ui_log is handled directly here — never dispatched to CoreService
@@ -1331,9 +1344,11 @@ class LocalApiServer:
         without the check the wait can only end in a timeout."""
         return bool(self._clients)
 
-    async def broadcast_event(self, event_name: str, payload: dict):
+    async def broadcast_event(self, event_name: str, payload: dict) -> list:
+        """Send an event to every client; the names of those it was sent to, sorted (`ui`,
+        `group_bridge:<tag>`, ...). An empty list means nobody was there to show it."""
         if not self._clients:
-            return
+            return []
         message = json.dumps({"event": event_name, "payload": payload})
         _warn_if_oversized(event_name, message)
         self._debug_ws(f"broadcast {event_name}", message)
@@ -1342,14 +1357,20 @@ class LocalApiServer:
         # broadcast callers (e.g. agent_manager._emit_progress) create
         # concurrent broadcast_event coroutines that would otherwise interleave
         # WS frame bytes on the same client connection.
+        # Named before the send: a client that leaves meanwhile takes its name with it.
+        clients = [(client, self._client_names.get(client, "unknown")) for client in self._clients]
         results = await asyncio.gather(
-            *(self._send_locked(client, message) for client in self._clients),
+            *(self._send_locked(client, message) for client, _ in clients),
             return_exceptions=True
         )
         # Log any errors but don't crash
-        for i, result in enumerate(results):
+        reached = []
+        for (_, name), result in zip(clients, results):
             if isinstance(result, Exception):
                 logger.warning("Failed to send broadcast to client: %s", result)
+            else:
+                reached.append(name)
+        return sorted(reached)
 
     async def send_response_to_all(self, command_id: str, command: str, status: str, payload: dict):
         """Helper to send a response to all connected UI clients."""

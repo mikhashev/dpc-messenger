@@ -2055,6 +2055,14 @@ export async function saveHistorySyncConfig(config: any): Promise<any> {
     return sendCommand('save_history_sync_config', { config });
 }
 
+export async function getNodeConfig(): Promise<any> {
+    return sendCommand('get_node_config', {});
+}
+
+export async function saveNodeConfig(config: any): Promise<any> {
+    return sendCommand('save_node_config', { config });
+}
+
 export async function getHfConfig(): Promise<any> {
     return sendCommand('get_hf_config', {});
 }

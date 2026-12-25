@@ -8100,6 +8100,14 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         """Delegated to FeatureSettingsService."""
         return await self.feature_settings_service.save_history_sync_config(config)
 
+    async def get_node_config(self) -> dict:
+        """Delegated to FeatureSettingsService."""
+        return await self.feature_settings_service.get_node_config()
+
+    async def save_node_config(self, config: dict) -> dict:
+        """Delegated to FeatureSettingsService."""
+        return await self.feature_settings_service.save_node_config(config)
+
     async def get_hf_config(self) -> dict:
         """Delegated to FeatureSettingsService."""
         return await self.feature_settings_service.get_hf_config()
@@ -8147,11 +8155,47 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         comment: str = None,
         entries: list = None,
         summary: str = None,
+        group_id: str = None,
+        from_bridge: bool = False,
     ) -> Dict[str, Any]:
-        """Delegated to KnowledgeService."""
+        """Delegated to KnowledgeService. `from_bridge` is set by the local API, never by the
+        client: the group bridge votes only on an agent node, only in the group it names, and
+        never with an edit of the text."""
+        if from_bridge:
+            refused = self._bridge_vote_refusal(group_id)
+            if refused is None:
+                refused = self.knowledge_service.bridge_vote_refusal(
+                    proposal_id, group_id, edited=entries is not None or summary is not None)
+            if refused is not None:
+                return refused
         return await self.knowledge_service.vote_knowledge_commit(
             proposal_id, vote, comment, entries=entries, summary=summary
         )
+
+    async def get_open_proposals(self, group_id: str, from_bridge: bool = False) -> Dict[str, Any]:
+        """The knowledge proposals of a group still being voted on, with their text, the votes
+        so far and the seconds left. The group bridge gets them only on an agent node."""
+        if from_bridge:
+            refused = self._bridge_vote_refusal(group_id)
+            if refused is not None:
+                return refused
+        if self.group_manager.get_group(group_id) is None:
+            return {"status": "error", "message": f"This node has no group {group_id}"}
+        return {"status": "success", "group_id": group_id,
+                "proposals": self.knowledge_service.open_proposals(group_id)}
+
+    def _bridge_vote_refusal(self, group_id: Any) -> Optional[Dict[str, Any]]:
+        """Why the group bridge may not see or answer a vote here, or None."""
+        if not self.settings.is_agent_node():
+            return {
+                "status": "error",
+                "reason": "not_an_agent_node",
+                "message": ("this node is a person's: its votes are cast in the window. An agent votes "
+                            "only on a node its owner marked with [node] agent_node and owner_node_id"),
+            }
+        if not isinstance(group_id, str) or not group_id.startswith("group-"):
+            return {"status": "error", "message": "the group bridge votes only in a group it names"}
+        return None
 
     async def _broadcast_to_peers(self, message: Dict[str, Any]) -> None:
         """Broadcast message to all connected peers.
@@ -8168,15 +8212,17 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         """Forget a refusal — the same peer has just synced us a roster we are in."""
         self._group_access_denied.discard((peer_id, group_id))
 
-    async def _broadcast_to_group(self, group_id: str, message: Dict[str, Any]) -> None:
+    async def _broadcast_to_group(self, group_id: str, message: Dict[str, Any]) -> Dict[str, List[str]]:
         """Broadcast message to all connected members of a group (except self).
 
-        Used for group chat fan-out messaging.
+        Used for group chat fan-out messaging. Answers which members it was sent to, which are
+        not connected and which send failed; a sent frame is not yet a read one.
         """
+        reached: Dict[str, List[str]] = {"sent": [], "not_connected": [], "failed": []}
         group = self.group_manager.get_group(group_id)
         if not group:
             logger.warning("Cannot broadcast: group %s not found", group_id)
-            return
+            return reached
 
         for node_id in group.members:
             if node_id == self.p2p_manager.node_id:
@@ -8184,8 +8230,13 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             if node_id in self.p2p_manager.peers:
                 try:
                     await self.p2p_manager.send_message_to_peer(node_id, message)
+                    reached["sent"].append(node_id)
                 except Exception as e:
+                    reached["failed"].append(node_id)
                     logger.error("Failed to send group message to %s: %s", node_id[:20], e)
+            else:
+                reached["not_connected"].append(node_id)
+        return reached
 
     def _get_or_create_conversation_monitor(self, conversation_id: str, instruction_set_name: str = None) -> ConversationMonitor:
         """Delegated to KnowledgeService."""
