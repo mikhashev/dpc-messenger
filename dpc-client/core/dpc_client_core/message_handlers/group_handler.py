@@ -780,10 +780,14 @@ class GroupTextHandler(MessageHandler):
             external_agents_to_wake,
             group_agents_to_wake,
             mentions_in_order,
+            reset_agent_chain,
         )
 
         message_id = payload.get("message_id")
         is_agent_post, depth = signed_mention_depth(payload, verification)
+        # An unproved `human` could be an agent's post lifting its own bound.
+        if not is_agent_post and verification == "verified":
+            reset_agent_chain(self.service, group_id)
         if is_agent_post and (depth is None or depth >= CROSS_NODE_MENTION_DEPTH_LIMIT):
             self.logger.debug(
                 "Agent post %s from peer %s in group %s wakes nobody: %s",

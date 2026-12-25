@@ -330,6 +330,33 @@ def menu_settings_row(provider: Any) -> Dict[str, Any]:
 # exactly one cross-node agent mention is followed (specs/dptp_v1.md §4.3).
 CROSS_NODE_MENTION_DEPTH_LIMIT = 1
 
+# Times in a row this node's agents may wake each other in one conversation,
+# an agent chat or a group, before a person writes there.
+AGENT_CHAIN_LIMIT = 5
+
+
+def _agent_chain_depths(service: Any) -> Dict[str, int]:
+    depths = getattr(service, "_agent_chain_depths", None)
+    if not isinstance(depths, dict):
+        depths = service._agent_chain_depths = {}
+    return depths
+
+
+def take_agent_chain_step(service: Any, conversation_id: str) -> Tuple[bool, int]:
+    """(may wake, step number): one more step of the agents' chain in `conversation_id`.
+
+    A refused step still counts, so the caller can tell the first refusal
+    (AGENT_CHAIN_LIMIT + 1) from the ones after it.
+    """
+    depths = _agent_chain_depths(service)
+    step = depths[conversation_id] = depths.get(conversation_id, 0) + 1
+    return step <= AGENT_CHAIN_LIMIT, step
+
+
+def reset_agent_chain(service: Any, conversation_id: str) -> None:
+    """A person wrote in `conversation_id`: the agents there may wake each other again."""
+    _agent_chain_depths(service).pop(conversation_id, None)
+
 # Fenced blocks first, then inline code: a name quoted as code is not a call.
 CODE_BLOCK_RE = re.compile(r'```[\s\S]*?```|`[^`\n]+`')
 
@@ -1254,8 +1281,8 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         self._group_agent_locks: Dict[str, "RunGate"] = {}
         self._group_agent_context: Dict[str, Dict[str, tuple]] = {}
 
-        # CC<->agent chain depth per agent conversation; a human message resets it.
-        self._cc_ark_chain_depths: Dict[str, int] = {}
+        # Steps of agents waking agents, per conversation (take_agent_chain_step).
+        self._agent_chain_depths: Dict[str, int] = {}
 
         home = _dpc_home()
         home.mkdir(parents=True, exist_ok=True)  # a test's stand-in home has no parent yet
@@ -9181,7 +9208,8 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         """Detect @agent / @CC / @all mentions in outgoing group messages and route to agents.
 
         `mention_depth` is the sending post's own; an agent woken here inherits
-        it, because a hop inside one node is not a cross-node mention.
+        it, because a hop inside one node is not a cross-node mention. Hops inside
+        the node are bounded by AGENT_CHAIN_LIMIT.
 
         `asker` (ADR-053) is who asked for the turn that wrote the post. An agent woken by
         an own agent's post inherits it for the whole chain, relayed by that agent (Q2,
@@ -9199,6 +9227,8 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                           is_owner=True, verified=True)
         elif is_agent_sender:
             asker = asker.relayed_by(sender_name)
+        if not is_agent_sender:
+            reset_agent_chain(self, group_id)
         mentions_list = mentions_in_order(text)
         mentions = set(mentions_list)
         logger.debug("_handle_group_agent_mentions: mentions=%s in group %s (agent_sender=%s)",
@@ -9216,13 +9246,6 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         sender_lower = sender_name.lower() if sender_name else ""
         ordered_agents = group_agents_to_wake(self, allowed_agents, mentions_list,
                                               mention_all=mention_all, sender_name=sender_name)
-        for aid, _aname, matched in ordered_agents:
-            logger.info("Group @%s mention detected from %s — invoking agent %s in group %s",
-                        matched, sender_words, aid, group_id)
-            asyncio.ensure_future(self._invoke_agent_in_group_serialized(
-                group_id, text, sender_name, aid, trigger_message_id,
-                mention_depth=mention_depth, asker=asker))
-
         room_of = getattr(self, "_group_room", None)
         room_kind = ((room_of(group_id) or {}) if callable(room_of) else {}).get("kind")
         woken, warn = external_agents_to_wake(
@@ -9230,6 +9253,31 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             mention_all=mention_all, sender_name=sender_lower,
             fallback_allowed=room_kind in (None, "personal_group"),
         )
+        if is_agent_sender and (ordered_agents or woken):
+            allowed, step = take_agent_chain_step(self, group_id)
+            if not allowed:
+                names = ", ".join(f"@{m}" for m in
+                                  [matched for _aid, _aname, matched in ordered_agents] + sorted(woken))
+                logger.info("Post by agent %s in group %s wakes nobody (%s): agents woke each "
+                            "other %d times in a row, the limit, and no person wrote since",
+                            sender_name, group_id, names, AGENT_CHAIN_LIMIT)
+                if step == AGENT_CHAIN_LIMIT + 1:
+                    await self.local_api.broadcast_event("notice_toast", {
+                        "title": "Agents Paused",
+                        "message": f"Agents in {getattr(group, 'name', None) or group_id} called "
+                                   f"each other {AGENT_CHAIN_LIMIT} times in a row; {names} was "
+                                   f"not started. Write in the group to let them go on.",
+                        "duration": 10000,
+                    })
+                return
+
+        for aid, _aname, matched in ordered_agents:
+            logger.info("Group @%s mention detected from %s — invoking agent %s in group %s",
+                        matched, sender_words, aid, group_id)
+            asyncio.ensure_future(self._invoke_agent_in_group_serialized(
+                group_id, text, sender_name, aid, trigger_message_id,
+                mention_depth=mention_depth, asker=asker))
+
         if warn:
             logger.warning(
                 "@%s answered in %s by name alone — nothing is registered for this "
@@ -13519,7 +13567,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         in _execute_agent_query, the agent's Telegram bot). Never by CC or by
         the chain itself, or the five-round cap stops meaning anything.
         """
-        self._cc_ark_chain_depths.pop(conversation_id, None)
+        reset_agent_chain(self, conversation_id)
 
     @slow_command
     async def send_cc_agent_response(self, conversation_id: str, text: str, _skip_broadcast: bool = False,
@@ -13652,16 +13700,14 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             if agent_mentioned:
                 # Per conversation, reset only by a human message in
                 # _execute_agent_query — never by CC or the chain itself.
-                depths = self._cc_ark_chain_depths
-                chain_depth = depths.get(conversation_id, 0)
-                if chain_depth < 5:
-                    depths[conversation_id] = chain_depth + 1
+                allowed, step = take_agent_chain_step(self, conversation_id)
+                if allowed:
                     logger.info("CC mentioned @%s in %s (chain depth %d) — triggering agent response",
-                                agent_name, conversation_id, chain_depth + 1)
+                                agent_name, conversation_id, step)
                     asyncio.ensure_future(self._invoke_agent_in_agent_chat(conversation_id, text, manager))
                 else:
                     logger.info("CC mentioned @%s in %s but chain depth limit reached (%d), skipping",
-                                agent_name, conversation_id, chain_depth)
+                                agent_name, conversation_id, AGENT_CHAIN_LIMIT)
 
             return {"status": "success", "message_id": message_id}
 

@@ -334,7 +334,7 @@ def _service(bridge=None):
     service._get_agent_display_name = lambda conversation_id=None: "Ark"
     service._get_telegram_bridge_for_conversation = lambda conversation_id: bridge
     service.telegram_manager = None
-    service._cc_ark_chain_depths = {}
+    service._agent_chain_depths = {}
     return service
 
 

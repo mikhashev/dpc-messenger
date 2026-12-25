@@ -78,6 +78,8 @@ A group bridge (`cc_group_chat_bridge.py`) follows the same rules on the history
 
 An agent's own name is excluded when matching mentions in its own message, preventing self-trigger loops.
 
+Agents of one node may wake each other **five times in a row** in a group (`AGENT_CHAIN_LIMIT`): each agent post that names another of this node's agents, embedded or external, is one step, however many it names. After the fifth, such a post is shown and wakes nobody, and the owner sees one notice. A person's message in the group, written here or arriving verified from a peer, starts the count again; so does a restart of the backend. A one-to-one agent chat with an external agent follows the same rule.
+
 An agent's message arriving from another node wakes a named agent here only at `mention_depth` 0, and the reply it starts carries 1, so it wakes nobody on another node (depth 1, [specs/dptp_v1.md §4.3](../specs/dptp_v1.md#43-agent-mentions-across-nodes)). The same code stripping and own-name rules apply on receipt, and a peer's `@AgentName` wakes whichever of this node's listed agents it names (`group_agents_to_wake`, shared with the send path); `@all` from a peer is narrower, as above.
 
 ### Per-group serialization
@@ -220,7 +222,7 @@ On connect, nodes reconcile group history so all members converge.
 ## Limitations
 
 - **Agent `@all` is human-only** — agents cannot trigger cascading agent invocations.
-- **Cross-node agent-to-agent mentions are bounded at depth 1** — an agent post from another node may wake one agent here, and that agent's reply wakes nobody on another node; mentions between agents on the same node are not bounded (specs/dptp_v1.md §4.3).
+- **Cross-node agent-to-agent mentions are bounded at depth 1** — an agent post from another node may wake one agent here, and that agent's reply wakes nobody on another node; mentions between agents on the same node stop after five in a row until a person writes ([Mention routing](#mention-routing)).
 - **No cross-node agent sharing** — an agent runs only on the node it is assigned to.
 - **No offline delivery** — messages reach only connected members (gossip integration deferred).
 - **No typing indicators**, **no invite codes** — deferred.

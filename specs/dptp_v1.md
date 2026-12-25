@@ -4328,7 +4328,8 @@ included. The bound therefore no longer rests on the caller passing the number
 on; it is lost only to a send more than an hour after the mention.
 
 **Not bounded here.** A `check_back` result and a morning brief carry 0.
-Agent-to-agent mentions inside one node have no bound of their own.
+Agent-to-agent mentions inside one node are not on the wire; the reference
+client bounds them locally (docs/GROUP_CHAT.md — Mention routing).
 
 **Implementation:** `message_handlers/group_handler.signed_mention_depth`,
 `GroupTextHandler._handle_agent_mentions`, `service.send_group_agent_message`,

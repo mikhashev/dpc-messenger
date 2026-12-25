@@ -68,7 +68,7 @@ def _service():
     service.llm_manager = type("L", (), {"providers": {"dpc_agent": provider}})()
     service.local_api = _LocalApi()
     service.telegram_manager = None
-    service._cc_ark_chain_depths = {}
+    service._agent_chain_depths = {}
     service.get_cc_display_name = lambda: "CC"
     service._get_agent_display_name = lambda agent_id=None: "Ark"
     service.invoked = []

@@ -171,7 +171,7 @@ async def test_ccs_reply_relayed_to_telegram_is_rendered():
     service.llm_manager = SimpleNamespace(providers={"dpc_agent": provider})
     service.local_api = SimpleNamespace(broadcast_event=AsyncMock())
     service.telegram_manager = object()
-    service._cc_ark_chain_depths = {}
+    service._agent_chain_depths = {}
     service.get_cc_display_name = lambda: "CC"
     service._get_agent_display_name = lambda _a=None: "Ark"
 
