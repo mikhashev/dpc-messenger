@@ -1,6 +1,6 @@
 [project]
 name = "dpc-client-core"
-version = "0.31.1"
+version = "0.32.0"
 description = ""
 authors = [{name = "Mike Shevchenko", email = "legoogmiha@gmail.com"}]
 readme = "README.md"
