@@ -42,6 +42,7 @@ class HelloHandler(MessageHandler):
             reply_msg = create_hello_message(
                 getattr(p2p_mgr, "node_id", None),
                 getattr(p2p_mgr, "display_name", None),
+                getattr(p2p_mgr, "username", None),
             )
             try:
                 if isinstance(peers, dict) and sender_node_id in peers:
@@ -51,6 +52,7 @@ class HelloHandler(MessageHandler):
             except Exception as e:  # noqa: BLE001
                 self.logger.debug("Post-connect HELLO reply skipped for %s: %s", sender_node_id[:20], e)
 
+        self.service.set_peer_username(sender_node_id, payload.get("username"))
         peer_name = payload.get("name")
         if peer_name:
             self.logger.debug("Received name from %s: %s", sender_node_id, peer_name)

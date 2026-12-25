@@ -6,6 +6,7 @@ import time
 from datetime import datetime, timezone
 from . import MessageHandler
 from ..conversation_monitor import Message as ConvMessage
+from ..message_events import clean_reply_to
 
 
 class SendTextHandler(MessageHandler):
@@ -30,10 +31,12 @@ class SendTextHandler(MessageHandler):
         """
         text = payload.get("text")
 
-        # Create unique message ID for deduplication
-        message_id = hashlib.sha256(
+        # The sender's own id when it sent one, so both nodes name the message alike; an older
+        # sender sends none, and the message gets an id of this node's making
+        message_id = clean_reply_to(payload.get("message_id")) or hashlib.sha256(
             f"{sender_node_id}:{text}:{int(time.time() * 1000)}".encode()
         ).hexdigest()[:16]
+        reply_to_message_id = clean_reply_to(payload.get("reply_to_message_id"))
 
         # Check if already processed
         if message_id in self.service._processed_message_ids:
@@ -49,7 +52,8 @@ class SendTextHandler(MessageHandler):
             "sender_node_id": sender_node_id,
             "sender_name": sender_name,
             "text": text,
-            "message_id": message_id
+            "message_id": message_id,
+            "reply_to_message_id": reply_to_message_id
         })
 
         # Feed to conversation monitor for knowledge extraction (Phase 4.2)
@@ -64,7 +68,8 @@ class SendTextHandler(MessageHandler):
                 sender_node_id=sender_node_id,
                 sender_name=self.service.peer_metadata.get(sender_node_id, {}).get("name", sender_node_id),
                 text=text,
-                timestamp=datetime.now(timezone.utc).isoformat()
+                timestamp=datetime.now(timezone.utc).isoformat(),
+                reply_to_message_id=reply_to_message_id,
             )
 
             # Buffer message for manual extraction

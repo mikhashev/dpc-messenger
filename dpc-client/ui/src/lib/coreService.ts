@@ -225,7 +225,12 @@ const RECONNECT_DELAY = 3000;
 // a reconnect loop here.
 let authRetries = 0;
 const MAX_AUTH_RETRIES = 3;
-const API_URL = "ws://127.0.0.1:9999";
+// Served by dpcd the page is not a Tauri window: the bridge on /ws holds the backend's token and has
+// authenticated before it passes a frame, so there is no token to read and no auth frame to send.
+const BRIDGE_MODE = typeof window !== 'undefined' && !('__TAURI_INTERNALS__' in window);
+const API_URL = BRIDGE_MODE
+    ? `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws`
+    : "ws://127.0.0.1:9999";
 
 // Map to track pending command responses
 // `turnConversationId` marks a turn command (utils/turnCommandWait.ts): its answer
@@ -334,8 +339,12 @@ export async function connectToCoreService() {
     // can null `socket` out from under us.
     let authToken: string;
     try {
-        const { invoke } = await import('@tauri-apps/api/core');
-        authToken = await invoke<string>('get_ws_token');
+        if (BRIDGE_MODE) {
+            authToken = '';
+        } else {
+            const { invoke } = await import('@tauri-apps/api/core');
+            authToken = await invoke<string>('get_ws_token');
+        }
     } catch (e) {
         console.error("❌ Failed to read WS auth token:", e);
         connectionStatus.set('error');
@@ -357,7 +366,14 @@ export async function connectToCoreService() {
             // Send auth as the FIRST message — synchronously, no awaits.
             // Without this the backend closes us with code 1008 after a 5s timeout.
             // See local_api.py:_authenticate.
-            socket!.send(JSON.stringify({ command: 'auth', token: authToken, id: 'auth-init', client: 'ui' }));
+            if (BRIDGE_MODE) {
+                // The bridge answers no auth frame: the socket opening is the moment it is usable
+                socket!.dispatchEvent(new MessageEvent('message', {
+                    data: JSON.stringify({ id: 'auth-init', command: 'auth', status: 'OK' }),
+                }));
+            } else {
+                socket!.send(JSON.stringify({ command: 'auth', token: authToken, id: 'auth-init', client: 'ui' }));
+            }
 
             // Nothing else goes out until the backend answers that auth. An open
             // socket used to count as connected and the whole startup batch left

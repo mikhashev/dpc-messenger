@@ -345,6 +345,9 @@ def _advertises_file_bundles(fields: Any) -> bool:
 class P2PManager:
     """Manages all P2P connections (both direct TLS and WebRTC)."""
 
+    # The username shared with peers beside the display name; None sends none
+    username: str | None = None
+
     def __init__(self, firewall: ContextFirewall, settings=None):
         self.firewall = firewall
         self.settings = settings  # Optional settings for configurable timeouts/ports
@@ -444,6 +447,10 @@ class P2PManager:
         self.display_name = name
         logger.info("Display name set to: %s", name)
     
+    def set_username(self, username: str | None):
+        """Set the username shared with peers beside the display name; None or empty removes it."""
+        self.username = username or None
+
     def get_display_name(self) -> str | None:
         """Get the current display name."""
         return self.display_name
@@ -900,6 +907,7 @@ class P2PManager:
             payload = hello_msg.get("payload", {})
             peer_node_id = payload.get("node_id")
             peer_name = payload.get("name")
+            peer_username = payload.get("username")
             cert_pem = payload.get("cert_pem")
             hello_signature_b64 = payload.get("hello_signature")
 
@@ -950,11 +958,14 @@ class P2PManager:
                 logger.info("Peer name: %s", peer_name)
                 if hasattr(self, '_core_service_ref') and self._core_service_ref:
                     self._core_service_ref.set_peer_metadata(peer_node_id, name=peer_name)
+            if hasattr(self, '_core_service_ref') and self._core_service_ref:
+                self._core_service_ref.set_peer_username(peer_node_id, peer_username)
 
             ack = {
                 "command": "HELLO_ACK",
                 "status": "OK",
                 "name": self.display_name,
+                "username": self.username,
                 "node_id": self.node_id,  # Include actual node_id for validation
                 "link_ping": 1,  # this node answers LINK_PING (DPTP 1.13)
                 "file_bundles": 1,  # multi-attachment bundle FILE_OFFERs (DPTP 1.22)
@@ -1299,6 +1310,7 @@ class P2PManager:
                 "payload": {
                     "node_id": self.node_id,
                     "name": self.display_name,
+                    "username": self.username,
                     "cert_pem": own_cert_pem,
                     "hello_preimage_version": HELLO_PREIMAGE_VERSION,
                     "hello_signature": hello_signature,
@@ -1344,6 +1356,8 @@ class P2PManager:
                 logger.info("Peer name: %s", peer_name)
                 if hasattr(self, '_core_service_ref') and self._core_service_ref:
                     self._core_service_ref.set_peer_metadata(target_node_id, name=peer_name)
+            if hasattr(self, '_core_service_ref') and self._core_service_ref:
+                self._core_service_ref.set_peer_username(target_node_id, response.get("username"))
 
             # actual_node_id is guaranteed to equal target_node_id after validation above
             peer = PeerConnection(node_id=target_node_id, reader=reader, writer=writer, direction="out")
@@ -2183,7 +2197,7 @@ class P2PManager:
             # Exchange names (WebRTC doesn't have initial HELLO handshake like TLS)
             from dpc_protocol.protocol import create_hello_message
             try:
-                hello_msg = create_hello_message(self.node_id, self.display_name)
+                hello_msg = create_hello_message(self.node_id, self.display_name, self.username)
                 await self.send_message_to_peer(node_id, hello_msg)
                 logger.debug("Sent name to %s: %s", node_id, self.display_name)
             except Exception as e:

@@ -275,6 +275,7 @@ class ConnectionOrchestrator:
                             hello_msg = create_hello_message(
                                 self.p2p_manager.node_id,
                                 getattr(self.p2p_manager, "display_name", None),
+                                getattr(self.p2p_manager, "username", None),
                                 reply_expected=True,
                             )
                             if hasattr(connection, "send_message"):

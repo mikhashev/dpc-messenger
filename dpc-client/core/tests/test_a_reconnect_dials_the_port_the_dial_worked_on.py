@@ -34,9 +34,24 @@ from cryptography.x509.oid import NameOID
 from dpc_protocol.crypto import generate_node_id
 from dpc_protocol.message_signing import HELLO_PREIMAGE_VERSION
 from dpc_protocol.protocol import read_message, write_message
+from dpc_client_core.message_event_service import MessageEventService
 from dpc_client_core.p2p_manager import P2PManager
 from dpc_client_core.peer_cache import PeerCache
 from dpc_client_core.service import CoreService
+
+
+class _Monitor:
+    """What the message events read of a conversation: where it is kept, and its records (none here)."""
+
+    def __init__(self, directory):
+        directory.mkdir(parents=True, exist_ok=True)
+        self.directory = directory
+
+    def _get_conversation_dir(self):
+        return self.directory
+
+    def get_message_history(self):
+        return []
 
 
 def _identity(tmp_path: Path, name: str):
@@ -129,7 +144,7 @@ def _dialler(tmp_path: Path):
     return manager
 
 
-def _service(manager):
+def _service(manager, tmp_path):
     """The real on_peer_list_change, with only its neighbours stood in for."""
     service = CoreService.__new__(CoreService)
     service.p2p_manager = manager
@@ -141,12 +156,14 @@ def _service(manager):
     service._user_disconnected_peers = set()
     service.conversation_monitors = {}
     service.knowledge_service = None
+    service.message_events = MessageEventService(service)
     service.group_manager = types.SimpleNamespace(
+        get_group=lambda group_id: None,
         get_groups_for_peer=lambda peer_id: [],
         get_deleted_group_ids=lambda: [],
         removals_owed_to=lambda peer_id: [],
     )
-    service._get_or_create_conversation_monitor = lambda peer_id: None
+    service._get_or_create_conversation_monitor = lambda conversation_id: _Monitor(tmp_path / "conversations" / conversation_id)
 
     async def _status():
         return {}
@@ -170,7 +187,7 @@ async def test_the_peer_list_callback_leaves_the_dialled_port_alone(tmp_path):
         await manager.connect_directly("127.0.0.1", port, peer_id, timeout=15.0)
         assert manager.peer_cache.get_peer(peer_id).last_direct_port == port
 
-        await _service(manager).on_peer_list_change()
+        await _service(manager, tmp_path).on_peer_list_change()
 
         assert manager.peer_cache.get_peer(peer_id).last_direct_port == port
     finally:

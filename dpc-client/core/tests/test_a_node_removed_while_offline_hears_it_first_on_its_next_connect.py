@@ -16,6 +16,7 @@ from pathlib import Path
 import pytest
 
 from dpc_client_core.managers.group_manager import GroupManager
+from dpc_client_core.message_event_service import MessageEventService
 from dpc_client_core.message_handlers.chat_history_handlers import HistoryRequestRegistry
 from dpc_client_core.message_handlers.group_handler import (
     GroupAccessDeniedHandler,
@@ -51,6 +52,24 @@ class _P2P:
         self.net.sent.append((self.node_id, node_id, message))
 
 
+class _Monitor:
+    """What the connect reads of a conversation: where it is kept, and its records.
+
+    One record is held, as it is between nodes that have talked: an empty history would send the 1:1 half of the
+    connect loop asking the peer for it, and that half is not under test.
+    """
+
+    def __init__(self, directory):
+        directory.mkdir(parents=True, exist_ok=True)
+        self.directory = directory
+
+    def _get_conversation_dir(self):
+        return self.directory
+
+    def get_message_history(self):
+        return [{"id": "held"}]
+
+
 class _Service:
     """What `on_peer_list_change`, remove and the group handlers read."""
 
@@ -68,6 +87,7 @@ class _Service:
         self.conversation_monitors = {}
         self.history_requests = HistoryRequestRegistry()
         self.knowledge_service = None
+        self.message_events = MessageEventService(self)
         self.peer_metadata = {}
         self._history_requested_peers = set()
         self._group_access_denied = set()
@@ -79,7 +99,7 @@ class _Service:
         return {}
 
     def _get_or_create_conversation_monitor(self, conversation_id, instruction_set_name=None):
-        return None  # the 1:1 half of the connect loop is not under test
+        return _Monitor(self.group_manager.conversations_dir / conversation_id)
 
 
 class _Node:

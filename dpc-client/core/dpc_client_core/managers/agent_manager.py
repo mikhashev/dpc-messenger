@@ -28,6 +28,7 @@ from ..providers.base import ModelNotCachedError
 from .llama_server_supervisor import leave_card_queue, runs_on_a_local_engine
 from ..dpc_agent.utils import get_agent_root, ensure_agent_dirs, utc_now_iso
 from ..dpc_agent.events import get_event_emitter, EventType
+from .. import agent_status
 from ..conversation_monitor import ConversationMonitor, TURN_END_VALUES
 from ..tool_detail import clip_tool_calls
 
@@ -1641,6 +1642,7 @@ class DpcAgentManager:
             "conversation_id": conversation_id,
             "message_preview": message[:100] if len(message) > 100 else message,
         })
+        await self._say_status(conversation_id, agent_status.DEFAULT_TEXT, by_agent=False)
 
         # Get or create ConversationMonitor for this agent conversation (reuse existing)
         monitor = self._get_or_create_agent_monitor(conversation_id)
@@ -2708,8 +2710,24 @@ class DpcAgentManager:
         out (a second call gets none). Empty for a turn nobody stopped."""
         return self.__dict__.setdefault("_stop_notes", {}).pop(conversation_id, None) or []
 
+    async def _say_status(self, conversation_id: str, text: str, by_agent: bool = True) -> None:
+        """The status line this agent shows in a chat (see `agent_status`); never worth failing a turn over."""
+        registry = getattr(self.service, "agent_status", None)
+        if registry is None:
+            return
+        try:
+            await registry.set(self.agent_id or "dpc-agent", self._agent_display_name or self.agent_id or "DPC Agent",
+                               conversation_id, text, by_agent=by_agent)
+        except Exception as e:
+            log.debug(f"Failed to set the status of {self.agent_id}: {e}")
+
     def _emit_progress_clear(self, conversation_id: str) -> None:
         """Emit progress clear event to DPC UI (when task completes/fails)."""
+        registry = getattr(self.service, "agent_status", None)
+        if registry is not None:
+            import asyncio
+            asyncio.ensure_future(registry.clear(
+                self.agent_id or "dpc-agent", self._agent_display_name or self.agent_id or "DPC Agent", conversation_id))
         try:
             local_api = getattr(self.service, "local_api", None)
             if local_api and hasattr(local_api, "broadcast_event"):

@@ -1,6 +1,6 @@
-# DPTP Specification: D-PC Transfer Protocol v1.23
+# DPTP Specification: D-PC Transfer Protocol v1.24
 
-**Version:** 1.23
+**Version:** 1.24
 **Status:** Draft / PoC
 **Date:** December 2026
 **License:** CC0 1.0 Universal (Public Domain)
@@ -4096,6 +4096,135 @@ call runs to its end; its output then waits 120 s for an ACK that does not come.
 `music/remote_engine.py` (the peer's side); `managers/card_lease.py`
 (`why_a_peer_may_not_have_the_card`).
 
+### 3.20 Message Events (v1.24)
+
+A group record is signed by its author and never changes. A reaction, a read mark, an edit
+and a deletion are separate objects, **message events**, signed by whoever made the change and
+laid over the record by each node that holds both.
+
+```json
+{"command": "MESSAGE_EVENT", "payload": {"conversation_id": "group-... or dm:...", "events": [ { ... } ]}}
+```
+
+An event:
+
+| Field | Meaning |
+|-------|---------|
+| `event_id` | UUID, unique per event |
+| `conversation_id` | the group id, or for a direct chat `dm:` and the two node ids joined by `:` in sorted order, the one name both sides give it; covered by the signature, so an event replayed into another conversation is refused |
+| `event_type` | `reaction`, `read`, `edit` or `delete` |
+| `target_message_id` | the record's `message_id`; empty for `read` |
+| `actor_node_id` | who made the change |
+| `timestamp` | ISO 8601, UTC; refused when more than 5 minutes ahead of the receiver's clock |
+| `data` | `reaction`: `{"emojis": [...]}`, at most 3 of at most 32 characters, empty takes them back; `read`: `{"up_to_msg_index": n, "up_to_message_id": "..."}`, the id optional and preferred by a receiver that holds the record, since an index is each node's own count in a direct chat; `edit`: `{"text": "..."}`, at most 65 536 characters; `delete`: `{}` |
+| `event_hash`, `signature`, `event_preimage_version` | the actor's signature over the preimage below |
+
+**Preimage** (`dptp-event-v1`, `dpc_protocol.message_signing.event_preimage`): length-prefixed
+`event_preimage_version`, `conversation_id`, `event_id`, `event_type`, `target_message_id`,
+`actor_node_id`, canonical `timestamp`, canonical JSON of `data`. A separate version tag keeps the
+field set from ever being taken for a message's.
+
+**Verdicts** are those of a vote and a file description: `verified` (checked against the actor's
+certificate), `unverified` (signed but no certificate cached here yet, or not signed) and
+`rejected` (present and wrong, dropped).
+
+**What counts.** An event is counted when its `actor_node_id` is on the receiver's roster (in a direct chat, one of its two nodes) and it
+is either handed over by that node or `verified`, so a relay cannot put words in a member's mouth. A direct chat's event is
+counted only when its peer hands it over itself.
+An `edit` is its record's author's (for an agent post, the agent's owner), a `delete` its author's
+or the group creator's; in a direct chat either side deletes any record. Per key (actor and record for a reaction, actor for a read mark, record for
+an edit or a deletion) the latest `(timestamp, event_id)` wins, so every node holding the same
+events shows the same state in any arrival order; a read position only moves forward. The record
+itself is never rewritten: an edit is shown in its place, a deletion hides it.
+
+**Sync.** A node sends the events that still win a key to a peer once per connection, in one
+frame of at most 2 000 events, so a peer that was away catches up.
+
+**A reply** is the optional `reply_to_message_id` of a `GROUP_TEXT` payload and of the stored
+record: a pointer to the record answered, kept outside the signing preimage like `verification`.
+A relay could rewrite it, so nothing rests on it but the reply arrow; it is accepted only as an
+id of at most 128 characters.
+
+**A username** is the optional `username` of `HELLO` and `HELLO_ACK`, beside `name`: the node's
+`@handle`, 5 to 32 characters of letters, digits and single underscores, starting with a letter,
+compared without case. There is no registry: a username is unique in each node's own view, the
+first peer seen with it keeps it, and a later claimant is shown without one. A mention resolves by
+username first and by display name second.
+
+**An agent's mark** is `agent_profiles` in a group's metadata (`GROUP_CREATE`, `GROUP_SYNC`): node id, then agent id, then
+`{"kind": "agent", "dm": bool, "aliases"?: [str]}`. It says the registered name is an agent, whether its node lets a peer write to it
+directly (off until its owner turns it on), and the **aliases** its owner gave it: up to 5 words of at most 32 characters
+each (letters, digits, spaces, `_`, `-`; never `all`) that a *person's* words wake it by on its own node, whole word, any
+case, no @ needed. An agent's post wakes nobody by an alias. An alias that another agent's name or alias in the room
+already holds is refused when it is set and when its agent joins the room; a node writes only its own slot, as it does `agents` and `agent_names`, and a
+registration that drops an agent drops its mark. Not part of the content hash. **Additive:** an older node ignores the field
+and drops it on its next sync.
+
+**A mention** is resolved by username first, then by display name, and a display name with spaces is written with
+underscores (`@Mike_Windows_11`), as a mention cannot hold a space.
+
+**Direct messages** carry the sender's `message_id` (and `reply_to_message_id`) in `SEND_TEXT`, which the receiver stores
+the message under, so a reply or an event can name it; an older sender sends none and the receiver makes its own id,
+which no event can name.
+
+**Additive:** an older node logs `MESSAGE_EVENT` as an unknown command and ignores it, drops the
+`username`, `reply_to_message_id` and `message_id` fields, and shows none of this.
+
+**Source:** `dpc_protocol/message_signing.py` (`event_preimage`), `dpc_client_core/message_events.py`
+(the rules and the store), `message_event_service.py`, `message_handlers/message_event_handler.py`.
+
+### 3.21 Agent Direct Messages (v1.24)
+
+A person writes to one agent of another node directly, outside any group. The agent's node decides whether it
+takes such messages: `agent_profiles.<agent>.dm` (§3.20 and the agent's mark in the group metadata), off until
+its owner turns it on.
+
+```
+AGENT_DM        {"agent_id": str, "text": str, "message_id": str, "reply_to_message_id"?: str}
+AGENT_DM_REPLY  {"agent_id": str, "in_reply_to": str,
+                 "text": str, "agent_name": str, "message_id": str, "timestamp": str}   # an answer
+                 | {"agent_id": str, "in_reply_to": str, "error": "not_available" | "failed"}   # no answer
+```
+
+**Receiver.** The request is dropped without a word when its sender is blocked, when `message_id` was seen, or when
+the text is empty. A text over 20000 characters is answered `failed`. `not_available` is the one answer for an agent
+that is absent, an external (`ext:`) one, or one whose owner has direct messages off, so asking cannot map a node's
+agents. Otherwise the agent runs a turn with `message_source = "peer_dm"` in its own conversation with that node
+(`peerdm-<node id>`), which is a stranger's turn: no memory layer is open and no skill is shown (ADR-048), and
+the asker is a foreign human on the node the link was authenticated for, so what the agent may do follows
+who asked (ADR-053), as for a peer's mention in a group. The run takes the agent's own run gate.
+
+**The answer goes to the asker alone.** It is routed nowhere else and wakes no agent, so two nodes' agents cannot
+loop through it. The sender keeps an answer only in a conversation it opened (`send_agent_dm`); any other
+`AGENT_DM_REPLY` is dropped. An `error` is shown as one of the two words, whatever the peer wrote.
+
+**Not signed.** Like `SEND_TEXT`, the request rides the authenticated link and carries no signature; the
+verdict given to the asker is `verified` for the node on that link, never the owner.
+
+**Additive:** an older node logs both commands as unknown and ignores them; the asker then gets no answer.
+
+**Source:** `dpc_client_core/agent_dm.py`, `message_handlers/agent_dm_handler.py`, `CoreService.send_agent_dm`.
+
+### 3.22 Agent Status (v1.24)
+
+The few words an agent says of what it is doing, shown beside its name while it works in a group.
+
+```
+AGENT_STATUS  {"group_id": str, "agent_name": str, "text": str}   # text "" takes the status down
+```
+
+An agent sets its own line with the `set_status` tool; its node says "Thinking" from the start of a turn until the
+agent has said something of its own, and takes the status down when the turn ends. The line is one plain line of at
+most 60 characters. It is **not signed, not stored and not acknowledged**, like a typing mark: a receiver counts it
+only from a member of the group, for an agent that member registered in it (`agent_names`), drops it from a blocked
+node, and lets it lapse 120 s after the last one. It is sent to a group's other nodes only; in an agent's own chat it
+reaches this node's UI alone.
+
+**Additive:** an older node logs the command as unknown and ignores it.
+
+**Source:** `dpc_client_core/agent_status.py`, `message_handlers/agent_status_handler.py`,
+`dpc_agent/tools/status.py`.
+
 ---
 
 ## 4. Node Identity System
@@ -4638,6 +4767,18 @@ DPTP is designed to be extensible. New commands can be added by:
 - **Privacy Rules Format**: Firewall configuration - See `~/.dpc/privacy_rules.json`
 
 ## 9. Changelog
+
+### v1.24 (December 2026)
+- **§3.20 MESSAGE_EVENT** — reactions, read marks, edits and deletions of group records as signed
+  events beside the records, the latest per key winning in any arrival order. **Additive:** an
+  older node ignores the command.
+- **§3.22 AGENT_STATUS** — the short status line an agent shows while it works in a group; unsigned
+  and never kept. **Additive:** an older node ignores the command.
+- **§3.21 AGENT_DM, AGENT_DM_REPLY** — a person writes to another node's agent directly; the agent's
+  node decides, the turn is a stranger's, the answer goes to the asker alone. **Additive:** an older
+  node ignores both commands.
+- **§3.18 `reply_to_message_id`** of `GROUP_TEXT` — the record a post answers, outside the
+  signing preimage. **§3.1 `username`** of `HELLO` and `HELLO_ACK`. **Additive:** older nodes drop both.
 
 ### v1.23 (December 2026)
 - **§3.11 FILE_OFFER `attachment_list`** — the files of a multi-attachment message, on each of
