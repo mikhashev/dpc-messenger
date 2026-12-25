@@ -2,7 +2,7 @@
 
 An agent sets its own status as it goes (`set_status`), and the node says "Thinking" for it from the moment a turn
 starts until the agent has said something of its own. The status ends with the turn. In a group it is told to the
-other nodes (`AGENT_STATUS`, DPTP §3.22), unsigned and never kept: it is a line for a header, like a typing mark,
+other nodes (`AGENT_STATUS`, DPTP §3.21), unsigned and never kept: it is a line for a header, like a typing mark,
 and a receiver lets it lapse after `TTL_SECONDS` without a fresh one.
 """
 

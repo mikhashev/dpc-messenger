@@ -1,8 +1,8 @@
 """What this node says of its own agents to the groups they are registered in.
 
-An agent is marked as one in every group it joins, and says whether a peer may write to it directly.
-The mark rides in the group's synced metadata (`agent_profiles`), beside the agent's name; the choice is
-the node's, kept here, and applied at each registration and whenever it changes.
+An agent is marked as one in every group it joins, with the aliases its owner gave it.
+The mark rides in the group's synced metadata (`agent_profiles`), beside the agent's name; the aliases are
+the node's, kept here, and applied at each registration and whenever they change.
 """
 
 import json
@@ -28,19 +28,6 @@ def _load() -> Dict[str, Dict[str, Any]]:
     except (OSError, ValueError):
         return {}
     return data if isinstance(data, dict) else {}
-
-
-def dm_available(agent_id: str) -> bool:
-    """A peer may write to this agent directly. Off until its owner turns it on."""
-    return bool((_load().get(agent_id) or {}).get("dm"))
-
-
-def set_dm_available(agent_id: str, available: bool) -> None:
-    data = _load()
-    data[agent_id] = {**(data.get(agent_id) or {}), "dm": bool(available)}
-    path = _path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, indent=2, sort_keys=True), encoding="utf-8")
 
 
 # Other names an owner gives an agent, which a person's message may use without an @ (Mike and SimpleRose, 2026-12-25)
@@ -129,7 +116,7 @@ def clean_marks(profiles: Any, agents: Any) -> Dict[str, Dict[str, Dict[str, Any
             mark = marks.get(agent_id) if isinstance(agent_id, str) else None
             if not isinstance(mark, dict):
                 continue
-            slot[agent_id] = {"kind": "agent", "dm": mark.get("dm") is True}
+            slot[agent_id] = {"kind": "agent"}
             try:
                 aliases = clean_aliases(mark.get("aliases"))
             except ValueError:
@@ -143,7 +130,7 @@ def clean_marks(profiles: Any, agents: Any) -> Dict[str, Dict[str, Dict[str, Any
 
 def profile_of(agent_id: str) -> Dict[str, Any]:
     """The mark an agent carries in a group's metadata. `aliases` is there only when it has some."""
-    mark: Dict[str, Any] = {"kind": "agent", "dm": dm_available(agent_id)}
+    mark: Dict[str, Any] = {"kind": "agent"}
     aliases = aliases_of(agent_id)
     if aliases:
         mark["aliases"] = aliases

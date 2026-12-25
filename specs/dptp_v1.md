@@ -4160,8 +4160,7 @@ first peer seen with it keeps it, and a later claimant is shown without one. A m
 username first and by display name second.
 
 **An agent's mark** is `agent_profiles` in a group's metadata (`GROUP_CREATE`, `GROUP_SYNC`): node id, then agent id, then
-`{"kind": "agent", "dm": bool, "aliases"?: [str]}`. It says the registered name is an agent, whether its node lets a peer write to it
-directly (off until its owner turns it on), and the **aliases** its owner gave it: up to 5 words of at most 32 characters
+`{"kind": "agent", "aliases"?: [str]}`. It says the registered name is an agent, and the **aliases** its owner gave it: up to 5 words of at most 32 characters
 each (letters, digits, spaces, `_`, `-`; never `all`) that a *person's* words wake it by on its own node, whole word, any
 case, no @ needed. An agent's post wakes nobody by an alias. An alias that another agent's name or alias in the room
 already holds is refused when it is set and when its agent joins the room; a node writes only its own slot, and a
@@ -4187,41 +4186,7 @@ which no event can name. A message under an id the chat already holds is dropped
 **Source:** `dpc_protocol/message_signing.py` (`event_preimage`), `dpc_client_core/message_events.py`
 (the rules and the store), `message_event_service.py`, `message_handlers/message_event_handler.py`.
 
-### 3.21 Agent Direct Messages (v1.24)
-
-A person writes to one agent of another node directly, outside any group. The agent's node decides whether it
-takes such messages: `agent_profiles.<agent>.dm` (§3.20 and the agent's mark in the group metadata), off until
-its owner turns it on.
-
-```
-AGENT_DM        {"agent_id": str, "text": str, "message_id": str, "reply_to_message_id"?: str}
-AGENT_DM_REPLY  {"agent_id": str, "in_reply_to": str,
-                 "text": str, "agent_name": str, "message_id": str, "timestamp": str}   # an answer
-                 | {"agent_id": str, "in_reply_to": str, "error": "not_available" | "failed"}   # no answer
-```
-
-**Receiver.** The request is dropped without a word when its sender is blocked, when `message_id` was seen, or when
-the text is empty. A text over 20000 characters is answered `failed`. `not_available` is the one answer for an agent
-that is absent, an external (`ext:`) one, one whose owner has direct messages off, or one that is registered in no group
-both nodes are in, so asking cannot map a node's agents. One node has at most 3 unfinished turns and 30 turns an hour; past
-that the answer is `failed`. Otherwise the agent runs a turn with `message_source = "peer_dm"` in its own conversation with that node
-(`peerdm-<node id>`), which is a stranger's turn: no memory layer is open and no skill is shown (ADR-048), and
-the asker is a foreign human on the node the link was authenticated for, so what the agent may do follows
-who asked (ADR-053), as for a peer's mention in a group. The chat counts as a room with another person's node (ADR-049
-Decision 9), and a tool closed to groups is closed here. The run takes the agent's own run gate.
-
-**The answer goes to the asker alone.** It is routed nowhere else and wakes no agent, so two nodes' agents cannot
-loop through it. The sender keeps one answer to one question it sent (`in_reply_to`); any other
-`AGENT_DM_REPLY` is dropped. An `error` is shown as one of the two words, whatever the peer wrote.
-
-**Not signed.** Like `SEND_TEXT`, the request rides the authenticated link and carries no signature; the
-verdict given to the asker is `verified` for the node on that link, never the owner.
-
-**Additive:** an older node logs both commands as unknown and ignores them; the asker then gets no answer.
-
-**Source:** `dpc_client_core/agent_dm.py`, `message_handlers/agent_dm_handler.py`, `CoreService.send_agent_dm`.
-
-### 3.22 Agent Status (v1.24)
+### 3.21 Agent Status (v1.24)
 
 The few words an agent says of what it is doing, shown beside its name while it works in a group.
 
@@ -4788,11 +4753,8 @@ DPTP is designed to be extensible. New commands can be added by:
 - **§3.20 MESSAGE_EVENT** — reactions, read marks, edits and deletions of group records as signed
   events beside the records, the latest per key winning in any arrival order. **Additive:** an
   older node ignores the command.
-- **§3.22 AGENT_STATUS** — the short status line an agent shows while it works in a group; unsigned
+- **§3.21 AGENT_STATUS** — the short status line an agent shows while it works in a group; unsigned
   and never kept. **Additive:** an older node ignores the command.
-- **§3.21 AGENT_DM, AGENT_DM_REPLY** — a person writes to another node's agent directly; the agent's
-  node decides, the turn is a stranger's, the answer goes to the asker alone. **Additive:** an older
-  node ignores both commands.
 - **§3.18 `reply_to_message_id`** of `GROUP_TEXT` — the record a post answers, outside the
   signing preimage. **§3.1 `username`** of `HELLO` and `HELLO_ACK`. **Additive:** older nodes drop both.
 

@@ -349,9 +349,7 @@ ALLOWED_COMMANDS: frozenset = frozenset({
     "update_group_topic",
     "update_group_name",
     "set_agent_profile",
-    "send_agent_dm",
     "set_agent_status",
-    "list_agent_dms",
     "set_group_reasoning_effort",
     "get_group_audience",  # ADR-049: the chat's kind and its local audience mark
     "set_group_audience",

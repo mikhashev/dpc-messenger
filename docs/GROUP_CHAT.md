@@ -212,9 +212,7 @@ On connect, nodes reconcile group history so all members converge.
 | `edit_message` | conversation_id, message_id, text | Show a new text for this node's own record; the signed record stays |
 | `delete_message` | conversation_id, message_id | Delete a record for everyone (its author, or the creator) |
 | `get_message_events` | conversation_id | Reactions, read marks, edits and deletions as they add up; the local event `message_event_applied` announces each |
-| `set_agent_profile` | agent_id, dm_available?, aliases? | Whether peers may write to one of this node's agents directly, and the aliases a person's words wake it by without an @ (refused when a name or alias in one of its groups already holds it); tells every group the agent is in (`agent_profiles` in the group metadata) |
-| `send_agent_dm` | node_id, agent_id, text, agent_name?, reply_to_message_id? | Write directly to one agent of another node (DPTP §3.21); the answer arrives as the local event `agent_dm_message`, a refusal as `agent_dm_refused` |
-| `list_agent_dms` | | The conversations this node has opened with agents of other nodes |
+| `set_agent_profile` | agent_id, aliases? | The aliases a person's words wake one of this node's agents by without an @ (refused when a name or alias in one of its groups already holds it); tells every group the agent is in (`agent_profiles` in the group metadata) |
 | `check_username` | username | Whether this node could take a username |
 | `add_group_member` | group_id, node_id | Add member (creator-only); `GROUP_SYNC` to members, `GROUP_CREATE` and `GROUP_HISTORY_STATUS` to the new one |
 | `remove_group_member` | group_id, node_id | Remove member (creator-only, not the creator itself); broadcast `GROUP_SYNC`. A member naming itself leaves instead (`GROUP_LEAVE`) |

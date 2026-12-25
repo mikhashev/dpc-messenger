@@ -33,7 +33,7 @@ from .consensus_manager import (
 )
 from .conversation_monitor import ConversationMonitor, Message as ConvMessage
 from .firewall import get_own_node_group
-from . import agent_dm, ai_chats, conversation_paths, knowledge_routing
+from . import ai_chats, conversation_paths, knowledge_routing
 from dpc_protocol.pcm_core import PCMCore
 
 logger = logging.getLogger(__name__)
@@ -2487,8 +2487,6 @@ class KnowledgeService:
                     for conv_dir in conversation_paths.existing_store_dirs(base, conversation_id):
                         shutil.rmtree(conv_dir)
 
-            # A conversation with another node's agent leaves the sidebar list with its history
-            agent_dm.forget(conversation_id)
             logger.info("Deleted conversation: %s", conversation_id)
             await self.local_api.broadcast_event(
                 "conversation_deleted", {"conversation_id": conversation_id}

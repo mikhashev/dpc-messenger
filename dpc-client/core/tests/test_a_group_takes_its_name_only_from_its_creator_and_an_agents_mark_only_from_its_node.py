@@ -59,8 +59,8 @@ def test_a_group_without_a_creator_keeps_its_name(tmp_path):
     assert _held(manager).name == "work"
 
 
-def _mark(*aliases, dm=False):
-    mark = {"kind": "agent", "dm": dm}
+def _mark(*aliases):
+    mark = {"kind": "agent"}
     if aliases:
         mark["aliases"] = list(aliases)
     return mark
@@ -70,14 +70,14 @@ def test_a_member_writes_its_own_agents_mark_and_nobody_elses(manager):
     manager.set_node_agents(GID, SELF, ["agent_001"], {"agent_001": "Ark"}, {"agent_001": _mark("ark two")})
 
     manager.apply_sync(_record(version=9, agent_profiles={
-        SELF: {"agent_001": _mark("the", dm=True)}, MEMBER: {"agent_009": _mark("zed", dm=True)}}), MEMBER)
+        SELF: {"agent_001": _mark("the")}, MEMBER: {"agent_009": _mark("zed")}}), MEMBER)
     assert _held(manager).agent_profiles == {
-        SELF: {"agent_001": _mark("ark two")}, MEMBER: {"agent_009": _mark("zed", dm=True)}}
+        SELF: {"agent_001": _mark("ark two")}, MEMBER: {"agent_009": _mark("zed")}}
 
     # the creator is no exception, and a record without the field takes nothing of another node's away
     manager.apply_sync(_record(version=10, agent_profiles={MEMBER: {"agent_009": _mark("other")}}), CREATOR)
     manager.apply_sync(_record(version=11), CREATOR)
-    assert _held(manager).agent_profiles[MEMBER] == {"agent_009": _mark("zed", dm=True)}
+    assert _held(manager).agent_profiles[MEMBER] == {"agent_009": _mark("zed")}
     assert _held(manager).agent_profiles[SELF] == {"agent_001": _mark("ark two")}
 
     # its own node takes it back

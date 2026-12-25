@@ -94,7 +94,7 @@ class _Group:
     def __init__(self):
         self.name = "Room"
         self.agent_names = {ME: {"agent_001": "Ark"}, FRIEND: {"agent_009": "Claude", "agent_008": "Zed"}}
-        self.agent_profiles = {FRIEND: {"agent_008": {"kind": "agent", "dm": False, "aliases": ["зед", "Z"]}}}
+        self.agent_profiles = {FRIEND: {"agent_008": {"kind": "agent", "aliases": ["зед", "Z"]}}}
 
 
 def test_an_alias_is_taken_by_another_agents_name_or_alias_in_the_room_and_not_by_the_agents_own(home):
@@ -111,11 +111,11 @@ def test_an_alias_is_taken_by_another_agents_name_or_alias_in_the_room_and_not_b
 
 
 def test_the_mark_carries_aliases_only_when_there_are_some(home):
-    assert agent_profiles.profile_of("agent_001") == {"kind": "agent", "dm": False}
+    assert agent_profiles.profile_of("agent_001") == {"kind": "agent"}
     agent_profiles.set_aliases("agent_001", ["клод"])
-    assert agent_profiles.profile_of("agent_001") == {"kind": "agent", "dm": False, "aliases": ["клод"]}
+    assert agent_profiles.profile_of("agent_001") == {"kind": "agent", "aliases": ["клод"]}
     agent_profiles.set_aliases("agent_001", [])
-    assert agent_profiles.profile_of("agent_001") == {"kind": "agent", "dm": False}
+    assert agent_profiles.profile_of("agent_001") == {"kind": "agent"}
 
 
 class _Api:
@@ -158,16 +158,16 @@ async def test_setting_aliases_syncs_them_to_every_group_the_agent_is_in_and_ref
     assert service.sent == []                                   # and nothing was told
 
     done = await CoreService.set_agent_profile(service, "ext:CC", aliases=["клод", "CC два"])
-    assert done == {"status": "success", "agent_id": "ext:CC", "dm_available": False, "aliases": ["клод", "CC два"]}
+    assert done == {"status": "success", "agent_id": "ext:CC", "aliases": ["клод", "CC два"]}
     assert {group_id for group_id, _ in service.sent} == {one.group_id, two.group_id}
     held = service.group_manager.get_group(one.group_id).agent_profiles[ME]["ext:CC"]
     assert held["aliases"] == ["клод", "CC два"]
 
-    # the other fields stay as they are, whichever is given
-    await CoreService.set_agent_profile(service, "ext:CC", dm_available=True)
-    assert agent_profiles.aliases_of("ext:CC") == ["клод", "CC два"] and agent_profiles.dm_available("ext:CC")
+    # not given, they stay; an empty list takes them away
+    await CoreService.set_agent_profile(service, "ext:CC")
+    assert agent_profiles.aliases_of("ext:CC") == ["клод", "CC два"]
     await CoreService.set_agent_profile(service, "ext:CC", aliases=[])
-    assert agent_profiles.aliases_of("ext:CC") == [] and agent_profiles.dm_available("ext:CC")
+    assert agent_profiles.aliases_of("ext:CC") == []
 
     bad = await CoreService.set_agent_profile(service, "ext:CC", aliases=["all"])
     assert bad["status"] == "error" and "all" in bad["message"]

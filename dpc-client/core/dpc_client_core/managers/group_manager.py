@@ -94,7 +94,7 @@ class GroupMetadata:
     members: List[str] = field(default_factory=list)
     agents: Dict[str, List[str]] = field(default_factory=dict)
     agent_names: Dict[str, Dict[str, str]] = field(default_factory=dict)
-    # node -> agent id -> what the node says of that agent: that it is one, and whether it may be written to directly
+    # node -> agent id -> what the node says of that agent: that it is one, and its aliases
     agent_profiles: Dict[str, Dict[str, Dict[str, Any]]] = field(default_factory=dict)
     version: int = 1
     is_discord_bridge: bool = False

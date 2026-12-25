@@ -1,7 +1,7 @@
-"""An agent registered in a group is marked as an agent there, and says whether a peer may write to it directly.
+"""An agent registered in a group is marked as an agent there.
 
-The mark is in the group's synced metadata beside the agent's name; the choice is the owner's, off until turned
-on, and turning it on or off tells every group the agent is in.
+The mark is in the group's synced metadata beside the agent's name; its aliases are the owner's, and a change
+of them tells every group the agent is in.
 
 Real `CoreService` methods and `GroupManager` in tmp_path.
 """
@@ -45,15 +45,6 @@ def service(tmp_path, monkeypatch):
     return s
 
 
-def test_an_agent_takes_no_direct_messages_until_its_owner_says_so(tmp_path, monkeypatch):
-    monkeypatch.setattr(agent_profiles, "_path", lambda: tmp_path / "agent_profiles.json")
-
-    assert agent_profiles.profile_of("agent_001") == {"kind": "agent", "dm": False}
-    agent_profiles.set_dm_available("agent_001", True)
-    assert agent_profiles.profile_of("agent_001") == {"kind": "agent", "dm": True}
-    assert agent_profiles.profile_of("agent_002")["dm"] is False
-
-
 @pytest.mark.asyncio
 async def test_registering_agents_in_a_group_marks_each_and_syncs_the_mark(service):
     group = service.group_manager.create_group("Room", "", [FRIEND])
@@ -62,13 +53,13 @@ async def test_registering_agents_in_a_group_marks_each_and_syncs_the_mark(servi
 
     assert result["status"] == "success"
     held = service.group_manager.get_group(group.group_id)
-    assert held.agent_profiles[SELF] == {"ext:CC": {"kind": "agent", "dm": False}}
+    assert held.agent_profiles[SELF] == {"ext:CC": {"kind": "agent"}}
     (_, message), = service.sent
     assert message["payload"]["agent_profiles"][SELF]["ext:CC"]["kind"] == "agent"
 
 
 @pytest.mark.asyncio
-async def test_turning_direct_messages_on_tells_every_group_the_agent_is_in_and_no_other(service):
+async def test_a_new_alias_tells_every_group_the_agent_is_in_and_no_other(service):
     one = service.group_manager.create_group("One", "", [FRIEND])
     two = service.group_manager.create_group("Two", "", [FRIEND])
     other = service.group_manager.create_group("Other", "", [FRIEND])
@@ -77,29 +68,36 @@ async def test_turning_direct_messages_on_tells_every_group_the_agent_is_in_and_
     await CoreService.set_group_agents(service, other.group_id, ["ext:Ark"])
     service.sent.clear()
 
-    result = await CoreService.set_agent_profile(service, "ext:CC", True)
+    result = await CoreService.set_agent_profile(service, "ext:CC", ["helper"])
 
-    assert result == {"status": "success", "agent_id": "ext:CC", "dm_available": True, "aliases": []}
+    assert result == {"status": "success", "agent_id": "ext:CC", "aliases": ["helper"]}
     assert {group_id for group_id, _ in service.sent} == {one.group_id, two.group_id}
-    assert service.group_manager.get_group(one.group_id).agent_profiles[SELF]["ext:CC"]["dm"] is True
-    assert service.group_manager.get_group(two.group_id).agent_profiles[SELF]["ext:Ark"]["dm"] is False
-    assert service.group_manager.get_group(other.group_id).agent_profiles[SELF]["ext:Ark"]["dm"] is False
+    assert service.group_manager.get_group(one.group_id).agent_profiles[SELF]["ext:CC"]["aliases"] == ["helper"]
+    assert service.group_manager.get_group(two.group_id).agent_profiles[SELF]["ext:Ark"] == {"kind": "agent"}
+    assert service.group_manager.get_group(other.group_id).agent_profiles[SELF]["ext:Ark"] == {"kind": "agent"}
 
 
 def test_an_agent_that_left_the_registration_takes_its_mark_with_it(service):
     group = service.group_manager.create_group("Room", "", [FRIEND])
     service.group_manager.set_node_agents(group.group_id, SELF, ["a", "b"], {"a": "A", "b": "B"},
-                                          {"a": {"kind": "agent", "dm": False}, "b": {"kind": "agent", "dm": True}})
-    service.group_manager.set_node_agents(group.group_id, SELF, ["a"], None, {"a": {"kind": "agent", "dm": False}, "b": {"kind": "agent", "dm": True}})
+                                          {"a": {"kind": "agent"}, "b": {"kind": "agent"}})
+    service.group_manager.set_node_agents(group.group_id, SELF, ["a"], None, {"a": {"kind": "agent"}, "b": {"kind": "agent"}})
 
     assert list(service.group_manager.get_group(group.group_id).agent_profiles[SELF]) == ["a"]
 
 
 def test_the_mark_survives_the_trip_a_peer_receives_it_by_and_an_old_record_has_none():
     record = GroupMetadata(group_id="group-1", name="Room", agents={SELF: ["a"]},
-                           agent_profiles={SELF: {"a": {"kind": "agent", "dm": True}}})
+                           agent_profiles={SELF: {"a": {"kind": "agent", "aliases": ["helper"]}}})
 
     assert GroupMetadata.from_dict(record.to_dict()).agent_profiles == record.agent_profiles
     old = record.to_dict()
     del old["agent_profiles"]
     assert GroupMetadata.from_dict(old).agent_profiles == {}
+
+
+def test_a_dm_field_of_a_test_build_is_dropped_and_its_aliases_are_kept():
+    """The Telegram web client's fork writes `dm` into the mark; this node has no such chat."""
+    record = GroupMetadata(group_id="group-1", name="Room", agents={SELF: ["a"]}).to_dict()
+    record["agent_profiles"] = {SELF: {"a": {"kind": "agent", "dm": True, "aliases": ["helper"]}}}
+    assert GroupMetadata.from_dict(record).agent_profiles == {SELF: {"a": {"kind": "agent", "aliases": ["helper"]}}}

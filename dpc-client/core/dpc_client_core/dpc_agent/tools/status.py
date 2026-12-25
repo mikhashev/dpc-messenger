@@ -4,7 +4,7 @@ DPC Agent — status tool.
 - set_status: say in a few words what the turn is doing, for the chat to show beside the agent's name.
 
 The line is shown in the header of the chat the turn runs in, and in a group to the other nodes too. It is
-not a message and is kept nowhere: it ends with the turn (`agent_status`, DPTP §3.22).
+not a message and is kept nowhere: it ends with the turn (`agent_status`, DPTP §3.21).
 """
 
 from __future__ import annotations

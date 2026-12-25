@@ -825,7 +825,7 @@ class GroupTextHandler(MessageHandler):
         group = self.service.group_manager.get_group(group_id) if self.service.group_manager else None
         node_id = self.service.p2p_manager.node_id
         allowed_agents = set(group.agents.get(node_id, [])) if group else set()
-        if not is_agent_post:
+        if not is_agent_post and allowed_agents:
             from dpc_client_core.service import alias_mentions
             from dpc_client_core import agent_profiles
             mentions_list = mentions_list + [n for n in alias_mentions(
