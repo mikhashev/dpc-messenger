@@ -35,7 +35,7 @@ In the commands and file names below, replace `<version>` with the version in
    xcode-select --install
    ```
 
-3. **Rust**
+3. **Rust** (1.94 or newer)
    ```bash
    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
    source ~/.cargo/env
@@ -77,7 +77,7 @@ has not yet been run on a real Mac.
 
 ```bash
 xcode-select -p         # Should show: /Library/Developer/CommandLineTools
-rustc --version         # Should show: rustc 1.x.x
+rustc --version         # Should show: rustc 1.94.0 or higher
 node --version          # Should show: v20.x.x or higher
 uv --version            # Should show: uv 0.x.x
 pyinstaller --version   # Should show: 6.x.x or higher

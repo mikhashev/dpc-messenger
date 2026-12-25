@@ -33,7 +33,7 @@ winget install Gyan.FFmpeg
 
 Open a new terminal afterwards, so that `ffmpeg` is on its `PATH`.
 
-Install Rust from [rustup.rs](https://rustup.rs/) (download and run the installer).
+Install Rust (1.94 or newer) from [rustup.rs](https://rustup.rs/) (download and run the installer).
 
 > **Build prerequisites (Windows):** the frontend (`npm run tauri dev`)
 > compiles Rust, which needs the **MSVC C++ Build Tools**. The rustup
@@ -218,6 +218,29 @@ the screen is on an Intel GPU while an NVIDIA GPU is present, or the screen is o
 of generation 7.5 (Haswell) or older. The terminal shows one line saying what was decided and
 why. A value you set yourself wins: `WEBKIT_DISABLE_COMPOSITING_MODE=0 npm run tauri dev`
 keeps GPU rendering, and `=1` forces the CPU.
+
+---
+
+## Updating an existing copy
+
+The desktop window needs **Rust 1.94 or newer** (`rustc --version`). After a `git pull`, with
+DPC stopped:
+
+```bash
+rustup update stable
+
+cd dpc-client/core
+uv sync --inexact     # --inexact keeps the extras you installed
+
+cd ../ui
+npm install
+```
+
+Then start both terminals as usual. On Linux, run the `apt install` lines of
+[Step 1](#linux) again too: a release can need a new system library. Skipped steps show as
+`rustc … is not supported by the following packages` (Rust is too old) and `Found version
+mismatched Tauri packages` (`npm install` was not run). A backend-only node needs only the
+`uv sync` line.
 
 ---
 

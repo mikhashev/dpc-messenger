@@ -12,7 +12,7 @@ end-user setup lives in [`../QUICK_START.md`](../QUICK_START.md).
 
 - Python 3.12+ (see [`core/pyproject.toml`](core/pyproject.toml) for the exact constraint)
 - Node.js 20+ with npm
-- Rust — install via [rustup.rs](https://rustup.rs/)
+- Rust 1.94+ — install via [rustup.rs](https://rustup.rs/)
 - Linux: the system libraries the desktop window is built against (WebKitGTK,
   `libdbus-1-dev`, `libasound2-dev` and others)
 - [ffmpeg](https://ffmpeg.org/) on `PATH` — for local voice transcription and music
