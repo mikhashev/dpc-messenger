@@ -45,6 +45,9 @@ def _probe_writable(folder: Path) -> None:
 
 _UNSET = object()
 
+#: As a fresh config.ini holds it. Read as "logs/dpc-client.log in this node's DPC home".
+DEFAULT_LOG_FILE = '~/.dpc/logs/dpc-client.log'
+
 
 def _figure_text(value: float) -> str:
     """A figure as config.ini text: a whole number drops its `.0` (300.0 -> '300'), the rest
@@ -878,7 +881,7 @@ class Settings:
             'level': 'INFO',  # Log level: DEBUG, INFO, WARNING, ERROR, CRITICAL
             'console': 'true',  # Enable console output
             'console_level': 'INFO',  # Console log level (can differ from file)
-            'file': '~/.dpc/logs/dpc-client.log',  # Log file path
+            'file': '~/.dpc/logs/dpc-client.log',  # Log file path; this default lies in the DPC home
             'max_bytes': '10485760',  # Max bytes per log file before rotation (10MB)
             'backup_count': '5'  # Number of backup log files to keep
         }
@@ -1248,8 +1251,10 @@ class Settings:
         return self.get('logging', 'level', 'INFO').upper()
 
     def get_log_file(self) -> Path:
-        """Get log file path."""
-        file_path = self.get('logging', 'file', '~/.dpc/logs/dpc-client.log')
+        """Get log file path; the default lies in this node's DPC home, wherever that is."""
+        file_path = (self.get('logging', 'file', DEFAULT_LOG_FILE) or '').strip()
+        if file_path in ('', DEFAULT_LOG_FILE):
+            return self.dpc_home_dir / "logs" / "dpc-client.log"
         return Path(file_path).expanduser()
 
     def get_log_console(self) -> bool:

@@ -960,7 +960,7 @@ An empty default means the key is written blank and the feature stays off until 
 | `level` | `INFO` | Log level: DEBUG, INFO, WARNING, ERROR, CRITICAL |
 | `console` | `true` | Enable console output |
 | `console_level` | `INFO` | Console log level (can differ from file) |
-| `file` | `~/.dpc/logs/dpc-client.log` | Log file path |
+| `file` | `~/.dpc/logs/dpc-client.log` | Log file path; this default lies in the DPC home |
 | `max_bytes` | `10485760` | Max bytes per log file before rotation (10MB) |
 | `backup_count` | `5` | Number of backup log files to keep |
 

@@ -250,26 +250,59 @@ def get_new_messages(messages: list, last_count: int) -> list:
     return []
 
 
+class BackendUnreachable(Exception):
+    """The local API did not answer as this node's backend; the text says why."""
+
+
+async def _authenticate(ws, client: str) -> None:
+    """Present the token the backend wrote at its start, as the first message."""
+    token_path = _dpc_home() / ".ws_token"
+    try:
+        token = token_path.read_text(encoding="utf-8").strip()
+    except OSError as e:
+        raise BackendUnreachable(f"cannot read the auth token at {token_path}: {e}") from e
+    await ws.send(json.dumps({"id": "bridge-auth", "command": "auth", "token": token,
+                              "client": client}))
+    try:
+        answer = json.loads(await asyncio.wait_for(ws.recv(), timeout=5))
+    except asyncio.TimeoutError:
+        raise BackendUnreachable("no answer to the auth token in 5 s") from None
+    except Exception:  # a refused token closes the socket
+        answer = {}
+    if answer.get("status") != "OK":
+        raise BackendUnreachable(f"the auth token at {token_path} was refused; does another "
+                                 "backend hold this port?")
+
+
+async def _ask_backend(client: str) -> None:
+    """Returns when this node's backend answers on its local API; raises BackendUnreachable."""
+    import websockets
+    url = _get_ws_url()
+    try:
+        async with websockets.connect(url, open_timeout=5) as ws:
+            await _authenticate(ws, client)
+    except BackendUnreachable:
+        raise
+    except Exception as e:
+        raise BackendUnreachable(f"no local API at {url}: {e}") from e
+
+
 def check_backend_status(conversation_id: str = None) -> dict:
-    """Check if DPC backend is running by verifying history.json freshness.
-    Does NOT connect to WebSocket (raw TCP connect causes handshake errors in backend logs).
-    """
+    """Whether this node's backend answers on its local API, and how old history.json is."""
     config = _read_config()
     port = int(config.get("api", "port", fallback="9999"))
     status = {"backend": False, "port": port}
+    try:
+        asyncio.run(_ask_backend(f"agent_bridge:{_identity_name()}"))
+        status["backend"] = True
+    except BackendUnreachable as e:
+        status["reason"] = str(e)
     # Check if history.json exists
     hp = _get_history_path(conversation_id)
     status["history_exists"] = hp.exists()
     if hp.exists():
         age_seconds = time.time() - hp.stat().st_mtime
         status["history_age_seconds"] = round(age_seconds)
-    # Check backend by log file freshness (more reliable than history.json
-    # which only updates on new messages)
-    log_path = _dpc_home() / "logs" / "dpc-client.log"
-    if log_path.exists():
-        log_age = time.time() - log_path.stat().st_mtime
-        status["log_age_seconds"] = round(log_age)
-        status["backend"] = log_age < 60  # log updated within last minute = running
     return status
 
 
@@ -307,35 +340,13 @@ async def send_response(text: str, conversation_id: str = None, name: str = None
         print(f"[INFO] posting as {name}")
     command = _build_send_command(conversation_id, text, name)
 
-    # Read the local API auth token written by the backend at startup.
-    # The bridge is a privileged local helper running as the same user, so it
-    # has read access to ~/.dpc/.ws_token and presents it as the first message
-    # — same protocol as the Tauri frontend. See local_api.py:_authenticate.
-    ws_token_path = _dpc_home() / ".ws_token"
-    try:
-        auth_token = ws_token_path.read_text(encoding="utf-8").strip()
-    except OSError as e:
-        print(f"[ERROR] Cannot read auth token at {ws_token_path}: {e}")
-        return {"status": "error", "message": "no auth token"}
-
     try:
         async with websockets.connect(_get_ws_url()) as ws:
-            # Auth handshake — must be the first message
-            await ws.send(json.dumps({
-                "id": "bridge-auth",
-                "command": "auth",
-                "token": auth_token,
-                "client": f"agent_bridge:{effective_name}",
-            }))
             try:
-                auth_resp = await asyncio.wait_for(ws.recv(), timeout=5)
-                auth_result = json.loads(auth_resp)
-                if auth_result.get("status") != "OK":
-                    print(f"[ERROR] Auth rejected: {auth_result}")
-                    return {"status": "error", "message": "auth rejected"}
-            except asyncio.TimeoutError:
-                print("[ERROR] Auth response timeout")
-                return {"status": "error", "message": "auth timeout"}
+                await _authenticate(ws, f"agent_bridge:{effective_name}")
+            except BackendUnreachable as e:
+                print(f"[ERROR] {e}")
+                return {"status": "error", "message": str(e)}
 
             await ws.send(json.dumps(command))
             # Wait for response (with timeout)
@@ -563,7 +574,8 @@ def main():
 
     if args.status:
         status = check_backend_status(conv_id)
-        print(f"Backend (port {status['port']}): {'UP' if status['backend'] else 'DOWN'}")
+        print(f"Backend (port {status['port']}): "
+              + ("UP" if status["backend"] else f"DOWN ({status['reason']})"))
         print(f"History: {'exists' if status.get('history_exists') else 'missing'}", end="")
         if 'history_age_seconds' in status:
             print(f" (last update {status['history_age_seconds']}s ago)")

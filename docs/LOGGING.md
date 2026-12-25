@@ -14,7 +14,7 @@ D-PC Messenger uses Python's standard library `logging` module for comprehensive
 
 ## Log Files
 
-**Location:** `~/.dpc/logs/dpc-client.log`
+**Location:** `~/.dpc/logs/dpc-client.log`, or `logs/dpc-client.log` in the folder `DPC_HOME` names
 
 **Rotation:** Automatic when file reaches 10MB (keeps 5 backup files)
 
