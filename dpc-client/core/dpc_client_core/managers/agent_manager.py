@@ -1243,7 +1243,7 @@ class DpcAgentManager:
                 log.warning(
                     f"DEPRECATED: Agent {agent_desc} is using global [dpc_agent_telegram] config. "
                     f"Please migrate to per-agent Telegram configuration. "
-                    f"See docs/DPC_AGENT_TELEGRAM.md for migration guide. "
+                    f"See docs/agent/DPC_AGENT_TELEGRAM.md for migration guide. "
                     f"Global config will be removed in v0.20.0."
                 )
 
@@ -1261,7 +1261,7 @@ class DpcAgentManager:
                 f"Agent {agent_desc} Telegram bridge is configured with the same bot token as the main "
                 f"TelegramBotManager. This causes a Conflict error (two instances polling the same bot). "
                 f"Create a separate bot via @BotFather for the agent bridge. "
-                f"See docs/DPC_AGENT_TELEGRAM.md for setup instructions."
+                f"See docs/agent/DPC_AGENT_TELEGRAM.md for setup instructions."
             )
             return
 

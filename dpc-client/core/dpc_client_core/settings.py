@@ -840,7 +840,7 @@ class Settings:
         # NOTE: [dpc_agent_telegram] section removed in v0.15.0 — deprecated.
         # Agent Telegram linking is now per-agent via ~/.dpc/agents/{id}/config.json.
         # Use the main [telegram] bot (same token) and link agents via the UI.
-        # See docs/DPC_AGENT_TELEGRAM.md for migration guide.
+        # See docs/agent/DPC_AGENT_TELEGRAM.md for migration guide.
 
         self._config['dpc_agent'] = {
             'unbacked_claim_return_round': _SEEDED_KEYS[('dpc_agent', 'unbacked_claim_return_round')][0]  # Withhold an answer reporting a job with an id nothing produced in a tool-less turn and ask once more; false = show it marked

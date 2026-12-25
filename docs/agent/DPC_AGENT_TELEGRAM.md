@@ -11,15 +11,14 @@ still supported and used by existing deployments.
 
 ### Current System — Per-Agent Linking
 
-Each agent links itself to a Telegram chat through fields in its own
-`config.json`. Uses the main `[telegram]` bot (same bot as P2P messaging),
-so one bot token covers everything.
+Each agent has a Telegram bot of its own: a token from @BotFather that nothing else on this
+machine polls. It is not the main `[telegram]` bot of `config.ini`, which carries P2P
+messaging. An agent given the main bot's token is refused at start, with an error in the log,
+because two pollers of one bot conflict.
 
-Configured in `~/.dpc/agents/{agent_id}/config.json`:
-
-- `telegram_enabled` (bool)
-- `telegram_chat_id` (string)
-- `telegram_linked_at` (ISO timestamp)
+The link is kept in the agent's row of `~/.dpc/agents/_registry.json`, not in the agent's own
+`config.json`. It is written by the window's dialog or by the `link_agent_telegram` command of
+the local API, and takes effect at once, without a restart.
 
 Full setup: see [Per-Agent Telegram Linking](#per-agent-telegram-linking-current-system) below.
 
@@ -39,14 +38,12 @@ with a deprecation warning in the log.
 |------|------|
 | `dpc-client/core/dpc_client_core/settings.py` | `get_dpc_agent_telegram_*` accessors read the INI section |
 | `dpc-client/core/dpc_client_core/telegram_service.py` | Entrypoint for legacy-to-per-agent migration |
-| `dpc-client/core/dpc_client_core/dpc_agent/utils.py` | `migrate_global_dpc_agent_telegram_config()` — copies INI values into the default agent's `config.json` |
-| `dpc-client/core/dpc_client_core/managers/agent_manager.py` | Fallback: agents without per-agent fields read the global config and emit a deprecation warning |
+| `dpc-client/core/dpc_client_core/dpc_agent/utils.py` | `migrate_global_telegram_to_agents()` — copies INI values into the agents' rows of `_registry.json`; nothing calls it by itself |
+| `dpc-client/core/dpc_client_core/managers/agent_manager.py` | Reads the agent's row; a row with `telegram_enabled` but no token or no chats takes them from the global config, with a deprecation warning |
 | `dpc-client/core/dpc_client_core/managers/agent_telegram_bridge.py` | Bridge that forwards agent events to Telegram |
 
-There is no planned removal date. To move an existing deployment off the
-legacy system: migrate the INI config into an agent's `config.json`
-(manually, or via the helper in `dpc_agent/utils.py`), then delete the
-`[dpc_agent_telegram]` section.
+There is no planned removal date. To move an existing deployment off the legacy system, link
+the agent as below, then delete the `[dpc_agent_telegram]` section.
 
 ---
 
@@ -68,29 +65,11 @@ event_filter = task_completed,task_failed,code_modified,agent_message,sleep_stat
 
 ### After (current)
 
-**Step 1** — ensure the main Telegram bot is configured in `~/.dpc/config.ini`:
+1. Remove the `[dpc_agent_telegram]` section and restart the backend, so that nothing else polls
+   the old bot. Keep its token: the same bot can serve one agent.
+2. Link the agent as in [Step 2](#step-2-link-the-agent), with that token and the same chat ids.
 
-```ini
-[telegram]
-enabled = true
-bot_token = YOUR_BOT_TOKEN_HERE
-allowed_chat_ids = ["123456789", "987654321"]
-```
-
-**Step 2** — link each agent individually in its `config.json`:
-
-```json
-// ~/.dpc/agents/default/config.json
-{
-  "agent_id": "default",
-  "name": "Default Agent",
-  "telegram_enabled": true,
-  "telegram_chat_id": "123456789",
-  "telegram_linked_at": "2026-03-06T18:30:00.000000+00:00"
-}
-```
-
-**Step 3** — remove the old `[dpc_agent_telegram]` section from `~/.dpc/config.ini`.
+One bot serves one agent. For a second agent create a second bot.
 
 ---
 
@@ -110,83 +89,68 @@ Each agent can be individually linked to Telegram for **two-way messaging**:
 ### Architecture
 
 ```
-┌─────────────┐                 ┌──────────────┐              ┌──────────┐
-│  Agent A    │ ←Telegram Chat→ │              │  Main Bot   │          │
-│  (default)  │     ID: 123     │   Telegram   │ ←←←←←←←←←→ │ Telegram │
-└─────────────┘                 │   Manager    │              │   API    │
-                                │              │              └──────────┘
-┌─────────────┐                 │              |
-│  Agent B    │ ←Telegram Chat→ │              |
-│  (agent_X)  │     ID: 456     │              |
-└─────────────┘                 └──────────────┘
+Agent A  <->  its own bridge  <->  bot A  <->  your chat
+Agent B  <->  its own bridge  <->  bot B  <->  your chat
+P2P chat <->  [telegram] manager  <->  main bot (config.ini)
 ```
 
 ### Configuration
 
-#### Step 1: Configure Main Telegram Bot
+#### Step 1: Create the bot and find your id
 
-Edit `~/.dpc/config.ini`:
+1. In Telegram write to **@BotFather**, send `/newbot` and keep the token. Do not reuse the token
+   of the main `[telegram]` bot.
+2. Write to **@userinfobot**: the number it shows is your user id. In a private chat with a bot
+   the chat id is the same number.
+3. Send `/start` to your new bot. A bot cannot write to you first.
 
-```ini
-[telegram]
-enabled = true
-bot_token = YOUR_BOT_TOKEN_HERE
-allowed_chat_ids = ["123456789", "987654321"]
-transcription_enabled = true
+#### Step 2: Link the agent
+
+**In the window:** click the phone button ("Link to Telegram") in the agent's row in the sidebar,
+fill in **Bot Token**, **Allowed Chat IDs** and **Your Telegram user ID (owner)**, and click
+**Link Agent**.
+
+**On a node without a window:** run this script from `dpc-client/core` while the backend runs,
+as the user the backend runs under. It asks for the token without showing it, so the token stays
+out of the shell's history.
+
+```python
+import asyncio, getpass, sys
+from dpc_client_core.cli import Api, dpc_home
+
+async def main(agent_id):
+    token = getpass.getpass("Bot token (not shown): ").strip()
+    me = input("Your Telegram user id: ").strip()
+    async with Api(dpc_home()) as api:
+        answer = await api.call("link_agent_telegram", {
+            "agent_id": agent_id, "bot_token": token,
+            "chat_ids": [me], "owner_user_id": me}, timeout=90)
+        print(answer["payload"].get("message"))
+
+asyncio.run(main(*sys.argv[1:]))
 ```
-
-**This is the SAME bot used for:**
-- P2P messaging with contacts
-- Agent chat linking
-- Voice message transcription
-
-#### Step 2: Get Your Chat ID
-
-1. Open Telegram and search for **@userinfobot**
-2. Send any message
-3. Save your **chat ID** (a number like `123456789`)
-
-#### Step 3: Link Agent to Telegram
-
-**Option A: Via UI (Recommended)**
-
-1. Open DPC Messenger UI
-2. Click on the agent in the sidebar
-3. Click "Link Telegram" button
-4. Select your chat ID from the list
-5. Confirm linking
-
-**Option B: Manually Edit Config**
-
-Edit the agent's `config.json`:
-
-```json
-{
-  "agent_id": "default",
-  "name": "Default Agent",
-  "provider_alias": "dpc_agent",
-  "profile_name": "default",
-  "instruction_set_name": "general",
-  "telegram_enabled": true,
-  "telegram_chat_id": "123456789",
-  "telegram_linked_at": "2026-03-06T18:30:00.000000+00:00"
-}
-```
-
-#### Step 4: Restart Service
 
 ```bash
-cd dpc-client/core
-uv run python run_service.py
+uv run python /path/to/link_telegram.py agent_helper_1a2b3c4d
 ```
+
+The agent's id is the name of its folder in `~/.dpc/agents/`.
+
+#### Step 3: Try it
+
+Write to the bot. No restart is needed. The log says `Telegram bridge started for agent …`.
 
 ### Configuration Options
 
+The keys of the agent's row in `_registry.json`. Change them in the dialog or with the command
+above; a hand edit is read at the next start of the bridge.
+
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
-| `telegram_enabled` | bool | Yes | Enable Telegram linking for this agent |
-| `telegram_chat_id` | string | Yes | Your Telegram chat ID (number) |
-| `telegram_linked_at` | string | Yes | ISO timestamp of when linking was created |
+| `telegram_enabled` | bool | Yes | Whether the agent's bot runs. Disable in the dialog clears it and keeps every other setting |
+| `telegram_bot_token` | string | Yes | Token of the agent's own bot. Stored in clear, so do not share this file |
+| `telegram_allowed_chat_ids` | list of strings | Yes | Chats the bot answers in; negative ids are groups |
+| `telegram_linked_at` | string | No | When the link was made; written for you |
 | `telegram_burst_quiet_seconds` | number | No | How long the chat must stay quiet before messages you sent in a row reach the agent as one request (0 to 300, default 20; 0 sends each message at once). Set in the Telegram configuration dialog as "Join messages sent within (seconds)"; a changed value applies when the dialog is saved |
 | `telegram_owner_user_id` | string | No | Your own Telegram user id, digits only (the number @userinfobot shows). Your messages to the bot in a private chat with it count as yours and get the agent's memory (Active Recall and `memory_search`); in a group chat, and from anyone else, they do not. Empty: no Telegram turn gets the memory. Set in the dialog as "Your Telegram user ID (owner)"; Unlink clears it |
 
@@ -252,30 +216,29 @@ await send_user_message(
 
 #### Bot Not Responding
 
-1. Check that main `[telegram]` section has `enabled = true`
-2. Verify `bot_token` is correct
-3. Ensure your `chat_id` is in `allowed_chat_ids`
-4. Check agent's config has `telegram_enabled = true`
-5. Check service logs for errors
+1. Look in the log for `same bot token as the main`: the agent needs a bot of its own
+2. Look for `missing bot_token or allowed_chat_ids`: the link is not complete
+3. Check that the dialog says "Linked and running", not "Linked but disabled"
+4. Make sure you sent `/start` to this bot, and that your chat id is in **Allowed Chat IDs**
 
 #### Agent Not Responding to Messages
 
 1. Verify agent is running and not at budget limit
-2. Check agent's `telegram_chat_id` matches your chat ID
+2. Check that `telegram_allowed_chat_ids` holds your chat ID
 3. Ensure agent has access to necessary tools
 4. Check firewall rules in `~/.dpc/privacy_rules.json`
 
 #### Voice Transcription Not Working
 
-1. Check that `transcription_enabled = true` in `[telegram]` section
+1. Check that transcription is on in the agent's Telegram dialog
 2. Ensure a Whisper provider is configured in `~/.dpc/providers.json`
 3. Verify the voice provider alias is set in providers config
 4. Check service logs for transcription errors
 
 ### Security Notes
 
-- Uses main DPC Telegram bot (same bot for P2P + agents)
-- Only chat IDs in `allowed_chat_ids` can interact with agents
+- Each agent uses its own bot; the main `[telegram]` bot is separate
+- Only chat IDs in the agent's `telegram_allowed_chat_ids` can interact with it
 - A chat ID says where a message was written, not who wrote it: anyone in an allowed
   group writes under that group's ID. So the agent's memory answers a Telegram turn only
   when every message in it came from `telegram_owner_user_id` in a private chat with the
@@ -292,47 +255,20 @@ await send_user_message(
   (recorded on it as `telegram_chat_id`), never to the first allowed chat; with no chat
   recorded nothing is sent (Mike's call, 2026-11-08)
 - Each agent must have explicit `telegram_enabled = true`
-- Agent can only send to its linked `telegram_chat_id`
+- Agent can only send to chats in its `telegram_allowed_chat_ids`
 - Messages are sent over Telegram's encrypted connection
 
 ### Advanced: Multiple Agents
 
-You can link multiple agents to different Telegram chats:
-
-**Agent 1 (Default Agent):**
-```json
-// ~/.dpc/agents/default/config.json
-{
-  "telegram_enabled": true,
-  "telegram_chat_id": "123456789",
-  "telegram_linked_at": "2026-03-06T18:30:00.000000+00:00"
-}
-```
-
-**Agent 2 (Code Review Agent):**
-```json
-// ~/.dpc/agents/agent_code_review/config.json
-{
-  "telegram_enabled": true,
-  "telegram_chat_id": "987654321",
-  "telegram_linked_at": "2026-03-06T18:35:00.000000+00:00"
-}
-```
-
-**Main Telegram Config:**
-```ini
-[telegram]
-allowed_chat_ids = ["123456789", "987654321"]
-```
-
-Now each agent responds to messages from its linked Telegram chat!
+Create one bot per agent and link each as in [Step 2](#step-2-link-the-agent). Your user id and
+chat id may be the same for all of them: the bots are what tells the agents apart.
 
 ### Comparison: Legacy vs Current System
 
 | Feature | Legacy System | Current System |
 |---------|---------------|----------------|
-| **Config location** | `config.ini` (global) | `agents/{id}/config.json` (per-agent) |
-| **Bot** | Separate bot | Main bot (shared with P2P) |
+| **Config location** | `config.ini` (global) | `agents/_registry.json` (a row per agent) |
+| **Bot** | One bot for all agents | One bot per agent |
 | **Scope** | All agents | Per-agent |
 | **Granularity** | Global on/off | Per-agent on/off |
 | **Two-way messaging** | ✅ Yes | ✅ Yes |
