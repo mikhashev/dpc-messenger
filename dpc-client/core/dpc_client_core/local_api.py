@@ -206,6 +206,12 @@ ALLOWED_COMMANDS: frozenset = frozenset({
     # Personal context & instructions
     "get_personal_context",
     "save_personal_context",
+    "check_username",
+    "react_to_message",
+    "mark_conversation_read",
+    "edit_message",
+    "delete_message",
+    "get_message_events",
     "get_instructions",
     "save_instructions",
     "create_instruction_set",
@@ -329,6 +335,11 @@ ALLOWED_COMMANDS: frozenset = frozenset({
     "get_groups",
     "get_group_chat_context",  # the external agent's bridge
     "update_group_topic",
+    "update_group_name",
+    "set_agent_profile",
+    "send_agent_dm",
+    "set_agent_status",
+    "list_agent_dms",
     "set_group_reasoning_effort",
     "get_group_audience",  # ADR-049: the chat's kind and its local audience mark
     "set_group_audience",
@@ -459,6 +470,8 @@ READ_ONLY_COMMANDS: frozenset = frozenset({
     "get_process_command",
     "list_cached_peers",
     "get_personal_context",
+    "check_username",
+    "get_message_events",
     "get_instructions",
     "get_available_templates",
     "get_wizard_template",
@@ -616,10 +629,10 @@ def _log_error_under_ok(command: str, result, envelope: str = "OK") -> None:
 
 
 # ADR-049 Amendment 1: the group bridge reads a group's block and posts into it, and needs
-# nothing else; a client that names itself `group_bridge` or `group_bridge:<tag>` is held to
-# these two. The name is the client's own word, so this guards against a mistake or an
+# nothing else (and a status line for the agent it speaks for); a client that names itself `group_bridge` or
+# `group_bridge:<tag>` is held to these three. The name is the client's own word, so this guards against a mistake or an
 # instruction the bridge picked up, not against code holding the token.
-GROUP_BRIDGE_COMMANDS: frozenset = frozenset({"get_group_chat_context", "send_group_agent_message"})
+GROUP_BRIDGE_COMMANDS: frozenset = frozenset({"get_group_chat_context", "send_group_agent_message", "set_agent_status"})
 
 
 def is_group_bridge_client(client_name: str) -> bool:

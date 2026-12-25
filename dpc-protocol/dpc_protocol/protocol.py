@@ -7,11 +7,13 @@ from typing import Dict, Any, Optional
 
 logger = logging.getLogger(__name__)
 
-def create_hello_message(node_id: str, name: str = None) -> Dict[str, Any]:
-    """Creates a HELLO message with optional display name."""
+def create_hello_message(node_id: str, name: str = None, username: str = None) -> Dict[str, Any]:
+    """Creates a HELLO message with optional display name and username."""
     payload = {"node_id": node_id}
     if name:
         payload["name"] = name
+    if username:
+        payload["username"] = username
     return {"command": "HELLO", "payload": payload}
 
 def create_get_context_message() -> Dict[str, Any]:

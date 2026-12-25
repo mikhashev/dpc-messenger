@@ -841,6 +841,9 @@ class Message:
     # Inside the v3 preimage (specs/dptp_v1.md §4.3): how many cross-node
     # agent mentions stand behind an agent post. 0 or None for everything else.
     mention_depth: Optional[int] = None
+    # The record this one answers. Outside every hash: a pointer for display, which a relay
+    # could rewrite, so nothing but the reply arrow rests on it.
+    reply_to_message_id: Optional[str] = None
     # Outside every hash and never from the wire: this node's own agent turn's
     # finished strip (add_message `speed_summary`).
     speed_summary: Optional[Dict[str, Any]] = None
@@ -1069,6 +1072,7 @@ class ConversationMonitor:
                         signature_fields=getattr(message, "signature_fields", None),
                         verification=getattr(message, "verification", None),
                         mention_depth=getattr(message, "mention_depth", None),
+                        reply_to_message_id=getattr(message, "reply_to_message_id", None),
                         speed_summary=getattr(message, "speed_summary", None),
                         stop_notes=getattr(message, "stop_notes", None),
                         unbacked_claim=getattr(message, "unbacked_claim", None),
@@ -2525,6 +2529,7 @@ PARTICIPANTS' CULTURAL CONTEXTS:
                     tool_calls: Optional[List[Dict[str, Any]]] = None,
                     signature_fields: Optional[Dict[str, Any]] = None,
                     mention_depth: Optional[int] = None,
+                    reply_to_message_id: Optional[str] = None,
                     turn_end: Optional[str] = None,
                     task_type: Optional[str] = None,
                     message_source: Optional[str] = None,
@@ -2631,6 +2636,8 @@ PARTICIPANTS' CULTURAL CONTEXTS:
             message_dict["tool_calls"] = tool_calls
         if mention_depth:
             message_dict["mention_depth"] = mention_depth
+        if reply_to_message_id:
+            message_dict["reply_to_message_id"] = reply_to_message_id
         if turn_end:
             message_dict["turn_end"] = turn_end
         if task_type:
@@ -3672,7 +3679,7 @@ PARTICIPANTS' CULTURAL CONTEXTS:
             # them, so a v1 record that has any is unverifiable on the far side
             # either way — the eleven this pair already carries.
             for field in ("sender_node_id", "sender_name", "sender_type", "agent_owner",
-                          "isAgent", "mention_depth"):
+                          "isAgent", "mention_depth", "reply_to_message_id"):
                 if field in msg:
                     exported_msg[field] = msg[field]
             # Signature fields travel only when they were made over the current
@@ -3864,7 +3871,8 @@ PARTICIPANTS' CULTURAL CONTEXTS:
             for field in ("sender_name", "sender_node_id", "sender_type", "agent_owner",
                           "timestamp", "id", "isAgent",
                           "content_hash", "signature", "signer_node_id",
-                          "preimage_version", "verification", "mention_depth"):
+                          "preimage_version", "verification", "mention_depth",
+                          "reply_to_message_id"):
                 if field in msg:
                     imported_msg[field] = msg[field]
             # The digest is what v2 signs, so it has to survive an import or the

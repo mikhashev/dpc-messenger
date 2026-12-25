@@ -26,6 +26,7 @@ from ..conversation_monitor import (
     same_moment,
 )
 from .. import rejected_records
+from ..message_events import clean_reply_to
 from ..author_kind import arrival_author_kind, merge_stamp_for
 from .voice_transcription_handler import settle_parked_transcriptions
 from .group_access import may_share_group, off_the_roster, refuse_group_access
@@ -669,6 +670,7 @@ class GroupTextHandler(MessageHandler):
                 # is read off `sender_type` when the line is rendered.
                 author_kind=arrival_author_kind(
                     group, sender_node_id, sender_name, payload.get("sender_type")),
+                reply_to_message_id=clean_reply_to(payload.get("reply_to_message_id")),
                 # Only where the author's signature covers it.
                 mention_depth=(
                     payload.get("mention_depth")
@@ -805,8 +807,6 @@ class GroupTextHandler(MessageHandler):
         self.logger.debug(
             "_handle_agent_mentions (peer path): mentions=%s in group %s (sender=%s)",
             mention_names, group_id, sender_name)
-        if not mention_names:
-            return
         # The signature's verdict is on every wake line (ADR-053 D-a): an asker is an own
         # node only when it is `verified`.
         if is_agent_post:
@@ -821,6 +821,15 @@ class GroupTextHandler(MessageHandler):
         group = self.service.group_manager.get_group(group_id) if self.service.group_manager else None
         node_id = self.service.p2p_manager.node_id
         allowed_agents = set(group.agents.get(node_id, [])) if group else set()
+        if not is_agent_post:
+            from dpc_client_core.service import alias_mentions
+            from dpc_client_core import agent_profiles
+            mentions_list = mentions_list + [n for n in alias_mentions(
+                allowed_agents, text, agent_profiles.aliases_of, self.service._get_agent_display_name)
+                if n not in mentions_list]
+            mention_names = set(mentions_list)
+        if not mention_names:
+            return
 
         # Every embedded agent listed for this node, matched and ordered as on the send
         # path (service.group_agents_to_wake); until 2026-12-14 only the default agent was
@@ -1520,6 +1529,7 @@ class GroupHistoryResponseHandler(MessageHandler):
                 "preimage_version": record.get("preimage_version"),
                 "sender_type": record.get("sender_type"),
                 "mention_depth": record.get("mention_depth"),
+                "reply_to_message_id": record.get("reply_to_message_id"),
                 # The export's spelling of the live payload's `is_agent`.
                 "is_agent": record.get("is_agent", record.get("isAgent", False)),
             }

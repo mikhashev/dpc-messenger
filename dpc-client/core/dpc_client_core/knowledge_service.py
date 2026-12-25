@@ -33,7 +33,7 @@ from .consensus_manager import (
 )
 from .conversation_monitor import ConversationMonitor, Message as ConvMessage
 from .firewall import get_own_node_group
-from . import ai_chats, conversation_paths, knowledge_routing
+from . import agent_dm, ai_chats, conversation_paths, knowledge_routing
 from dpc_protocol.pcm_core import PCMCore
 
 logger = logging.getLogger(__name__)
@@ -244,9 +244,22 @@ class KnowledgeService:
             from dpc_protocol.pcm_core import PersonalContext
             from datetime import datetime, timezone
 
+            from dpc_protocol.username import normalize_username, username_error
+
             current = self.pcm_core.load_context()
             if isinstance(current, dict):
                 current = PersonalContext.from_dict(current)
+
+            if "username" in (context_dict.get("profile") or {}):
+                wanted = context_dict["profile"]["username"]
+                error = username_error(wanted)
+                if error:
+                    return {"status": "error", "code": "USERNAME_INVALID", "message": error}
+                if self.username_taken_by(wanted):
+                    return {"status": "error", "code": "USERNAME_OCCUPIED",
+                            "message": "This username is taken by a peer of this node"}
+                # Typed case is kept, the leading @ is not part of a username
+                context_dict["profile"]["username"] = (wanted or "").strip().lstrip("@")
 
             if "profile" in context_dict:
                 current.profile.__dict__.update(context_dict["profile"])
@@ -262,6 +275,7 @@ class KnowledgeService:
                 self.p2p_manager.local_context = current
                 if current.profile and current.profile.name:
                     self.p2p_manager.set_display_name(current.profile.name)
+                    self.p2p_manager.set_username(getattr(current.profile, "username", "") or None)
                     logger.info("Notifying connected peers of name change")
                     await self._notify_peers_of_name_change(current.profile.name)
 
@@ -316,7 +330,7 @@ class KnowledgeService:
             return
         for peer_id in connected_peers:
             try:
-                hello_msg = create_hello_message(self.p2p_manager.node_id, new_name)
+                hello_msg = create_hello_message(self.p2p_manager.node_id, new_name, self.p2p_manager.username)
                 await self.p2p_manager.send_message_to_peer(peer_id, hello_msg)
                 logger.debug("Notified %s of name change: %s", peer_id, new_name)
             except Exception as e:
@@ -2446,6 +2460,8 @@ class KnowledgeService:
                     for conv_dir in conversation_paths.existing_store_dirs(base, conversation_id):
                         shutil.rmtree(conv_dir)
 
+            # A conversation with another node's agent leaves the sidebar list with its history
+            agent_dm.forget(conversation_id)
             logger.info("Deleted conversation: %s", conversation_id)
             await self.local_api.broadcast_event(
                 "conversation_deleted", {"conversation_id": conversation_id}

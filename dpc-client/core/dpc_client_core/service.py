@@ -123,7 +123,13 @@ from .managers.hole_punch_manager import HolePunchManager
 from .managers.relay_manager import RelayManager
 from .managers.gossip_manager import GossipManager
 from .message_handlers.hello_handler import HelloHandler
+from .message_handlers.message_event_handler import MessageEventHandler
+from .message_event_service import MessageEventService
+from . import agent_dm, agent_profiles
 from .message_handlers.text_handler import SendTextHandler
+from .message_handlers.agent_dm_handler import AgentDmHandler, AgentDmReplyHandler
+from .message_handlers.agent_status_handler import AgentStatusHandler
+from .agent_status import AgentStatus
 from .message_handlers.context_handler import (
     RequestContextHandler, ContextResponseHandler,
     RequestDeviceContextHandler, DeviceContextResponseHandler
@@ -341,6 +347,23 @@ def mentions_in_order(text) -> List[str]:
             seen.add(lowered)
             ordered.append(lowered)
     return ordered
+
+
+def alias_mentions(allowed_agents, text, aliases_of, name_of) -> List[str]:
+    """The names, lower-cased as @names are, of this node's agents whose alias `text` says, in order of agents.
+
+    An alias is a whole word anywhere in a person's words, with no @: whoever owns the agent chose it,
+    and an agent that has none wakes only by its name or its tag. Code is left out, as for an @name.
+    The caller asks only for a person's message: agents name each other in their reports all the time.
+    """
+    plain = CODE_BLOCK_RE.sub("", text or "")
+    woken: List[str] = []
+    for aid in allowed_agents:
+        name = (aid[len(EXTERNAL_AGENT_PREFIX):] if aid.startswith(EXTERNAL_AGENT_PREFIX) else name_of(aid)).lower()
+        for alias in aliases_of(aid):
+            if re.search(r"(?<!\w)" + re.escape(alias) + r"(?!\w)", plain, re.IGNORECASE) and name not in woken:
+                woken.append(name)
+    return woken
 
 
 def mentions_in(text) -> Set[str]:
@@ -1343,6 +1366,8 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             if context.profile and context.profile.name:
                 self.p2p_manager.set_display_name(context.profile.name)
                 logger.info("Display name set from personal context: %s", context.profile.name)
+            if context.profile:
+                self.p2p_manager.set_username(getattr(context.profile, "username", "") or None)
         except Exception as e:
             logger.warning("Failed to load display name from personal context: %s", e)
 
@@ -1437,6 +1462,8 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
 
         # Store peer metadata (names, profiles, etc.)
         self.peer_metadata: Dict[str, Dict[str, Any]] = {}
+        self.message_events = MessageEventService(self)
+        self.agent_status = AgentStatus(self)
 
         # Prompt manager (assembles prompts with context and history) - v0.12.0 refactor
         self.prompt_manager = PromptManager(
@@ -1634,6 +1661,9 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         """Register all P2P message handlers with the router."""
         # Text messaging
         self.message_router.register_handler(SendTextHandler(self))
+        self.message_router.register_handler(AgentDmHandler(self))
+        self.message_router.register_handler(AgentDmReplyHandler(self))
+        self.message_router.register_handler(AgentStatusHandler(self))
 
         # Context sharing
         self.message_router.register_handler(RequestContextHandler(self))
@@ -1673,6 +1703,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
 
         # Peer handshake
         self.message_router.register_handler(HelloHandler(self))
+        self.message_router.register_handler(MessageEventHandler(self))
 
         # Gossip protocol handlers
         self.message_router.register_handler(GossipSyncHandler(self))  # Anti-entropy sync
@@ -3009,6 +3040,8 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                     except Exception as e:
                         logger.error(f"Failed to request chat history from {peer_id}: {e}")
 
+        self.message_events.forget_disconnected(set(self.p2p_manager.peers))
+
         # Auto-sync group metadata with newly connected peers (v0.19.0+)
         for peer_id in self.p2p_manager.peers:
             shared_groups = self.group_manager.get_groups_for_peer(peer_id)
@@ -3051,6 +3084,13 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                                group.group_id, peer_id[:20], local_hash[:16], local_count)
                 except Exception as e:
                     logger.debug("Failed to send history status for %s: %s", group.group_id, e)
+
+                # Reactions, read marks, edits and deletions made while the peer was away
+                await self.message_events.send_winners(peer_id, group.group_id)
+
+        # The same for the direct chat with each peer
+        for peer_id in list(self.p2p_manager.peers):
+            await self.message_events.send_winners(peer_id, peer_id)
 
         # A vote a peer never saw ends in a timeout it could have answered.
         if self.knowledge_service:
@@ -3541,6 +3581,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             peer_data = {
                 "node_id": peer_id,
                 "name": self.peer_metadata.get(peer_id, {}).get("name", None),
+                "username": self.peer_metadata.get(peer_id, {}).get("username"),
                 "strategy_used": getattr(peer_conn, 'strategy_used', None),
                 # The tier that proved the peer's key, or did not (ADR-041 D2): what the
                 # gateway's peer route checks, so a client need not infer it from the strategy.
@@ -4903,6 +4944,28 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             self.peer_metadata[node_id] = {}
         self.peer_metadata[node_id].update(kwargs)
 
+    def username_taken_by(self, username: str, except_node_id: Optional[str] = None) -> Optional[str]:
+        """The node that holds `username` among the peers this node knows, or None.
+
+        There is no registry: a username is unique per node's own view, the first
+        peer seen with it keeps it, and a later claimant is shown without one.
+        """
+        from dpc_protocol.username import normalize_username
+        wanted = normalize_username(username)
+        if not wanted:
+            return None
+        for node_id, meta in self.peer_metadata.items():
+            if node_id != except_node_id and normalize_username(meta.get("username")) == wanted:
+                return node_id
+        return None
+
+    def set_peer_username(self, node_id: str, username: Optional[str]) -> None:
+        """Record the username a peer announced; an invalid or already taken one is dropped."""
+        from dpc_protocol.username import username_error
+        if username_error(username) or (username and self.username_taken_by(username, node_id)):
+            username = None
+        self.set_peer_metadata(node_id, username=username or None)
+
     # --- Knowledge Architecture Command Handlers ---
 
     async def get_personal_context(self) -> Dict[str, Any]:
@@ -4912,6 +4975,40 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
     async def save_personal_context(self, context_dict: Dict[str, Any]) -> Dict[str, Any]:
         """Delegated to KnowledgeService."""
         return await self.knowledge_service.save_personal_context(context_dict)
+
+    async def react_to_message(self, conversation_id: str, message_id: str, emojis: list = None) -> Dict[str, Any]:
+        """Set this node's reactions to a record of a group or a direct chat; an empty list takes them back."""
+        return await self.message_events.make(conversation_id, "reaction", message_id, {"emojis": emojis or []})
+
+    async def mark_conversation_read(self, conversation_id: str, up_to_msg_index: int,
+                                     up_to_message_id: Optional[str] = None) -> Dict[str, Any]:
+        """Tell the conversation this node has read up to a record: its msg_index, and its id where there is one."""
+        data: Dict[str, Any] = {"up_to_msg_index": up_to_msg_index}
+        if up_to_message_id:
+            data["up_to_message_id"] = up_to_message_id
+        return await self.message_events.make(conversation_id, "read", "", data)
+
+    async def edit_message(self, conversation_id: str, message_id: str, text: str) -> Dict[str, Any]:
+        """Show a new text for one of this node's own records. The record itself stays as signed."""
+        return await self.message_events.make(conversation_id, "edit", message_id, {"text": text})
+
+    async def delete_message(self, conversation_id: str, message_id: str) -> Dict[str, Any]:
+        """Delete a record for everyone: this node's own, or any as a group's creator or a direct chat's side."""
+        return await self.message_events.make(conversation_id, "delete", message_id, {})
+
+    async def get_message_events(self, conversation_id: str) -> Dict[str, Any]:
+        """What reactions, read marks, edits and deletions add up to in a conversation."""
+        return self.message_events.state(conversation_id)
+
+    async def check_username(self, username: str) -> Dict[str, Any]:
+        """Whether this node could take `username`: its shape, and not held by a known peer."""
+        from dpc_protocol.username import username_error
+        error = username_error(username)
+        if error:
+            return {"status": "success", "available": False, "code": "USERNAME_INVALID", "message": error}
+        if self.username_taken_by(username):
+            return {"status": "success", "available": False, "code": "USERNAME_OCCUPIED"}
+        return {"status": "success", "available": True}
 
     async def reload_personal_context(self) -> Dict[str, Any]:
         """Delegated to KnowledgeService."""
@@ -8875,8 +8972,16 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             for _aid in (agent_ids or []):
                 if _aid.startswith(EXTERNAL_AGENT_PREFIX):
                     agent_names[_aid] = _aid[len(EXTERNAL_AGENT_PREFIX):]
+            joining = self.group_manager.get_group(group_id)
+            for aid in (agent_ids or []):
+                for alias in agent_profiles.aliases_of(aid):
+                    taken = agent_profiles.taken_in(joining, self.p2p_manager.node_id, aid, alias) if joining else None
+                    if taken:
+                        return {"status": "error", "message":
+                                f"The alias '{alias}' of {agent_names.get(aid, aid)} is already {taken} in this group"}
             self.group_manager.set_node_agents(
-                group_id, self.p2p_manager.node_id, agent_ids or [], agent_names
+                group_id, self.p2p_manager.node_id, agent_ids or [], agent_names,
+                {aid: agent_profiles.profile_of(aid) for aid in (agent_ids or [])},
             )
             group = self.group_manager.get_group(group_id)
             if group:
@@ -8897,6 +9002,41 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         except Exception as e:
             return {"status": "error", "message": str(e)}
 
+    async def set_agent_profile(self, agent_id: str, dm_available: Any = None, aliases: Any = None) -> Dict[str, Any]:
+        """Say whether peers may write to one of this node's agents directly, and by what other names a person's
+        words wake it (`aliases`, no @ needed), in every group it is in. What is not given stays as it is.
+
+        An alias that anything in one of those groups already answers to is refused, naming the group.
+        """
+        me = self.p2p_manager.node_id
+        groups = [g for g in self.group_manager.get_all_groups() if agent_id in (g.agents.get(me) or [])]
+        if aliases is not None:
+            try:
+                kept = agent_profiles.clean_aliases(aliases)
+            except ValueError as e:
+                return {"status": "error", "message": str(e)}
+            for group in groups:
+                for alias in kept:
+                    taken = agent_profiles.taken_in(group, me, agent_id, alias)
+                    if taken:
+                        return {"status": "error", "message": f"'{alias}' is already {taken} in {group.name}"}
+            agent_profiles.set_aliases(agent_id, kept)
+        if dm_available is not None:
+            agent_profiles.set_dm_available(agent_id, bool(dm_available))
+        for group in groups:
+            if agent_id not in (group.agents.get(me) or []):
+                continue
+            self.group_manager.set_node_agents(
+                group.group_id, me, group.agents[me], None,
+                {aid: agent_profiles.profile_of(aid) for aid in group.agents[me]},
+            )
+            await self._broadcast_to_group(group.group_id, {"command": "GROUP_SYNC", "payload": group.to_dict()})
+            await self.local_api.broadcast_event("group_updated", {
+                "group_id": group.group_id, "agent_profiles": group.agent_profiles, "version": group.version,
+            })
+        return {"status": "success", "agent_id": agent_id, "dm_available": agent_profiles.dm_available(agent_id),
+                "aliases": agent_profiles.aliases_of(agent_id)}
+
     def parse_mentions(self, text: str, group_members: List[str]) -> List[Dict[str, Any]]:
         """Parse @mentions in text and return list of mention objects.
 
@@ -8911,19 +9051,32 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         # Pattern matches @Name or @Name-With-Dashes
         pattern = r'@([\w\-]+)'
 
-        for match in re.finditer(pattern, text):
-            name = match.group(1)
-            # Resolve name to node_id from group members
+        def resolve(handle: str):
+            """(node_id, name) of the member a handle names: its username first, else its display name."""
+            wanted = handle.lower()
+            for key in ("username", "name"):
+                for node_id in group_members:
+                    meta = self.peer_metadata.get(node_id, {})
+                    value = meta.get(key) or ""
+                    if value and value.lower() == wanted:
+                        return node_id, meta.get("name") or value
+            # A name with spaces is written with underscores, as a mention cannot hold a space
             for node_id in group_members:
-                peer_name = self.peer_metadata.get(node_id, {}).get("name", "")
-                if peer_name and peer_name.lower() == name.lower():
-                    mentions.append({
-                        "node_id": node_id,
-                        "name": peer_name,
-                        "start": match.start(),
-                        "end": match.end()
-                    })
-                    break
+                meta = self.peer_metadata.get(node_id, {})
+                name = meta.get("name") or ""
+                if " " in name and name.lower().replace(" ", "_") == wanted:
+                    return node_id, name
+            return None
+
+        for match in re.finditer(pattern, text):
+            found = resolve(match.group(1))
+            if found:
+                mentions.append({
+                    "node_id": found[0],
+                    "name": found[1],
+                    "start": match.start(),
+                    "end": match.end()
+                })
 
         return mentions
 
@@ -8960,12 +9113,14 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             fields["tool_calls_digest"] = digest
         return fields
 
-    async def send_group_message(self, group_id: str, text: str) -> Dict[str, Any]:
+    async def send_group_message(self, group_id: str, text: str,
+                                 reply_to_message_id: Optional[str] = None) -> Dict[str, Any]:
         """Send a text message to all group members.
 
         Args:
             group_id: Target group ID
             text: Message text
+            reply_to_message_id: The record this one answers, if any
         """
         try:
             group = self.group_manager.get_group(group_id)
@@ -9003,6 +9158,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                 text=text,
                 timestamp=timestamp,
                 sender_type="human",
+                reply_to_message_id=reply_to_message_id,
             )
             await monitor.on_message(conv_message)
             monitor.save_history()
@@ -9022,6 +9178,8 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                 "timestamp": timestamp,
                 "msg_index": msg_index,
             }
+            if reply_to_message_id:
+                group_payload["reply_to_message_id"] = reply_to_message_id
 
             # Fan-out GROUP_TEXT to all connected members
             await self._broadcast_to_group(group_id, {
@@ -9087,6 +9245,10 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         group = self.group_manager.get_group(group_id) if self.group_manager else None
         node_id = self.p2p_manager.node_id
         allowed_agents = set(group.agents.get(node_id, [])) if group else set()
+        if not is_agent_sender:
+            mentions_list = mentions_list + [n for n in alias_mentions(
+                allowed_agents, text, agent_profiles.aliases_of, self._get_agent_display_name) if n not in mentions_list]
+            mentions = set(mentions_list)
 
         # @all expands to all agents + CC — but only when a human sends the message
         mention_all = "all" in mentions and not is_agent_sender
@@ -9994,6 +10156,28 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             "group_id": group_id, "topic": topic, "version": updated.version,
         })
         return {"status": "success", "topic": topic}
+
+    async def update_group_name(self, group_id: str, name: str) -> Dict[str, Any]:
+        """Rename a group. Only the creator can rename it."""
+        group = self.group_manager.get_group(group_id)
+        if not group:
+            return {"status": "error", "message": f"Group {group_id} not found"}
+        if group.created_by != self.p2p_manager.node_id:
+            return {"status": "error", "message": "Only the group creator can rename the group"}
+        name = (name or "").strip()
+        if not name or len(name) > 128:
+            return {"status": "error", "message": "Group name must be 1 to 128 characters"}
+        updated = self.group_manager.update_name(group_id, name)
+        if not updated:
+            return {"status": "error", "message": "Failed to rename the group"}
+        await self._broadcast_to_group(group_id, {
+            "command": "GROUP_SYNC",
+            "payload": updated.to_dict()
+        })
+        await self.local_api.broadcast_event("group_updated", {
+            "group_id": group_id, "name": name, "version": updated.version,
+        })
+        return {"status": "success", "name": name}
 
     async def set_group_reasoning_effort(self, group_id: str, reasoning_effort: Optional[str] = None) -> Dict[str, Any]:
         """Set a local, group-scoped reasoning_effort override for this node's agents
@@ -11291,23 +11475,25 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         self._reconnect_slow_phase.discard(node_id)
         await self.p2p_coordinator.disconnect(node_id)
 
-    async def send_p2p_message(self, target_node_id: str, text: str):
-        """Send a text message to a connected peer."""
-        await self.p2p_coordinator.send_message(target_node_id, text)
+    async def send_p2p_message(self, target_node_id: str, text: str, reply_to_message_id: Optional[str] = None):
+        """Send a text message to a connected peer.
+
+        The message carries an id of this node's making, which the peer stores it under too:
+        that is what a reply, a reaction or a read mark names.
+        """
+        import uuid
+        from .message_events import clean_reply_to
+        message_id = str(uuid.uuid4())
+        reply_to_message_id = clean_reply_to(reply_to_message_id)
+        await self.p2p_coordinator.send_message(target_node_id, text, message_id, reply_to_message_id)
 
         # Track outgoing message in conversation monitor (v0.9.3 fix)
+        msg_index = None
         try:
             from datetime import datetime
             from .conversation_monitor import Message as ConvMessage
-            import hashlib
-            import time
 
             monitor = self._get_or_create_conversation_monitor(target_node_id)
-
-            # Create message object for outgoing message
-            message_id = hashlib.sha256(
-                f"{self.p2p_manager.node_id}:{text}:{int(time.time() * 1000)}".encode()
-            ).hexdigest()[:16]
 
             outgoing_message = ConvMessage(
                 message_id=message_id,
@@ -11315,13 +11501,87 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                 sender_node_id=self.p2p_manager.node_id,
                 sender_name="You",  # Outgoing messages from local user
                 text=text,
-                timestamp=datetime.now(timezone.utc).isoformat()
+                timestamp=datetime.now(timezone.utc).isoformat(),
+                reply_to_message_id=reply_to_message_id,
             )
 
             # Buffer the outgoing message (conversation monitor handles both directions)
             await monitor.on_message(outgoing_message)
+            monitor.save_history()
+            msg_index = monitor.get_last_msg_index()
         except Exception as e:
             logger.error("Error tracking outgoing message in conversation monitor: %s", e, exc_info=True)
+        return {"status": "success", "message_id": message_id, "msg_index": msg_index}
+
+    async def send_agent_dm(self, node_id: str, agent_id: str, text: str, agent_name: str = "",
+                            reply_to_message_id: Optional[str] = None) -> Dict[str, Any]:
+        """Write directly to one agent of another node. The answer arrives as `agent_dm_message`.
+
+        The peer's node decides whether the agent takes it (`agent_profiles`); a refusal arrives as
+        `agent_dm_refused`. The conversation is kept here whatever the answer, so the sidebar lists it.
+        """
+        import uuid
+        from .message_events import clean_reply_to
+        if not (agent_dm.is_id(node_id) and agent_dm.is_id(agent_id)) or str(agent_id).startswith("ext:"):
+            return {"status": "error", "message": "Not an agent of a node"}
+        if not isinstance(text, str) or not text.strip():
+            return {"status": "error", "message": "Nothing to send"}
+        if len(text) > agent_dm.MAX_TEXT_CHARS:
+            return {"status": "error", "message": f"A message to an agent holds at most {agent_dm.MAX_TEXT_CHARS} characters"}
+        if node_id == self.p2p_manager.node_id:
+            return {"status": "error", "message": "This node's own agents are written to in their own chat"}
+        message_id = str(uuid.uuid4())
+        reply_to = clean_reply_to(reply_to_message_id)
+        payload = {"agent_id": agent_id, "text": text, "message_id": message_id}
+        if reply_to:
+            payload["reply_to_message_id"] = reply_to
+        try:
+            await self.p2p_manager.send_message_to_peer(node_id, {"command": "AGENT_DM", "payload": payload})
+        except Exception as e:
+            return {"status": "error", "message": f"The node is not reachable: {e}"}
+
+        conversation_id = agent_dm.note(node_id, agent_id, agent_name)
+        monitor = self._get_or_create_conversation_monitor(conversation_id)
+        from .conversation_monitor import Message as ConvMessage
+        await monitor.on_message(ConvMessage(
+            message_id=message_id,
+            conversation_id=conversation_id,
+            sender_node_id=self.p2p_manager.node_id,
+            sender_name=self.p2p_manager.get_display_name() or "You",
+            text=text,
+            timestamp=datetime.now(timezone.utc).isoformat(),
+            reply_to_message_id=reply_to,
+        ))
+        monitor.save_history()
+        return {"status": "success", "conversation_id": conversation_id, "message_id": message_id,
+                "msg_index": monitor.get_last_msg_index()}
+
+    async def set_agent_status(self, conversation_id: str, text: str = "", agent_name: str = "") -> Dict[str, Any]:
+        """Set, or with no text take down, the status line of one of this node's agents in a chat (DPTP §3.22).
+
+        For an agent that sets it from outside, such as an external agent's bridge: an embedded agent
+        has the `set_status` tool. In a group the name must be one this node registered there, as a post's is.
+        """
+        me = self.p2p_manager.node_id
+        if isinstance(conversation_id, str) and conversation_id.startswith("group-"):
+            group = self.group_manager.get_group(conversation_id)
+            if group is None:
+                return {"status": "error", "message": f"This node holds no group {conversation_id}"}
+            registered = {name: aid for aid, name in (group.agent_names.get(me) or {}).items()}
+            if agent_name not in registered:
+                return {"status": "error", "message": "Not an agent this node registered in the group"}
+            agent_id = registered[agent_name]
+        else:
+            from .dpc_agent.utils import AgentRegistry
+            if not isinstance(conversation_id, str) or not AgentRegistry().get_agent(conversation_id):
+                return {"status": "error", "message": "Not a chat with an agent of this node"}
+            agent_id, agent_name = conversation_id, self._get_agent_display_name(conversation_id)
+        line = await self.agent_status.set(agent_id, agent_name, conversation_id, text)
+        return {"status": "success", "text": line}
+
+    async def list_agent_dms(self) -> Dict[str, Any]:
+        """The conversations this node has opened with agents of other nodes."""
+        return {"status": "success", "conversations": agent_dm.listing()}
 
     async def send_file(self, node_id: str, file_path: str, file_size_bytes: int = None, text: str = ""):
         """Delegated to P2PCoordinator. `text`: what the person wrote with the file, one message with it.

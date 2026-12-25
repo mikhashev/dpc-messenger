@@ -1,0 +1,206 @@
+"""MessageEventService: what this node does with reactions, read marks, edits and deletions.
+
+The rules for an event are in `message_events`; this is the part that knows the conversations: who
+is in one, who wrote a record, who may moderate, and how an event reaches the other side.
+
+A conversation is a group, or a direct chat with one peer. A group is named by its id on both sides.
+A direct chat is named by each node by its peer's node id, which differs between the two, so on the
+wire it is `dm:` and the two node ids in order: the one name both sides give it.
+"""
+
+import logging
+from typing import Any, Dict, List, NamedTuple, Optional, Set, Tuple
+
+from . import message_events as events
+
+logger = logging.getLogger(__name__)
+
+COMMAND = "MESSAGE_EVENT"
+DM_PREFIX = "dm:"
+# One frame carries one live event, or the winners a peer that was away needs
+MAX_BATCH = 2000
+
+
+def dm_wire_id(node_a: str, node_b: str) -> str:
+    """The name of a direct chat that both of its nodes give it."""
+    return DM_PREFIX + ":".join(sorted((node_a, node_b)))
+
+
+class _Scope(NamedTuple):
+    local_id: str
+    wire_id: str
+    members: Set[str]
+    #: who may delete a record that is not their own; a direct chat's either side may
+    moderators: Set[str]
+    #: who an event of this node's own is sent to
+    recipients: List[str]
+    is_group: bool
+
+
+class MessageEventService:
+    def __init__(self, service):
+        self.service = service
+        self._stores: Dict[str, events.EventStore] = {}
+        self._sent_to: Set[Tuple[str, str]] = set()
+
+    # -- what a conversation says about itself -------------------------------
+
+    def _my_id(self) -> str:
+        return self.service.p2p_manager.node_id
+
+    def _scope(self, local_id: str) -> _Scope:
+        """The conversation this node knows by `local_id` (a group id, or a peer's node id)."""
+        group = self.service.group_manager.get_group(local_id)
+        if group is not None:
+            moderators = {group.created_by} if group.created_by else set()
+            return _Scope(local_id, local_id, set(group.members), moderators,
+                          [m for m in group.members if m != self._my_id()], True)
+        from dpc_protocol.crypto import is_valid_node_id
+        if is_valid_node_id(local_id) and local_id != self._my_id():
+            both = {self._my_id(), local_id}
+            return _Scope(local_id, dm_wire_id(self._my_id(), local_id), both, both, [local_id], False)
+        raise events.EventRefused("conversation is not held here")
+
+    def _scope_of_wire(self, wire_id: str, transport_node_id: str) -> _Scope:
+        """The conversation a received event names, as this node knows it."""
+        if not isinstance(wire_id, str):
+            raise events.EventRefused("event names no conversation")
+        if wire_id.startswith(DM_PREFIX):
+            nodes = wire_id[len(DM_PREFIX):].split(":")
+            if len(nodes) != 2 or self._my_id() not in nodes or nodes[0] == nodes[1]:
+                raise events.EventRefused("direct chat is not this node's")
+            peer = nodes[0] if nodes[1] == self._my_id() else nodes[1]
+            # No relay carries a direct chat: it comes from the peer or not at all
+            if peer != transport_node_id:
+                raise events.EventRefused("direct chat event is not from its peer")
+            return self._scope(peer)
+        return self._scope(wire_id)
+
+    def store(self, scope: _Scope) -> events.EventStore:
+        held = self._stores.get(scope.local_id)
+        if held is None:
+            monitor = self.service._get_or_create_conversation_monitor(scope.local_id)
+            # Keyed by the wire name: that is what its events carry
+            held = self._stores[scope.local_id] = events.EventStore(scope.wire_id, monitor._get_conversation_dir())
+        return held
+
+    def _author_of(self, scope: _Scope, message_id: str) -> Optional[str]:
+        """Whose a record is: its author's node, or an agent post's owner's."""
+        monitor = self.service._get_or_create_conversation_monitor(scope.local_id)
+        for record in reversed(monitor.get_message_history()):
+            if record.get("id") == message_id or record.get("message_id") == message_id:
+                return record.get("agent_owner") or record.get("sender_node_id")
+        return None
+
+    def _apply(self, scope: _Scope, event: Dict[str, Any]) -> str:
+        return self.store(scope).apply(
+            event,
+            is_member=lambda actor: actor in scope.members,
+            author_of=lambda message_id: self._author_of(scope, message_id),
+            can_moderate=lambda actor: actor in scope.moderators,
+        )
+
+    # -- events from other nodes -------------------------------------------
+
+    async def receive(self, transport_node_id: str, payload: Dict[str, Any]) -> int:
+        """Count the events a peer sent; returns how many were new.
+
+        An event counts when it names its own actor: handed over by that node, or
+        carrying a signature that checks out, so a relay cannot put words in a
+        member's mouth. A forged or foreign one is dropped with a log line.
+        """
+        batch = payload.get("events")
+        if not isinstance(batch, list):
+            return 0
+        try:
+            scope = self._scope_of_wire(payload.get("conversation_id"), transport_node_id)
+        except events.EventRefused as e:
+            logger.debug("Dropped events from %s: %s", str(transport_node_id)[:20], e)
+            return 0
+        applied = 0
+        for event in batch[:MAX_BATCH]:
+            try:
+                if not isinstance(event, dict):
+                    raise events.EventRefused("event is not an object")
+                verdict = events.event_verdict(event)
+                if verdict == events.REJECTED:
+                    raise events.EventRefused("signature does not check out")
+                if event.get("actor_node_id") != transport_node_id and verdict != events.VERIFIED:
+                    raise events.EventRefused("event is neither from its actor nor signed by it")
+                if self._apply(scope, event) == events.APPLIED:
+                    applied += 1
+                    await self.service.local_api.broadcast_event("message_event_applied", {
+                        "conversation_id": scope.local_id,
+                        "event": event,
+                        "verification": verdict,
+                    })
+            except events.EventRefused as e:
+                logger.warning("Dropped an event for %s from %s: %s", scope.local_id, str(transport_node_id)[:20], e)
+        return applied
+
+    # -- events this node makes --------------------------------------------
+
+    async def _send(self, scope: _Scope, batch: List[Dict[str, Any]]) -> None:
+        message = {"command": COMMAND, "payload": {"conversation_id": scope.wire_id, "events": batch}}
+        if scope.is_group:
+            await self.service._broadcast_to_group(scope.local_id, message)
+        elif scope.local_id in self.service.p2p_manager.peers:
+            await self.service.p2p_manager.send_message_to_peer(scope.local_id, message)
+
+    async def make(self, conversation_id: str, event_type: str, target_message_id: str,
+                   data: Dict[str, Any]) -> Dict[str, Any]:
+        """Sign, count and send one event of this node's own."""
+        try:
+            scope = self._scope(conversation_id)
+            event = events.sign_event(
+                conversation_id=scope.wire_id,
+                event_type=event_type,
+                target_message_id=target_message_id,
+                data=data,
+                actor_node_id=self._my_id(),
+            )
+            outcome = self._apply(scope, event)
+        except events.EventRefused as e:
+            return {"status": "error", "message": str(e)}
+        if outcome == events.APPLIED:
+            await self._send(scope, [event])
+            await self.service.local_api.broadcast_event("message_event_applied", {
+                "conversation_id": scope.local_id,
+                "event": event,
+                "verification": events.event_verdict(event),
+            })
+        return {"status": "success", "outcome": outcome, "event": event}
+
+    def state(self, conversation_id: str) -> Dict[str, Any]:
+        try:
+            scope = self._scope(conversation_id)
+            return {"status": "success", "conversation_id": conversation_id, **self.store(scope).state()}
+        except events.EventRefused as e:
+            return {"status": "error", "message": str(e)}
+
+    # -- a peer that was away -----------------------------------------------
+
+    async def send_winners(self, peer_id: str, conversation_id: str) -> None:
+        """Hand a connected peer the events that still win a key, once per link."""
+        if (peer_id, conversation_id) in self._sent_to:
+            return
+        try:
+            scope = self._scope(conversation_id)
+            batch: List[Dict[str, Any]] = self.store(scope).all_events()[-MAX_BATCH:]
+        except events.EventRefused:
+            return
+        if not batch:
+            return
+        self._sent_to.add((peer_id, conversation_id))
+        try:
+            await self.service.p2p_manager.send_message_to_peer(peer_id, {
+                "command": COMMAND,
+                "payload": {"conversation_id": scope.wire_id, "events": batch},
+            })
+        except Exception as e:  # noqa: BLE001 - a link that dropped is retried at the next connect
+            self._sent_to.discard((peer_id, conversation_id))
+            logger.debug("Could not send events of %s to %s: %s", conversation_id, peer_id[:20], e)
+
+    def forget_disconnected(self, connected: Set[str]) -> None:
+        """A peer that came back needs the winners again."""
+        self._sent_to = {pair for pair in self._sent_to if pair[0] in connected}

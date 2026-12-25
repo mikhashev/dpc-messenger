@@ -93,6 +93,8 @@ class GroupMetadata:
     members: List[str] = field(default_factory=list)
     agents: Dict[str, List[str]] = field(default_factory=dict)
     agent_names: Dict[str, Dict[str, str]] = field(default_factory=dict)
+    # node -> agent id -> what the node says of that agent: that it is one, and whether it may be written to directly
+    agent_profiles: Dict[str, Dict[str, Dict[str, Any]]] = field(default_factory=dict)
     version: int = 1
     is_discord_bridge: bool = False
     reasoning_effort: Optional[str] = None
@@ -123,6 +125,7 @@ class GroupMetadata:
             members=data.get("members", []),
             agents=data.get("agents", {}),
             agent_names=data.get("agent_names", {}),
+            agent_profiles=data.get("agent_profiles", {}),
             version=data.get("version", 1),
             is_discord_bridge=data.get("is_discord_bridge", False),
             reasoning_effort=data.get("reasoning_effort"),
@@ -651,7 +654,8 @@ class GroupManager:
         return group
 
     def set_node_agents(self, group_id: str, node_id: str, agent_ids: List[str],
-                        agent_names: Dict[str, str] = None):
+                        agent_names: Dict[str, str] = None,
+                        agent_profiles: Dict[str, Dict[str, Any]] = None):
         """Set the list of agents a node has in this group."""
         group = self._groups.get(group_id)
         if not group:
@@ -659,6 +663,8 @@ class GroupManager:
         group.agents[node_id] = agent_ids
         if agent_names:
             group.agent_names[node_id] = agent_names
+        if agent_profiles is not None:
+            group.agent_profiles[node_id] = {aid: p for aid, p in agent_profiles.items() if aid in agent_ids}
         group.version += 1
         self._save_group(group_id)
         record_and_log(
@@ -687,6 +693,25 @@ class GroupManager:
             target=group_id,
             outcome="ok",
             meta={"version": group.version, "topic_len": len(topic or "")},
+        )
+        return group
+
+    def update_name(self, group_id: str, name: str) -> Optional[GroupMetadata]:
+        """Rename a group. The id, which names the folders, stays."""
+        group = self._groups.get(group_id)
+        if not group:
+            return None
+        group.name = name
+        group.version += 1
+        self._save_group(group_id)
+        record_and_log(
+            logger,
+            who="local",
+            surface="p2p",
+            action="group_update_name",
+            target=group_id,
+            outcome="ok",
+            meta={"version": group.version, "name_len": len(name or "")},
         )
         return group
 

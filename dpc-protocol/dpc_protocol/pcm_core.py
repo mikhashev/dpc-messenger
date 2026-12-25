@@ -104,6 +104,8 @@ class Profile:
     name: str
     description: str
     core_values: List[str] = field(default_factory=list)
+    # The node's `@handle`: unique among the peers a node knows, optional, shown beside the display name.
+    username: str = ""
 
 @dataclass
 class Preferences:

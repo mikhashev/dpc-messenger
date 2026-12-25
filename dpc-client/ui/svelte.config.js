@@ -12,6 +12,9 @@ const config = {
     adapter: adapter({
       fallback: "index.html",
     }),
+    // Built for dpcd (DPC_BRIDGE_BUILD=1): served under /dpc/, where dpcd answers any address with the
+    // one index.html. The desktop build leaves it off.
+    ...(process.env.DPC_BRIDGE_BUILD ? { paths: { base: "/dpc", relative: false } } : {}),
   },
 };
 

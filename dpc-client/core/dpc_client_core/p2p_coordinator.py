@@ -294,25 +294,28 @@ class P2PCoordinator:
             "node_id": target_node_id
         }
 
-    async def send_message(self, target_node_id: str, text: str):
+    async def send_message(self, target_node_id: str, text: str, message_id: Optional[str] = None,
+                           reply_to_message_id: Optional[str] = None):
         """
         Send text message to connected peer.
 
         Args:
             target_node_id: Peer's node ID
             text: Message text
+            message_id: The id both nodes store the message under, so a reply or an event can name it
+            reply_to_message_id: The message this one answers, if any
 
         Raises:
             Exception: If sending fails
         """
         logger.debug("Sending text message to %s (%d chars)", target_node_id, len(text or ""))
 
-        message = {
-            "command": "SEND_TEXT",
-            "payload": {
-                "text": text
-            }
-        }
+        payload: Dict[str, Any] = {"text": text}
+        if message_id:
+            payload["message_id"] = message_id
+        if reply_to_message_id:
+            payload["reply_to_message_id"] = reply_to_message_id
+        message = {"command": "SEND_TEXT", "payload": payload}
 
         try:
             await self.p2p_manager.send_message_to_peer(target_node_id, message)

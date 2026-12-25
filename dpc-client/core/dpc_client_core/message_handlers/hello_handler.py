@@ -21,6 +21,7 @@ class HelloHandler(MessageHandler):
             sender_node_id: Node ID of sender
             payload: Contains "name" field with peer's display name
         """
+        self.service.set_peer_username(sender_node_id, payload.get("username"))
         peer_name = payload.get("name")
         if peer_name:
             self.logger.debug("Received name from %s: %s", sender_node_id, peer_name)

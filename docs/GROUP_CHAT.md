@@ -55,6 +55,7 @@ holds nothing but `deleted_registry.json`.
 | `GROUP_LEAVE` | Notify departure |
 | `GROUP_DELETE` | Creator deletes group (all members remove it) |
 | `GROUP_DELETED_STATUS` | Exchange deleted group IDs on connect (notify of deletions that happened while offline) |
+| `MESSAGE_EVENT` | Reactions, read marks, edits and deletions of group records, as signed events beside the records ([§3.20](../specs/dptp_v1.md#320-message-events-v122)) |
 | `GROUP_SYNC` | Metadata reconciliation on connect — carries the full group dict (incl. `agents`/`agent_names`); version + content-hash tie-break |
 | `GROUP_HISTORY_REQUEST` / `GROUP_HISTORY_RESPONSE` | Chat-history reconciliation (hash-based, bidirectional); the request may narrow to `authors` or to individual `content_hashes` |
 | `cc_group_mention` *(local event)* | Broadcasts an `@CC` mention to the Claude Code CLI bridge, with the `mention_depth` the bridge's reply carries ([§4.3](../specs/dptp_v1.md#43-agent-mentions-across-nodes)) and the group's `chat_context` ([Group Metadata Injection](#group-metadata-injection)) |
@@ -192,12 +193,22 @@ On connect, nodes reconcile group history so all members converge.
 | Command | Parameters | Description |
 |---------|-----------|-------------|
 | `create_group_chat` | name, topic, member_node_ids | Create new group |
-| `send_group_message` | group_id, text | Send text to group |
+| `send_group_message` | group_id, text, reply_to_message_id | Send text to group, optionally as a reply to a record |
 | `send_group_image` | group_id, image_base64, filename, text | Send screenshot |
 | `send_group_voice_message` | group_id, audio_base64, duration_seconds, mime_type | Send voice |
 | `send_group_file` | group_id, file_path | Send file |
 | `send_group_agent_message` | group_id, agent_name, text | Post a message as a local agent (used by the CC bridge) |
 | `update_group_topic` | group_id, topic | Update topic (creator-only; broadcasts `GROUP_SYNC`) |
+| `update_group_name` | group_id, name | Rename the group (creator-only, 1 to 128 characters; broadcasts `GROUP_SYNC`) |
+| `react_to_message` | conversation_id, message_id, emojis | This node's reactions to a record (at most 3; empty takes them back) |
+| `mark_conversation_read` | conversation_id, up_to_msg_index, up_to_message_id | Read mark: this node has read up to a record |
+| `edit_message` | conversation_id, message_id, text | Show a new text for this node's own record; the signed record stays |
+| `delete_message` | conversation_id, message_id | Delete a record for everyone (its author, or the creator) |
+| `get_message_events` | conversation_id | Reactions, read marks, edits and deletions as they add up; the local event `message_event_applied` announces each |
+| `set_agent_profile` | agent_id, dm_available?, aliases? | Whether peers may write to one of this node's agents directly, and the aliases a person's words wake it by without an @ (refused when a name or alias in one of its groups already holds it); tells every group the agent is in (`agent_profiles` in the group metadata) |
+| `send_agent_dm` | node_id, agent_id, text, agent_name?, reply_to_message_id? | Write directly to one agent of another node (DPTP §3.21); the answer arrives as the local event `agent_dm_message`, a refusal as `agent_dm_refused` |
+| `list_agent_dms` | | The conversations this node has opened with agents of other nodes |
+| `check_username` | username | Whether this node could take a username |
 | `add_group_member` | group_id, node_id | Add member (creator-only); `GROUP_SYNC` to members, `GROUP_CREATE` and `GROUP_HISTORY_STATUS` to the new one |
 | `remove_group_member` | group_id, node_id | Remove member (creator-only, not the creator itself); broadcast `GROUP_SYNC`. A member naming itself leaves instead (`GROUP_LEAVE`) |
 | `block_peer` | node_id | Block: `blocked_nodes`, removal from every group this node created that lists it (in another node's group it stays listed), every rule naming it deleted, session and transfers ended. Answers `removed_from_groups`, `removed_rules`, `was_connected`; broadcasts `firewall_rules_updated` |

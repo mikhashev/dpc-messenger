@@ -67,6 +67,9 @@ __all__ = [
     "FILE_PREIMAGE_VERSION",
     "file_preimage",
     "file_content_hash",
+    "EVENT_PREIMAGE_VERSION",
+    "event_preimage",
+    "event_content_hash",
 ]
 
 
@@ -410,3 +413,46 @@ def file_preimage(
 def file_content_hash(**fields: Any) -> str:
     """SHA256 of the canonical file preimage, hex — the value that gets signed."""
     return hashlib.sha256(file_preimage(**fields)).hexdigest()
+
+
+# A message event is a reaction, a read mark, an edit or a deletion: a change to a
+# group record made after it was written. The record stays as its author signed it;
+# the event is its own object, signed by whoever made the change.
+EVENT_PREIMAGE_VERSION = "dptp-event-v1"
+
+
+def event_preimage(
+    *,
+    conversation_id: Optional[str],
+    event_id: Optional[str],
+    event_type: Optional[str],
+    target_message_id: Optional[str],
+    actor_node_id: Optional[str],
+    timestamp: Optional[str] = None,
+    data: Any = None,
+) -> bytes:
+    """The exact bytes an event signature covers.
+
+    `conversation_id` is covered so an event captured in one group cannot be
+    replayed into another, and `actor_node_id` so a relay cannot credit a change
+    to someone else. `data` is the type's own payload (the emoji, the read position,
+    the edited text), spelled one way by ``_canonical_json``.
+
+    Own version tag: the field set must never be confusable with a message's.
+    """
+    fields = [
+        EVENT_PREIMAGE_VERSION,
+        conversation_id or "",
+        event_id or "",
+        event_type or "",
+        target_message_id or "",
+        actor_node_id or "",
+        _canonical_timestamp(timestamp),
+        _canonical_json(data),
+    ]
+    return _length_prefixed(fields)
+
+
+def event_content_hash(**fields: Any) -> str:
+    """SHA256 of the canonical event preimage, hex — the value that gets signed."""
+    return hashlib.sha256(event_preimage(**fields)).hexdigest()
