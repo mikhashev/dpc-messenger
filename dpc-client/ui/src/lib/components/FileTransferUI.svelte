@@ -266,7 +266,7 @@
     capError = '';
     capSaved = false;
     try {
-      const r = await saveVisionConfig({ config: { max_image_size_mb: imageMbOr(capDraft, maxImageMb) } });
+      const r = await saveVisionConfig({ max_image_size_mb: imageMbOr(capDraft, maxImageMb) });
       if (r?.status === 'success') {
         maxImageMb = imageMbOr(r.max_image_size_mb, maxImageMb);
         capSaved = true;

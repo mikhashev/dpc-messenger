@@ -1933,3 +1933,37 @@ async def test_r3_3_compute_file_fingerprint_tags_conversation_id(tmp_path):
     assert started and started[0]["conversation_id"] == "group-r3-3"
     assert progress and all(p.get("conversation_id") == "group-r3-3" for p in progress)
     assert completed and completed[0]["conversation_id"] == "group-r3-3"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("to_group", [False, True])
+@pytest.mark.parametrize("text, content", [
+    ("", "Sent screenshot: solo.png (0.0 MB)"),
+    ("   ", "Sent screenshot: solo.png (0.0 MB)"),
+    ("look", "look"),
+])
+async def test_one_pasted_image_is_sent_with_and_without_words(tmp_path, monkeypatch, to_group, text, content):
+    """An image's attachment has no `size_mb`; a send with no words ended in KeyError."""
+    from dpc_client_core import service as service_mod
+
+    monkeypatch.setenv("DPC_HOME", str(tmp_path))
+    monkeypatch.setattr(service_mod, "DPC_HOME_DIR", tmp_path)
+    monitors = {}
+    s = _make_service_stub(tmp_path, monitors)
+    images = [{"kind": "image", "image_base64": _png_data_url(), "filename": "solo.png"}]
+    if to_group:
+        to, result = "group-alpha", await s.send_group_attachments("group-alpha", images, text=text)
+    else:
+        to, result = "dpc-node-peer", await s.send_p2p_attachments("dpc-node-peer", images, text=text)
+    await _drain_own_hash_tasks()
+
+    assert result["status"] in ("sending", "success"), result
+    assert [r["content"] for r in monitors[to].message_history] == [content]
+    assert s.file_transfer_manager.send_file.await_count == 1
+
+
+@pytest.mark.parametrize("size, shown", [({"size_mb": 1.5}, "1.5"), ({"size_bytes": 3 * 1024 * 1024}, "3.0")])
+def test_the_line_for_one_wordless_file_reads_either_size(size, shown):
+    from dpc_client_core.attachment_offers import record_text
+
+    assert record_text([{"type": "image", "filename": "a.png", **size}], "") == f"Sent screenshot: a.png ({shown} MB)"

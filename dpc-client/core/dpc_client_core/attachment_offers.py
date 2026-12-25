@@ -63,7 +63,9 @@ def record_text(attachments: List[Dict[str, Any]], caption: str) -> str:
     if len(attachments) == 1:
         a0 = attachments[0]
         noun = "screenshot" if a0.get("type") == "image" else "file"
-        return f"Sent {noun}: {a0['filename']} ({a0['size_mb']} MB)"
+        # An image's attachment carries `size_bytes` only.
+        size_mb = a0["size_mb"] if "size_mb" in a0 else round(a0["size_bytes"] / (1024 * 1024), 2)
+        return f"Sent {noun}: {a0['filename']} ({size_mb} MB)"
     return f"Sent {len(attachments)} attachments"
 
 

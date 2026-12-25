@@ -40,9 +40,7 @@ describe('inside the window the block is a plain section with its own commands',
 
   it('still reads and saves through the history-sync config helpers', () => {
     expect(history).toContain('getHistorySyncConfig()');
-    expect(history).toContain(
-      'saveHistorySyncConfig({ config: { reject_unsigned: rejectUnsigned } })',
-    );
+    expect(history).toContain('saveHistorySyncConfig({ reject_unsigned: rejectUnsigned })');
   });
 
   it('adds no third save_privacy_logging_config call to the window', () => {
