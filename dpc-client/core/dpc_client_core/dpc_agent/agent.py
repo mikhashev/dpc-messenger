@@ -1492,8 +1492,9 @@ class DpcAgent:
         A Discord turn gets a read-only whitelist
         intersected with firewall permissions — new tools blocked by default.
 
-        Group chats restrict tools that have `{tool}_group_allowed: false`
-        in the agent's firewall profile (default: false for run_shell).
+        Group chats and a peer's direct messages (AGENT_DM) restrict tools that have
+        `{tool}_group_allowed: false` in the agent's firewall profile (default: false
+        for run_shell).
         """
         if self._firewall is None:
             if message_source == "discord":
@@ -1517,8 +1518,10 @@ class DpcAgent:
             allowed = allowed & self.EXTERNAL_SOURCE_ALLOWED_TOOLS
             log.info("Source %s: restricted to %d read-only tools", message_source, len(allowed))
 
-        is_group = conversation_id and conversation_id.startswith("group-")
-        if is_group:
+        from ..agent_dm import is_asker_conversation, PEER_DM_SOURCE
+        with_others = (message_source == PEER_DM_SOURCE or is_asker_conversation(conversation_id)
+                       or bool(conversation_id and conversation_id.startswith("group-")))
+        if with_others:
             group_restricted = set()
             for tool_name in allowed:
                 # Unset means "not allowed in groups" for run_shell only; every

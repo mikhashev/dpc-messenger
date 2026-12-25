@@ -209,3 +209,13 @@ async def test_a_message_from_an_older_peer_still_gets_an_id_and_the_same_one_tw
     await SendTextHandler(host).handle(PEER, {"text": "again", "message_id": "dup"})
     await SendTextHandler(host).handle(PEER, {"text": "again", "message_id": "dup"})
     assert [m.message_id for m in host.monitor.seen].count("dup") == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("taken", ["mine", "theirs"])
+async def test_a_message_under_an_id_the_chat_already_holds_is_dropped(host, taken):
+    await SendTextHandler(host).handle(PEER, {"text": "not the same message", "message_id": taken})
+    assert host.monitor.seen == [] and host.local_api.events == []
+
+    await SendTextHandler(host).handle(PEER, {"text": "a new one", "message_id": taken + "2"})
+    assert [m.message_id for m in host.monitor.seen] == [taken + "2"]

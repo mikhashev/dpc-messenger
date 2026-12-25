@@ -4964,6 +4964,14 @@ PARTICIPANTS' CULTURAL CONTEXTS:
                 refused.update(extra)
             return None, verdict
 
+        # The reply pointer is outside the signature, so its shape is checked here for every route
+        if "reply_to_message_id" in message:
+            from .message_events import clean_reply_to
+            pointer = clean_reply_to(message["reply_to_message_id"])
+            message = {k: v for k, v in message.items() if k != "reply_to_message_id"}
+            if pointer:
+                message["reply_to_message_id"] = pointer
+
         sig = message.get("signature")
         content_hash = message.get("content_hash")
         signer = message.get("signer_node_id")

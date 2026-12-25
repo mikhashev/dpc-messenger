@@ -9,7 +9,7 @@ wire it is `dm:` and the two node ids in order: the one name both sides give it.
 """
 
 import logging
-from typing import Any, Dict, List, NamedTuple, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, NamedTuple, Optional, Set, Tuple
 
 from . import message_events as events
 
@@ -74,29 +74,42 @@ class MessageEventService:
             if peer != transport_node_id:
                 raise events.EventRefused("direct chat event is not from its peer")
             return self._scope(peer)
-        return self._scope(wire_id)
+        scope = self._scope(wire_id)
+        # A direct chat goes by its `dm:` name alone; a bare node id would skip the check above
+        if not scope.is_group:
+            raise events.EventRefused("a direct chat is named by both of its nodes")
+        if transport_node_id not in scope.members:
+            raise events.EventRefused("sender is not in the group")
+        return scope
 
     def store(self, scope: _Scope) -> events.EventStore:
         held = self._stores.get(scope.local_id)
         if held is None:
-            monitor = self.service._get_or_create_conversation_monitor(scope.local_id)
+            directory = None
+            # A direct chat keeps nothing on disk, so neither do its events
+            if scope.is_group:
+                monitor = self.service._get_or_create_conversation_monitor(scope.local_id)
+                directory = monitor._get_conversation_dir()
             # Keyed by the wire name: that is what its events carry
-            held = self._stores[scope.local_id] = events.EventStore(scope.wire_id, monitor._get_conversation_dir())
+            held = self._stores[scope.local_id] = events.EventStore(scope.wire_id, directory)
         return held
 
-    def _author_of(self, scope: _Scope, message_id: str) -> Optional[str]:
-        """Whose a record is: its author's node, or an agent post's owner's."""
+    def _author_of(self, scope: _Scope) -> Callable[[str], Optional[str]]:
+        """Whose each held record is: its author's node, or an agent post's owner's."""
+        authors: Dict[str, Optional[str]] = {}
         monitor = self.service._get_or_create_conversation_monitor(scope.local_id)
-        for record in reversed(monitor.get_message_history()):
-            if record.get("id") == message_id or record.get("message_id") == message_id:
-                return record.get("agent_owner") or record.get("sender_node_id")
-        return None
+        for record in monitor.get_message_history():
+            author = record.get("agent_owner") or record.get("sender_node_id")
+            for message_id in (record.get("id"), record.get("message_id")):
+                if message_id:
+                    authors[message_id] = author
+        return authors.get
 
-    def _apply(self, scope: _Scope, event: Dict[str, Any]) -> str:
+    def _apply(self, scope: _Scope, event: Dict[str, Any], author_of: Callable[[str], Optional[str]]) -> str:
         return self.store(scope).apply(
             event,
             is_member=lambda actor: actor in scope.members,
-            author_of=lambda message_id: self._author_of(scope, message_id),
+            author_of=author_of,
             can_moderate=lambda actor: actor in scope.moderators,
         )
 
@@ -118,16 +131,17 @@ class MessageEventService:
             logger.debug("Dropped events from %s: %s", str(transport_node_id)[:20], e)
             return 0
         applied = 0
+        author_of = self._author_of(scope)
         for event in batch[:MAX_BATCH]:
             try:
-                if not isinstance(event, dict):
-                    raise events.EventRefused("event is not an object")
+                # Only the fields an event has go on from here: into the check, the store and the UI
+                event = events.check_shape(event, scope.wire_id)
                 verdict = events.event_verdict(event)
                 if verdict == events.REJECTED:
                     raise events.EventRefused("signature does not check out")
                 if event.get("actor_node_id") != transport_node_id and verdict != events.VERIFIED:
                     raise events.EventRefused("event is neither from its actor nor signed by it")
-                if self._apply(scope, event) == events.APPLIED:
+                if self._apply(scope, event, author_of) == events.APPLIED:
                     applied += 1
                     await self.service.local_api.broadcast_event("message_event_applied", {
                         "conversation_id": scope.local_id,
@@ -159,7 +173,7 @@ class MessageEventService:
                 data=data,
                 actor_node_id=self._my_id(),
             )
-            outcome = self._apply(scope, event)
+            outcome = self._apply(scope, event, self._author_of(scope))
         except events.EventRefused as e:
             return {"status": "error", "message": str(e)}
         if outcome == events.APPLIED:

@@ -29,6 +29,7 @@ from .llama_server_supervisor import leave_card_queue, runs_on_a_local_engine
 from ..dpc_agent.utils import get_agent_root, ensure_agent_dirs, utc_now_iso
 from ..dpc_agent.events import get_event_emitter, EventType
 from .. import agent_status
+from ..agent_dm import PEER_DM_SOURCE
 from ..conversation_monitor import ConversationMonitor, TURN_END_VALUES
 from ..tool_detail import clip_tool_calls
 
@@ -1488,6 +1489,7 @@ class DpcAgentManager:
         attachments: Optional[List[Dict[str, Any]]] = None,
         sender_name: str = "User", _skip_history: bool = False,
         telegram_chat_id: Optional[str] = None, message_source: Optional[str] = None,
+        sender_node_id: Optional[str] = None,
         **_unused: Any,
     ) -> str:
         """The record of a message the person stopped before its run started.
@@ -1510,7 +1512,8 @@ class DpcAgentManager:
                 content=message,
                 attachments=attachments,
                 timestamp=utc_now_iso(),
-                sender_node_id=getattr(self.service.p2p_manager, "node_id", "local-user"),
+                sender_node_id=(sender_node_id if message_source == PEER_DM_SOURCE and sender_node_id
+                                else getattr(self.service.p2p_manager, "node_id", "local-user")),
                 sender_name=sender_name,
                 message_source=message_source,
                 telegram_chat_id=telegram_chat_id,
@@ -1656,7 +1659,8 @@ class DpcAgentManager:
         if not _skip_history and not is_group:
             self._record_prompt(monitor, message, sender_name, attachments=attachments,
                                 message_source=message_source, telegram_chat_id=telegram_chat_id,
-                                sender_type="human" if message_source in _HUMAN_PROMPT_SOURCES else None)
+                                sender_type="human" if message_source in _HUMAN_PROMPT_SOURCES else None,
+                                sender_node_id=sender_node_id if message_source == PEER_DM_SOURCE else None)
 
             # tokens_after_last_response is updated after each LLM response
             # (writer below this block) from accurate token counts. No additive
@@ -1926,19 +1930,21 @@ class DpcAgentManager:
                        task_type: Optional[str] = None,
                        message_source: Optional[str] = None,
                        telegram_chat_id: Optional[str] = None,
-                       sender_type: Optional[str] = None) -> None:
+                       sender_type: Optional[str] = None,
+                       sender_node_id: Optional[str] = None) -> None:
         """The user-side record a run answers, saved at once, with the turn's source
         and, for a Telegram message, the chat it came from (the reply goes there).
         `sender_type` says who typed the message where the door knows it — the
         owner's own doors pass "human"; a writer that does not know (a scheduled
         task's prompt, a stranger's message) leaves it off, and the line the agent
-        reads then names only the node that stored it."""
+        reads then names only the node that stored it. `sender_node_id` is the node that
+        asked when that is another one; without it the prompt is this node's."""
         monitor.add_message(
             role="user",
             content=message,
             attachments=attachments,
             timestamp=utc_now_iso(),
-            sender_node_id=getattr(self.service.p2p_manager, "node_id", "local-user"),
+            sender_node_id=sender_node_id or getattr(self.service.p2p_manager, "node_id", "local-user"),
             sender_name=sender_name,
             task_type=task_type,
             message_source=message_source,

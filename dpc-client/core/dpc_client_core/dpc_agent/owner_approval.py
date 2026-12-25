@@ -133,7 +133,8 @@ def _ctx_conversation_id(ctx: Any) -> str:
 
 
 def is_multi_node_group(ctx: Any) -> bool:
-    """Whether `ctx` runs in a group chat where the owner's node is not the only node
+    """Whether `ctx` runs in a chat where the owner's node is not the only node: a peer's
+    direct messages to an agent (`AGENT_DM`), always, or a group with another node
     (Mike #19: in a multi-node group, nothing from 1:1 or other chats may enter, even on
     the owner's own request; a one-node group with only the owner's node and its agents
     may read the owner's 1:1 jobs/library).
@@ -146,6 +147,9 @@ def is_multi_node_group(ctx: Any) -> bool:
         return False
     conv = _ctx_conversation_id(ctx)
     source = getattr(ctx, "message_source", None)
+    from ..agent_dm import is_asker_conversation, PEER_DM_SOURCE
+    if source == PEER_DM_SOURCE or is_asker_conversation(conv):
+        return True
     if not (conv.startswith("group-") or source == "group"):
         return False
     from .agent import OWNER_TURN, turn_class

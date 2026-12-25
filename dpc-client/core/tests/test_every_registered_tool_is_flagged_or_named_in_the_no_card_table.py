@@ -31,7 +31,8 @@ FLAGGED = {
 }
 
 # No card: reads, self-introspection, browser reads, the L5 writes the room already closes
-# (ADR-048), and kill_my_process (Q3).
+# (ADR-048), kill_my_process (Q3), and set_status, whose line goes only to the chat the
+# agent is answering in.
 NO_CARD = {
     "read_file", "list_dir", "list_extended_sandbox_paths", "search_files", "search_in_file",
     "read_document", "chat_history", "knowledge_list", "memory_search", "get_dpc_context",
@@ -42,7 +43,7 @@ NO_CARD = {
     "browser_snapshot", "browser_screenshot", "browser_extract", "browser_wait_for",
     "browser_scroll", "browser_collect", "browser_switch_tab", "browser_close",
     "update_scratchpad", "update_identity", "deduplicate_identity",
-    "kill_my_process",
+    "kill_my_process", "set_status",
 }
 
 # Their own timeout already holds the 60 s card (D-c).

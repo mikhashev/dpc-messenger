@@ -186,3 +186,18 @@ async def test_an_agent_whose_alias_is_taken_cannot_join_the_room_until_it_is_ch
 
     agent_profiles.set_aliases("ext:CC", ["клод"])
     assert (await CoreService.set_group_agents(service, room.group_id, ["ext:CC"]))["status"] == "success"
+
+
+@pytest.mark.asyncio
+async def test_a_conflict_that_came_later_keeps_no_agent_from_leaving_or_joining(service):
+    room = service.group_manager.create_group("Room", "", [FRIEND])
+    agent_profiles.set_aliases("ext:CC", ["claude"])
+    assert (await CoreService.set_group_agents(service, room.group_id, ["ext:CC", "ext:Ark"]))["status"] == "success"
+    # a friend registers an agent by that name afterwards
+    service.group_manager.get_group(room.group_id).agent_names[FRIEND] = {"agent_009": "Claude"}
+
+    for wanted in (["ext:CC"], ["ext:CC", "ext:Zed"], ["ext:Zed"]):
+        assert (await CoreService.set_group_agents(service, room.group_id, wanted))["status"] == "success", wanted
+        assert service.group_manager.get_group(room.group_id).agents[ME] == wanted
+    # out of the room it joins like any other
+    assert (await CoreService.set_group_agents(service, room.group_id, ["ext:Zed", "ext:CC"]))["status"] == "error"

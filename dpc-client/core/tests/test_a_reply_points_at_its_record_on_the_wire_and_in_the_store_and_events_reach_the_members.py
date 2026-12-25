@@ -196,3 +196,21 @@ async def test_the_winners_go_to_a_peer_once_per_link_and_again_after_it_came_ba
     host.message_events.forget_disconnected(set())
     await host.message_events.send_winners(FRIEND, GROUP)
     assert len(host.p2p_manager.sent) == 2
+
+
+@pytest.mark.parametrize("route", ["import_history", "merge_history"])
+def test_a_synced_records_reply_pointer_is_kept_only_when_it_is_an_id(route, tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from dpc_client_core.conversation_monitor import ConversationMonitor
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    monitor = ConversationMonitor(conversation_id=FRIEND, llm_manager=None, participants=[
+        {"node_id": NODE, "name": "me", "context": "local"}, {"node_id": FRIEND, "name": "f", "context": "peer"}])
+    pointers = ["m-1", {"id": "m"}, "x" * 129, 5, None]
+    getattr(monitor, route)([
+        {"id": f"r{i}", "role": "user", "content": f"text {i}", "sender_node_id": FRIEND, "sender_name": "f",
+         "timestamp": f"2026-12-25T10:00:0{i}+00:00", "reply_to_message_id": pointer}
+        for i, pointer in enumerate(pointers)])
+
+    held = {r["id"]: r.get("reply_to_message_id") for r in monitor.get_message_history()}
+    assert held == {"r0": "m-1", "r1": None, "r2": None, "r3": None, "r4": None}

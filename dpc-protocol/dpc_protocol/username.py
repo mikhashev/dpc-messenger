@@ -1,7 +1,7 @@
 """Username rules: the optional, unique `@handle` of a node, distinct from its display name."""
 
 import re
-from typing import Optional
+from typing import Any, Optional
 
 USERNAME_MIN = 5
 USERNAME_MAX = 32
@@ -10,13 +10,15 @@ USERNAME_MAX = 32
 _USERNAME_RE = re.compile(r"^[A-Za-z](?:[A-Za-z0-9]|_(?!_)){3,30}[A-Za-z0-9]$")
 
 
-def normalize_username(username: Optional[str]) -> str:
-    """The form a username is compared and stored in: no leading `@`, no case."""
-    return (username or "").strip().lstrip("@").lower()
+def normalize_username(username: Any) -> str:
+    """The form a username is compared and stored in: no leading `@`, no case. Not text is no username."""
+    return username.strip().lstrip("@").lower() if isinstance(username, str) else ""
 
 
-def username_error(username: Optional[str]) -> Optional[str]:
+def username_error(username: Any) -> Optional[str]:
     """Why a username is unusable, or None. An empty one is valid: it removes the username."""
+    if username is not None and not isinstance(username, str):
+        return "Username must be text"
     name = normalize_username(username)
     if not name:
         return None

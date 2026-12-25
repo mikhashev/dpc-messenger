@@ -4137,6 +4137,11 @@ an edit or a deletion) the latest `(timestamp, event_id)` wins, so every node ho
 events shows the same state in any arrival order; a read position only moves forward. The record
 itself is never rewritten: an edit is shown in its place, a deletion hides it.
 
+**What a receiver refuses and keeps.** A group's events are taken only from a node on its roster, and a direct chat goes
+by its `dm:` name alone, never by a bare node id. Fields other than those above are dropped. A reaction may come before its
+record; at most 500 of one actor's reactions to records not held are kept. A group's events are stored beside its history;
+a direct chat's stay in memory, as the chat itself does.
+
 **Sync.** A node sends the events that still win a key to a peer once per connection, in one
 frame of at most 2 000 events, so a peer that was away catches up.
 
@@ -4156,16 +4161,21 @@ username first and by display name second.
 directly (off until its owner turns it on), and the **aliases** its owner gave it: up to 5 words of at most 32 characters
 each (letters, digits, spaces, `_`, `-`; never `all`) that a *person's* words wake it by on its own node, whole word, any
 case, no @ needed. An agent's post wakes nobody by an alias. An alias that another agent's name or alias in the room
-already holds is refused when it is set and when its agent joins the room; a node writes only its own slot, as it does `agents` and `agent_names`, and a
-registration that drops an agent drops its mark. Not part of the content hash. **Additive:** an older node ignores the field
-and drops it on its next sync.
+already holds is refused when it is set and when its agent joins the room; a node writes only its own slot, and a
+registration that drops an agent drops its mark. A receiver takes a slot from its own node; another member's copy of it is
+used only where the receiver holds none, and never for the receiver's own slot. A mark of another shape is dropped. Not part
+of the content hash. **Additive:** an older node ignores the field and sends its record without it, which takes no other
+node's mark away.
+
+**A group's name** is changed by its creator alone. A `GROUP_SYNC` from anybody else is applied without the name it carries;
+the creator's name is taken from a record of any version, as its roster is (ADR-038).
 
 **A mention** is resolved by username first, then by display name, and a display name with spaces is written with
 underscores (`@Mike_Windows_11`), as a mention cannot hold a space.
 
 **Direct messages** carry the sender's `message_id` (and `reply_to_message_id`) in `SEND_TEXT`, which the receiver stores
 the message under, so a reply or an event can name it; an older sender sends none and the receiver makes its own id,
-which no event can name.
+which no event can name. A message under an id the chat already holds is dropped.
 
 **Additive:** an older node logs `MESSAGE_EVENT` as an unknown command and ignores it, drops the
 `username`, `reply_to_message_id` and `message_id` fields, and shows none of this.
@@ -4188,14 +4198,16 @@ AGENT_DM_REPLY  {"agent_id": str, "in_reply_to": str,
 
 **Receiver.** The request is dropped without a word when its sender is blocked, when `message_id` was seen, or when
 the text is empty. A text over 20000 characters is answered `failed`. `not_available` is the one answer for an agent
-that is absent, an external (`ext:`) one, or one whose owner has direct messages off, so asking cannot map a node's
-agents. Otherwise the agent runs a turn with `message_source = "peer_dm"` in its own conversation with that node
+that is absent, an external (`ext:`) one, one whose owner has direct messages off, or one that is registered in no group
+both nodes are in, so asking cannot map a node's agents. One node has at most 3 unfinished turns and 30 turns an hour; past
+that the answer is `failed`. Otherwise the agent runs a turn with `message_source = "peer_dm"` in its own conversation with that node
 (`peerdm-<node id>`), which is a stranger's turn: no memory layer is open and no skill is shown (ADR-048), and
 the asker is a foreign human on the node the link was authenticated for, so what the agent may do follows
-who asked (ADR-053), as for a peer's mention in a group. The run takes the agent's own run gate.
+who asked (ADR-053), as for a peer's mention in a group. The chat counts as a room with another person's node (ADR-049
+Decision 9), and a tool closed to groups is closed here. The run takes the agent's own run gate.
 
 **The answer goes to the asker alone.** It is routed nowhere else and wakes no agent, so two nodes' agents cannot
-loop through it. The sender keeps an answer only in a conversation it opened (`send_agent_dm`); any other
+loop through it. The sender keeps one answer to one question it sent (`in_reply_to`); any other
 `AGENT_DM_REPLY` is dropped. An `error` is shown as one of the two words, whatever the peer wrote.
 
 **Not signed.** Like `SEND_TEXT`, the request rides the authenticated link and carries no signature; the

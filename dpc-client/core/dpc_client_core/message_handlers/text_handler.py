@@ -16,6 +16,14 @@ class SendTextHandler(MessageHandler):
     def command_name(self) -> str:
         return "SEND_TEXT"
 
+    def _already_held(self, sender_node_id: str, message_id: str) -> bool:
+        try:
+            history = self.service._get_or_create_conversation_monitor(sender_node_id).get_message_history()
+        except Exception as e:  # noqa: BLE001 - a store that cannot be read must not cost the message
+            self.logger.error("Could not read the chat with %s: %s", sender_node_id, e)
+            return False
+        return any(message_id in (record.get("id"), record.get("message_id")) for record in history)
+
     async def handle(self, sender_node_id: str, payload: Dict[str, Any]) -> Optional[Any]:
         """
         Handle SEND_TEXT message.
@@ -41,6 +49,13 @@ class SendTextHandler(MessageHandler):
         # Check if already processed
         if message_id in self.service._processed_message_ids:
             self.logger.debug("Duplicate message detected from %s, skipping", sender_node_id)
+            return None
+
+        # An id names one record of the chat: a second record under it would make a reply,
+        # an edit or a deletion ambiguous, and the peer knows the ids of our own messages
+        if self._already_held(sender_node_id, message_id):
+            self.logger.warning("Message from %s carries the id of a record already in the chat; dropped",
+                                sender_node_id)
             return None
 
         # Add to processed ids (bounds itself, oldest out first)

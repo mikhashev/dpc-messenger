@@ -55,7 +55,7 @@ holds nothing but `deleted_registry.json`.
 | `GROUP_LEAVE` | Notify departure |
 | `GROUP_DELETE` | Creator deletes group (all members remove it) |
 | `GROUP_DELETED_STATUS` | Exchange deleted group IDs on connect (notify of deletions that happened while offline) |
-| `MESSAGE_EVENT` | Reactions, read marks, edits and deletions of group records, as signed events beside the records ([§3.20](../specs/dptp_v1.md#320-message-events-v122)) |
+| `MESSAGE_EVENT` | Reactions, read marks, edits and deletions of group records, as signed events beside the records ([§3.20](../specs/dptp_v1.md#320-message-events-v124)) |
 | `GROUP_SYNC` | Metadata reconciliation on connect — carries the full group dict (incl. `agents`/`agent_names`); version + content-hash tie-break |
 | `GROUP_HISTORY_REQUEST` / `GROUP_HISTORY_RESPONSE` | Chat-history reconciliation (hash-based, bidirectional); the request may narrow to `authors` or to individual `content_hashes` |
 | `cc_group_mention` *(local event)* | Broadcasts an `@CC` mention to the Claude Code CLI bridge, with the `mention_depth` the bridge's reply carries ([§4.3](../specs/dptp_v1.md#43-agent-mentions-across-nodes)) and the group's `chat_context` ([Group Metadata Injection](#group-metadata-injection)) |

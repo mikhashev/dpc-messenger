@@ -12,6 +12,7 @@ receives live, and one it replays from its own file.
 
 import json
 import logging
+import os
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -29,6 +30,14 @@ MAX_REACTIONS_PER_USER = 3
 MAX_EMOJI_CHARS = 32
 MAX_EDIT_CHARS = 65536
 MAX_ID_CHARS = 128
+MAX_SIGNATURE_CHARS = 2048
+# An index past what a JavaScript number holds exactly is no index
+MAX_INDEX = 2 ** 53 - 1
+# Reactions of one actor to records this node does not hold. Some are honest, an event can come
+# before its record; without a bound a member could fill the store with made-up ids.
+MAX_UNHELD_REACTIONS = 500
+# The file is rewritten to the winning events at load when it holds this many superseded ones
+COMPACT_AFTER = 1000
 # A timestamp ahead of the clock would win every later tie for good.
 MAX_CLOCK_SKEW = timedelta(minutes=5)
 
@@ -41,6 +50,9 @@ STALE = "stale"
 VERIFIED = "verified"
 UNVERIFIED = "unverified"
 REJECTED = "rejected"
+
+SIGNATURE_FIELDS = {"event_hash": MAX_ID_CHARS, "signature": MAX_SIGNATURE_CHARS,
+                    "event_preimage_version": MAX_ID_CHARS}
 
 
 class EventRefused(ValueError):
@@ -87,7 +99,7 @@ def clean_data(event_type: str, data: Any, target_message_id: str) -> Dict[str, 
         return {"emojis": cleaned}
     if event_type == READ:
         index = data.get("up_to_msg_index")
-        if isinstance(index, bool) or not isinstance(index, int) or index < 0:
+        if isinstance(index, bool) or not isinstance(index, int) or not 0 <= index <= MAX_INDEX:
             raise EventRefused("a read mark carries a whole msg_index")
         cleaned: Dict[str, Any] = {"up_to_msg_index": index}
         # The record's id where the writer had one: an index is each node's own count of a direct chat
@@ -192,7 +204,7 @@ def event_verdict(event: Dict[str, Any]) -> str:
 
 
 def check_shape(event: Any, conversation_id: str) -> Dict[str, Any]:
-    """The event with its payload cleaned, or EventRefused. Authority is `apply`'s."""
+    """The event's own fields with its payload cleaned, or EventRefused. Authority is `apply`'s."""
     if not isinstance(event, dict):
         raise EventRefused("event is not an object")
     if event.get("conversation_id") != conversation_id:
@@ -212,9 +224,22 @@ def check_shape(event: Any, conversation_id: str) -> Dict[str, Any]:
         raise EventRefused("event has no timestamp")
     if moment > datetime.now(timezone.utc) + MAX_CLOCK_SKEW:
         raise EventRefused("event is dated in the future")
-    cleaned = dict(event)
-    cleaned["target_message_id"] = target
-    cleaned["data"] = clean_data(event_type, event.get("data"), target)
+    cleaned = {
+        "event_id": event["event_id"],
+        "conversation_id": conversation_id,
+        "event_type": event_type,
+        "target_message_id": target,
+        "actor_node_id": event["actor_node_id"],
+        "timestamp": event["timestamp"],
+        "data": clean_data(event_type, event.get("data"), target),
+    }
+    for field, longest in SIGNATURE_FIELDS.items():
+        value = event.get(field)
+        if value is None:
+            continue
+        if not isinstance(value, str) or len(value) > longest:
+            raise EventRefused("event has a malformed signature")
+        cleaned[field] = value
     return cleaned
 
 
@@ -234,7 +259,8 @@ class EventStore:
     def __init__(self, conversation_id: str, directory: Optional[Path] = None):
         self.conversation_id = conversation_id
         self._file = Path(directory) / EVENTS_FILE if directory else None
-        self._seen: set = set()
+        # actor -> the records it reacted to that this node did not hold then
+        self._unheld: Dict[str, set] = {}
         # key -> the winning event
         self._reactions: Dict[Tuple[str, str], Dict[str, Any]] = {}
         self._reads: Dict[str, Dict[str, Any]] = {}
@@ -253,32 +279,60 @@ class EventStore:
         for line in lines:
             try:
                 self._index(json.loads(line))
-            except (ValueError, KeyError):
+            except (ValueError, KeyError, TypeError):
                 logger.warning("Skipped an unreadable line in %s", self._file)
+        winners = self.all_events()
+        if len(lines) - len(winners) >= COMPACT_AFTER:
+            self._rewrite(winners)
 
-    def _index(self, event: Dict[str, Any]) -> bool:
-        """Lay one event over the state; False when a newer one already holds its key."""
-        if event["event_id"] in self._seen:
-            return False
+    def _rewrite(self, winners: List[Dict[str, Any]]) -> None:
+        """Keep only the events that still count; the old file stays when the new one cannot be written."""
+        fresh = self._file.with_suffix(".tmp")
+        try:
+            fresh.write_text("".join(self._line(e) for e in winners), encoding="utf-8")
+            os.replace(fresh, self._file)
+        except OSError as e:
+            logger.error("Could not rewrite %s: %s", self._file, e)
+
+    @staticmethod
+    def _line(event: Dict[str, Any]) -> str:
+        return json.dumps(event, ensure_ascii=False, sort_keys=True) + "\n"
+
+    def _index(self, event: Dict[str, Any]) -> str:
+        """Lay one event over the state: STALE when a newer one already holds its key."""
         kind, actor, target = event["event_type"], event["actor_node_id"], event["target_message_id"]
         if kind == REACTION:
             table, key = self._reactions, (actor, target)
         elif kind == READ:
             table, key = self._reads, actor
-            held = table.get(key)
-            # A read position only moves forward, whatever the clock says
-            if held and held["data"]["up_to_msg_index"] >= event["data"]["up_to_msg_index"]:
-                self._seen.add(event["event_id"])
-                return False
         elif kind == EDIT:
             table, key = self._edits, target
         else:
             table, key = self._deleted, target
-        self._seen.add(event["event_id"])
-        if not _newer(event, table.get(key)):
-            return False
+        held = table.get(key)
+        if held is not None:
+            if held["event_id"] == event["event_id"]:
+                return DUPLICATE
+            if kind == READ:
+                # A read position only moves forward, whatever the clock says
+                newer = event["data"]["up_to_msg_index"] > held["data"]["up_to_msg_index"]
+            else:
+                newer = _newer(event, held)
+            if not newer:
+                return STALE
         table[key] = event
-        return True
+        return APPLIED
+
+    def _admit_unheld(self, actor: str, target: str, author_of: Callable[[str], Optional[str]]) -> None:
+        """Count a reaction to a record not held here, or refuse it past the actor's bound."""
+        waiting = self._unheld.setdefault(actor, set())
+        if target in waiting:
+            return
+        if len(waiting) >= MAX_UNHELD_REACTIONS:
+            waiting = self._unheld[actor] = {t for t in waiting if author_of(t) is None}
+            if len(waiting) >= MAX_UNHELD_REACTIONS:
+                raise EventRefused("too many reactions to messages not held here")
+        waiting.add(target)
 
     def apply(
         self,
@@ -307,12 +361,12 @@ class EventStore:
                 raise EventRefused("only the author edits a message")
             if kind == DELETE and actor != author and not can_moderate(actor):
                 raise EventRefused("only the author or the group's creator deletes a message")
-        if event["event_id"] in self._seen:
-            return DUPLICATE
-        if not self._index(event):
-            return STALE
-        self._persist(event)
-        return APPLIED
+        if kind == REACTION and author_of(target) is None:
+            self._admit_unheld(actor, target, author_of)
+        outcome = self._index(event)
+        if outcome == APPLIED:
+            self._persist(event)
+        return outcome
 
     def _persist(self, event: Dict[str, Any]) -> None:
         if not self._file:
@@ -320,7 +374,7 @@ class EventStore:
         try:
             self._file.parent.mkdir(parents=True, exist_ok=True)
             with open(self._file, "a", encoding="utf-8") as f:
-                f.write(json.dumps(event, ensure_ascii=False, sort_keys=True) + "\n")
+                f.write(self._line(event))
         except OSError as e:
             logger.error("Could not append to %s: %s", self._file, e)
 

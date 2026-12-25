@@ -105,10 +105,40 @@ def taken_in(group: Any, node_id: str, agent_id: str, alias: str) -> Optional[st
                 return f"the agent {name}"
     for nid, profiles in (getattr(group, "agent_profiles", None) or {}).items():
         for aid, mark in profiles.items():
-            if (nid, aid) != (node_id, agent_id) and key in {str(a).casefold() for a in (mark or {}).get("aliases", [])}:
+            if (nid, aid) != (node_id, agent_id) and key in {str(a).casefold() for a in (mark or {}).get("aliases") or []}:
                 name = ((getattr(group, "agent_names", None) or {}).get(nid) or {}).get(aid, aid)
                 return f"an alias of {name}"
     return None
+
+
+def clean_marks(profiles: Any, agents: Any) -> Dict[str, Dict[str, Dict[str, Any]]]:
+    """The marks of a group record in their one shape, for the agents that record registers.
+
+    A record comes from a peer: a mark that is not one, or stands for no registered agent, is left out, and
+    aliases that `clean_aliases` refuses are left out with the mark kept.
+    """
+    if not isinstance(profiles, dict) or not isinstance(agents, dict):
+        return {}
+    kept: Dict[str, Dict[str, Dict[str, Any]]] = {}
+    for node_id, registered in agents.items():
+        marks = profiles.get(node_id)
+        if not isinstance(marks, dict) or not isinstance(registered, (list, tuple)):
+            continue
+        slot: Dict[str, Dict[str, Any]] = {}
+        for agent_id in registered:
+            mark = marks.get(agent_id) if isinstance(agent_id, str) else None
+            if not isinstance(mark, dict):
+                continue
+            slot[agent_id] = {"kind": "agent", "dm": mark.get("dm") is True}
+            try:
+                aliases = clean_aliases(mark.get("aliases"))
+            except ValueError:
+                aliases = []
+            if aliases:
+                slot[agent_id]["aliases"] = aliases
+        if slot:
+            kept[node_id] = slot
+    return kept
 
 
 def profile_of(agent_id: str) -> Dict[str, Any]:

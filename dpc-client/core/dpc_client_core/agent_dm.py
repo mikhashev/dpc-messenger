@@ -29,6 +29,17 @@ MAX_TEXT_CHARS = 20000
 NOT_AVAILABLE = "not_available"
 FAILED = "failed"
 
+# The source of a turn a peer's direct message starts, and the start of its conversation's id
+PEER_DM_SOURCE = "peer_dm"
+ASKER_PREFIX = "peerdm-"
+
+# What one node may ask of this node's agents: turns not finished yet, and turns started in an hour
+MAX_OPEN_TURNS = 3
+MAX_TURNS_PER_HOUR = 30
+
+# Questions of one conversation that still wait for an answer; the oldest gives way
+MAX_WAITING = 50
+
 _ID = re.compile(r"^[A-Za-z0-9_-]{1,80}$")
 
 
@@ -47,7 +58,12 @@ def asker_conversation_id(asker_node_id: str) -> str:
     """The conversation the agent's own history keeps with one asking node."""
     if not is_id(asker_node_id):
         raise ValueError("not a node id")
-    return f"peerdm-{asker_node_id}"
+    return f"{ASKER_PREFIX}{asker_node_id}"
+
+
+def is_asker_conversation(value: Any) -> bool:
+    """Whether a conversation is an agent's own with one asking node."""
+    return isinstance(value, str) and value.startswith(ASKER_PREFIX)
 
 
 def _path() -> Path:
@@ -62,27 +78,58 @@ def _load() -> Dict[str, Dict[str, Any]]:
     return data if isinstance(data, dict) else {}
 
 
+def _save(data: Dict[str, Dict[str, Any]]) -> None:
+    path = _path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, indent=2, sort_keys=True), encoding="utf-8")
+
+
 def note(node_id: str, agent_id: str, name: str = "") -> str:
     """Remember a conversation with another node's agent, so the sidebar lists it after a restart."""
     cid = conversation_id(node_id, agent_id)
     data = _load()
-    entry = {"node_id": node_id, "agent_id": agent_id, "name": (name or data.get(cid, {}).get("name") or agent_id)[:80]}
-    if data.get(cid) != entry:
+    held = data.get(cid) or {}
+    entry = {**held, "node_id": node_id, "agent_id": agent_id, "name": (name or held.get("name") or agent_id)[:80]}
+    if held != entry:
         data[cid] = entry
-        path = _path()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(data, indent=2, sort_keys=True), encoding="utf-8")
+        _save(data)
     return cid
+
+
+def ask(node_id: str, agent_id: str, message_id: str, name: str = "") -> str:
+    """Remember a question before it is sent, so its answer is known when it comes, also after a restart."""
+    cid = note(node_id, agent_id, name)
+    data = _load()
+    data[cid]["waiting"] = [*_waiting(data[cid]), message_id][-MAX_WAITING:]
+    _save(data)
+    return cid
+
+
+def _waiting(entry: Dict[str, Any]) -> List[str]:
+    value = entry.get("waiting")
+    return value if isinstance(value, list) else []
+
+
+def answered(cid: str, message_id: Optional[str]) -> bool:
+    """Whether `message_id` waited for an answer in that conversation; it waits no more."""
+    data = _load()
+    entry = data.get(cid)
+    if not entry or not message_id or message_id not in _waiting(entry):
+        return False
+    entry["waiting"] = [m for m in _waiting(entry) if m != message_id]
+    _save(data)
+    return True
 
 
 def forget(cid: str) -> None:
     data = _load()
     if data.pop(cid, None) is not None:
-        _path().write_text(json.dumps(data, indent=2, sort_keys=True), encoding="utf-8")
+        _save(data)
 
 
 def listing() -> List[Dict[str, Any]]:
-    return [{"conversation_id": cid, **entry} for cid, entry in sorted(_load().items())]
+    return [{"conversation_id": cid, **{k: v for k, v in entry.items() if k != "waiting"}}
+            for cid, entry in sorted(_load().items())]
 
 
 def refusal_for(agent_id: Any, registry_has: bool, dm_available: bool) -> Optional[str]:

@@ -90,6 +90,7 @@ class KnowledgeService:
         broadcast_to_group: Callable,
         compute_context_hash: Callable,
         history_requests=None,
+        username_taken_by: Optional[Callable[[str], Optional[str]]] = None,
     ):
         # Owned state
         self.pcm_core = pcm_core
@@ -125,6 +126,8 @@ class KnowledgeService:
         # only merged if it answers one of them, so a vote that asks for the
         # records it is missing has to announce the request through it.
         self.history_requests = history_requests
+        # CoreService.username_taken_by: which known peer holds a username
+        self._username_taken_by = username_taken_by or (lambda username: None)
 
         # proposal_id -> a vote that could not be cast because this history
         # does not hold the messages the proposal was extracted from, plus the
@@ -244,7 +247,7 @@ class KnowledgeService:
             from dpc_protocol.pcm_core import PersonalContext
             from datetime import datetime, timezone
 
-            from dpc_protocol.username import normalize_username, username_error
+            from dpc_protocol.username import username_error
 
             current = self.pcm_core.load_context()
             if isinstance(current, dict):
@@ -255,7 +258,7 @@ class KnowledgeService:
                 error = username_error(wanted)
                 if error:
                     return {"status": "error", "code": "USERNAME_INVALID", "message": error}
-                if self.username_taken_by(wanted):
+                if self._username_taken_by(wanted):
                     return {"status": "error", "code": "USERNAME_OCCUPIED",
                             "message": "This username is taken by a peer of this node"}
                 # Typed case is kept, the leading @ is not part of a username
@@ -273,11 +276,7 @@ class KnowledgeService:
 
             if hasattr(self, 'p2p_manager') and self.p2p_manager:
                 self.p2p_manager.local_context = current
-                if current.profile and current.profile.name:
-                    self.p2p_manager.set_display_name(current.profile.name)
-                    self.p2p_manager.set_username(getattr(current.profile, "username", "") or None)
-                    logger.info("Notifying connected peers of name change")
-                    await self._notify_peers_of_name_change(current.profile.name)
+                await self._announce_profile_names(current.profile)
 
             new_context_hash = self._compute_context_hash()
             await self.local_api.broadcast_event("personal_context_updated", {
@@ -302,10 +301,7 @@ class KnowledgeService:
 
             if hasattr(self, 'p2p_manager') and self.p2p_manager:
                 self.p2p_manager.local_context = context
-                if context.profile and context.profile.name:
-                    self.p2p_manager.set_display_name(context.profile.name)
-                    logger.info("Notifying connected peers of name change")
-                    await self._notify_peers_of_name_change(context.profile.name)
+                await self._announce_profile_names(context.profile)
 
             await self.local_api.broadcast_event("personal_context_reloaded", {
                 "context": asdict(context)
@@ -320,7 +316,23 @@ class KnowledgeService:
             logger.error("Error reloading personal context: %s", e, exc_info=True)
             return {"status": "error", "message": str(e)}
 
-    async def _notify_peers_of_name_change(self, new_name: str):
+    async def _announce_profile_names(self, profile) -> None:
+        """Take the profile's display name and username into use and tell the connected peers.
+
+        A profile may hold a username and no name: each is announced whether or not the other is set.
+        """
+        if not profile:
+            return
+        username = getattr(profile, "username", "") or None
+        username_changed = username != getattr(self.p2p_manager, "username", None)
+        self.p2p_manager.set_username(username)
+        if profile.name:
+            self.p2p_manager.set_display_name(profile.name)
+        if profile.name or username_changed:
+            logger.info("Notifying connected peers of name change")
+            await self._notify_peers_of_name_change(profile.name or None)
+
+    async def _notify_peers_of_name_change(self, new_name: Optional[str]):
         """Notify all connected peers of name change via HELLO message."""
         from dpc_protocol.protocol import create_hello_message
 

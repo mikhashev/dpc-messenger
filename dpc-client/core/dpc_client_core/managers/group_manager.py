@@ -19,6 +19,7 @@ from dataclasses import dataclass, asdict, field
 
 from dpc_client_core import conversation_paths
 from dpc_client_core.action_ledger import record_and_log
+from dpc_client_core.agent_profiles import clean_marks
 from dpc_client_core.conversation_monitor import BOUNDARY_CLOCK_SKEW, parse_moment
 
 logger = logging.getLogger(__name__)
@@ -125,7 +126,7 @@ class GroupMetadata:
             members=data.get("members", []),
             agents=data.get("agents", {}),
             agent_names=data.get("agent_names", {}),
-            agent_profiles=data.get("agent_profiles", {}),
+            agent_profiles=clean_marks(data.get("agent_profiles"), data.get("agents")),
             version=data.get("version", 1),
             is_discord_bridge=data.get("is_discord_bridge", False),
             reasoning_effort=data.get("reasoning_effort"),
@@ -1060,6 +1061,38 @@ class GroupManager:
         )
         remote.members = list(local.members)
 
+    def _name_from_its_owner(self, local: Optional[GroupMetadata], remote: GroupMetadata,
+                             sender_node_id: Optional[str]) -> None:
+        """Keep our `name` unless the record comes from the creator, who alone renames
+        (`update_group_name`); from anybody else the rest of the record goes on without it."""
+        if local is None or remote.name == local.name:
+            return
+        if sender_node_id and sender_node_id == local.created_by:
+            return
+        logger.warning(
+            "Not renaming %s as %s asks: only the creator %s renames a group",
+            remote.group_id, sender_node_id or "an unnamed sender", local.created_by or "(none)",
+        )
+        remote.name = local.name
+
+    def _agent_marks_from_their_owners(self, local: Optional[GroupMetadata], remote: GroupMetadata,
+                                       sender_node_id: Optional[str]) -> None:
+        """Take a node's `agent_profiles` slot from that node alone.
+
+        Another node's copy of a slot is used only where we hold none, so a mark still
+        reaches a member with no direct link to the agent's node; our own slot is never
+        taken from a peer.
+        """
+        if local is None:
+            return
+        slots = dict(local.agent_profiles)
+        if sender_node_id and sender_node_id != self.node_id:
+            slots.pop(sender_node_id, None)
+        for node_id, slot in remote.agent_profiles.items():
+            if node_id != self.node_id and node_id not in slots:
+                slots[node_id] = slot
+        remote.agent_profiles = clean_marks(slots, remote.agents)
+
     def apply_sync(
         self, remote_group: Dict[str, Any], sender_node_id: Optional[str] = None,
     ) -> Optional[GroupMetadata]:
@@ -1071,10 +1104,10 @@ class GroupManager:
 
         Before that: a record for a group not held here is refused when it
         names a creator other than its sender, a record naming another creator
-        than the pinned one is refused whole, and `members` is taken only from
-        the creator. At equal
-        versions a roster the creator sends wins outright, so its copy and a
-        member's cannot stay split by the hash.
+        than the pinned one is refused whole, `members` and `name` are taken
+        only from the creator, and a node's `agent_profiles` only from that
+        node. At equal versions a roster or a name the creator sends wins
+        outright, so its copy and a member's cannot stay split by the hash.
 
         Args:
             remote_group: Group metadata dict from remote peer
@@ -1100,6 +1133,8 @@ class GroupManager:
         if not self._creator_pin_holds(local, remote, sender_node_id):
             return None
         self._roster_from_its_owner(local, remote, sender_node_id)
+        self._name_from_its_owner(local, remote, sender_node_id)
+        self._agent_marks_from_their_owners(local, remote, sender_node_id)
         # Not an arrow. What a sync does here is discard the value it carried and
         # keep the local one, so a transition would name a state the room never
         # entered — the first version of this line did exactly that, and its own
@@ -1119,19 +1154,21 @@ class GroupManager:
         self._marker_survives_sync(local, remote, sender_node_id)
         if local and local.version > remote.version:
             if (sender_node_id and sender_node_id == local.created_by
-                    and sorted(remote.members) != sorted(local.members)):
-                # The creator is the only node that changes `members`, so its
-                # copy holds the newest roster whatever its version says. A
+                    and (sorted(remote.members) != sorted(local.members)
+                         or remote.name != local.name)):
+                # The creator is the only node that changes `members` and `name`,
+                # so its copy holds the newest of both whatever its version says. A
                 # member's copy can outrun it on other fields — a removed node's
                 # own agents change, carried by a third member, did exactly that
                 # in Ark's three-hop case — and the version rule alone would then
-                # keep the removed node here. Only `members` is taken; the rest
+                # keep the removed node here. Only these two are taken; the rest
                 # of our newer copy stays, and the bump carries the result on.
                 local.members = list(remote.members)
+                local.name = remote.name
                 local.version += 1
                 self._save_group(local.group_id)
                 logger.info(
-                    "Applied the creator's roster for %s from an older record "
+                    "Applied the creator's roster and name for %s from an older record "
                     "(remote v%d < local v%d, bumped to v%d)",
                     local.group_id, remote.version, local.version - 1, local.version,
                 )
@@ -1147,18 +1184,19 @@ class GroupManager:
             remote_hash = self._content_hash(remote)
             if local_hash == remote_hash:
                 return None
-            creators_roster = (
+            creators_own = (
                 bool(sender_node_id) and sender_node_id == local.created_by
-                and sorted(remote.members) != sorted(local.members)
+                and (sorted(remote.members) != sorted(local.members)
+                     or remote.name != local.name)
             )
-            if creators_roster or remote_hash > local_hash:
+            if creators_own or remote_hash > local_hash:
                 remote.version += 1
                 self._groups[remote.group_id] = remote
                 self._save_group(remote.group_id)
                 logger.info(
                     "Applied GROUP_SYNC tie-break for %s (v%d, %s, bumped to v%d)",
                     remote.group_id, local.version,
-                    "the creator's roster wins" if creators_roster else "remote hash wins",
+                    "the creator's roster or name wins" if creators_own else "remote hash wins",
                     remote.version,
                 )
                 return remote

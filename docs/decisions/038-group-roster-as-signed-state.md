@@ -461,6 +461,26 @@ quorum check — a New Session proposal naming its own participants, and
 group, not the survival of its data. This is inferred from reading the code,
 not measured.
 
+## Amendment 2026-12-25 — the name is the creator's too
+
+Mike's call, 2026-12-25: the creator may rename a group, and a receiver checks
+it. The first version of the rename asked for the creator only in the local
+command, so a member could rename the group for everybody with one
+`GROUP_SYNC` at a higher version.
+
+- `name` follows the roster's rule: it is taken only from the creator, the
+  transport sender; from anybody else the record goes on with our name.
+- The creator's name wins at an equal version, and from an older record, for
+  the reason given for `members`: nobody else changes it, so the creator's copy
+  is the newest whatever its version says.
+- `agent_profiles`, the marks of a node's agents, are that node's: a slot is
+  taken from its own node, from another member only where none is held here, and
+  never for this node's own slot.
+- `topic` keeps its old rule: it rides the version.
+
+The record is still unsigned, so a name cannot reach a member through another
+member. A member that was away learns it from the creator at the next connect.
+
 ## Authors
 
 - **Mike** — Decision, requirement ("only the creator manages nodes; nodes add

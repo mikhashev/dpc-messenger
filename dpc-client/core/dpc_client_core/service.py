@@ -1667,6 +1667,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                 broadcast_to_group=self._broadcast_to_group,
                 compute_context_hash=self._compute_context_hash,
                 history_requests=self.history_requests,
+                username_taken_by=self.username_taken_by,
             )
         except Exception as e:
             logger.error(
@@ -5108,9 +5109,12 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         return None
 
     def set_peer_username(self, node_id: str, username: Optional[str]) -> None:
-        """Record the username a peer announced; an invalid or already taken one is dropped."""
-        from dpc_protocol.username import username_error
-        if username_error(username) or (username and self.username_taken_by(username, node_id)):
+        """Record the username a peer announced; an invalid one, one another peer holds and this
+        node's own are dropped."""
+        from dpc_protocol.username import normalize_username, username_error
+        own = normalize_username(getattr(getattr(self, "p2p_manager", None), "username", None))
+        if username_error(username) or (own and normalize_username(username) == own) \
+                or (username and self.username_taken_by(username, node_id)):
             username = None
         self.set_peer_metadata(node_id, username=username or None)
 
@@ -9139,7 +9143,10 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                 if _aid.startswith(EXTERNAL_AGENT_PREFIX):
                     agent_names[_aid] = _aid[len(EXTERNAL_AGENT_PREFIX):]
             joining = self.group_manager.get_group(group_id)
-            for aid in (agent_ids or []):
+            # Only an agent that joins now is checked: a conflict of one already in the room
+            # must not keep the owner from taking another agent, or that one, out
+            in_the_room = set(joining.agents.get(self.p2p_manager.node_id) or []) if joining else set()
+            for aid in [a for a in (agent_ids or []) if a not in in_the_room]:
                 for alias in agent_profiles.aliases_of(aid):
                     taken = agent_profiles.taken_in(joining, self.p2p_manager.node_id, aid, alias) if joining else None
                     if taken:
@@ -12373,12 +12380,18 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         payload = {"agent_id": agent_id, "text": text, "message_id": message_id}
         if reply_to:
             payload["reply_to_message_id"] = reply_to
+        conversation_id = agent_dm.conversation_id(node_id, agent_id)
+        known = any(entry["conversation_id"] == conversation_id for entry in agent_dm.listing())
+        # Before the send: a refusal can come back while the send is still being awaited
+        agent_dm.ask(node_id, agent_id, message_id, agent_name)
         try:
             await self.p2p_manager.send_message_to_peer(node_id, {"command": "AGENT_DM", "payload": payload})
         except Exception as e:
+            agent_dm.answered(conversation_id, message_id)
+            if not known:
+                agent_dm.forget(conversation_id)
             return {"status": "error", "message": f"The node is not reachable: {e}"}
 
-        conversation_id = agent_dm.note(node_id, agent_id, agent_name)
         monitor = self._get_or_create_conversation_monitor(conversation_id)
         from .conversation_monitor import Message as ConvMessage
         await monitor.on_message(ConvMessage(

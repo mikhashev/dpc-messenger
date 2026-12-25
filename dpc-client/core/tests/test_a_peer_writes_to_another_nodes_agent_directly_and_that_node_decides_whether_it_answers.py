@@ -3,12 +3,14 @@
 The agent's owner turns direct messages on per agent (off by default). A request for an agent that is absent,
 an external agent, or one that takes none gets the same one word, so asking cannot map a node's agents. The
 turn runs with no owner door and a foreign asker (ADR-053), the answer goes to the asker alone, and a blocked
-node, a repeated id and an oversized text run nothing.
+node, a repeated id and an oversized text run nothing. A node asks only an agent it shares a group with, and
+only so much at a time; one question takes one answer.
 
 The agent is a stub; the handlers, the module and `CoreService.send_agent_dm` are real.
 """
 
 import asyncio
+import types
 
 import pytest
 
@@ -89,8 +91,19 @@ class _Monitor:
         return len(self.messages) - 1
 
 
+class _Groups:
+    """One room: this node with two agents in it, and the asker."""
+
+    def __init__(self, members=(ME, PEER), agents=("agent_001", "agent_002", "agent_999", "ext:CC")):
+        self.room = types.SimpleNamespace(members=list(members), agents={ME: list(agents)})
+
+    def get_groups_for_peer(self, node_id):
+        return [self.room] if node_id in self.room.members else []
+
+
 class _Service:
-    def __init__(self, manager=None, blocked=()):
+    def __init__(self, manager=None, blocked=(), groups=None):
+        self.group_manager = groups or _Groups()
         self.local_api = _Api()
         self.p2p_manager = _P2P()
         self.firewall = _Firewall(blocked)
@@ -217,7 +230,7 @@ async def test_an_answer_is_kept_only_in_a_conversation_this_node_opened(home):
     await handler.handle(PEER, reply)
     assert service.monitors == {} and service.local_api.events == []  # nothing was asked
 
-    cid = agent_dm.note(PEER, "agent_001", "Ark")
+    cid = agent_dm.ask(PEER, "agent_001", "q" * 8, "Ark")
     await handler.handle(OTHER, {**reply, "message_id": "s" * 8})  # another node cannot answer for it
     assert service.monitors == {}
 
@@ -228,11 +241,107 @@ async def test_an_answer_is_kept_only_in_a_conversation_this_node_opened(home):
     (event,) = [e for e in service.local_api.events if e[0] == "agent_dm_message"]
     assert event[1]["conversation_id"] == cid and event[1]["agent_id"] == "agent_001"
 
+    # the question has its answer: a second one, another id or none, is dropped
+    for extra in ({"message_id": "t" * 8}, {"message_id": "u" * 8, "in_reply_to": "z" * 8},
+                  {"message_id": "v" * 8, "in_reply_to": None}, {"message_id": "w" * 8, "error": "failed"}):
+        await handler.handle(PEER, {**reply, **extra})
+    assert len(service.monitors[cid].messages) == 1 and len(service.local_api.events) == 1
+    assert "waiting" not in agent_dm.listing()[0]
+
+
+@pytest.mark.asyncio
+async def test_a_node_asks_only_an_agent_registered_in_a_group_both_are_in(home):
+    agent_profiles.set_dm_available("agent_001", True)
+    for groups in (_Groups(members=(ME, OTHER)), _Groups(agents=("agent_002",)), _Groups(agents=())):
+        service = _Service(groups=groups)
+        await AgentDmHandler(service).handle(PEER, ask())
+        await settle()
+        assert service.manager.calls == [] and service.local_api.events == []
+        assert [r["error"] for r in replies(service)] == [agent_dm.NOT_AVAILABLE]
+
+
+@pytest.mark.asyncio
+async def test_a_node_has_a_few_turns_at_once_and_so_many_an_hour_and_another_node_its_own(home, monkeypatch):
+    agent_profiles.set_dm_available("agent_001", True)
+    monkeypatch.setattr(agent_dm, "MAX_TURNS_PER_HOUR", 5)
+    clock = types.SimpleNamespace(now=1000.0)
+    monkeypatch.setattr("dpc_client_core.message_handlers.agent_dm_handler.time",
+                        types.SimpleNamespace(monotonic=lambda: clock.now, time_ns=lambda: 1))
+    gate = asyncio.Event()
+
+    class _Slow(_Manager):
+        async def process_message(self, **kwargs):
+            self.calls.append(kwargs)
+            await gate.wait()
+            return "done"
+
+    service = _Service(manager=_Slow(), groups=_Groups(members=(ME, PEER, OTHER)))
+    handler = AgentDmHandler(service)
+    count = iter(range(1000))
+
+    async def send(node, times):
+        for _ in range(times):
+            await handler.handle(node, ask(message_id=f"{next(count):016x}"))
+        for _ in range(10):
+            await asyncio.sleep(0)
+
+    await send(PEER, 10)
+    assert len(service.manager.calls) == agent_dm.MAX_OPEN_TURNS
+    assert [r["error"] for r in replies(service)] == [agent_dm.FAILED] * 7
+    await send(OTHER, 1)
+    assert len(service.manager.calls) == agent_dm.MAX_OPEN_TURNS + 1
+
+    gate.set()
+    await settle()
+    await send(PEER, 10)  # the first three ended: two more fit in the hour
+    assert sum(c["sender_node_id"] == PEER for c in service.manager.calls) == 5
+
+    clock.now += 3599
+    await send(PEER, 1)
+    assert sum(c["sender_node_id"] == PEER for c in service.manager.calls) == 5
+    clock.now += 1
+    await send(PEER, 1)
+    assert sum(c["sender_node_id"] == PEER for c in service.manager.calls) == 6
+    await settle()
+
+
+@pytest.mark.asyncio
+async def test_a_question_that_could_not_be_sent_waits_for_nothing_and_leaves_no_conversation(home):
+    service = _Service()
+
+    async def fail(node_id, message):
+        raise ConnectionError("gone")
+
+    service.p2p_manager.send_message_to_peer = fail
+    assert (await CoreService.send_agent_dm(service, PEER, "agent_001", "hello"))["status"] == "error"
+    assert agent_dm.listing() == [] and service.monitors == {}
+
+    cid = agent_dm.ask(PEER, "agent_001", "earlier1", "Ark")  # an open conversation stays
+    assert (await CoreService.send_agent_dm(service, PEER, "agent_001", "hello"))["status"] == "error"
+    assert [e["conversation_id"] for e in agent_dm.listing()] == [cid]
+    assert agent_dm.answered(cid, "earlier1") and not agent_dm.answered(cid, "earlier1")
+
+
+@pytest.mark.asyncio
+async def test_an_answer_that_overtakes_the_end_of_the_send_is_kept(home):
+    service = _Service()
+    handler = AgentDmReplyHandler(service)
+
+    async def answered_at_once(node_id, message):
+        asked = message["payload"]
+        await handler.handle(node_id, {"agent_id": asked["agent_id"], "in_reply_to": asked["message_id"],
+                                       "error": agent_dm.FAILED})
+
+    service.p2p_manager.send_message_to_peer = answered_at_once
+    assert (await CoreService.send_agent_dm(service, PEER, "agent_001", "hello"))["status"] == "success"
+    assert [name for name, _ in service.local_api.events] == ["agent_dm_refused"]
+
 
 @pytest.mark.asyncio
 async def test_a_refusal_is_told_to_the_ui_as_one_of_two_words_whatever_the_peer_wrote(home):
     service = _Service()
-    cid = agent_dm.note(PEER, "agent_001")
+    cid = agent_dm.ask(PEER, "agent_001", "q" * 8)
+    agent_dm.ask(PEER, "agent_001", "p" * 8)
     handler = AgentDmReplyHandler(service)
 
     await handler.handle(PEER, {"agent_id": "agent_001", "in_reply_to": "q" * 8, "error": agent_dm.NOT_AVAILABLE})
