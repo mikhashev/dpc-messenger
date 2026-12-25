@@ -402,6 +402,14 @@ If you cannot meet this, stop here: the steps below will not produce a working s
    - The `Host` header must be `127.0.0.1:9997` or `localhost:9997`. A tool inside Docker
      that reaches the gateway as `host.docker.internal` is answered `400 invalid_host`.
 
+### An agent in a group chat, and files
+
+A backend without a window can also take part in a group chat through an external agent, and
+receive files. Each takes one step that the window would otherwise do for you: registering the
+agent's tag, and answering a file offer within its 120 seconds or allowing the sender in advance.
+The scripts and the rule are in
+[A node without a window](./docs/agent/EXTERNAL_HARNESS_INTEGRATION_GUIDE.md#a-node-without-a-window).
+
 ### What crosses the peer route, and what does not
 
 - **Crosses:** streaming, tools, images, reasoning effort, the usage rows and, on the
