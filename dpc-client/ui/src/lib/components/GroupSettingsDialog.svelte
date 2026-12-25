@@ -917,9 +917,6 @@
     color: #6c7086;
     font-style: italic;
   }
-  .section > p.toggle-hint {
-    margin: 0.4rem 0 0;
-  }
   .agent-provider-hint {
     font-size: 0.8em;
     color: #888;
