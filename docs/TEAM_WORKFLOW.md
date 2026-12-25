@@ -139,12 +139,14 @@ nothing in the group.
 
 You can change that in two ways:
 
-- **Group Settings → Audience → Private.** The simple way: your agents work in this group as if you
-  were alone. Everything they remember and every folder they can open may then show up in an answer
+- **Group Settings → Audience → Private.** The simple way: your agents get their memory and folders
+  in this group as if you were alone. Everything they remember and every folder they can open may then show up in an answer
   that everybody reads. Do it with an agent made for this project, which has only the project's
-  folders and none of your own data.
-- **Open one part for one circle of people**, for example only the indexed folders for `colleagues`.
-  This is not in the window yet; it is written in `privacy_rules.json`, as described in
+  folders and none of your own data. Some things stay closed even then, because they follow who is in
+  the group and not this setting: the browser does not use the sites you are signed in to, and in your
+  music library and ComfyUI queue an agent sees only what it made in this chat.
+- **Open one part for one circle of people**, for example only the project folders for `colleagues`.
+  That opens every folder in the agent's extended paths, with or without **Index**. This is not in the window yet; it is written in `privacy_rules.json`, as described in
   [CONFIGURATION.md](CONFIGURATION.md#a-node-groups-rights-over-the-agents-memory-and-skills-adr-049).
 
 **By members**, the default, applies the rule above; **Shared** applies it even when all computers in
