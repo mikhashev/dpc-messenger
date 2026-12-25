@@ -12,6 +12,7 @@
   import ProviderRetryBanner from '$lib/components/ProviderRetryBanner.svelte';
   import IntegrityWarningBanner from '$lib/components/IntegrityWarningBanner.svelte';
   import AgentTaskBoard from '$lib/components/AgentTaskBoard.svelte';
+  import { fitChatPanelHeight } from '$lib/utils/chatPanelHeight';
   import { votingConversationId, knowledgeVoteStatus } from '$lib/services/knowledge';
   import {
     connectionStatus,
@@ -593,7 +594,7 @@
   function startResize(e: MouseEvent) {
     isResizing = true;
     resizeStartY = e.clientY;
-    resizeStartHeight = chatPanelHeight;
+    resizeStartHeight = fitChatPanelHeight(chatPanelHeight, window.innerHeight);
     e.preventDefault();
     document.body.classList.add('resizing');
     document.addEventListener('mousemove', handleResize);
@@ -602,7 +603,7 @@
 
   function handleResize(e: MouseEvent) {
     if (!isResizing) return;
-    chatPanelHeight = Math.max(300, resizeStartHeight + (e.clientY - resizeStartY));
+    chatPanelHeight = fitChatPanelHeight(resizeStartHeight + (e.clientY - resizeStartY), window.innerHeight);
   }
 
   function stopResize() {

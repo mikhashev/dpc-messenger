@@ -47,6 +47,7 @@
   import NewGroupDialog from "$lib/components/NewGroupDialog.svelte";
   import GroupSettingsDialog from "$lib/components/GroupSettingsDialog.svelte";
   import { logAction } from "$lib/utils/actionLog";
+  import { fitChatPanelHeight, parseChatPanelHeight } from "$lib/utils/chatPanelHeight";
   import ShellApprovalDialog from "$lib/components/ShellApprovalDialog.svelte";
   import ChatPanel from "$lib/panels/ChatPanel.svelte";
   import AgentPanel from "$lib/panels/AgentPanel.svelte";
@@ -137,10 +138,8 @@
   let currentInput = $state('');
 
   // Resizable chat panel state (ChatPanel manages resize; +page.svelte owns height for outer div style)
-  let chatPanelHeight = $state((() => {
-    const saved = localStorage.getItem('chatPanelHeight');
-    return saved ? parseInt(saved, 10) : 600;
-  })());
+  let chatPanelHeight = $state(parseChatPanelHeight(localStorage.getItem('chatPanelHeight')));
+  let windowHeight = $state(window.innerHeight);
 
   // Store provider selection per chat (chatId -> provider alias)
   const chatProviders = writable<Map<string, string>>(new Map());
@@ -1136,6 +1135,8 @@
   async function handleGroupRemoveMember(event: CustomEvent<{ group_id: string; node_id: string }>) { groupManagementPanelRef?.handleGroupRemoveMember(event); }
 
 </script>
+<svelte:window bind:innerHeight={windowHeight} />
+
 <main class="container">
   <div class="grid">
     <!-- Sidebar -->
@@ -1187,7 +1188,7 @@
 
 
     <!-- Chat Panel -->
-    <div class="chat-panel" style="height: {chatPanelHeight}px;">
+    <div class="chat-panel" style="height: {fitChatPanelHeight(chatPanelHeight, windowHeight)}px;">
       <div class="chat-header">
         <div class="chat-title-section">
           <div class="chat-title-row">
