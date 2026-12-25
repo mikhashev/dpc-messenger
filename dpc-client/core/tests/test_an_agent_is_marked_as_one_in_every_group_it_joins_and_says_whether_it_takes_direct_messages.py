@@ -96,7 +96,8 @@ def test_an_agent_that_left_the_registration_takes_its_mark_with_it(service):
 
 
 def test_the_mark_survives_the_trip_a_peer_receives_it_by_and_an_old_record_has_none():
-    record = GroupMetadata(group_id="group-1", name="Room", agent_profiles={SELF: {"a": {"kind": "agent", "dm": True}}})
+    record = GroupMetadata(group_id="group-1", name="Room", agents={SELF: ["a"]},
+                           agent_profiles={SELF: {"a": {"kind": "agent", "dm": True}}})
 
     assert GroupMetadata.from_dict(record.to_dict()).agent_profiles == record.agent_profiles
     old = record.to_dict()

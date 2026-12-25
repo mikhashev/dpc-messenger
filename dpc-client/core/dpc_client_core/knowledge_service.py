@@ -247,7 +247,7 @@ class KnowledgeService:
             from dpc_protocol.pcm_core import PersonalContext
             from datetime import datetime, timezone
 
-            from dpc_protocol.username import username_error
+            from dpc_protocol.username import clean_username
 
             current = self.pcm_core.load_context()
             if isinstance(current, dict):
@@ -255,14 +255,11 @@ class KnowledgeService:
 
             if "username" in (context_dict.get("profile") or {}):
                 wanted = context_dict["profile"]["username"]
-                error = username_error(wanted)
-                if error:
-                    return {"status": "error", "code": "USERNAME_INVALID", "message": error}
-                if self._username_taken_by(wanted):
-                    return {"status": "error", "code": "USERNAME_OCCUPIED",
-                            "message": "This username is taken by a peer of this node"}
+                refused = self._username_refusal(wanted)
+                if refused:
+                    return refused
                 # Typed case is kept, the leading @ is not part of a username
-                context_dict["profile"]["username"] = (wanted or "").strip().lstrip("@")
+                context_dict["profile"]["username"] = clean_username(wanted) or ""
 
             if "profile" in context_dict:
                 current.profile.__dict__.update(context_dict["profile"])
@@ -292,12 +289,28 @@ class KnowledgeService:
             logger.error("Error saving personal context: %s", e, exc_info=True)
             return {"status": "error", "message": str(e)}
 
+    def _username_refusal(self, username: Any) -> Optional[Dict[str, Any]]:
+        """Why this node may not take `username`, as a command's answer, or None."""
+        from dpc_protocol.username import username_error
+
+        error = username_error(username)
+        if error:
+            return {"status": "error", "code": "USERNAME_INVALID", "message": error}
+        if self._username_taken_by(username):
+            return {"status": "error", "code": "USERNAME_OCCUPIED",
+                    "message": "This username is taken by a peer of this node"}
+        return None
+
     async def reload_personal_context(self) -> Dict[str, Any]:
-        """Reload personal context from disk."""
+        """Reload personal context from disk. A file edited by hand is checked for its username as saving
+        checks it; a refused one leaves the context in use as it was."""
         try:
             from dataclasses import asdict
 
             context = self.pcm_core.load_context()
+            refused = self._username_refusal(getattr(context.profile, "username", None))
+            if refused:
+                return refused
 
             if hasattr(self, 'p2p_manager') and self.p2p_manager:
                 self.p2p_manager.local_context = context
@@ -323,7 +336,9 @@ class KnowledgeService:
         """
         if not profile:
             return
-        username = getattr(profile, "username", "") or None
+        from dpc_protocol.username import clean_username
+
+        username = clean_username(getattr(profile, "username", None))
         username_changed = username != getattr(self.p2p_manager, "username", None)
         self.p2p_manager.set_username(username)
         if profile.name:

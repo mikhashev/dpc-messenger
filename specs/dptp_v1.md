@@ -4139,11 +4139,14 @@ itself is never rewritten: an edit is shown in its place, a deletion hides it.
 
 **What a receiver refuses and keeps.** A group's events are taken only from a node on its roster, and a direct chat goes
 by its `dm:` name alone, never by a bare node id. Fields other than those above are dropped. A reaction may come before its
-record; at most 500 of one actor's reactions to records not held are kept. A group's events are stored beside its history;
+record; at most 500 of one actor's reactions to records not held are kept, counted over a restart too. An edit or a deletion
+that comes before its record is dropped, as its author cannot be checked yet: the receiver gets it with the events of the
+next connection. A group's events are stored beside its history;
 a direct chat's stay in memory, as the chat itself does.
 
-**Sync.** A node sends the events that still win a key to a peer once per connection, in one
-frame of at most 2 000 events, so a peer that was away catches up.
+**Sync.** A node sends all the events that still win a key to a peer once per connection, oldest
+first, in frames of at most 2 000 events (and about 4 MiB) each, so a peer that was away catches up.
+A receiver reads the first 2 000 events of a frame.
 
 **A reply** is the optional `reply_to_message_id` of a `GROUP_TEXT` payload and of the stored
 record: a pointer to the record answered, kept outside the signing preimage like `verification`.
@@ -4163,7 +4166,8 @@ each (letters, digits, spaces, `_`, `-`; never `all`) that a *person's* words wa
 case, no @ needed. An agent's post wakes nobody by an alias. An alias that another agent's name or alias in the room
 already holds is refused when it is set and when its agent joins the room; a node writes only its own slot, and a
 registration that drops an agent drops its mark. A receiver takes a slot from its own node; another member's copy of it is
-used only where the receiver holds none, and never for the receiver's own slot. A mark of another shape is dropped. Not part
+used only where the receiver holds none, and never for the receiver's own slot. The node's own slot is taken from its record
+of any version, alone when the rest of the record is not applied. A mark of another shape is dropped. Not part
 of the content hash. **Additive:** an older node ignores the field and sends its record without it, which takes no other
 node's mark away.
 

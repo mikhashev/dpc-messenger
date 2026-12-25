@@ -85,6 +85,56 @@ def test_a_member_writes_its_own_agents_mark_and_nobody_elses(manager):
     assert MEMBER not in _held(manager).agent_profiles
 
 
+@pytest.mark.parametrize("version", [3, 2, 1])
+def test_a_nodes_own_mark_is_taken_from_its_record_of_the_same_or_an_older_version(manager, version):
+    """Another member changed the group at the same moment: the versions met, the marks must not stay split."""
+    manager.apply_sync(_record(agent_profiles={MEMBER: {"agent_009": _mark("old")}}), MEMBER)
+    before = _held(manager).version
+
+    for i in range(16):  # whichever way the hash of the rest falls
+        fresh = {MEMBER: {"agent_009": _mark(f"new {i}")}}
+        stale = _record(version=version, topic=f"topic {i}" if i else "", agent_profiles=fresh)
+        assert manager.apply_sync(stale, MEMBER) is not None
+        assert _held(manager).agent_profiles == fresh
+    assert _held(manager).version > before
+    assert _held(manager).created_by == CREATOR and _held(manager).name == "work"
+
+    # told again, it changes nothing: two nodes do not bump each other for ever
+    held = _held(manager).version
+    assert manager.apply_sync({**stale, "version": 1}, MEMBER) is None and _held(manager).version == held
+
+
+def test_a_mark_taken_from_an_older_record_brings_nothing_else_of_it_and_is_saved(manager, tmp_path):
+    manager.apply_sync(_record(version=9, topic="newer"), CREATOR)
+    manager.apply_sync(_record(version=2, topic="old", members=[SELF, MEMBER],
+                               agent_profiles={MEMBER: {"agent_009": _mark("zed")}}), MEMBER)
+    restarted = GroupManager(dpc_home=tmp_path, node_id=SELF)
+    restarted.load_from_disk()
+    for group in (_held(manager), restarted.get_group(GID)):
+        assert (group.version, group.topic, len(group.members)) == (10, "newer", 3)
+        assert group.agent_profiles == {MEMBER: {"agent_009": _mark("zed")}}
+
+
+@pytest.mark.parametrize("version", [3, 2])
+@pytest.mark.parametrize("sender", [CREATOR, SELF, None])
+def test_no_mark_of_another_node_or_of_this_one_comes_with_an_older_or_an_equal_record(manager, version, sender):
+    manager.set_node_agents(GID, SELF, ["agent_001"], None, {"agent_001": _mark("ark two")})
+    manager.apply_sync(_record(version=5, agent_profiles={MEMBER: {"agent_009": _mark("zed")}}), MEMBER)
+    held = _held(manager).to_dict()
+    manager.apply_sync(_record(version=held["version"] + version - 3, agent_profiles={
+        SELF: {"agent_001": _mark("the")}, MEMBER: {"agent_009": _mark("stale")}}), sender)
+    assert _held(manager).agent_profiles == held["agent_profiles"]
+
+
+def test_an_older_roster_of_the_creator_and_its_own_mark_are_taken_together(manager):
+    agents = {**AGENTS, CREATOR: ["agent_005"]}
+    manager.apply_sync(_record(version=9, agents=agents), CREATOR)
+    manager.apply_sync(_record(version=4, agents=agents, name="renamed",
+                               agent_profiles={CREATOR: {"agent_005": _mark("five")}}), CREATOR)
+    assert (_held(manager).name, _held(manager).version) == ("renamed", 10)
+    assert _held(manager).agent_profiles == {CREATOR: {"agent_005": _mark("five")}}
+
+
 def test_a_mark_reaches_a_member_through_another_one_where_none_is_held(manager):
     manager.apply_sync(_record(version=9, agent_profiles={MEMBER: {"agent_009": _mark("zed")}}), CREATOR)
     assert _held(manager).agent_profiles == {MEMBER: {"agent_009": _mark("zed")}}

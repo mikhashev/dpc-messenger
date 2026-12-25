@@ -9,7 +9,8 @@ The collaborators are stubs; the service, the store and the handler are real.
 
 import pytest
 
-from dpc_client_core.message_event_service import COMMAND, MessageEventService
+from dpc_client_core import message_event_service
+from dpc_client_core.message_event_service import COMMAND, MessageEventService, frames_of
 from dpc_client_core.message_events import clean_reply_to
 from dpc_client_core.message_handlers.message_event_handler import MessageEventHandler
 from dpc_client_core.service import CoreService
@@ -214,3 +215,56 @@ def test_a_synced_records_reply_pointer_is_kept_only_when_it_is_an_id(route, tmp
 
     held = {r["id"]: r.get("reply_to_message_id") for r in monitor.get_message_history()}
     assert held == {"r0": "m-1", "r1": None, "r2": None, "r3": None, "r4": None}
+
+
+def _ids(host):
+    return [[e["event_id"] for e in message["payload"]["events"]] for _, message in host.p2p_manager.sent]
+
+
+async def _reactions(host, count):
+    """`count` events that all still win: this node's reactions to records it does not hold."""
+    for n in range(count):
+        assert (await CoreService.react_to_message(host, GROUP, f"later-{n}", ["👍"]))["status"] == "success"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("count, frames", [(3, [3]), (4, [3, 1]), (7, [3, 3, 1])])
+async def test_a_peer_that_was_away_gets_every_winner_in_as_many_frames_as_it_takes(host, monkeypatch, count, frames):
+    monkeypatch.setattr(message_event_service, "MAX_BATCH", 3)
+    await _reactions(host, count)
+
+    await host.message_events.send_winners(FRIEND, GROUP)
+
+    sent = _ids(host)
+    assert [len(part) for part in sent] == frames
+    winners = host.message_events.store(host.message_events._scope(GROUP)).all_events()
+    assert [i for part in sent for i in part] == [e["event_id"] for e in winners]
+
+
+@pytest.mark.asyncio
+async def test_a_link_that_drops_between_two_frames_gets_all_of_them_at_the_next_connect(host, monkeypatch):
+    monkeypatch.setattr(message_event_service, "MAX_BATCH", 3)
+    await _reactions(host, 7)
+    whole = host.p2p_manager.send_message_to_peer
+
+    async def drops_after_one(peer, message):
+        if host.p2p_manager.sent:
+            raise ConnectionError("gone")
+        await whole(peer, message)
+
+    monkeypatch.setattr(host.p2p_manager, "send_message_to_peer", drops_after_one)
+    await host.message_events.send_winners(FRIEND, GROUP)
+    assert [len(part) for part in _ids(host)] == [3]
+
+    monkeypatch.setattr(host.p2p_manager, "send_message_to_peer", whole)
+    host.p2p_manager.sent.clear()
+    await host.message_events.send_winners(FRIEND, GROUP)
+    assert [len(part) for part in _ids(host)] == [3, 3, 1]
+
+
+def test_long_edits_fill_a_frame_before_their_number_does_and_one_past_the_size_goes_alone(monkeypatch):
+    monkeypatch.setattr(message_event_service, "MAX_BATCH_BYTES", 100)
+    events = [{"t": "x" * n} for n in (30, 30, 30, 500, 1)]
+    assert [len(part) for part in frames_of(events)] == [2, 1, 1, 1]
+    assert [e for part in frames_of(events) for e in part] == events
+    assert list(frames_of([])) == []

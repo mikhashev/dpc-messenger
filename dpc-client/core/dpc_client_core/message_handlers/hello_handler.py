@@ -52,12 +52,16 @@ class HelloHandler(MessageHandler):
             except Exception as e:  # noqa: BLE001
                 self.logger.debug("Post-connect HELLO reply skipped for %s: %s", sender_node_id[:20], e)
 
+        metadata = self.service.peer_metadata
+        held = metadata.get(sender_node_id, {}).get("username")
         self.service.set_peer_username(sender_node_id, payload.get("username"))
+        changed = metadata.get(sender_node_id, {}).get("username") != held
         peer_name = payload.get("name")
         if peer_name:
             self.logger.debug("Received name from %s: %s", sender_node_id, peer_name)
             self.service.set_peer_metadata(sender_node_id, name=peer_name)
-            # Notify UI of peer list change so names update
+        if peer_name or changed:
+            # Notify UI of peer list change so names update; a username may change with no name beside it
             await self.service.on_peer_list_change()
 
         return None

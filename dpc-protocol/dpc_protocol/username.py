@@ -29,3 +29,11 @@ def username_error(username: Any) -> Optional[str]:
     if not _USERNAME_RE.match(name):
         return "Username may use letters, digits and single underscores, and must start with a letter"
     return None
+
+
+def clean_username(username: Any) -> Optional[str]:
+    """The form a username is kept and shown in: the typed case, no spaces around, no leading `@`.
+    None for an empty or an unusable one."""
+    if not isinstance(username, str) or username_error(username):
+        return None
+    return username.strip().lstrip("@") or None

@@ -1460,7 +1460,8 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                 self.p2p_manager.set_display_name(context.profile.name)
                 logger.info("Display name set from personal context: %s", context.profile.name)
             if context.profile:
-                self.p2p_manager.set_username(getattr(context.profile, "username", "") or None)
+                from dpc_protocol.username import clean_username
+                self.p2p_manager.set_username(clean_username(getattr(context.profile, "username", "")))
         except Exception as e:
             logger.warning("Failed to load display name from personal context: %s", e)
 
@@ -5110,13 +5111,13 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
 
     def set_peer_username(self, node_id: str, username: Optional[str]) -> None:
         """Record the username a peer announced; an invalid one, one another peer holds and this
-        node's own are dropped."""
-        from dpc_protocol.username import normalize_username, username_error
+        node's own are dropped. Kept as a saved one is: the typed case, no spaces around, no leading @."""
+        from dpc_protocol.username import clean_username, normalize_username
         own = normalize_username(getattr(getattr(self, "p2p_manager", None), "username", None))
-        if username_error(username) or (own and normalize_username(username) == own) \
-                or (username and self.username_taken_by(username, node_id)):
+        username = clean_username(username)
+        if username and (normalize_username(username) == own or self.username_taken_by(username, node_id)):
             username = None
-        self.set_peer_metadata(node_id, username=username or None)
+        self.set_peer_metadata(node_id, username=username)
 
     # --- Knowledge Architecture Command Handlers ---
 

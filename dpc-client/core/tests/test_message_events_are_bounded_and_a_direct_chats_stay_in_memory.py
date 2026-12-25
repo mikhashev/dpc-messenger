@@ -130,18 +130,73 @@ def test_reactions_to_records_not_held_stop_at_the_bound_and_go_on_once_the_reco
     assert store.apply(_reaction(GROUP, "one-more", 7), **_rules(held)) == APPLIED
 
 
-def test_a_file_full_of_replaced_events_is_rewritten_to_the_ones_that_count(tmp_path, monkeypatch):
+@pytest.mark.parametrize("restarts", [1, 3])
+def test_the_bound_on_reactions_to_records_not_held_does_not_start_over_at_a_restart(tmp_path, monkeypatch, restarts):
+    monkeypatch.setattr(message_events, "MAX_UNHELD_REACTIONS", 3)
+    held = {"held"}
+    store = EventStore(GROUP, tmp_path)
+    store.apply(_reaction(GROUP, "held", 0), **_rules(held))
+    for n in range(1, 4):
+        store.apply(_reaction(GROUP, f"later-{n}", n), **_rules(held))
+
+    for _ in range(restarts):
+        store = EventStore(GROUP, tmp_path)
+        with pytest.raises(EventRefused):
+            store.apply(_reaction(GROUP, "one-more", 5), **_rules(held))
+    assert store.apply(_reaction(GROUP, "one-more", 6, actor=THIRD), **_rules(held)) == APPLIED
+
+    # one of them came after all: its place is free again, in a store that has just been loaded too
+    held.add("later-1")
+    assert EventStore(GROUP, tmp_path).apply(_reaction(GROUP, "one-more", 7), **_rules(held)) == APPLIED
+
+
+def _lines(tmp_path):
+    return len((tmp_path / message_events.EVENTS_FILE).read_text(encoding="utf-8").splitlines())
+
+
+def test_a_file_full_of_replaced_events_is_rewritten_while_running_and_at_load(tmp_path, monkeypatch):
     monkeypatch.setattr(message_events, "COMPACT_AFTER", 5)
     store = EventStore(GROUP, tmp_path)
     for n in range(5):
         store.apply(_reaction(GROUP, "held", n), **_rules({"held"}))
-    file = tmp_path / message_events.EVENTS_FILE
-
-    EventStore(GROUP, tmp_path)
-    assert len(file.read_text(encoding="utf-8").splitlines()) == 5  # four replaced: under the bound
+    store.apply(_reaction(GROUP, "held", 0, actor=THIRD), **_rules({"held"}))
+    assert _lines(tmp_path) == 6  # four replaced: under the bound
 
     store.apply(_reaction(GROUP, "held", 9), **_rules({"held"}))
+    assert _lines(tmp_path) == 2
+
+    # and again after as many more; what a restart finds replaced counts with the rest
+    for n in range(10, 13):
+        store.apply(_reaction(GROUP, "held", n), **_rules({"held"}))
     again = EventStore(GROUP, tmp_path)
-    assert len(file.read_text(encoding="utf-8").splitlines()) == 1
-    assert again.state() == store.state() == EventStore(GROUP, tmp_path).state()
+    assert _lines(tmp_path) == 5
+    for n in range(13, 15):
+        again.apply(_reaction(GROUP, "held", n), **_rules({"held"}))
+    assert _lines(tmp_path) == 2
+    assert again.state() == EventStore(GROUP, tmp_path).state()
     assert [f.name for f in _files(tmp_path)] == [message_events.EVENTS_FILE]
+
+
+def test_a_file_that_was_full_before_this_version_is_rewritten_at_load(tmp_path, monkeypatch):
+    store = EventStore(GROUP, tmp_path)
+    for n in range(6):
+        store.apply(_reaction(GROUP, "held", n), **_rules({"held"}))
+    monkeypatch.setattr(message_events, "COMPACT_AFTER", 5)
+    again = EventStore(GROUP, tmp_path)
+    assert _lines(tmp_path) == 1 and again.state() == store.state()
+
+
+def test_a_file_that_cannot_be_rewritten_keeps_every_event_and_is_not_tried_at_each_one(tmp_path, monkeypatch):
+    monkeypatch.setattr(message_events, "COMPACT_AFTER", 3)
+    tried = []
+
+    def refuse(source, target):
+        tried.append(target)
+        raise PermissionError("held open")
+
+    monkeypatch.setattr(message_events.os, "replace", refuse)
+    store = EventStore(GROUP, tmp_path)
+    for n in range(6):
+        store.apply(_reaction(GROUP, "held", n), **_rules({"held"}))
+    assert _lines(tmp_path) == 6 and len(tried) == 1
+    assert EventStore(GROUP, tmp_path).state() == store.state()

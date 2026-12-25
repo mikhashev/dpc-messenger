@@ -36,7 +36,7 @@ MAX_INDEX = 2 ** 53 - 1
 # Reactions of one actor to records this node does not hold. Some are honest, an event can come
 # before its record; without a bound a member could fill the store with made-up ids.
 MAX_UNHELD_REACTIONS = 500
-# The file is rewritten to the winning events at load when it holds this many superseded ones
+# The file is rewritten to the winning events when it holds this many superseded ones, at load and while running
 COMPACT_AFTER = 1000
 # A timestamp ahead of the clock would win every later tie for good.
 MAX_CLOCK_SKEW = timedelta(minutes=5)
@@ -259,13 +259,16 @@ class EventStore:
     def __init__(self, conversation_id: str, directory: Optional[Path] = None):
         self.conversation_id = conversation_id
         self._file = Path(directory) / EVENTS_FILE if directory else None
-        # actor -> the records it reacted to that this node did not hold then
+        # actor -> the records it reacted to that this node did not hold then; an actor is counted
+        # from the reactions kept here when it first needs the bound, so a restart does not start it over
         self._unheld: Dict[str, set] = {}
         # key -> the winning event
         self._reactions: Dict[Tuple[str, str], Dict[str, Any]] = {}
         self._reads: Dict[str, Dict[str, Any]] = {}
         self._edits: Dict[str, Dict[str, Any]] = {}
         self._deleted: Dict[str, Dict[str, Any]] = {}
+        # lines of the file that no longer count
+        self._superseded = 0
         self._load()
 
     def _load(self) -> None:
@@ -281,15 +284,21 @@ class EventStore:
                 self._index(json.loads(line))
             except (ValueError, KeyError, TypeError):
                 logger.warning("Skipped an unreadable line in %s", self._file)
-        winners = self.all_events()
-        if len(lines) - len(winners) >= COMPACT_AFTER:
-            self._rewrite(winners)
+        self._superseded = len(lines) - self._count()
+        self._compact()
 
-    def _rewrite(self, winners: List[Dict[str, Any]]) -> None:
-        """Keep only the events that still count; the old file stays when the new one cannot be written."""
+    def _count(self) -> int:
+        return len(self._reactions) + len(self._reads) + len(self._edits) + len(self._deleted)
+
+    def _compact(self) -> None:
+        """Keep only the events that still count once enough do not; the old file stays when the new one
+        cannot be written, and the next try waits for as many again."""
+        if not self._file or self._superseded < COMPACT_AFTER:
+            return
+        self._superseded = 0
         fresh = self._file.with_suffix(".tmp")
         try:
-            fresh.write_text("".join(self._line(e) for e in winners), encoding="utf-8")
+            fresh.write_text("".join(self._line(e) for e in self.all_events()), encoding="utf-8")
             os.replace(fresh, self._file)
         except OSError as e:
             logger.error("Could not rewrite %s: %s", self._file, e)
@@ -325,7 +334,9 @@ class EventStore:
 
     def _admit_unheld(self, actor: str, target: str, author_of: Callable[[str], Optional[str]]) -> None:
         """Count a reaction to a record not held here, or refuse it past the actor's bound."""
-        waiting = self._unheld.setdefault(actor, set())
+        waiting = self._unheld.get(actor)
+        if waiting is None:
+            waiting = self._unheld[actor] = {t for a, t in self._reactions if a == actor and author_of(t) is None}
         if target in waiting:
             return
         if len(waiting) >= MAX_UNHELD_REACTIONS:
@@ -363,9 +374,13 @@ class EventStore:
                 raise EventRefused("only the author or the group's creator deletes a message")
         if kind == REACTION and author_of(target) is None:
             self._admit_unheld(actor, target, author_of)
+        before = self._count()
         outcome = self._index(event)
         if outcome == APPLIED:
             self._persist(event)
+            if self._count() == before:
+                self._superseded += 1
+                self._compact()
         return outcome
 
     def _persist(self, event: Dict[str, Any]) -> None:

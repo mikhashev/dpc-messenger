@@ -8,8 +8,9 @@ A direct chat is named by each node by its peer's node id, which differs between
 wire it is `dm:` and the two node ids in order: the one name both sides give it.
 """
 
+import json
 import logging
-from typing import Any, Callable, Dict, List, NamedTuple, Optional, Set, Tuple
+from typing import Any, Callable, Dict, Iterator, List, NamedTuple, Optional, Set, Tuple
 
 from . import message_events as events
 
@@ -17,13 +18,30 @@ logger = logging.getLogger(__name__)
 
 COMMAND = "MESSAGE_EVENT"
 DM_PREFIX = "dm:"
-# One frame carries one live event, or the winners a peer that was away needs
+# One frame carries one live event, or a part of the winners a peer that was away needs
 MAX_BATCH = 2000
+# Long edits fill a frame before their number does; the protocol refuses one past MAX_FRAME_BYTES
+MAX_BATCH_BYTES = 4 * 1024 * 1024
 
 
 def dm_wire_id(node_a: str, node_b: str) -> str:
     """The name of a direct chat that both of its nodes give it."""
     return DM_PREFIX + ":".join(sorted((node_a, node_b)))
+
+
+def frames_of(winners: List[Dict[str, Any]]) -> Iterator[List[Dict[str, Any]]]:
+    """The events in order, in parts of at most MAX_BATCH events and about MAX_BATCH_BYTES."""
+    part: List[Dict[str, Any]] = []
+    size = 0
+    for event in winners:
+        length = len(json.dumps(event))
+        if part and (len(part) >= MAX_BATCH or size + length > MAX_BATCH_BYTES):
+            yield part
+            part, size = [], 0
+        part.append(event)
+        size += length
+    if part:
+        yield part
 
 
 class _Scope(NamedTuple):
@@ -195,22 +213,27 @@ class MessageEventService:
     # -- a peer that was away -----------------------------------------------
 
     async def send_winners(self, peer_id: str, conversation_id: str) -> None:
-        """Hand a connected peer the events that still win a key, once per link."""
+        """Hand a connected peer every event that still wins a key, once per link, in as many frames as it takes.
+
+        A frame that fails leaves the pair unmarked: the next connect sends all of them again, and those the
+        peer already has count as duplicates there.
+        """
         if (peer_id, conversation_id) in self._sent_to:
             return
         try:
             scope = self._scope(conversation_id)
-            batch: List[Dict[str, Any]] = self.store(scope).all_events()[-MAX_BATCH:]
+            winners = self.store(scope).all_events()
         except events.EventRefused:
             return
-        if not batch:
+        if not winners:
             return
         self._sent_to.add((peer_id, conversation_id))
         try:
-            await self.service.p2p_manager.send_message_to_peer(peer_id, {
-                "command": COMMAND,
-                "payload": {"conversation_id": scope.wire_id, "events": batch},
-            })
+            for part in frames_of(winners):
+                await self.service.p2p_manager.send_message_to_peer(peer_id, {
+                    "command": COMMAND,
+                    "payload": {"conversation_id": scope.wire_id, "events": part},
+                })
         except Exception as e:  # noqa: BLE001 - a link that dropped is retried at the next connect
             self._sent_to.discard((peer_id, conversation_id))
             logger.debug("Could not send events of %s to %s: %s", conversation_id, peer_id[:20], e)

@@ -1093,6 +1093,28 @@ class GroupManager:
                 slots[node_id] = slot
         remote.agent_profiles = clean_marks(slots, remote.agents)
 
+    def _senders_own_marks(self, local: GroupMetadata, remote: GroupMetadata,
+                           sender_node_id: Optional[str]) -> Optional[GroupMetadata]:
+        """Take the sender's own `agent_profiles` slot from a record that is otherwise not applied.
+
+        Only its node changes a slot, so its copy is the newest whatever the record's version
+        says, as the creator's roster and name are; a member that changed something else at the
+        same moment would otherwise keep the old marks. Our copy when that changed it, else None.
+        """
+        if not sender_node_id:
+            return None
+        slot = clean_marks(remote.agent_profiles, local.agents).get(sender_node_id, {})
+        if slot == local.agent_profiles.get(sender_node_id, {}):
+            return None
+        local.agent_profiles[sender_node_id] = slot
+        local.version += 1
+        self._save_group(local.group_id)
+        logger.info(
+            "Took %s's own agent marks for %s from a record of v%d (bumped to v%d)",
+            sender_node_id[:20], local.group_id, remote.version, local.version,
+        )
+        return local
+
     def apply_sync(
         self, remote_group: Dict[str, Any], sender_node_id: Optional[str] = None,
     ) -> Optional[GroupMetadata]:
@@ -1108,6 +1130,8 @@ class GroupManager:
         only from the creator, and a node's `agent_profiles` only from that
         node. At equal versions a roster or a name the creator sends wins
         outright, so its copy and a member's cannot stay split by the hash.
+        A node's own marks are taken from its record of any version, alone
+        when the rest of that record is not.
 
         Args:
             remote_group: Group metadata dict from remote peer
@@ -1165,8 +1189,9 @@ class GroupManager:
                 # of our newer copy stays, and the bump carries the result on.
                 local.members = list(remote.members)
                 local.name = remote.name
-                local.version += 1
-                self._save_group(local.group_id)
+                if not self._senders_own_marks(local, remote, sender_node_id):
+                    local.version += 1
+                    self._save_group(local.group_id)
                 logger.info(
                     "Applied the creator's roster and name for %s from an older record "
                     "(remote v%d < local v%d, bumped to v%d)",
@@ -1177,13 +1202,13 @@ class GroupManager:
                 "Ignoring GROUP_SYNC for %s: local v%d > remote v%d",
                 remote.group_id, local.version, remote.version,
             )
-            return None
+            return self._senders_own_marks(local, remote, sender_node_id)
 
         if local and local.version == remote.version:
             local_hash = self._content_hash(local)
             remote_hash = self._content_hash(remote)
             if local_hash == remote_hash:
-                return None
+                return self._senders_own_marks(local, remote, sender_node_id)
             creators_own = (
                 bool(sender_node_id) and sender_node_id == local.created_by
                 and (sorted(remote.members) != sorted(local.members)
@@ -1204,7 +1229,7 @@ class GroupManager:
                 "Keeping local copy for %s on v%d tie (local hash wins)",
                 remote.group_id, local.version,
             )
-            return None
+            return self._senders_own_marks(local, remote, sender_node_id)
 
         # Accept remote version
         self._groups[remote.group_id] = remote

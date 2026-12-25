@@ -475,11 +475,17 @@ command, so a member could rename the group for everybody with one
   is the newest whatever its version says.
 - `agent_profiles`, the marks of a node's agents, are that node's: a slot is
   taken from its own node, from another member only where none is held here, and
-  never for this node's own slot.
+  never for this node's own slot. A node's own slot is taken from its record of
+  any version, for the same reason as the name; when the rest of that record is
+  not applied, the slot is taken alone. The marks stay out of the content hash:
+  the slot is settled before the tie-break, and a node of an older version
+  computes the hash without them.
 - `topic` keeps its old rule: it rides the version.
 
 The record is still unsigned, so a name cannot reach a member through another
 member. A member that was away learns it from the creator at the next connect.
+The same holds for a changed mark: a member that already holds the old one learns
+the new one only from the agent's own node.
 
 ## Authors
 

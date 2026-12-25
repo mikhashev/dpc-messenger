@@ -130,7 +130,7 @@ def test_a_malformed_read_mark_is_refused(index):
         store().apply(read(FRIEND, index), **RULES)
 
 
-@pytest.mark.parametrize("text", ["", "   ", "x" * 65537, 5])
+@pytest.mark.parametrize("text", ["", "   ", "x" * 65537, 5], ids=["empty", "spaces", "overlong", "not-text"])
 def test_an_empty_or_overlong_edit_is_refused(text):
     with pytest.raises(EventRefused):
         store().apply(event(EDIT, FRIEND, "m1", {"text": text}), **RULES)

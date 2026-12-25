@@ -4,9 +4,12 @@ The check asks CoreService which peer holds the name; the peers hear of the user
 profile holds no display name.
 """
 
+from types import SimpleNamespace
+
 import pytest
 
 from dpc_client_core.knowledge_service import KnowledgeService
+from dpc_client_core.message_handlers.hello_handler import HelloHandler
 from dpc_client_core.service import CoreService
 from dpc_protocol.pcm_core import PCMCore, PersonalContext, Profile
 
@@ -119,3 +122,67 @@ def test_a_username_that_is_not_text_is_dropped(claimed):
     names = _Names(_P2P())
     names.set_peer_username(PEER, claimed)
     assert names.peer_metadata[PEER]["username"] is None
+
+
+@pytest.mark.parametrize("claimed, kept", [("@RoseBud", "RoseBud"), ("  rosebud ", "rosebud"), (" @rosebud", "rosebud"),
+                                           ("", None), ("   ", None), ("@", None), (None, None), ("@ro", None)])
+def test_a_peers_username_is_kept_without_its_at_sign_and_spaces_in_the_case_it_was_typed(claimed, kept):
+    names = _Names(_P2P())
+    names.set_peer_username(PEER, claimed)
+    assert names.peer_metadata[PEER]["username"] == kept
+
+
+class _HelloService(_Names):
+    def __init__(self):
+        super().__init__(_P2P())
+        self.p2p_manager.peers = {PEER: SimpleNamespace()}
+        self.lists_sent = 0
+
+    async def on_peer_list_change(self):
+        self.lists_sent += 1
+
+
+@pytest.mark.asyncio
+async def test_the_peer_list_is_sent_when_only_the_username_of_a_peer_changed():
+    service = _HelloService()
+    hello = HelloHandler(service)
+
+    async def told(**payload):
+        before = service.lists_sent
+        await hello.handle(PEER, payload)
+        return service.lists_sent - before
+
+    assert await told() == 0
+    assert await told(username="rosebud") == 1
+    assert await told(username="rosebud") == 0
+    assert await told(username="@rosebud") == 0  # the same one, spelled with its sign
+    assert await told(username="RoseBud") == 1  # the case is shown, so it is a change
+    assert await told() == 1  # removed
+    assert service.peer_metadata[PEER]["username"] is None
+    assert await told(username="no") == 0  # an unusable one was never shown
+    assert await told(name="Rose") == 1
+
+
+def _write_profile(service, **profile):
+    service.pcm_core.save_context(PersonalContext(profile=Profile(**{"name": "Me", "description": "", **profile})))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wanted, code", [("ROSEBUD", "USERNAME_OCCUPIED"), ("@rosebud", "USERNAME_OCCUPIED"),
+                                          ("abc", "USERNAME_INVALID"), ("rose bud", "USERNAME_INVALID")])
+async def test_a_reloaded_file_with_a_username_saving_refuses_is_refused_too(made, wanted, code):
+    service, p2p, names = made
+    names.set_peer_username(PEER, "rosebud")
+    _write_profile(service, username=wanted)
+    result = await service.reload_personal_context()
+    assert (result["status"], result["code"]) == ("error", code)
+    assert (p2p.username, p2p.display_name) == (None, None) and not p2p.sent
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("written, told", [("@Rosebud", "Rosebud"), (" rosebud ", "rosebud"), ("  ", None), ("", None)])
+async def test_a_reloaded_username_is_told_in_the_form_a_saved_one_has(made, written, told):
+    service, p2p, _ = made
+    _write_profile(service, username=written)
+    assert (await service.reload_personal_context())["status"] == "success"
+    assert p2p.username == told and _hellos(p2p)[-1].get("username") == told
