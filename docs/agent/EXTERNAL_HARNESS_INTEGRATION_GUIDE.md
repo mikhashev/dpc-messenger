@@ -443,7 +443,9 @@ async def main(group_id, tag):
     async with Api(dpc_home()) as api:
         me = (dpc_home() / "node.id").read_text(encoding="utf-8").strip()
         groups = (await api.call("get_groups"))["payload"]["groups"]
-        group = next(g for g in groups if g["group_id"] == group_id)
+        group = next((g for g in groups if g["group_id"] == group_id), None)
+        if group is None:
+            sys.exit(f"This node has no group {group_id}")
         agents = list(group.get("agents", {}).get(me, []))
         if f"ext:{tag}" not in agents:
             agents.append(f"ext:{tag}")
@@ -479,7 +481,9 @@ the backend stopped:
 }
 ```
 
-The whole order of the rules is in
+The rule decides everything for that sender: a file of another type or over the size limit is
+refused at once, without a question, and on a node without a window nobody sees that. List every
+type you expect, `audio/*` or archives included. The whole order of the rules is in
 [CONFIGURATION.md](../CONFIGURATION.md#who-may-send-this-node-a-file).
 
 **An answer to each offer.** Without arguments the script prints the open offers with the seconds
