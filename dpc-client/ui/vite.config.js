@@ -1,12 +1,28 @@
+// @ts-expect-error node types are not installed
+import { execFileSync } from "node:child_process";
 import { defineConfig } from "vite";
 import { sveltekit } from "@sveltejs/kit/vite";
 
 // @ts-expect-error process is a nodejs global
 const host = process.env.TAURI_DEV_HOST;
 
+/** The commit this window is started or built from; empty outside a git checkout. */
+function windowCommit() {
+  try {
+    return execFileSync("git", ["rev-parse", "HEAD"], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+      windowsHide: true,
+    }).trim();
+  } catch {
+    return "";
+  }
+}
+
 // https://vite.dev/config/
 export default defineConfig(async () => ({
   plugins: [sveltekit()],
+  define: { __WINDOW_COMMIT__: JSON.stringify(windowCommit()) },
 
   // Vite options tailored for Tauri development and only applied in `tauri dev` or `tauri build`
   //

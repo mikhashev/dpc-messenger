@@ -3521,6 +3521,35 @@ class ContextFirewall:
 
     # --- Block / Unblock (blocked_nodes) ---
 
+    def names_node(self, node_id: Any) -> bool:
+        """Whether the owner put `node_id` into these rules: a member of a node group, in
+        an allow list, or with rules of its own. `blocked_nodes`, comments and an entry
+        that only denies do not count."""
+        def names(rules: Any, top: bool = False) -> bool:
+            if isinstance(rules, dict):
+                for key, value in rules.items():
+                    if str(key).startswith('_') or (top and key == 'blocked_nodes'):
+                        continue
+                    if key == node_id:
+                        if grants(value):
+                            return True
+                    elif names(value):
+                        return True
+                return False
+            if isinstance(rules, list):
+                return any(names(value) for value in rules)
+            return rules == node_id
+
+        def grants(value: Any) -> bool:
+            if isinstance(value, dict):
+                return any(grants(v) for k, v in value.items() if not str(k).startswith('_'))
+            # A number is a limit beside a rule (a size), not a rule.
+            return value is True or (isinstance(value, str) and value.lower() not in ('', 'deny'))
+
+        if not isinstance(node_id, str) or not node_id or self.is_blocked(node_id):
+            return False
+        return names(self.rules, top=True)
+
     def is_blocked(self, node_id: Any) -> bool:
         """`node_id` is in `blocked_nodes`: no session, no dial, no relay, no gossip,
         no file, no wake, and no reply from the DHT.

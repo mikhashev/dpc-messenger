@@ -2294,6 +2294,15 @@ Block puts nothing back. A block names a key, so it does not survive the peer's 
 call, 2026-10-31; the DHT part, Mike's call, 2026-11-05. The group side is in
 [GROUP_CHAT.md — Group Management](GROUP_CHAT.md#group-management).
 
+### Which nodes learn the version this node runs
+
+This node tells a peer its version, its commit and whether its code has uncommitted changes only
+when the rules in this file name that peer: it is in a node group, in an allow list, or has rules
+of its own that do more than deny. Any DPC node may connect, and an old version would tell a
+stranger which holes are still open. A peer added to the rules learns it on its next direct
+connection. What a peer says about itself is shown in the sidebar as its own word; it allows and
+refuses nothing. Mike's call, 2026-12-26.
+
 ### Transcription has two directions and two permissions
 
 `enabled` / `allow_nodes` /

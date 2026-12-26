@@ -42,6 +42,7 @@ from .peer_cache import (
     checked_local_addresses, local_addresses_to_advertise,
 )
 from .own_addresses import OwnAddresses, lan_addresses
+from .running_code import code_line, running_code, stated_code
 from .send_lanes import (
     LOOP_TURNS_PER_WAIT, READING_WAIT_MAX_S, DataWindowResult, LoopLagProbe, TransportReader,
     TransportReading, lanes_of,
@@ -165,6 +166,8 @@ class PeerConnection:
         # Kept apart from any throughput figure (managers/chunk_window.py).
         self.link_rtt_s: Optional[float] = None
         self.supports_file_bundles: bool = False
+        # What the peer says it runs (`stated_code`); its word, checked by nothing.
+        self.stated_code: Dict[str, Any] = {}
         set_tcp_nodelay(writer)
         set_write_marks(writer)
 
@@ -962,10 +965,12 @@ class P2PManager:
             local_addresses = self._own_local_addresses_for(peer_node_id)
             if local_addresses is not None:
                 ack["local_addresses"] = local_addresses
+            ack.update(self._own_code_for(peer_node_id))
             await write_message(writer, ack)
 
             peer = PeerConnection(node_id=peer_node_id, reader=reader, writer=writer, direction="in")
             peer.supports_file_bundles = _advertises_file_bundles(payload)
+            self._keep_stated_code(peer, payload)
             if hasattr(self, '_core_service_ref') and self._core_service_ref:
                 self._core_service_ref.set_peer_metadata(peer_node_id, file_bundles=peer.supports_file_bundles)
 
@@ -1309,6 +1314,7 @@ class P2PManager:
             local_addresses = self._own_local_addresses_for(target_node_id)
             if local_addresses is not None:
                 hello["payload"]["local_addresses"] = local_addresses
+            hello["payload"].update(self._own_code_for(target_node_id))
             # Loud here rather than a silent hang-up at a listener that reads
             # HELLO under the same cap.
             await write_message(writer, hello, max_frame_bytes=MAX_HELLO_FRAME_BYTES)
@@ -1348,6 +1354,7 @@ class P2PManager:
             # actual_node_id is guaranteed to equal target_node_id after validation above
             peer = PeerConnection(node_id=target_node_id, reader=reader, writer=writer, direction="out")
             peer.supports_file_bundles = _advertises_file_bundles(response)
+            self._keep_stated_code(peer, response)
             if hasattr(self, '_core_service_ref') and self._core_service_ref:
                 self._core_service_ref.set_peer_metadata(target_node_id, file_bundles=peer.supports_file_bundles)
 
@@ -2448,6 +2455,24 @@ class P2PManager:
             logger.debug("Could not tell whether %s is known: %s", node_id[:20], e)
             known = False
         return self._own_local_addresses() if known else None
+
+    def _own_code_for(self, node_id: str) -> Dict[str, Any]:
+        """`version`, `commit` and `modified` for this peer's HELLO or HELLO_ACK; empty
+        for a node the owner's rules do not name, since any DPC node may connect and an
+        old version tells a stranger which holes are still open (Mike's call, 2026-12-26).
+        Asked after the peer's node id is proven."""
+        try:
+            named = self.firewall.names_node(node_id)
+        except Exception as e:  # noqa: BLE001 - a diagnostic must never stop a handshake
+            logger.debug("Could not tell whether the rules name %s: %s", node_id[:20], e)
+            return {}
+        return dict(running_code()) if named else {}
+
+    def _keep_stated_code(self, peer: PeerConnection, fields: Any) -> None:
+        """Keep what the peer says it runs on this connection, so it ends with it."""
+        peer.stated_code = stated_code(fields)
+        if peer.stated_code:
+            logger.info("Peer %s says it runs %s", peer.node_id, code_line(peer.stated_code))
 
     def _default_route_source_ip(self) -> str:
         """The source address the OS would use toward 8.8.8.8, or 0.0.0.0."""

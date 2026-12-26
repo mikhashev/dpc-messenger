@@ -45,7 +45,7 @@ Every term, alphabetically; a leading underscore or backtick is ignored for the 
 
 **G** — [gateway / IDE door](#gateway--ide-door) · [`generate_from_workflow`](#generate_from_workflow) · [generated block](#generated-block) · [group](#group) · [group `chat_context`](#group-chat_context) · [group knowledge](#group-knowledge) · [guest_conversation_cache](#guest_conversation_cache)
 
-**H** — [`hardware.display`](#hardwaredisplay) · [`has_older`](#has_older) · [HELLO](#hello) · [HELLO preimage](#hello-preimage) · [history sync](#history-sync) · [honesty](#honesty) · [host_scope](#host_scope) · [Hub](#hub) · [Human Coordinator](#human-coordinator)
+**H** — [`hardware.display`](#hardwaredisplay) · [`has_older`](#has_older) · [HELLO](#hello) · [HELLO `version`, `commit`, `modified`](#hello-version-commit-modified) · [HELLO preimage](#hello-preimage) · [history sync](#history-sync) · [honesty](#honesty) · [host_scope](#host_scope) · [Hub](#hub) · [Human Coordinator](#human-coordinator)
 
 **I** — [in flight](#in-flight) · [in_local_networks](#in_local_networks) · [`include_group_knowledge`](#include_group_knowledge) · [Inference Sharing](#inference-sharing) · [`install_dir` (`[comfyui]`)](#install_dir-comfyui) · [`instructions.json:<set_key>.primary`](#instructionsjsonset_keyprimary) · [interaction pattern (A–E)](#interaction-pattern-ae) · [is_connected](#is_connected)
 
@@ -827,6 +827,12 @@ Every term, alphabetically; a leading underscore or backtick is ignored for the 
 
 - **Met in:** code, rules, wire
 - **Meaning:** The first DPTP message on a connection, carrying the sender's `node_id` and display name. On direct TLS only the dialler sends one, in answer to the listener's HELLO_CHALLENGE, and proves its key with a **HELLO preimage** signature; the listener answers HELLO_ACK. On Hub WebRTC it is a lighter, unsigned display-name exchange.
+- **Defined in:** [specs/dptp_v1.md §3.1](../specs/dptp_v1.md#31-connection-establishment)
+
+### HELLO `version`, `commit`, `modified`
+
+- **Met in:** code, screen, wire
+- **Meaning:** The code a node says it runs, in the direct-TLS `HELLO` and `HELLO_ACK`: the release, the git commit, and whether the backend's own files had uncommitted changes, all read once when the process starts (`running_code`). The receiver keeps them on the connection as `stated_code`: the peer's word, by which nothing is allowed or refused. Sent only to a node the sender's rules name (`names_node`). Mike's call, 2026-12-26.
 - **Defined in:** [specs/dptp_v1.md §3.1](../specs/dptp_v1.md#31-connection-establishment)
 
 ### HELLO preimage

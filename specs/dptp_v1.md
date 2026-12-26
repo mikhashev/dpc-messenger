@@ -1,6 +1,6 @@
-# DPTP Specification: D-PC Transfer Protocol v1.25
+# DPTP Specification: D-PC Transfer Protocol v1.26
 
-**Version:** 1.25
+**Version:** 1.26
 **Status:** Draft / PoC
 **Date:** December 2026
 **License:** CC0 1.0 Universal (Public Domain)
@@ -149,7 +149,10 @@ node's nonce through and present the dialler's HELLO there.
     "hello_signature": "base64-encoded RSA-PSS signature over hello_content_hash",
     "local_addresses": ["192.168.1.10:8888"],
     "link_ping": 1,
-    "file_bundles": 1
+    "file_bundles": 1,
+    "version": "0.32.0",
+    "commit": "[40 hex characters]",
+    "modified": false
   }
 }
 ```
@@ -187,6 +190,8 @@ node's nonce through and present the dialler's HELLO there.
 - `reply_expected` (boolean, optional, v1.22): when `true` on a post-connect relay/UDP `HELLO`,
   the receiver replies once with its own `HELLO` (omitting `reply_expected`) so capability discovery
   is symmetric for both dialler and callee.
+- `version`, `commit`, `modified` (optional, v1.26, direct TLS only): the code the dialler says
+  it runs; see **version, commit and modified** below.
 
 A direct-TLS HELLO lacking `cert_pem`, `hello_signature` or `hello_preimage_version`
 `dptp-hello-v1` is rejected — "sent HELLO without cert_pem, hello_signature or
@@ -209,7 +214,10 @@ and the claimed `node_id` as field 4. Any failure closes the connection.
   "node_id": "dpc-node-[32 hex characters]",
   "local_addresses": ["10.1.2.3:9001", "192.168.1.20:9001"],
   "link_ping": 1,
-  "file_bundles": 1
+  "file_bundles": 1,
+  "version": "0.32.0",
+  "commit": "[40 hex characters]",
+  "modified": false
 }
 ```
 - `status` (string, required): `"OK"`
@@ -223,6 +231,8 @@ and the claimed `node_id` as field 4. Any failure closes the connection.
   **LINK_PING and LINK_PONG** below.
 - `file_bundles` (integer, optional, v1.22): `1` — the listener understands multi-attachment
   `FILE_OFFER` bundles (`bundle_message_id`, `attachment_index`, `attachment_count`).
+- `version`, `commit`, `modified` (optional, v1.26): the code the listener says it runs; see
+  **version, commit and modified** below.
 
 **local_addresses** (direct TLS, HELLO from the dialler and HELLO_ACK from the listener,
 v1.12). The sender's own addresses on its local networks, as `"ip:port"` strings — the
@@ -263,6 +273,26 @@ left out for any other node.
   and `name` of HELLO_ACK (`p2p_manager.py`, `_handle_direct_connection` and
   `connect_directly`, by `dict.get`). A v1.12 node handles a frame without the field as
   before and stores nothing.
+
+**version, commit and modified** (direct TLS, HELLO from the dialler and HELLO_ACK from the
+listener, v1.26). Which code the sender runs, so that a person sees which of two nodes was not
+updated.
+
+- `version` (string): the release, 1–32 characters of letters, digits, `.`, `+`, `-`, starting
+  with a letter or a digit.
+- `commit` (string): the full git commit, 40 or 64 lowercase hex characters; left out when the
+  sender does not run from a git checkout. It is needed beside `version`, which every commit
+  between two releases shares.
+- `modified` (boolean): the backend's own files had uncommitted changes. Sent only with `commit`.
+- **Read once, when the process starts**: files updated under a running process do not change
+  what it runs.
+- **The sender's own word.** Outside the HELLO preimage and proved by nothing: a changed node can
+  send any value. A receiver shows it as stated by the peer and allows or refuses nothing by it.
+- **Only to a node the sender's rules name** (`privacy_rules.json`: a node group, an allow list, or
+  rules of its own that do more than deny), judged on the proven `node_id`. Any node may connect,
+  and an old version tells a stranger which holes are still open.
+- **Receiver.** A value of another shape is dropped, and `modified` without a usable `commit` too.
+  What is left is kept with the connection and ends with it.
 
 **Response:** Hub WebRTC — none, fire-and-forget. Direct TLS — HELLO_CHALLENGE precedes
 HELLO and HELLO_ACK follows it; the connection is not usable before HELLO_ACK.
@@ -4653,6 +4683,11 @@ DPTP is designed to be extensible. New commands can be added by:
 - **Privacy Rules Format**: Firewall configuration - See `~/.dpc/privacy_rules.json`
 
 ## 9. Changelog
+
+### v1.26 (December 2026)
+- **§3.1 HELLO, HELLO_ACK (direct TLS)** — optional `version`, `commit` and `modified`: the code the
+  sender says it runs, sent only to a node its own rules name (Mike's call, 2026-12-26).
+  **Additive:** an older receiver ignores the fields; an older sender does not send them.
 
 ### v1.25 (December 2026)
 - **§3.4 REMOTE_INFERENCE_RESPONSE** — optional `speed` and `cached_tokens`: the rates of the

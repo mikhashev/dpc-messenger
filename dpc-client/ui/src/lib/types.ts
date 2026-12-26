@@ -294,12 +294,18 @@ export interface PeerInfo {
     display_name?: string;
     connection_strategy?: string;
     is_connected: boolean;
+    /** What the peer says it runs; {} when it did not say. */
+    stated_code?: { version?: string; commit?: string; modified?: boolean };
 }
 
 export interface NodeStatus {
     node_id: string;
     display_name?: string;
     mode: 'online' | 'offline' | 'degraded';
+    version?: string;
+    /** The commit the backend was started from; absent outside a git checkout. */
+    commit?: string;
+    modified?: boolean;
     peer_info?: PeerInfo[];
     connected_peers?: string[];
     p2p_peers?: string[];      // Legacy: flat list of connected peer node_ids

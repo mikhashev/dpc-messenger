@@ -35,6 +35,7 @@ logger = logging.getLogger(__name__)
 _BACKEND_OWNED_PROFILE_KEYS = frozenset()
 
 from .__version__ import __version__
+from .running_code import code_line, running_code
 from .firewall import (
     KNOWLEDGE_EXTRACTION_KEY, NODE_ID_RE, VENDOR_PROVIDER_TYPES, ContextFirewall, get_own_node_group,
     is_blocked_by,
@@ -2153,6 +2154,8 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             return
 
         logger.info("D-PC Messenger v%s initializing...", __version__)
+        # Read now, before a `git pull` under the running process can change the answer.
+        logger.info("This node runs %s", code_line(await asyncio.to_thread(running_code)))
 
         self._shutdown_event = asyncio.Event()
 
@@ -3668,6 +3671,8 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                 # the connections that exist; the field says so rather than
                 # leaving each reader to infer it from the list it came in.
                 "is_connected": True,
+                # What the peer says it runs: `version`, `commit`, `modified`; {} when not stated.
+                "stated_code": getattr(peer_conn, "stated_code", None) or {},
             }
             peer_info.append(peer_data)
 
@@ -3740,6 +3745,8 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             "node_id": self.p2p_manager.node_id,
             # The version that runs, which an update on disk does not change.
             "version": __version__,
+            # Absent when this is not a git checkout.
+            **{k: v for k, v in running_code().items() if k != "version"},
             "hub_status": "Connected" if hub_connected else "Disconnected",
             "p2p_peers": list(self.p2p_manager.peers.keys()),
             "peer_info": peer_info,
