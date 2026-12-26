@@ -33,7 +33,10 @@ from .firewall import (
     ServingLists,
     onward_sharing_refusal,
 )
-from .node_ledger import ENGINE_FIELDS, NodeLedger, default_ledger, response_counts, tariff_amount_for, usage_row
+from .node_ledger import (
+    ENGINE_FIELDS, NodeLedger, default_ledger, response_counts, stated_cached_tokens,
+    tariff_amount_for, usage_row,
+)
 from .action_ledger import RepeatCollapser, record_and_log
 from .guest_vendor_quota import guest_vendor_quota_refusal
 
@@ -823,7 +826,7 @@ class P2PCoordinator:
                 tariff_at=tariff.at if tariff else None,
                 tariff_amount=tariff_amount,
                 # The engine's word on the call, as `llm_manager` read it from
-                # the provider's usage; only `finish_reason` goes on the wire.
+                # the provider's usage; `finish_reason` and `cached_tokens` go on the wire.
                 **{name: result.get(name) for name in ENGINE_FIELDS},
                 # The `llm_manager` dict: `query` has no `tool_calls` key (null),
                 # `query_messages` always has the list it parsed.
@@ -1319,6 +1322,11 @@ class P2PCoordinator:
                 # empty and the word is the provider's last usage, or None.
                 tool_calls=result.get("tool_calls"),
                 finish_reason=result.get("finish_reason"),
+                # How fast it ran and what the cache held, as the engine said.
+                speed=result.get("speed"),
+                cached_tokens=stated_cached_tokens(
+                    result.get("cached_tokens"), result.get("prompt_tokens"),
+                ),
             )
             await self.p2p_manager.send_message_to_peer(peer_id, success_response)
             logger.debug("Sent inference result to %s", peer_id)

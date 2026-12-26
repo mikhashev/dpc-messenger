@@ -18,7 +18,9 @@ from .providers import (
     LocalWhisperProvider, RemotePeerProvider, DpcAgentProvider,
     GeminiProvider, GitHubModelsProvider, GigaChatProvider,
 )
-from .node_ledger import ENGINE_FIELDS, OUTPUT_INCLUDES_THINKING, THINKING_SOURCES, prompt_cache_split
+from .node_ledger import (
+    ENGINE_FIELDS, OUTPUT_INCLUDES_THINKING, THINKING_SOURCES, prompt_cache_split, stated_speed,
+)
 from .dpc_agent.pricing import COST_FIELDS
 from .providers.base import image_blocks_in_turns, image_pixel_limit_of, normalize_reasoning_effort
 from .managers.llama_server_supervisor import runs_on_a_local_engine
@@ -334,6 +336,13 @@ def reported_engine(provider: Any) -> Dict[str, Any]:
     made here. None where the provider reported nothing."""
     usage = provider.get_last_usage() or {}
     return {**{name: usage.get(name) for name in ENGINE_FIELDS}, **prompt_cache_split(usage)}
+
+
+def reported_speed(provider: Any) -> Dict[str, Any]:
+    """`{"speed": rates}` of the provider's last call, or nothing where it measured
+    none (every vendor today): a peer's agent shows it as a local round's."""
+    speed = stated_speed((provider.get_last_usage() or {}).get("speed"))
+    return {"speed": speed} if speed else {}
 
 
 def _tool_use_block(call: Any) -> Dict[str, Any]:
@@ -1003,6 +1012,7 @@ class LLMManager:
                 # The engine's word on the call, for the usage row; on this path
                 # `finish_reason` is the provider's last usage, or None.
                 **reported_engine(provider),
+                **reported_speed(provider),
                 # The provider's own price, where it prices its calls.
                 **reported_cost(provider),
             }
@@ -1210,6 +1220,7 @@ class LLMManager:
                 # The engine's word on the call, for the usage row; the
                 # `finish_reason` below, with its path fallback, wins over it.
                 **reported_engine(provider),
+                **reported_speed(provider),
                 "finish_reason": finish_reason,
                 # The provider's own price, where it prices its calls.
                 **reported_cost(provider),

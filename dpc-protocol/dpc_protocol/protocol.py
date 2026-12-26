@@ -259,6 +259,8 @@ def create_remote_inference_response(
     finish_reason: str = None,
     code: str = None,
     retry_after_sec: float = None,
+    speed: dict = None,
+    cached_tokens: int = None,
 ) -> Dict[str, Any]:
     """Creates a remote inference response message with optional token, model, and thinking metadata.
 
@@ -310,6 +312,11 @@ def create_remote_inference_response(
     UTC midnight for a daily gate (ADR-041 D5, amendment 2026-09-29). Absent
     means the host has no such time; a receiver that does not read the field
     is unaffected (additive, v1.8).
+
+    `speed` is how fast the host's engine ran the call (`prefill_tok_s`,
+    `decode_tok_s`, `total_tok_s`, `elapsed_s`) and `cached_tokens` how much of
+    `prompt_tokens` its cache already held. Both optional (v1.25), never on an
+    error; absent means the host did not state it, and a cached 0 is a real 0.
     """
     payload = {"request_id": request_id}
     if response is not None:
@@ -354,6 +361,10 @@ def create_remote_inference_response(
             payload["tool_calls"] = tool_calls
         if finish_reason is not None:
             payload["finish_reason"] = finish_reason
+        if speed:
+            payload["speed"] = speed
+        if cached_tokens is not None:
+            payload["cached_tokens"] = cached_tokens
     else:
         payload["error"] = error or "Unknown error"
         payload["status"] = "error"

@@ -367,6 +367,34 @@ def _whole(value: Any) -> Optional[int]:
     return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
 
 
+#: The rates of a usage dict's `speed` that cross the wire (DPTP v1.25). The rest
+#: of that dict is the host's own: its alias, its speculation counters.
+WIRE_SPEED_FIELDS = ("prefill_tok_s", "decode_tok_s", "total_tok_s", "elapsed_s")
+
+
+def stated_speed(value: Any) -> Dict[str, Any]:
+    """The rates in a provider's or a peer's `speed`, each a finite number above
+    zero, or an empty dict. Prefill and decode are read as a pair: the header
+    shows them together, and one without the other would print a gap."""
+    if not isinstance(value, dict):
+        return {}
+    out = {
+        name: value[name] for name in WIRE_SPEED_FIELDS
+        if isinstance(value.get(name), (int, float)) and not isinstance(value[name], bool)
+        and 0 < value[name] < float("inf")
+    }
+    if not ("prefill_tok_s" in out and "decode_tok_s" in out):
+        out.pop("prefill_tok_s", None)
+        out.pop("decode_tok_s", None)
+    return out
+
+
+def stated_cached_tokens(value: Any, prompt_tokens: Any) -> Optional[int]:
+    """A reused count that fits inside its prompt, or None."""
+    cached, prompt = _whole(value), _whole(prompt_tokens)
+    return cached if cached is not None and prompt and cached <= prompt else None
+
+
 def prompt_cache_split(usage: Dict[str, Any]) -> Dict[str, Optional[int]]:
     """`prefilled_tokens` and `cached_tokens` from a provider's usage dict.
 

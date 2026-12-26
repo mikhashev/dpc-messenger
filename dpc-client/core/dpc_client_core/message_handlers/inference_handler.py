@@ -5,7 +5,12 @@ from typing import Dict, Any, Optional
 from dpc_protocol.protocol import PeerRefused
 
 from . import MessageHandler
-from ..node_ledger import stated_output_includes_thinking, stated_thinking_source
+from ..node_ledger import (
+    stated_cached_tokens,
+    stated_output_includes_thinking,
+    stated_speed,
+    stated_thinking_source,
+)
 
 
 class RemoteInferenceRequestHandler(MessageHandler):
@@ -192,6 +197,10 @@ class RemoteInferenceResponseHandler(MessageHandler):
         # provider stopped on (v1.7). A host that ran no tools sends neither.
         tool_calls = payload.get("tool_calls")
         finish_reason = payload.get("finish_reason")
+        # How fast the host ran it and what its cache held (v1.25); anything that
+        # is not a usable number is dropped, as an older host's silence is.
+        speed = stated_speed(payload.get("speed"))
+        cached_tokens = stated_cached_tokens(payload.get("cached_tokens"), prompt_tokens)
 
         if request_id in self.service._pending_inference_requests:
             future = self.service._pending_inference_requests[request_id]
@@ -224,6 +233,10 @@ class RemoteInferenceResponseHandler(MessageHandler):
                         result_data["tool_calls"] = tool_calls
                     if finish_reason is not None:
                         result_data["finish_reason"] = finish_reason
+                    if speed:
+                        result_data["speed"] = speed
+                    if cached_tokens is not None:
+                        result_data["cached_tokens"] = cached_tokens
                     future.set_result(result_data)
                 else:
                     # `PeerRefused` is a `RuntimeError`: a caller that reads

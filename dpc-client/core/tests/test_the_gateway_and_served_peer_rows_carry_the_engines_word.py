@@ -10,9 +10,9 @@ them.
 
 Pinned here: both `LLMManager` doors hand back the provider's engine fields
 (`reported_engine`), the vendor split computed from the provider's own usage;
-the gateway's local row and the host's row copy them; the host puts nothing new
-on the wire, only the `finish_reason` it already carried, now also on the prompt
-path; the gateway's peer row and the agent's peer row copy that one field from
+the gateway's local row and the host's row copy them; the host puts two of them on
+the wire, `finish_reason` (also on the prompt path) and, since DPTP v1.25,
+`cached_tokens`; the gateway's peer row and the agent's peer row copy that one field from
 the wire, on both branches, and a non-string there is dropped rather than left
 to void the row. Cross-platform: pure asyncio, files only in tmp_path.
 """
@@ -178,7 +178,7 @@ def _host(tmp_path, result):
 
 
 @pytest.mark.asyncio
-async def test_the_hosts_served_row_carries_the_engines_word_and_the_wire_only_the_stop_word(tmp_path):
+async def test_the_hosts_served_row_carries_the_engines_word_and_the_wire_two_fields_of_it(tmp_path):
     coord, svc = _host(tmp_path, ENGINE)
 
     await coord.handle_inference_request("peer-1", "req-1", "ping")
@@ -189,7 +189,8 @@ async def test_the_hosts_served_row_carries_the_engines_word_and_the_wire_only_t
     payload = svc.p2p_manager.send_message_to_peer.call_args[0][1]["payload"]
     assert payload["status"] == "success"
     assert payload["finish_reason"] == "length"
-    assert not set(ENGINE_FIELDS[1:]) & set(payload), "nothing new goes on the wire"
+    assert payload["cached_tokens"] == ENGINE["cached_tokens"]
+    assert set(ENGINE_FIELDS) & set(payload) == {"finish_reason", "cached_tokens"}
 
 
 # --- the agent's peer row, on both branches ------------------------------------------
