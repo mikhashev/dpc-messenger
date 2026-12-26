@@ -2450,7 +2450,12 @@ class KnowledgeService:
             return {"status": "error", "message": str(e)}
 
     async def set_conversation_persist_history(self, conversation_id: str, persist: bool) -> Dict[str, Any]:
-        """Set whether to persist history for a conversation."""
+        """Set whether to persist history for a conversation. Turning it on is refused for a
+        one-to-one chat with a peer: such a chat is ephemeral by decision."""
+        if persist and conversation_id.startswith("dpc-node-"):
+            return {"status": "error", "reason": "one_to_one_is_ephemeral",
+                    "message": ("A one-to-one chat is not saved. To keep a conversation with this "
+                                "peer, create a group with it: a group's history is saved.")}
         try:
             monitor = self._get_or_create_conversation_monitor(conversation_id)
             success = monitor.set_persist_history(persist)

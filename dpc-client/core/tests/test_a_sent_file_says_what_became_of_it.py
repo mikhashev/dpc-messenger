@@ -142,11 +142,16 @@ async def test_a_held_back_file_gives_up_only_when_nothing_has_moved(net, tmp_pa
 
 @pytest.mark.asyncio
 async def test_a_sender_that_restarts_shows_its_open_offers_as_not_delivered(net, tmp_path):
+    # A group: a one-to-one chat keeps nothing over a restart.
     a, b = pair(net, tmp_path)
-    await send(a, B, 5)
+    await a.service.send_group_attachments(GROUP, a.outbox(5), text="")
+
+    def rows(files):
+        return [f["member_status"][B] for f in files]
+
     await net.settle()
     await b.service.answer_file_offers(accept=[b.questions()[0]["transfer_id"]])
-    await net.until(lambda: a.statuses(B)[0] == "delivered", "the first file")
+    await net.until(lambda: rows(a.attachments(GROUP))[0]["status"] == "delivered", "the first file")
     await net.settle()
     old = a.manager
 
@@ -154,16 +159,16 @@ async def test_a_sender_that_restarts_shows_its_open_offers_as_not_delivered(net
     for transfer_id in list(b.manager.active_transfers):  # the receiver saw the connection go
         b.manager.active_transfers.pop(transfer_id)
 
-    assert words(await shown(a, B)) == [("delivered", None)] + [("not_delivered", "node_stopped")] * 4
+    assert words(rows(await shown(a, GROUP))) == [("delivered", None)] + [("not_delivered", "node_stopped")] * 4
     old.active_transfers.clear()
     for task in list(old.background_tasks):
         task.cancel()
     # and they can be sent again
     b.connected, before = [A], len(b.questions())
-    result = await a.service.send_attachments_again(B, a.monitor(B).message_history[-1]["id"])
+    result = await a.service.send_attachments_again(GROUP, a.monitor(GROUP).message_history[-1]["id"])
     assert result["status"] == "sending", result
     await net.until(lambda: len(b.questions()) >= before + 1, "asked again")
-    assert (await shown(a, B))[1]["status"] == "waiting"
+    assert rows(await shown(a, GROUP))[1]["status"] == "waiting"
 
 
 @pytest.mark.asyncio

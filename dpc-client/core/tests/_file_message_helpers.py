@@ -185,8 +185,6 @@ class Node:
             folder = self.conversation_dir(conversation_id)
             folder.mkdir(parents=True, exist_ok=True)
             monitor._get_conversation_dir = lambda: folder
-            if not monitor.persist_history:
-                assert monitor.set_persist_history(True)
             monitor.load_history()
             self.monitors[conversation_id] = monitor
         return self.monitors[conversation_id]

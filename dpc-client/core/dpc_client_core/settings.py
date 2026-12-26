@@ -775,7 +775,6 @@ class Settings:
 
         self._config['conversations'] = {
             # Per-conversation storage settings (v0.21.0)
-            'default_persist_p2p_history': 'false',  # Persist P2P chat history by default (false = ephemeral, synced from peer)
             'default_persist_telegram_history': 'true'  # Persist Telegram chat history by default
         }
 

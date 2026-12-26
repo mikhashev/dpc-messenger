@@ -190,12 +190,12 @@ def test_a_one_to_one_with_history_off_keeps_no_text(tmp_path, store):
     assert row["text"] == "" and row["text_kept"] is False
 
 
-def test_the_same_one_to_one_with_history_turned_on_keeps_the_text(tmp_path, store):
+def test_a_one_to_one_whose_settings_file_turned_history_on_keeps_no_text_either(tmp_path, store):
     monitor = _monitor(tmp_path, ONE_TO_ONE, persist=True)
     _unsigned_merge(monitor)
 
     (row,) = store.for_conversation(ONE_TO_ONE)
-    assert row["text"] == "no signature" and row["text_kept"] is True
+    assert row["text"] == "" and row["text_kept"] is False
 
 
 def test_a_group_keeps_the_text_by_default_and_loses_it_when_history_is_turned_off(
