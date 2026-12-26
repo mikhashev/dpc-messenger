@@ -2057,6 +2057,10 @@ class FileTransferManager:
         path = transfer.file_path if transfer.direction == "upload" else (
             transfer.destination
             if transfer.status == TransferStatus.COMPLETED and transfer.save_to_disk else None)
+        status = transfer.status
+        if status == TransferStatus.PENDING and transfer.stall_watch is not None:
+            # A download a person accepted stays PENDING inside until its end.
+            status = TransferStatus.TRANSFERRING
         return {
             "transfer_id": transfer.transfer_id,
             "node_id": transfer.node_id,
@@ -2067,7 +2071,7 @@ class FileTransferManager:
             "mime_type": transfer.mime_type,
             "hash": transfer.hash,
             "file_verdict": transfer.file_verdict,
-            "status": transfer.status.value,
+            "status": status.value,
             "reason": transfer.end_reason,
             "denial_reason": transfer.end_denial_reason,
             "file_path": str(path) if path else None,

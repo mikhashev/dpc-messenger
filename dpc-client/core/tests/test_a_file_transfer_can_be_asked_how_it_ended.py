@@ -55,6 +55,7 @@ async def test_a_completed_transfer_names_the_file_on_both_sides(net, tmp_path):
     assert (waiting["status"], waiting["file_path"], waiting["ended_at"]) == ("pending", None, None)
 
     await b.service.answer_file_offers(accept=[transfer_id])
+    assert (await state(b, transfer_id))["status"] == "transferring", "accepted and not here yet"
     await net.settle()
 
     got = await state(b, transfer_id)
