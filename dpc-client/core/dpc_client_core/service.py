@@ -12757,6 +12757,15 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         asks for them, since each was announced once."""
         return {"status": "success", "offers": self.file_transfer_manager.open_file_offers()}
 
+    async def get_file_transfer(self, transfer_id: str) -> Dict[str, Any]:
+        """What a file transfer is doing or how it ended, by its id. The ends are kept in
+        memory: after a restart an old id is unknown."""
+        transfer = self.file_transfer_manager.file_transfer_state(transfer_id)
+        if transfer is None:
+            return {"status": "error", "reason": "unknown_transfer",
+                    "message": f"No transfer {transfer_id} since this node started."}
+        return {"status": "success", "transfer": transfer}
+
     async def send_attachments_again(self, conversation_id: str, message_id: str,
                                      attachment_indexes: List[int] = None) -> Dict[str, Any]:
         """Offer again the files of this node's message that were not delivered."""

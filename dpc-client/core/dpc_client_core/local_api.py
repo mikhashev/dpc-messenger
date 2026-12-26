@@ -259,6 +259,8 @@ ALLOWED_COMMANDS: frozenset = frozenset({
     # One answer to the files of a message; the questions still open, for a reloaded UI
     "answer_file_offers",
     "get_file_offers",
+    # What a transfer is doing or how it ended, for a client that missed the event
+    "get_file_transfer",
     # Offer again what a sent message did not deliver
     "send_attachments_again",
     # Ask the peers online for a file this node has a record of and not the bytes
@@ -486,6 +488,7 @@ READ_ONLY_COMMANDS: frozenset = frozenset({
     "list_all_tools",
     "get_cc_config",
     "get_conversation_history",
+    "get_file_transfer",
     "get_rejected_records",
     "list_ai_chats",
     "get_conversation_settings",

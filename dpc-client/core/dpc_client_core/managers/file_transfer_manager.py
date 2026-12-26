@@ -127,6 +127,8 @@ RECEIVE_STALL_ROUNDS = 3
 # FILE_CANCEL reason for a receive that cannot be written to the local disk
 # (disk full, permission). No word in DPTP §3.11 covered it: this one is new.
 RECEIVE_ERROR_REASON = "receive_error"
+# Ended transfers remembered for `file_transfer_state`, the oldest out first.
+ENDED_TRANSFERS_KEPT = 500
 # FILE_CANCEL reason for a group file offer this node already has under the
 # same identity: received, still receiving, or sent it itself. The sender takes
 # it as a quiet success. Mike's word, 2026-10-25.
@@ -817,6 +819,8 @@ class FileTransferManager:
         # restart a copy may be taken again, and its record still lands once.
         self._group_files_held: Dict[str, None] = {}
         self._cancels_sent: Dict[str, tuple] = {}  # transfer_id -> (when, reason)
+        # How each ended transfer ended, transfer_id -> its last state. Memory only.
+        self._ended_transfers: Dict[str, Dict[str, Any]] = {}
         # ADR-047 phase 1: CERT_REQUESTs sent for a file description's author,
         # (author, hop) -> when, and the waits for a certificate to arrive.
         # Both expire after the answer wait and hold at most
@@ -2016,6 +2020,7 @@ class FileTransferManager:
         """Whatever a transfer leaving `active_transfers` held, by direction."""
         self._stop_answer_timer(transfer)
         self._release_receive(transfer)
+        self._remember_ended(transfer)
         self._note_upload_ended(transfer)
         self._release_upload(transfer)
         if (transfer is not None and getattr(transfer, "request_id", None)
@@ -2024,6 +2029,52 @@ class FileTransferManager:
                 and getattr(self, "file_requests", None) is not None):
             self.file_requests.transfer_ended(transfer.request_id, transfer.transfer_id,
                                               transfer.status.value)
+
+    def _remember_ended(self, transfer: Optional[FileTransfer]) -> None:
+        ended = getattr(self, "_ended_transfers", None)
+        if ended is None or not isinstance(transfer, FileTransfer):
+            return
+        row = self._transfer_row(transfer)
+        if transfer.status in (TransferStatus.PENDING, TransferStatus.TRANSFERRING):
+            # The peer-disconnect cleanup drops the entry and names nothing.
+            row["status"] = TransferStatus.CANCELLED.value
+            row["reason"] = transfer.end_reason or PEER_DISCONNECTED_REASON
+        row["ended_at"] = datetime.now(timezone.utc).isoformat()
+        ended.pop(transfer.transfer_id, None)
+        ended[transfer.transfer_id] = row
+        while len(ended) > ENDED_TRANSFERS_KEPT:
+            del ended[next(iter(ended))]
+
+    def _transfer_row(self, transfer: FileTransfer) -> Dict[str, Any]:
+        """One transfer for `get_file_transfer`. `file_path` is where the file is: this node's
+        own copy of an upload, and a download only once it is complete and on disk."""
+        path = transfer.file_path if transfer.direction == "upload" else (
+            transfer.destination
+            if transfer.status == TransferStatus.COMPLETED and transfer.save_to_disk else None)
+        return {
+            "transfer_id": transfer.transfer_id,
+            "node_id": transfer.node_id,
+            "group_id": transfer.group_id,
+            "direction": transfer.direction,
+            "filename": transfer.filename,
+            "size_bytes": transfer.size_bytes,
+            "mime_type": transfer.mime_type,
+            "hash": transfer.hash,
+            "file_verdict": transfer.file_verdict,
+            "status": transfer.status.value,
+            "reason": transfer.end_reason,
+            "denial_reason": transfer.end_denial_reason,
+            "file_path": str(path) if path else None,
+            "ended_at": None,
+        }
+
+    def file_transfer_state(self, transfer_id: str) -> Optional[Dict[str, Any]]:
+        """A transfer that runs, waits or ended in this run of the node; None for any other id."""
+        transfer = self.active_transfers.get(transfer_id)
+        if transfer is not None:
+            return self._transfer_row(transfer)
+        row = self._ended_transfers.get(transfer_id)
+        return dict(row) if row else None
 
     def _note_upload_ended(self, transfer: Optional[FileTransfer]) -> None:
         """Write on this node's message what became of the file, by whatever path it ended."""
@@ -2354,6 +2405,7 @@ class FileTransferManager:
         """End a download (FAILED unless `status` says otherwise): tell the sender,
         tell the UI, free the state."""
         transfer.status = status
+        transfer.end_reason = reason
         await self._send_file_cancel(node_id, transfer.transfer_id, reason)
         if self.local_api:
             event = {
@@ -2951,6 +3003,8 @@ class FileTransferManager:
                     "mime_type": transfer.mime_type,
                     "status": "completed"
                 }
+                if save_to_disk:
+                    completion_event["file_path"] = str(file_path)
                 if transfer.group_id:
                     completion_event["group_id"] = transfer.group_id
                 await self.local_api.broadcast_event("file_transfer_complete", completion_event)
