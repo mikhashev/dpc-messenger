@@ -80,6 +80,7 @@ from .music.commands import (
 from .music.qc_commands import MusicQcCommandsMixin
 from .gateway import (
     GATEWAY_HOST,
+    local_engine_state,
     GATEWAY_KEY_NAME,
     Gateway,
     GatewayConfigError,
@@ -554,6 +555,8 @@ HOSTNAME_LOOKUP_DEADLINE_S = 3.0
 #: On waiting and not on work: a description running on the card is not cut, and neither is a
 #: start past the claim (ADR-044, the card queue). `swap_wait_s` still wins where it is less.
 GROUP_IMAGE_CARD_WAIT_S = 30
+# How often the states of lent engines are read for the peers that see them.
+ENGINE_STATE_POLL_S = 2.0
 #: The most attachments one chat message carries (group, one-to-one, agent and AI chats).
 MAX_MULTI_ATTACHMENTS = 10
 
@@ -2403,6 +2406,10 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         browser_cleanup_task.set_name("browser_idle_cleanup")
         self._background_tasks.add(browser_cleanup_task)
 
+        engine_state_task = asyncio.create_task(self._tell_peers_engine_states())
+        engine_state_task.set_name("engine_states_to_peers")
+        self._background_tasks.add(engine_state_task)
+
         self._is_running = True
         logger.info("D-PC Core Service started")
         logger.info("Node ID: %s", self.p2p_manager.node_id)
@@ -4191,7 +4198,10 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         `type` (Mike's call, 2026-09-28). Present if and only if the alias is
         on a serving list: a transcription alias listed in
         `compute.serving_local` therefore carries `self_hosted`, and one on
-        neither list carries nothing. The host's word, not the type's: an
+        neither list carries nothing. `engine_state` is the state of the engine
+        this node runs behind the alias, absent for an alias it runs none for;
+        `_tell_peers_engine_states` sends the menu again when it changes.
+        The host's word, not the type's: an
         `openai_compatible` alias may be a vendor or a server on the host's
         own card, and only the host knows which list it filed it under.
         """
@@ -4225,6 +4235,9 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         settings = menu_settings_row(provider)
         if settings:
             info["settings"] = settings
+        state = local_engine_state(provider)
+        if state is not None:
+            info["engine_state"] = state
 
         return info
 
@@ -12912,10 +12925,36 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         """Delegated to KnowledgeService."""
         await self.knowledge_service._broadcast_context_updated_to_peers(context_hash)
 
-    async def _notify_peers_of_provider_changes(self):
+    def _served_engine_states(self) -> Dict[str, str]:
+        """alias -> state of every engine of this node whose alias it lends."""
+        providers = getattr(self.llm_manager, "providers", None) or {}
+        served = getattr(self.firewall, "compute_serving_local", None) or ()
+        states = {alias: local_engine_state(providers.get(alias)) for alias in served}
+        return {alias: state for alias, state in states.items() if state is not None}
+
+    async def _tell_peers_engine_states(self) -> None:
+        """Send the menu again to the peers that see an engine whose state has changed.
+
+        Read on a clock: an engine changes state in many places, and one that dies does so in
+        none of them.
+        """
+        told = self._served_engine_states()
+        while not self._shutdown_event.is_set():
+            await asyncio.sleep(ENGINE_STATE_POLL_S)
+            try:
+                now = self._served_engine_states()
+                changed = {alias for alias in told.keys() | now.keys() if told.get(alias) != now.get(alias)}
+                told = now
+                if changed:
+                    await self._notify_peers_of_provider_changes(only_aliases=changed)
+            except Exception as e:  # noqa: BLE001 - one bad read must not end the loop
+                logger.warning("Could not tell peers the engine states: %s", e)
+
+    async def _notify_peers_of_provider_changes(self, only_aliases: Optional[Set[str]] = None):
         """
         Notify all connected peers of provider changes (e.g., after firewall settings change).
         Sends updated PROVIDERS_RESPONSE to each peer so they can update their cached providers list.
+        With `only_aliases`, only to the peers whose list holds one of them.
         """
         from dpc_protocol.protocol import create_providers_response
 
@@ -12930,6 +12969,8 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             logger.debug("Processing notification for %s", peer_id)
             try:
                 rows, reason = self.menu_for_peer(peer_id)
+                if only_aliases is not None and not any(row["alias"] in only_aliases for row in rows):
+                    continue
                 if not rows and reason:
                     logger.info("Notifying %s with an empty menu: %s", peer_id[:20], reason)
                 response = create_providers_response(rows)

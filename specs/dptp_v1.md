@@ -1,6 +1,6 @@
-# DPTP Specification: D-PC Transfer Protocol v1.23
+# DPTP Specification: D-PC Transfer Protocol v1.24
 
-**Version:** 1.23
+**Version:** 1.24
 **Status:** Draft / PoC
 **Date:** December 2026
 **License:** CC0 1.0 Universal (Public Domain)
@@ -872,6 +872,16 @@ Returns a list of AI providers available on the peer's system.
     one of the sender's serving lists, so a transcription alias listed in
     `compute.serving_local` carries `self_hosted`; absent on a row on neither list and on a
     sender that predates the field — absent is not `self_hosted`
+  - `engine_state` (string, optional, v1.24+): The state of the engine the sender runs behind
+    this alias, at the moment of sending: `running` (loaded), `starting` (loading), `stopped`
+    (not loaded; a request may start it where the sender allows that), `draining` (finishing
+    its calls before it stops) or `failed` (it waits for the sender's owner). Absent for an alias
+    without an engine of the sender's own, such as a vendor's model or a server the sender did
+    not start, and on an older sender: absent means «not stated», never `running`. A receiver
+    treats an unknown word as absent. When a state changes, the sender sends PROVIDERS_RESPONSE
+    again, unasked, to the connected peers whose list holds the alias; a receiver should keep
+    the time it was told beside the word. It is information, not a permission: a request on a
+    `running` alias may still be refused (§3.4)
 
 ---
 
@@ -4638,6 +4648,13 @@ DPTP is designed to be extensible. New commands can be added by:
 - **Privacy Rules Format**: Firewall configuration - See `~/.dpc/privacy_rules.json`
 
 ## 9. Changelog
+
+### v1.24 (December 2026)
+- **§3.5 PROVIDERS_RESPONSE** — optional `engine_state` on a provider row: whether the sender's
+  own engine behind the alias is loaded, so a guest sees it before it sends a prompt (Mike's
+  call, 2026-12-26). The sender sends the list again when the state changes. It informs and does
+  not promise: the host's refusal (§3.4, `provider_loading`, `provider_unavailable`) stays the
+  gate. **Additive:** an older receiver ignores the field; an older sender does not send it.
 
 ### v1.23 (December 2026)
 - **§3.11 FILE_OFFER `attachment_list`** — the files of a multi-attachment message, on each of

@@ -39,7 +39,7 @@ Every term, alphabetically; a leading underscore or backtick is ignored for the 
 
 **D** — [decision status](#decision-status) · [deferred](#deferred) · [`describe_alias`](#describe_alias) · [DHT / seed nodes](#dht--seed-nodes) · [document pipeline](#document-pipeline) · [`dpc_postprocess.level`](#dpc_postprocesslevel) · [DPTP](#dptp)
 
-**E** — [edit zones](#edit-zones) · [effort channel](#effort-channel) · [endpoint_not_served](#endpoint_not_served) · [engine](#engine) · [engine backend](#engine-backend) · [engine time / round trip](#engine-time--round-trip) · [engine_version](#engine_version) · [entry](#entry) · [Execute Agent](#execute-agent) · [exit reason](#exit-reason) · [explicit action (DDA)](#explicit-action-dda) · [extended sandbox path](#extended-sandbox-path) · [external agent](#external-agent) · [`extra_args`](#extra_args) · [extraction target](#extraction-target) · [extraction_not_running](#extraction_not_running)
+**E** — [edit zones](#edit-zones) · [effort channel](#effort-channel) · [endpoint_not_served](#endpoint_not_served) · [engine](#engine) · [engine backend](#engine-backend) · [engine_state](#engine_state) · [engine time / round trip](#engine-time--round-trip) · [engine_version](#engine_version) · [entry](#entry) · [Execute Agent](#execute-agent) · [exit reason](#exit-reason) · [explicit action (DDA)](#explicit-action-dda) · [extended sandbox path](#extended-sandbox-path) · [external agent](#external-agent) · [`extra_args`](#extra_args) · [extraction target](#extraction-target) · [extraction_not_running](#extraction_not_running)
 
 **F** — [feed](#feed) · [FILE_OFFER `text`](#file_offer-text) · [FILE_REQUEST / FILE_REQUEST_DECLINED](#file_request--file_request_declined) · [firewall / privacy rules](#firewall--privacy-rules) · [free commit](#free-commit) · [free_nodes / free_groups](#free_nodes--free_groups)
 
@@ -978,6 +978,12 @@ Every term, alphabetically; a leading underscore or backtick is ignored for the 
 - **Met in:** code, rules
 - **Meaning:** The two columns of a **usage row** that together say whose call it was and where it ran: `caller_kind` is `agent`, `peer`, `gateway` or `owner` — who asked — and `route` is `local` or `peer` — whose engine answered. There is no `gateway` route: the gateway is a caller, never a destination. `owner` is this node's own person: in the ledger only on the consumed row of a music job they asked for that ran on another node (ADR-054 S2; the job records that person as `person`, the row as `owner`); their chat on a local engine still writes no usage row. The **KV snapshot** record of the last call per alias (`kv_snapshots.SNAPSHOT_CALLER_KINDS`, the ledger's words) uses `owner` for the owner's own chat. Three independent axes use the word: who called the engine (this record's `owner`), whose turn it is for memory layers (`OWNER_TURN`, `dpc_agent/agent.py`), and which door a message came through (`is_owner_caller`, the UI, an external agent or the owner's Telegram) (team naming check, 2026-11-13). The pair is what the ledger reads itself by (`node_ledger.usage_by_role`): `route=local` with `caller_kind=peer` is what this node *served*, `route=peer` is what it *consumed*, and the rest is its *own*. A value outside either vocabulary is refused at write time rather than written, because a row nothing can read is not a record.
 - **Defined in:** [decisions/041 D3](decisions/041-openai-compatible-gateway-as-a-dpc-surface.md#d3--one-usage-row-per-model-call-on-the-node-that-ran-it-carrying-who-called)
+
+### engine_state
+
+- **Met in:** code, wire
+- **Meaning:** Whether the engine a node runs behind an alias is loaded: `running`, `starting`, `stopped`, `draining` or `failed`. The host puts it on the alias's **menu row** and sends the menu again when it changes; `/v1/models` shows it for this node's own engines and for a peer's, with `engine_state_at`, the time this node read it or was told it. Absent means nobody stated it, never `running`. It informs and does not promise: the host may still refuse the call. Not the `engine_state` field that a draft of DPTP v1.9 put on a refusal and dropped for `provider_loading`. Mike's call, 2026-12-26.
+- **Defined in:** [specs/dptp_v1.md §3.5](../specs/dptp_v1.md#35-provider-discovery)
 
 ### provider_kind
 

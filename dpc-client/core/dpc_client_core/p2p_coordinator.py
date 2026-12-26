@@ -1684,6 +1684,7 @@ class P2PCoordinator:
         if peer_id not in self.service.peer_metadata:
             self.service.peer_metadata[peer_id] = {}
         self.service.peer_metadata[peer_id]["providers"] = providers
+        self.service.peer_metadata[peer_id]["providers_at"] = datetime.now(timezone.utc).isoformat()
 
         pending_future = self.service._pending_providers_requests.pop(peer_id, None)
         if pending_future and not pending_future.done():

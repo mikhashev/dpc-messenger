@@ -130,9 +130,12 @@ from .firewall import TRANSCRIPTION_ONLY_PROVIDER_TYPES, ServingLists
 from .guest_vendor_quota import guest_vendor_quota_refusal
 from .llm_manager import accepts_reasoning_effort, entry_point_for, flatten_messages
 from .managers.llama_server_supervisor import (
+    ENGINE_STATES,
     CardQueueRefusal,
     InsufficientHostResourcesError,
+    LlamaServerSupervisor,
     card_held_for,
+    engine_state,
     card_queue_refusal_in,
     in_the_slot_queue,
     insufficient_host_resources_in,
@@ -868,6 +871,11 @@ class Gateway:
                 menu[peer_id] = rows
         return menu
 
+    def peer_menu_at(self, peer_id: str) -> Optional[str]:
+        """When the peer last told us its menu, on this node's clock."""
+        metadata = getattr(self._core, "peer_metadata", None) or {}
+        return (metadata.get(peer_id) or {}).get("providers_at")
+
     def peer_display_name(self, peer_id: str) -> Optional[str]:
         """The name the peer gave in its HELLO, or None where it gave none."""
         metadata = getattr(self._core, "peer_metadata", None) or {}
@@ -912,7 +920,8 @@ class Gateway:
         return entries
 
     def local_row_extras(self, alias: str) -> Dict[str, Any]:
-        """`tariff`, `settings` and `context_window` for one of this node's aliases.
+        """`tariff`, `settings`, `context_window` and the engine's state for one of this
+        node's aliases.
 
         The same keys a peer's row carries (DPTP §3.5), so an IDE client reads
         one shape for both kinds of row. The loopback caller is this node
@@ -936,7 +945,8 @@ class Gateway:
         window = self.local_context_window(alias)
         if window is not None:
             extras["context_window"] = window
-        return extras
+        return {**extras, **_engine_state_extras(
+            local_engine_state(provider), datetime.now(timezone.utc).isoformat())}
 
     def local_context_window(self, alias: str) -> Optional[int]:
         """What one conversation may occupy on one of this node's aliases.
@@ -2430,8 +2440,23 @@ def _alias_of(body: Dict[str, Any]) -> str:
     return alias
 
 
-def _peer_row_extras(row: Dict[str, Any]) -> Dict[str, Any]:
-    """A host's `tariff`, `settings` and `context_window` carried onto its row.
+def local_engine_state(provider: Any) -> Optional[str]:
+    """The state of the engine this node runs behind `provider`; None where it runs none."""
+    supervisor = getattr(provider, "supervisor", None)
+    return engine_state(supervisor) if isinstance(supervisor, LlamaServerSupervisor) else None
+
+
+def _engine_state_extras(state: Any, seen_at: Optional[str]) -> Dict[str, Any]:
+    """`engine_state` and `engine_state_at`, when this node read it or was told it. Both are
+    absent where nothing is known: a vendor's model, an older host, a word DPTP §3.5 does not
+    define."""
+    if state not in ENGINE_STATES:
+        return {}
+    return {"engine_state": state, **({"engine_state_at": seen_at} if seen_at else {})}
+
+
+def _peer_row_extras(row: Dict[str, Any], seen_at: Optional[str] = None) -> Dict[str, Any]:
+    """A host's `tariff`, `settings`, `context_window` and `engine_state` carried onto its row.
 
     Copied, never recomputed: on a `remote:` row these are the host's own
     statements about its own alias (DPTP §3.5), and an OpenAI client ignores
@@ -2445,7 +2470,7 @@ def _peer_row_extras(row: Dict[str, Any]) -> Dict[str, Any]:
     window = stated_context_window(row)
     if window is not None:
         extras["context_window"] = window
-    return extras
+    return {**extras, **_engine_state_extras(row.get("engine_state"), seen_at)}
 
 
 def _request_remote(request: web.Request) -> str:
@@ -2717,13 +2742,16 @@ class GatewayServer:
         The membership rule is `Gateway.chat_menu`'s — this node's own while
         both switches are on, then each proved peer's, whatever this node's
         own flag says, since the door those rows stand in is the peer's. What
-        this route adds is the OpenAI envelope: `owned_by`, and the `tariff`
-        and `settings` each half of the menu carries.
+        this route adds is the OpenAI envelope: `owned_by`, and what each half of
+        the menu states of a model: `tariff`, `settings`, `context_window` and the
+        state of its engine, so a client need not spend a prompt to learn that a
+        model is still loading.
         """
         data = [
             {"id": entry.id, "object": "model", "created": 0,
              "owned_by": entry.peer_id or entry.owner,
-             **(_peer_row_extras(entry.row) if entry.row is not None
+             **(_peer_row_extras(entry.row, self.gateway.peer_menu_at(entry.peer_id))
+                if entry.row is not None
                 else self.gateway.local_row_extras(entry.alias))}
             for entry in self.gateway.chat_menu()
         ]

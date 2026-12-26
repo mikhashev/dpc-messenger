@@ -375,6 +375,11 @@ If you cannot meet this, stop here: the steps below will not produce a working s
    curl http://127.0.0.1:9997/v1/models -H "Authorization: Bearer <key>"
    ```
 
+   A row with `engine_state` says whether the model is loaded (`running`), still loading
+   (`starting`) or not loaded (`stopped`: the first request may start it, and is answered 503
+   meanwhile), and `engine_state_at` says when this node learned that. No `engine_state` means
+   the host did not say.
+
    The host's models are named `remote:<host node id>:<alias>`. If none of them is on the
    list, the link is not on direct TLS, the host has not allowed this node, or the host
    serves nothing: go back over the host steps and read the host's log.
