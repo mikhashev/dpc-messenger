@@ -6,6 +6,7 @@
   import { visionFollowingText } from './agentVisionModel';
   import { agentHostDisplay } from './agentComputeHost';
   import { providerOptionText } from '$lib/utils/providerPlace';
+  import { selectionUnderHost } from '$lib/utils/rememberedProvider';
 
   // Provider type definition: one row of PROVIDERS_RESPONSE (DPTP §3.5), which
   // since `ec686608` carries `tariff` and `settings` beside the capabilities.
@@ -157,6 +158,17 @@
     return { source: 'local', alias: uniqueId.replace('local:', '') };
   }
 
+  /** A person picked another AI Host: selections on the previous peer give way to this node's. */
+  function hostChanged(host: string) {
+    const text = selectionUnderHost(selectedTextProvider, host, defaultProviders?.default_provider);
+    if (text !== selectedTextProvider) {
+      selectedTextProvider = text;
+      onTextProviderChange?.(text);
+    }
+    selectedVisionProvider = selectionUnderHost(selectedVisionProvider, host, defaultProviders?.vision_provider);
+    selectedVoiceProvider = selectionUnderHost(selectedVoiceProvider, host, defaultProviders?.voice_provider);
+  }
+
   // Initialize provider selections from defaults (Phase 2.3: use uniqueId format)
   $effect(() => {
     if (defaultProviders) {
@@ -185,7 +197,11 @@
       <!-- AI Host Selector (Phase 2: Remote Vision) -->
       <div class="provider-row-header">
         <label for="ai-host-header">AI Host:</label>
-        <select id="ai-host-header" bind:value={selectedComputeHost}>
+        <select
+          id="ai-host-header"
+          bind:value={selectedComputeHost}
+          onchange={(e) => hostChanged((e.currentTarget as HTMLSelectElement).value)}
+        >
           <option value="local">Local</option>
           {#if nodeStatus?.peer_info && nodeStatus.peer_info.length > 0}
             <optgroup label="Remote Peers">
