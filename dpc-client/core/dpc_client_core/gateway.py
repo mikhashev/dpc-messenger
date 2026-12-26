@@ -1022,7 +1022,7 @@ class Gateway:
         node's `declared_reasoning_words` on the local one, and the shared scale
         only where the alias named no words of its own. What passes travels
         unchanged: to the provider on the local route, to the host on the peer
-        route, which caps it and returns what it served. `effort_field` is what
+        route, which returns what it served. `effort_field` is what
         the client called the field, so a refusal names it back.
 
         `on_reasoning` is handed the reasoning as the provider has it, on the

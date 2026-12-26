@@ -1288,7 +1288,7 @@ Every term, alphabetically; a leading underscore or backtick is ignored for the 
 ### served_effort
 
 - **Met in:** code, rules, wire
-- **Meaning:** The usage-row column and `REMOTE_INFERENCE_RESPONSE` field naming the **reasoning effort** the host actually ran a call at — the rung its provider reports having sent, where the provider reports one, and otherwise the guest's word clamped to the host's cap or the alias's configured word. Null means no word describes the call — the alias has no **effort channel**, or its host could not read its own configured word — and is never the same as `off`. Distinct from the word the caller asked for and from the alias's configured word.
+- **Meaning:** The usage-row column and `REMOTE_INFERENCE_RESPONSE` field naming the **reasoning effort** the host actually ran a call at — the rung its provider reports having sent, where the provider reports one, and otherwise the guest's word, or the alias's configured word where the guest asked for none. Null means no word describes the call — the alias has no **effort channel**, or its host could not read its own configured word — and is never the same as `off`. Distinct from the word the caller asked for and from the alias's configured word.
 - **Defined in:** [specs/dptp_v1.md §3.4](../specs/dptp_v1.md#34-remote-ai-inference)
 
 ### effort channel

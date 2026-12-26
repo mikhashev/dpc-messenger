@@ -308,7 +308,7 @@
               </dl>
               <p class="peer-menu-note">
                 The host's settings are what you get. Reasoning effort is the one dial
-                you own — the header's Reasoning control, under the host's own cap.
+                you own — the header's Reasoning control: the host's own level is only the default.
               </p>
             </div>
           </div>

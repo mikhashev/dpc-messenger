@@ -1,15 +1,10 @@
-"""The effort word on the wire is the model's own, and a peer's cap ranks words by depth.
+"""The effort word on the wire is the model's own.
 
-Two defects found in the audit of hardcoded per-model constants (Mike, DPC Project
-team chat 289-292, 2026-12-16; cards A-TEMPLATE-DEFAULT-WRITTEN-AS-AN-IF-IS-NOT-READ-
-SO-STRATA-SENDS-AN-INVENTED-XHIGH and A-PEERS-EFFORT-CAP-RANKS-THE-TEMPLATES-WORDS-IN-
-THE-ORDER-THEY-ARE-LISTED-SO-THE-CAP-IS-INVERTED):
-
-- the default a chat template applies was read only when spelled
-  `reasoning_effort | default('word')`; qwen4-35b spells it `... else 'high'`, so
-  DPC found none and sent `xhigh`, a rung above the model's own;
-- the cap on a peer's effort ranked words by the order the template lists them,
-  and both live templates list them deepest first.
+Found in the audit of hardcoded per-model constants (Mike, DPC Project
+team chat 289-292, 2026-12-16; card A-TEMPLATE-DEFAULT-WRITTEN-AS-AN-IF-IS-NOT-READ-
+SO-STRATA-SENDS-AN-INVENTED-XHIGH): the default a chat template applies was read
+only when spelled `reasoning_effort | default('word')`; qwen4-35b spells it `... else 'high'`, so
+DPC found none and sent `xhigh`, a rung above the model's own.
 """
 
 import pytest
@@ -17,7 +12,6 @@ import pytest
 from dpc_client_core.managers import llama_server_supervisor as base_mod
 from dpc_client_core.managers.llama_server_supervisor import effort_dictionary_of
 from dpc_client_core.managers.strata_supervisor import reasoning_effort_error
-from dpc_client_core.p2p_coordinator import P2PCoordinator
 from dpc_client_core.providers import StrataProvider
 from dpc_client_core.providers.llamacpp_server_provider import _ACTIVE_SUPERVISORS
 
@@ -95,25 +89,6 @@ def test_the_save_names_the_models_own_default_as_the_substitute(tmp_path):
     assert message and "send high instead" in message and "xhigh instead" not in message
 
 
-# --- the cap on a peer's effort ---------------------------------------------------------
-
-
-@pytest.mark.parametrize("words", [
-    ["xhigh", "high", "low", "off"],          # qwen4-35b, deepest first
-    ["low", "high", "xhigh"],                 # the same words listed shallow first
-])
-def test_a_peer_never_gets_past_the_cap_whatever_order_the_template_lists(words):
-    assert P2PCoordinator._lower_rung("xhigh", "low", words) == "low"
-    assert P2PCoordinator._lower_rung("high", "low", words) == "low"
-
-
-@pytest.mark.parametrize("words", [["xhigh", "high", "low", "off"], ["xhigh", "medium", "low"]])
-def test_a_peer_asking_for_less_than_the_cap_keeps_its_word(words):
-    assert P2PCoordinator._lower_rung("low", words[0], words) == "low"
-    assert P2PCoordinator._lower_rung("off", "low", words) == "off"
-    assert P2PCoordinator._lower_rung("low", "low", words) == "low"
-
-
 # --- what the providers editor is told ---------------------------------------------------
 
 
@@ -141,14 +116,6 @@ def test_the_editor_is_told_why_when_a_templates_words_were_not_read(tmp_path, c
     entry = out[config["alias"]]
     assert entry["words"] is None and entry["error"]
     assert ("names no effort words" in entry["error"]) == (case == "no_words")
-
-
-def test_a_peer_cap_ranks_by_depth_without_the_models_words_too():
-    """Anti's review (team chat 297): with no ladder, the shared scale folded
-    xhigh into high and let xhigh pass a high cap as a tie."""
-    assert P2PCoordinator._lower_rung("xhigh", "high", None) == "high"
-    assert P2PCoordinator._lower_rung("xhigh", "high", ["low", "medium"]) == "high"
-    assert P2PCoordinator._lower_rung("medium", "high", None) == "medium"
 
 
 def test_a_default_in_double_quotes_is_read_too():

@@ -1,13 +1,13 @@
 """The effort the host actually served reaches the guest and both usage rows.
 
-The request carries `reasoning_effort` and the host clamps it to its own cap
-(`P2PCoordinator._effort_for_peer`). Until now the clamped word went only into
+The request carries `reasoning_effort` and the host reads it as a rung its model
+has (`P2PCoordinator._effort_for_peer`). Until now that word went only into
 the model call and an INFO line on the host: not into the response and not into
 either ledger row, so a guest paying by the token for reasoning it asked for at
 `low` and was served at `high`, or the reverse, had nothing to check the depth
 against. `served_effort` is that word: on REMOTE_INFERENCE_RESPONSE (DPTP v1.7),
 on the host's row and, copied from the wire, on the requester's row. It is filled
-on every served call the host can name a rung for — the guest's clamped word, or
+on every served call the host can name a rung for — the guest's own word, or
 the word the host's own configuration runs at where the guest asked for none
 (Mike's call, 2026-09-14) — and absent means no word describes the call, which is
 not `off`. A row written before the column reads as None.
@@ -69,7 +69,7 @@ def test_a_row_written_before_the_column_reads_as_none(tmp_path):
     assert "served_effort" in row and row["served_effort"] is None
 
 
-# --- the host: the clamped word goes on the wire and on the host's own row -------------
+# --- the host: the served word goes on the wire and on the host's own row -------------
 
 
 def _host(tmp_path, configured_effort=None):
@@ -86,16 +86,16 @@ def _host(tmp_path, configured_effort=None):
 
 
 @pytest.mark.asyncio
-async def test_a_guest_asking_max_of_a_host_capped_at_low_is_told_low(tmp_path):
+async def test_a_guest_asking_max_of_a_host_set_to_low_runs_at_max_and_is_told_so(tmp_path):
     coord, svc = _host(tmp_path, configured_effort="low")
 
     await coord.handle_inference_request("peer-1", "req-1", "ping", reasoning_effort="max")
 
-    assert svc.llm_manager.query.call_args.kwargs["reasoning_effort"] == "low"
+    assert svc.llm_manager.query.call_args.kwargs["reasoning_effort"] == "max"
     sent = svc.p2p_manager.send_message_to_peer.call_args[0][1]
-    assert sent["payload"]["served_effort"] == "low"
+    assert sent["payload"]["served_effort"] == "max"
     (row,) = coord._ledger.rows()
-    assert row["served_effort"] == "low"
+    assert row["served_effort"] == "max"
 
 
 @pytest.mark.asyncio

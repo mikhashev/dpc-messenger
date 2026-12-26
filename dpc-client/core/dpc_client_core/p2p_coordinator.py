@@ -39,11 +39,6 @@ from .guest_vendor_quota import guest_vendor_quota_refusal
 
 logger = logging.getLogger(__name__)
 
-# How deep each effort word thinks, shallow to deep. Chat templates list their
-# words in any order (qwen4-35b: xhigh, high, low, off), so a rank is never read
-# from a template's listing.
-_RUNG_DEPTH = {"off": 0, "minimal": 1, "low": 2, "medium": 3, "high": 4, "xhigh": 5, "max": 6}
-
 #: What a row this door writes says about who called, and the word the daily
 #: ceiling counts under. One constant for the writer and the counter: a quota
 #: that summed a different word from the one `_record_peer_call` writes would
@@ -358,21 +353,24 @@ class P2PCoordinator:
     def _effort_for_peer(
         self, peer_id: str, requested: str, serving_alias: str,
     ) -> Optional[str]:
-        """The rung a served call runs on: the guest's word under this node's cap,
-        or, where the guest chose nothing, what this node's own configuration runs
-        at. `EffortRefused` for a word the alias has no rung for.
+        """The rung a served call runs on: the guest's word, or, where
+        the guest chose nothing, what this node's own configuration runs at.
+        `EffortRefused` for a word the alias has no rung for.
 
         The vocabulary is the alias's own where its model named its words and the
         shared scale where it did not; `off` is the foot of every scale and is
         reachable wherever there is a scale at all — an alias whose provider sends
         no effort has none, and refuses every word including that one. A word the
-        guest chose is sent to the provider; the host's own
-        configured word is not, because the alias already holds it and what would
-        travel from here is this node's normalisation of it — a downgrade on a
-        vendor whose ladder has more words than ours.
+        guest chose is sent to the provider, whatever this node configured: the
+        alias's `reasoning_effort` is its default and caps nobody (Mike's call,
+        2026-12-26; the serving lists and the vendor quotas bound what a guest
+        spends). The host's own configured word is not sent, because the alias
+        already holds it and what would travel from here is this node's
+        normalisation of it — a downgrade on a vendor whose ladder has more words
+        than ours.
 
         None is «no word describes this call», which is not `off`: an alias with no
-        effort channel, or a configured ceiling this node cannot read, where the
+        effort channel, or a configured word this node cannot read, where the
         call runs at the host's default and nothing here knows its name.
         `GatewayServer._served_effort` is the same rule at the other door.
 
@@ -425,61 +423,7 @@ class P2PCoordinator:
                 "without an effort"
             )
 
-        if not configured:
-            return wanted
-        cap = self._rung_of(provider, configured)
-        if cap is None:
-            # A ceiling this node stated and cannot read back. Serving the
-            # guest's wish would be fail-open, so the call takes the host's
-            # default and the row names nothing rather than a word nobody applied.
-            logger.info(
-                "Peer %s asked for reasoning effort %s; %s is configured as %r, which is "
-                "not a word this alias knows — serving this node's default rather than the "
-                "peer's request", peer_id, wanted, serving_alias, configured,
-            )
-            return None
-
-        served = self._lower_rung(wanted, cap, words)
-        if served is None:
-            logger.info(
-                "Peer %s asked for reasoning effort %s and %s is capped at %s: the two sit "
-                "on ladders this node cannot rank together — serving this node's default",
-                peer_id, wanted, serving_alias, cap,
-            )
-            return None
-        if served != wanted:
-            logger.info(
-                "Peer %s asked for reasoning effort %s; this node caps %s at %s, serving %s",
-                peer_id, wanted, serving_alias, cap, served,
-            )
-        return served
-
-    @staticmethod
-    def _lower_rung(wanted: str, cap: str, words: Optional[List[str]]) -> Optional[str]:
-        """The lower of two rungs, or None when the two cannot be ranked.
-
-        Two words of the alias's own ladder are ranked by depth, never by the order
-        the template lists them: both live templates list theirs deepest first
-        (`xhigh, high, low, off`), and reading that as shallow-to-deep let a peer
-        past this node's cap. Any two words of known depth rank the same way; the
-        shared scale only for the rest. Neither: a ceiling this node cannot apply,
-        which is not an open door.
-        """
-        from .providers.base import REASONING_EFFORTS, REASONING_OFF, normalize_reasoning_effort
-
-        if words:
-            ladder = {REASONING_OFF, *words}
-            if wanted in ladder and cap in ladder and wanted in _RUNG_DEPTH and cap in _RUNG_DEPTH:
-                return wanted if _RUNG_DEPTH[wanted] <= _RUNG_DEPTH[cap] else cap
-        # Two words of known depth rank by depth here too: the shared scale folds
-        # `xhigh` into `high`, which would let `xhigh` pass a `high` cap as a tie.
-        if wanted in _RUNG_DEPTH and cap in _RUNG_DEPTH:
-            return wanted if _RUNG_DEPTH[wanted] <= _RUNG_DEPTH[cap] else cap
-        shared = (REASONING_OFF,) + REASONING_EFFORTS
-        low, high = normalize_reasoning_effort(wanted), normalize_reasoning_effort(cap)
-        if low is None or high is None:
-            return None
-        return wanted if shared.index(low) <= shared.index(high) else cap
+        return wanted
 
     @staticmethod
     def _rung_of(provider: Any, word: str) -> Optional[str]:

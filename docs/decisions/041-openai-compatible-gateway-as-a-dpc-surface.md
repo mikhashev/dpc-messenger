@@ -796,6 +796,16 @@ configured `reasoning_effort`, a key six of the ten classes never read, so a
 billed row could name a rung the engine was never asked for
 ([[SERVED-EFFORT-REPORTS-THE-OWNERS-INTENT-ON-AN-ALIAS-WHOSE-PROVIDER-NEVER-READS-IT]]).*
 
+*(**Amendment, 2026-12-26 — a guest gets the reasoning effort it asks for; the
+host has no cap on it.** The code read the alias's `reasoning_effort` as a cap, so
+an alias set to `low` for its owner held every guest at `low`. That key is the
+level a call runs at when nobody asks for one, and nothing more. This replaces
+"bounded by the host's cap" wherever this document says it of the effort. What a
+guest may spend is bounded where it already was: the serving lists, and the daily
+quotas of a vendor alias. A word the alias has no rung for is still refused by
+name, and `served_effort` still tells the guest what ran. The wire does not
+change. Mike's call, 2026-12-26.)*
+
 *(**Amendment, 2026-09-28 — the host's own cost carries its own currency, the
 provider's report wins by its presence, and the burn series stops asserting a
 zero it never priced.** Mike's call, 2026-09-28, on the team's consensus in the DPC Project group

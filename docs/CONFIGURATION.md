@@ -669,7 +669,8 @@ person, not only as a machine (Mike's call, 2026-09-14; ADR-041 D7, amendment
 - A host's own model settings — weights, quantization, template, context, sampling,
   output ceiling — are what a served call runs at; there is no per-guest override and
   no `max_tokens` on the wire. The one exception is reasoning effort, the caller's
-  preference under the host's own cap (above). A guest's protection against an
+  choice: the alias's `reasoning_effort` is what a call runs at when nobody asks, and
+  it caps no guest. A guest's protection against an
   unbounded reply is the declared tariff and the host's ceiling, not a number it
   sends.
 - A guest should see the host's full effective settings, even the ones it cannot
