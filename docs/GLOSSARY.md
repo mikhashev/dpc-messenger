@@ -1525,7 +1525,7 @@ Every term, alphabetically; a leading underscore or backtick is ignored for the 
 ### CLI
 
 - **Met in:** code, rules
-- **Meaning:** The backend's command-line client, `dpc_client_core/cli.py`, run as `python -m dpc_client_core.cli`: a client of a backend that is already running on the same machine (token from `.ws_token`, local API on 9999), not a second backend. It connects to a peer, reports which transport the link uses, and reads or rotates the gateway key.
+- **Meaning:** The backend's command-line client, `dpc_client_core/cli.py`, run as `python -m dpc_client_core.cli`: a client of a backend that is already running on the same machine (token from `.ws_token`, local API on 9999), not a second backend. It connects to a peer and reports which transport the link uses, shows peers, chats and file offers and answers the offers, prints messages and files as they come (`watch`: after a lost connection it reads what came meanwhile and marks it `missed`), registers an external agent's tag, checks the node's health (`doctor`, `gateway state --check`: exit code 1 on a failed check), and reads or rotates the gateway key. `--json` prints JSON.
 - **Defined in:** [QUICK_START.md — Backend only](../QUICK_START.md#backend-only-a-peers-models-for-your-own-tools)
 
 ## Processes the backend starts

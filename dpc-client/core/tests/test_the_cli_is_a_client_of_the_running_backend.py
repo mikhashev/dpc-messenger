@@ -41,6 +41,8 @@ class FakeBackend:
             answer = self.answers.get(msg["command"])
             if answer is None:
                 answer = ("ERROR", {"message": f"Unknown or non-async command: {msg['command']}"})
+            if callable(answer):
+                answer = answer(msg.get("payload") or {})
             status, payload = answer
             await ws.send(json.dumps({"id": msg["id"], "command": msg["command"],
                                       "status": status, "payload": payload}))

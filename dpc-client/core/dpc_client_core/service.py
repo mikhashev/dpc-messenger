@@ -3731,6 +3731,8 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
 
         status_result = {
             "node_id": self.p2p_manager.node_id,
+            # The version that runs, which an update on disk does not change.
+            "version": __version__,
             "hub_status": "Connected" if hub_connected else "Disconnected",
             "p2p_peers": list(self.p2p_manager.peers.keys()),
             "peer_info": peer_info,

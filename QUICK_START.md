@@ -407,8 +407,57 @@ If you cannot meet this, stop here: the steps below will not produce a working s
 A backend without a window can also take part in a group chat through an external agent, and
 receive files. Each takes one step that the window would otherwise do for you: registering the
 agent's tag, and answering a file offer within its 120 seconds or allowing the sender in advance.
-The scripts and the rule are in
+The commands for both, and for reading chats and watching the node, are in
 [A node without a window](./docs/agent/EXTERNAL_HARNESS_INTEGRATION_GUIDE.md#a-node-without-a-window).
+
+### Is the node healthy, and running it under systemd
+
+```bash
+uv run python -m dpc_client_core.cli doctor                 # a line per check; --json for a script
+uv run python -m dpc_client_core.cli gateway state --check  # the gateway only
+```
+
+`doctor` exits with 1 when the home is not writable, the backend does not answer, the P2P port is
+not open, the serving lists are refused, or the gateway is enabled and does not run. It also names
+the home, the log file, the versions installed and running, and the install extras. It prints no
+key and no network address. `gateway state --check` exits with 1 when the gateway is enabled and
+does not run; a gateway that is off is not an error.
+
+A unit for a Linux machine, for a user `dpc` with the repository in `/opt/dpc-messenger` and the
+home in `/var/lib/dpc/.dpc` (change the three to yours), as `/etc/systemd/system/dpc.service`:
+
+```ini
+[Unit]
+Description=D-PC Messenger backend
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=dpc
+WorkingDirectory=/opt/dpc-messenger/dpc-client/core
+Environment=DPC_HOME=/var/lib/dpc/.dpc
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/dpc-messenger/dpc-client/core/.venv/bin/python run_service.py
+Restart=on-failure
+RestartSec=10
+# The backend stops its own model servers; systemd ends what is left after the timeout.
+KillMode=mixed
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now dpc
+cd /opt/dpc-messenger/dpc-client/core
+sudo -u dpc env DPC_HOME=/var/lib/dpc/.dpc .venv/bin/python -m dpc_client_core.cli doctor
+```
+
+Run the command-line client as the same user and with the same `DPC_HOME`: it reads the token the
+backend wrote there. The unit starts the environment's own Python, so a start needs neither `uv`
+nor the network; after an update run `uv sync` with your extras as that user, then
+`sudo systemctl restart dpc`.
 
 ### What crosses the peer route, and what does not
 
