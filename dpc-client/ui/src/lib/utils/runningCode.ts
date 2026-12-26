@@ -17,7 +17,9 @@ export const windowCommit: string =
 /** `0.32.0 · 31f552a4 · modified`, or '' when nothing is known. */
 export function codeLabel(code: RunningCode | null | undefined): string {
   if (!code) return '';
-  const parts = [code.version, code.commit?.slice(0, 8), code.modified ? 'modified' : undefined];
+  // The backend's word when it has no VERSION file.
+  const version = code.version === 'unknown' ? undefined : code.version;
+  const parts = [version, code.commit?.slice(0, 8), code.modified ? 'modified' : undefined];
   return parts.filter(Boolean).join(' · ');
 }
 

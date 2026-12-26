@@ -40,6 +40,7 @@ from dpc_client_core.cli_api import (  # noqa: F401 - api_url is read through th
 )
 from dpc_client_core.cli_doctor import cmd_doctor
 from dpc_client_core.cli_watch import cmd_watch, messages_after
+from dpc_client_core.running_code import code_line
 
 PORT_TEST_TIMEOUT_S = 20.0
 CONNECT_TIMEOUT_S = 120.0
@@ -179,6 +180,8 @@ async def cmd_status(api: Api, args, emit) -> int:
     result = {
         "node_id": status.get("node_id"),
         "version": status.get("version"),
+        "commit": status.get("commit"),
+        "modified": status.get("modified"),
         "operation_mode": status.get("operation_mode"),
         "connection_status": status.get("connection_status"),
         "peers": [_peer_row(row) for row in status.get("peer_info") or []],
@@ -188,7 +191,7 @@ async def cmd_status(api: Api, args, emit) -> int:
         emit(dump(result, indent=2))
         return 0
     emit(f"node id: {result['node_id']}")
-    emit(f"version: {result['version'] or 'unknown'}")
+    emit(f"version: {code_line(result) if result['version'] else 'unknown'}")
     emit(f"mode: {result['operation_mode']} ({result['connection_status']})")
     emit(f"connected peers: {len(result['peers'])}")
     for peer in result["peers"]:
@@ -200,7 +203,8 @@ async def cmd_status(api: Api, args, emit) -> int:
 def _peer_row(row: Dict[str, Any]) -> Dict[str, Any]:
     return {"node_id": row.get("node_id"), "name": row.get("name"), "is_connected": True,
             "strategy_used": row.get("strategy_used"),
-            "connection_type": row.get("connection_type"), "peer_proved": row.get("peer_proved")}
+            "connection_type": row.get("connection_type"), "peer_proved": row.get("peer_proved"),
+            "stated_code": row.get("stated_code") or {}}
 
 
 def _peer_line(peer: Dict[str, Any]) -> str:
@@ -208,6 +212,7 @@ def _peer_line(peer: Dict[str, Any]) -> str:
     if peer["is_connected"]:
         how = f"connected, {peer.get('strategy_used') or 'unknown transport'}"
         how += ", direct TLS" if peer.get("peer_proved") else ""
+        how += f", says it runs {code_line(peer['stated_code'])}" if peer.get("stated_code") else ""
     else:
         how = f"not connected, last seen {peer.get('last_seen') or 'never'}"
     return f"  {peer['node_id']}  {name or '-'}  ({how})"

@@ -13,6 +13,7 @@ describe('codeLabel', () => {
   it('shows the version alone, and nothing for an older node', () => {
     expect(codeLabel({ version: '0.32.0' })).toBe('0.32.0');
     expect(codeLabel({})).toBe('');
+    expect(codeLabel({ version: 'unknown' })).toBe('');
     expect(codeLabel(undefined)).toBe('');
   });
 });

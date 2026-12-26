@@ -2462,11 +2462,10 @@ class P2PManager:
         old version tells a stranger which holes are still open (Mike's call, 2026-12-26).
         Asked after the peer's node id is proven."""
         try:
-            named = self.firewall.names_node(node_id)
+            return running_code() if self.firewall.names_node(node_id) else {}
         except Exception as e:  # noqa: BLE001 - a diagnostic must never stop a handshake
-            logger.debug("Could not tell whether the rules name %s: %s", node_id[:20], e)
+            logger.debug("Could not tell %s which code this node runs: %s", node_id[:20], e)
             return {}
-        return dict(running_code()) if named else {}
 
     def _keep_stated_code(self, peer: PeerConnection, fields: Any) -> None:
         """Keep what the peer says it runs on this connection, so it ends with it."""

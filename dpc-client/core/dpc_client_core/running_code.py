@@ -16,7 +16,8 @@ from .__version__ import __version__
 
 logger = logging.getLogger(__name__)
 
-_REPO = Path(__file__).resolve().parents[3]
+# None when the package lies too shallow to be inside a checkout.
+_REPO = next(iter(Path(__file__).resolve().parents[3:4]), None)
 
 # What the backend process is made of. Docs, tests and the UI do not change what runs.
 _BACKEND_PATHS = (
@@ -44,12 +45,14 @@ def _git(repo: Path, *args: str) -> Optional[str]:
     return done.stdout if done.returncode == 0 else None
 
 
-def read_code(repo: Path) -> Dict[str, Any]:
+def read_code(repo: Optional[Path]) -> Dict[str, Any]:
     """`version`, and from a git checkout `commit` and `modified` (uncommitted changes
     in the backend's own files). A key that cannot be told is left out."""
     code: Dict[str, Any] = {}
     if _VERSION_RE.fullmatch(__version__) and __version__ != "unknown":
         code["version"] = __version__
+    if repo is None:
+        return code
     try:
         # A copy installed inside somebody else's checkout must not name that checkout's commit.
         if _git(repo, "ls-files", "--error-unmatch", _BACKEND_PATHS[1]) is None:
@@ -67,10 +70,14 @@ def read_code(repo: Path) -> Dict[str, Any]:
 
 
 @lru_cache(maxsize=1)
+def _read_once() -> Dict[str, Any]:
+    return read_code(_REPO)
+
+
 def running_code() -> Dict[str, Any]:
     """`read_code` of this process, read once: a `git pull` without a restart changes the
     files and not the code that runs. `CoreService.start` makes the first call."""
-    return read_code(_REPO)
+    return dict(_read_once())
 
 
 def stated_code(fields: Any) -> Dict[str, Any]:
@@ -80,7 +87,7 @@ def stated_code(fields: Any) -> Dict[str, Any]:
         return {}
     code: Dict[str, Any] = {}
     version, commit, modified = (fields.get(k) for k in ("version", "commit", "modified"))
-    if isinstance(version, str) and _VERSION_RE.fullmatch(version):
+    if isinstance(version, str) and _VERSION_RE.fullmatch(version) and version != "unknown":
         code["version"] = version
     if isinstance(commit, str) and _COMMIT_RE.fullmatch(commit):
         code["commit"] = commit

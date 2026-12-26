@@ -289,7 +289,7 @@ updated.
 - **The sender's own word.** Outside the HELLO preimage and proved by nothing: a changed node can
   send any value. A receiver shows it as stated by the peer and allows or refuses nothing by it.
 - **Only to a node the sender's rules name** (`privacy_rules.json`: a node group, an allow list, or
-  rules of its own that do more than deny), judged on the proven `node_id`. Any node may connect,
+  an `allow` of its own), judged on the proven `node_id`. Any node may connect,
   and an old version tells a stranger which holes are still open.
 - **Receiver.** A value of another shape is dropped, and `modified` without a usable `commit` too.
   What is left is kept with the connection and ends with it.
