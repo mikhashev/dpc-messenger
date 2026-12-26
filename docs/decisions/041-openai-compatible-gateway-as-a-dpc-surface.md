@@ -586,7 +586,7 @@ named its rungs — the same `declared_reasoning_words` that puts
 the shared scale stands in only for an alias that named none. On the peer route
 the menu row's `reasoning_words` bound the request the same way when the row
 carries them, and where it does not the word travels and the host caps it
-(`_effort_for_peer`, unchanged: the host's own settings remain the guest's,
+(no cap since the D4 amendment of 2026-12-26; `_effort_for_peer`, unchanged: the host's own settings remain the guest's,
 the effort excepted — Mike's call, 2026-09-14). The local usage row's
 `served_effort` names the rung the call ran on, not the word that asked for it,
 and where nothing was asked it names what the alias runs at by itself — its
@@ -1703,7 +1703,7 @@ together with M6's table above and D2's proof gate:
    stop sequences) and the output ceiling are the host's configuration on this node,
    not a per-guest choice — the wire carries no `max_tokens` at all. The one
    exception is reasoning effort, the caller's own preference, bounded by the host's
-   cap (`_effort_for_peer`; D4's 2026-09-14 amendment above already put this in
+   cap (no cap since the D4 amendment of 2026-12-26; `_effort_for_peer`; D4's 2026-09-14 amendment above already put this in
    words: "the host's own settings remain the guest's, the effort excepted"). A
    guest's protection against an unbounded reply is the declared tariff and the
    host's own ceiling, not a number the guest sends.

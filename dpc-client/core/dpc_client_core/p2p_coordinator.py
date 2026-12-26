@@ -35,7 +35,7 @@ from .firewall import (
 )
 from .node_ledger import (
     ENGINE_FIELDS, NodeLedger, default_ledger, response_counts, stated_cached_tokens,
-    tariff_amount_for, usage_row,
+    stated_speed, tariff_amount_for, usage_row,
 )
 from .action_ledger import RepeatCollapser, record_and_log
 from .guest_vendor_quota import guest_vendor_quota_refusal
@@ -1323,7 +1323,7 @@ class P2PCoordinator:
                 tool_calls=result.get("tool_calls"),
                 finish_reason=result.get("finish_reason"),
                 # How fast it ran and what the cache held, as the engine said.
-                speed=result.get("speed"),
+                speed=stated_speed(result.get("speed")),
                 cached_tokens=stated_cached_tokens(
                     result.get("cached_tokens"), result.get("prompt_tokens"),
                 ),

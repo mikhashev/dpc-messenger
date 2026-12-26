@@ -40,7 +40,7 @@ class RemoteInferenceRequestHandler(MessageHandler):
         model = payload.get("model")
         provider = payload.get("provider")
         images = payload.get("images")  # Phase 2: Remote Vision support
-        # What the peer asked to spend on thinking. The host clamps it; absent
+        # What the peer asked to spend on thinking. The host runs at it; absent
         # means it did not choose.
         reasoning_effort = payload.get("reasoning_effort")
         messages = payload.get("messages")
@@ -190,7 +190,7 @@ class RemoteInferenceResponseHandler(MessageHandler):
         thinking_source = stated_thinking_source(
             payload.get("thinking_source"), peer=sender_node_id, log=self.logger,
         )
-        # The effort the host actually ran at, after its clamp (v1.7). Absent
+        # The effort the host actually ran at (v1.7). Absent
         # means the host applied no effort control, which is not `off`.
         served_effort = payload.get("served_effort")
         # The calls the model made, as `tool_use` blocks, and the word its

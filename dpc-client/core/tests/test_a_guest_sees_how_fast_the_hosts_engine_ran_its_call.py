@@ -79,6 +79,15 @@ async def test_a_host_that_measured_nothing_sends_neither_field(tmp_path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("speed, sent", [
+    ({**RATES, "alias": "the host's own name", "draft_acceptance": 0.5, "speed_source": "timings"}, RATES),
+    ({"prefill_tok_s": 9800}, None),
+])
+async def test_the_host_sends_only_the_rates_the_spec_names(tmp_path, speed, sent):
+    assert (await _served(tmp_path, speed=speed)).get("speed") == sent
+
+
+@pytest.mark.asyncio
 async def test_what_a_peer_sends_that_is_no_figure_is_dropped_and_the_answer_stays():
     result = await _received({
         "request_id": "r", "status": "success", "response": "ok", "prompt_tokens": 40,

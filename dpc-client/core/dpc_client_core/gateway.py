@@ -55,7 +55,7 @@ Two more things the peer wire under this door already carries now cross it
 (D4 amendment, 2026-09-14). **Reasoning effort**: OpenAI's `reasoning_effort`
 and the Messages form's `output_config.effort` and `thinking: {type:
 disabled}` travel to the provider on the local route and to the host on the
-peer route, where the host caps it and names what it served. The vocabulary is
+peer route, where the host names what it served. The vocabulary is
 the alias's own: the alias is resolved first, and the word is then checked once
 against that alias's words — `reasoning_words` on the peer's menu row,
 `declared_reasoning_words` on this node's — as written and never folded onto
@@ -1771,7 +1771,7 @@ class Gateway:
                 thinking_source=stated_thinking_source(
                     result.get("thinking_source"), peer=peer_id, log=logger,
                 ),
-                # The host's word after its clamp, copied from the wire.
+                # The host's word for what it ran, copied from the wire.
                 served_effort=result.get("served_effort"),
                 # Whose card ran it: the alias alone names no host, and two
                 # peers serving `ollama_local` would read as one line. With it
