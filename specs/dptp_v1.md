@@ -875,7 +875,8 @@ Returns a list of AI providers available on the peer's system.
   - `engine_state` (string, optional, v1.24+): The state of the engine the sender runs behind
     this alias, at the moment of sending: `running` (loaded), `starting` (loading), `stopped`
     (not loaded; a request may start it where the sender allows that), `draining` (finishing
-    its calls before it stops) or `failed` (it waits for the sender's owner). Absent for an alias
+    its calls before it stops) or `failed` (it waits for the sender's owner; only an engine whose
+    failure the sender keeps says so, and any other one reads `stopped`). Absent for an alias
     without an engine of the sender's own, such as a vendor's model or a server the sender did
     not start, and on an older sender: absent means «not stated», never `running`. A receiver
     treats an unknown word as absent. When a state changes, the sender sends PROVIDERS_RESPONSE

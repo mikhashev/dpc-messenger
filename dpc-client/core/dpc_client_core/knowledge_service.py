@@ -2443,7 +2443,9 @@ class KnowledgeService:
         """Get per-conversation settings including history persistence."""
         try:
             monitor = self._get_or_create_conversation_monitor(conversation_id)
-            settings = monitor._load_conversation_settings()
+            # What the chat does, not what its file says: a one-to-one chat is never saved.
+            settings = {**monitor._load_conversation_settings(),
+                        "persist_history": monitor.persist_history}
             return {"status": "success", "settings": settings}
         except Exception as e:
             logger.error("Error getting conversation settings: %s", e, exc_info=True)
@@ -2455,7 +2457,9 @@ class KnowledgeService:
         if persist and conversation_id.startswith("dpc-node-"):
             return {"status": "error", "reason": "one_to_one_is_ephemeral",
                     "message": ("A one-to-one chat is not saved. To keep a conversation with this "
-                                "peer, create a group with it: a group's history is saved.")}
+                                "peer, create a group with it: a group's history is saved. A "
+                                "history.json that an older version left in this chat's folder "
+                                "stays there until this setting is turned off or the chat is deleted.")}
         try:
             monitor = self._get_or_create_conversation_monitor(conversation_id)
             success = monitor.set_persist_history(persist)

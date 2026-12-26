@@ -73,7 +73,9 @@ def test_history_prints_a_page(home, monkeypatch, capsys, args, ids, has_older):
 def test_history_after_a_message_reads_as_many_pages_as_it_takes(home, monkeypatch, capsys, after, ids):
     with FakeBackend({"get_conversation_history": history_of("a", "b", "c", "d", page=1)}) as backend:
         assert run(["history", GROUP, "--json", "--after", after], home, backend, monkeypatch) == 0
-    assert [m["message_id"] for m in as_json(capsys)["messages"]] == ids
+    result = as_json(capsys)
+    assert [m["message_id"] for m in result["messages"]] == ids
+    assert (result["message_count"], result["has_older"]) == (4, True), "the keys of a page"
 
 
 @pytest.mark.parametrize("args", [["--after", "gone"], ["--after", "a", "--limit", "2"]])
@@ -135,6 +137,17 @@ def test_files_state_of_an_unknown_id_exits_1(home, monkeypatch, capsys):
     with FakeBackend({"get_file_transfer": lost}) as backend:
         assert run(["files", "state", "t9"], home, backend, monkeypatch) == 1
     assert "No transfer t9" in capsys.readouterr().err
+    with FakeBackend({"get_file_transfer": lost}) as backend:
+        assert run(["files", "state", "t9", "--json"], home, backend, monkeypatch) == 1
+    printed = capsys.readouterr()
+    assert "No transfer t9" in json.loads(printed.out)["error"] and "No transfer t9" in printed.err
+
+
+def test_a_backend_that_is_down_is_json_too_when_json_was_asked(tmp_path, capsys):
+    assert cli.main(["status", "--json"], home=tmp_path) == 1
+    assert "not running" in as_json(capsys)["error"]
+    assert cli.main(["status"], home=tmp_path) == 1
+    assert capsys.readouterr().out == ""
 
 
 @pytest.mark.parametrize("already,sent", [([], ["ext:hermes"]), (["agent_1"], ["agent_1", "ext:hermes"]),
@@ -191,6 +204,7 @@ def test_doctor_of_a_healthy_node(home, monkeypatch, capsys):
 
 @pytest.mark.parametrize("status,gateway,names", [
     ({"available_features": {"ipv4_direct": False}}, {}, ["p2p listener"]),
+    ({"available_features": {"ipv4_direct": False, "ipv6_direct": True}}, {}, []),
     ({}, {"running": False}, ["gateway"]),
     ({}, {"running": False, "enabled": False}, []),
     ({}, {"serving_error": "an alias stands on both lists"}, ["serving lists"]),

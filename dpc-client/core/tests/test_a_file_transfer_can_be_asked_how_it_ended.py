@@ -67,6 +67,18 @@ async def test_a_completed_transfer_names_the_file_on_both_sides(net, tmp_path):
     assert done["file_path"] == got["file_path"], "the event names the same file"
     sent = await state(a, transfer_id)
     assert (sent["status"], sent["direction"], sent["node_id"]) == ("completed", "upload", B)
+    [told] = [e for e in a.named("file_transfer_complete") if e["transfer_id"] == transfer_id]
+    assert told["file_path"] == sent["file_path"] is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ends_as", [ftm.TransferStatus.FAILED, ftm.TransferStatus.CANCELLED])
+async def test_the_event_of_an_end_carries_the_word_a_later_question_gets(net, tmp_path, ends_as):
+    _a, b, [transfer_id] = await offered(net, tmp_path)
+    transfer = b.manager.active_transfers[transfer_id]
+    await b.manager._fail_download(A, transfer, "why", ends_as)
+    [event] = [e for e in b.named("file_transfer_cancelled") if e["transfer_id"] == transfer_id]
+    assert event["status"] == (await state(b, transfer_id))["status"] == ends_as.value
 
 
 @pytest.mark.asyncio

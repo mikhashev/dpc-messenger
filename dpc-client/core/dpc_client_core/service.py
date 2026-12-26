@@ -12944,9 +12944,9 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             try:
                 now = self._served_engine_states()
                 changed = {alias for alias in told.keys() | now.keys() if told.get(alias) != now.get(alias)}
-                told = now
                 if changed:
                     await self._notify_peers_of_provider_changes(only_aliases=changed)
+                told = now  # only now: a send that raised is tried again
             except Exception as e:  # noqa: BLE001 - one bad read must not end the loop
                 logger.warning("Could not tell peers the engine states: %s", e)
 

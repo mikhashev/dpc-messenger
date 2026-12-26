@@ -658,6 +658,12 @@ def is_group_bridge_client(client_name: str) -> bool:
     return name == "group_bridge" or name.startswith("group_bridge:")
 
 
+def _can_show_a_question(client_name: str) -> bool:
+    """Whether this client may put an approval card before a person. The command line and the
+    bridges cannot; any other name may be somebody's window, so it counts as one."""
+    return client_name.lower().split(":", 1)[0] not in ("cli", "group_bridge", "agent_bridge")
+
+
 def _normalize_client_name(raw: Any) -> str:
     """Clean a client label declared in the WS auth frame (`ui`, `cli`, `group_bridge:Anti`, ...)."""
     if not isinstance(raw, str):
@@ -1340,12 +1346,14 @@ class LocalApiServer:
 
     @property
     def has_clients(self) -> bool:
-        """Whether any UI client is connected right now.
+        """Whether a client that can show a question to a person is connected right now.
 
         Callers that broadcast a request and then *wait* for an answer need
         this: broadcast_event drops the message when nobody is listening, so
-        without the check the wait can only end in a timeout."""
-        return bool(self._clients)
+        without the check the wait can only end in a timeout. A node without a window
+        often has a `watch` or a bridge connected, and neither can answer."""
+        return any(_can_show_a_question(self._client_names.get(client, "unknown"))
+                   for client in list(self._clients))
 
     async def broadcast_event(self, event_name: str, payload: dict) -> list:
         """Send an event to every client; the names of those it was sent to, sorted (`ui`,

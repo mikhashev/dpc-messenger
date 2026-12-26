@@ -17,6 +17,7 @@ import types
 import pytest
 
 from dpc_client_core.dpc_agent.tools import shell
+from dpc_client_core.local_api import LocalApiServer
 
 
 class _LocalApi:
@@ -110,6 +111,19 @@ def test_the_word_expired_is_not_used_for_a_question_never_asked(tmp_path):
     result = _refuse(_ctx(tmp_path, has_clients=False))
     assert "expired" not in result.lower()
     assert "timed out" not in result.lower()
+
+
+@pytest.mark.parametrize("names,asked", [
+    ([], False), (["cli"], False), (["group_bridge:Hermes", "agent_bridge:CC", "group_bridge"], False),
+    (["ui"], True), (["cli", "ui"], True), (["somebodys_window"], True), (["unknown"], True), (["client"], True)])
+def test_only_a_client_that_can_show_the_question_counts(names, asked):
+    """A node without a window has a `watch` or a bridge connected most of the time."""
+    server = LocalApiServer(object(), port=0)
+    for name in names:
+        client = object()
+        server._clients.add(client)
+        server._client_names[client] = name
+    assert server.has_clients is asked
 
 
 # --- and it asks whenever anything can answer ---

@@ -66,7 +66,8 @@ async def examine(home: Path) -> Dict[str, Any]:
     # Not a check: an update that waits for a restart does not make the node ill.
     report["node_id"], report["running_version"] = status.get("node_id"), status.get("version")
     check("backend", True, "answers on the local API")
-    listening = bool((status.get("available_features") or {}).get("ipv4_direct"))
+    features = status.get("available_features") or {}
+    listening = bool(features.get("ipv4_direct") or features.get("ipv6_direct"))
     port = setting(home, "p2p", "listen_port", "8888")
     check("p2p listener", listening, f"listens on port {port}" if listening else
           f"port {port} is not open: peers cannot dial this node; the log says why")

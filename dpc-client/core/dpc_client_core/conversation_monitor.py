@@ -603,7 +603,10 @@ def _history_is_kept_in(store_dir: Path, conversation_id: str) -> bool:
     """`persist_history` of the conversation whose folder is `store_dir`, read
     off its `settings.json` the way `ConversationMonitor.persist_history` reads
     it, for the keepers that hold no monitor (the repair). A missing or
-    unreadable file answers the default of the id."""
+    unreadable file answers the default of the id, and a one-to-one chat is
+    never kept."""
+    if conversation_id.startswith("dpc-node-"):
+        return False
     default = persisted_by_default(conversation_id)
     try:
         data = json.loads((Path(store_dir) / "settings.json").read_text(encoding="utf-8"))

@@ -170,6 +170,31 @@ async def test_one_bad_read_does_not_end_the_telling(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_a_change_whose_telling_failed_is_told_again(tmp_path, monkeypatch):
+    monkeypatch.setattr(service_module, "ENGINE_STATE_POLL_S", 0)
+    sup = _supervisor(props=False)
+    service = _host(tmp_path, sup)
+    notify, calls = service._notify_peers_of_provider_changes, []
+
+    async def fails_once(**kwargs):
+        calls.append(kwargs)
+        if len(calls) == 1:
+            raise RuntimeError("the peers changed under it")
+        await notify(**kwargs)
+
+    service._notify_peers_of_provider_changes = fails_once
+    task = asyncio.create_task(service._tell_peers_engine_states())
+    try:
+        await _turns()
+        sup.props = {"n_ctx": 4096}
+        await _until(lambda: _sent(service))
+        await _turns()
+        assert [row[host.LOCAL] for _, row in _sent(service)] == ["running"] and len(calls) == 2
+    finally:
+        await _stop(service, task)
+
+
+@pytest.mark.asyncio
 async def test_a_menu_sent_for_another_reason_still_goes_to_everybody(tmp_path):
     service = _host(tmp_path, None, peers=(host.PEER, STRANGER))
     await service._notify_peers_of_provider_changes()

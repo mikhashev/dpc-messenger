@@ -21,7 +21,8 @@ gateway directly; every verb is one or two existing local API commands.
     gateway state [--check] | key | rotate --yes | lines [--model ID]
 
 `--json` on status, peers, history, files, watch, doctor and gateway state prints JSON (watch: one
-object a line). Exit codes: 0 done, 1 an error or a failed check, 2 a refused or malformed command.
+object a line), and an error there is `{"error": "..."}`. Exit codes: 0 done, 1 an error, a refusal or
+a failed check, 2 a malformed command or `gateway rotate` without --yes.
 
 The home is `Path.home() / ".dpc"` because that is where the backend writes
 `.ws_token` (local_api.py `WS_TOKEN_PATH`); the API host and port come from
@@ -242,7 +243,9 @@ async def cmd_history(api: Api, args, emit) -> int:
             raise CliError(f"Message {args.after} was not found among the newest {args.limit} messages "
                            f"of {args.chat}, so what followed it cannot be told. Raise --limit, or read "
                            "without --after.")
-        result = {"conversation_id": args.chat, "messages": rows}
+        whole = await ok(api, "get_conversation_history", {"conversation_id": args.chat, "limit": 1})
+        result = {"conversation_id": args.chat, "messages": rows,
+                  "message_count": whole.get("message_count"), "has_older": True}  # the one it follows
     else:
         payload = {"conversation_id": args.chat, "limit": args.limit}
         if args.before:
@@ -258,7 +261,7 @@ async def cmd_history(api: Api, args, emit) -> int:
         emit(message_text(row))
     if not result["messages"]:
         emit("No messages.")
-    elif result.get("has_older"):
+    elif result.get("has_older") and not args.after:
         emit(f"(older messages: add --before {result['messages'][0]['message_id']})")
     return 0
 
@@ -451,6 +454,8 @@ async def amain(argv: Sequence[str], home: Optional[Path] = None, emit=print) ->
             return await API_COMMANDS[args.command](api, args, emit)
     except CliError as e:
         print(f"error: {e}", file=sys.stderr)
+        if args.json:
+            emit(dump({"error": str(e)}))
         return 1
 
 

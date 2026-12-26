@@ -153,16 +153,17 @@ class Watch:
 
     async def catch_up(self, api: Api) -> None:
         """At the start: note where every chat stands. Later: print what is newer than that."""
+        was_away = self._begun
         for chat in await self._chats(api):
             try:
-                await (self._missed_messages if self._begun else self._note)(api, chat)
+                await (self._missed_messages if was_away else self._note)(api, chat)
             except Refused as e:  # one unreadable chat must not end the watch of the others
-                self._print("gap", {"conversation_id": chat, "reason": str(e)}, missed=True)
+                self._print("gap", {"conversation_id": chat, "reason": str(e)}, missed=was_away)
         self._begun = True
         for transfer_id in list(self._transfers):
             await self._missed_end(api, transfer_id)
         for offer in (await ok(api, "get_file_offers")).get("offers") or []:
-            self._offer(offer, missed=True)
+            self._offer(offer, missed=was_away)
 
     async def _note(self, api: Api, chat: str) -> None:
         answer = await ok(api, "get_conversation_history", {"conversation_id": chat, "limit": PAGE})

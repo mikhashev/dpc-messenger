@@ -9,7 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from dpc_client_core.conversation_monitor import ConversationMonitor
+from dpc_client_core.conversation_monitor import ConversationMonitor, _history_is_kept_in
 from dpc_client_core.knowledge_service import KnowledgeService
 from dpc_client_core.settings import Settings
 
@@ -68,6 +68,18 @@ def test_a_switch_turned_on_before_no_longer_writes_over_the_saved_file(service)
     monitor.save_history()
     assert monitor.persist_history is False
     assert (folder / "history.json").read_text(encoding="utf-8") == "the older messages"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cid,kept", [(PEER, False), (KEPT[0], True)])
+async def test_the_settings_answer_what_the_chat_does_not_what_an_old_file_says(service, cid, kept):
+    service._get_or_create_conversation_monitor(cid)
+    folder = service.home / cid
+    (folder / "settings.json").write_text(
+        json.dumps({"persist_history": True, "peer_display_name": "Bea"}), encoding="utf-8")
+    settings = (await KnowledgeService.get_conversation_settings(service, cid))["settings"]
+    assert (settings["persist_history"], settings["peer_display_name"]) == (kept, "Bea")
+    assert _history_is_kept_in(folder, cid) is kept
 
 
 def test_a_config_that_still_holds_the_removed_key_opens(tmp_path):

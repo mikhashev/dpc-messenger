@@ -172,6 +172,8 @@ by the person who answers for the node and by that choice, not by the count.
 - **Negative:** an undeclared agent node reads as a person's until the creator marks it. The
   creator can also mark a person by mistake; that person's mentions then wake no agent on
   another node until the mark is taken off.
+- **Negative:** an owner without a node cannot be named (Decision 3), so that agent node cannot
+  declare itself and counts as a person's until its owner starts a node.
 - **Not bounded here:** `mention_depth` limits waking by a mention only. An agent that reads the
   chat on a schedule is not woken by a mention, so two such agents can answer each other without
   end however their posts are signed. The guide recommends a registered tag and the bridge's

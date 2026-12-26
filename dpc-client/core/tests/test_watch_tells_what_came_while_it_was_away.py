@@ -195,6 +195,17 @@ async def test_the_ends_of_transfers_and_the_open_offers_are_caught_up(watched):
 
 
 @pytest.mark.asyncio
+async def test_an_offer_already_open_at_the_start_was_not_missed(watched):
+    backend, printed, start = watched
+    backend.offers = [{"transfer_id": "old", "node_id": PEER, "filename": "old", "answer_seconds_left": 60}]
+    backend.transfers = {"old": {"transfer_id": "old", "status": "pending"}}
+    await start()
+    assert [(o["transfer_id"], o["missed"]) for o in rows(printed, "file_offer")] == [("old", False)]
+    await away(backend, printed, lambda: None)
+    assert len(rows(printed, "file_offer")) == 1
+
+
+@pytest.mark.asyncio
 async def test_two_files_of_one_message_are_both_printed(watched):
     backend, printed, start = watched
     await start()

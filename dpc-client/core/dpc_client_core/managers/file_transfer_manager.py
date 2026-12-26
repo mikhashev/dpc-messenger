@@ -744,6 +744,12 @@ class NotOfferedReport:
         return out
 
 
+def _end_word(transfer: FileTransfer) -> str:
+    """The `status` of a `file_transfer_cancelled` event, the word `get_file_transfer` answers."""
+    return (TransferStatus.FAILED if transfer.status == TransferStatus.FAILED
+            else TransferStatus.CANCELLED).value
+
+
 class FileTransferManager:
     """
     Manages P2P file transfers with chunking, hash verification, and progress tracking.
@@ -2102,7 +2108,7 @@ class FileTransferManager:
             "filename": transfer.filename,
             "direction": transfer.direction,
             "reason": reason,
-            "status": "cancelled",
+            "status": _end_word(transfer),
         }
         if transfer.group_id:
             event["group_id"] = transfer.group_id
@@ -2414,7 +2420,7 @@ class FileTransferManager:
                 "filename": transfer.filename,
                 "direction": transfer.direction,
                 "reason": reason,
-                "status": "cancelled"
+                "status": _end_word(transfer)
             }
             if transfer.group_id:
                 event["group_id"] = transfer.group_id

@@ -57,6 +57,8 @@ class FileCompleteHandler(MessageHandler):
         }
         if transfer.group_id:
             completion_event["group_id"] = transfer.group_id
+        if transfer.direction == "upload" and transfer.file_path:
+            completion_event["file_path"] = str(transfer.file_path)
         await self.service.local_api.broadcast_event("file_transfer_complete", completion_event)
 
         # Add to conversation history and broadcast chat message
