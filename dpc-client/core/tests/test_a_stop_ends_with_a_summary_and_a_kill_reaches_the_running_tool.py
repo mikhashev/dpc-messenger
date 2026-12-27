@@ -320,91 +320,26 @@ def test_only_the_children_of_that_turn_are_killed():
 
 
 @pytest.mark.asyncio
-async def test_a_kill_does_not_wait_for_the_garbage_collection_after_a_tool(tmp_path, tools, monkeypatch):
-    """CI, 2026-11-06: the three Kill tests above took 1.16-1.18 s in the full suite. The tool
-    call's `finally` ran `gc.collect()` on the event loop as the Kill cancelled it, and in a
-    large process a full collection is about a second. A slow collection must not hold a Kill."""
+@pytest.mark.parametrize("fails", [False, True])
+async def test_no_full_collection_follows_a_tool_call(tmp_path, monkeypatch, fails):
+    """A full collection stops every thread of the backend, 0.14 s in a small process and over a
+    second in a large one, and it ran on the event loop after each tool call."""
     import gc
 
     from dpc_client_core.dpc_agent import loop as loop_module
 
-    real = gc.collect
-    monkeypatch.setattr(loop_module.gc, "collect", lambda *a, **k: (time.sleep(1.0), real())[1])
-    llm = _Llm(_asks(_call("slow_async")), _says("never asked"))
-
-    (_text, _u, trace), took = await _kill_while_running(llm, tools, tmp_path)
-
-    assert took < 1.0, f"the Kill waited {took:.1f}s, a collection's worth"
-    assert trace["turn_end"] == "killed"
-
-
-@pytest.mark.asyncio
-async def test_a_stop_does_not_wait_for_the_garbage_collection_after_a_tool(tmp_path, tools, monkeypatch):
-    """Both Stop and Kill must end the turn promptly rather than blocking the event loop on
-    a full collection when a cooperative tool finishes after Stop was pressed."""
-    import gc
-
-    from dpc_client_core.dpc_agent import loop as loop_module
-
-    real = gc.collect
-    monkeypatch.setattr(loop_module.gc, "collect", lambda *a, **k: (time.sleep(1.0), real())[1])
-    stop, kill = asyncio.Event(), asyncio.Event()
-    llm = _Llm(_asks(_call("slow_async")), _says(SUMMARY))
-    task = asyncio.ensure_future(_run(llm, tools, tmp_path, stop, kill))
-    deadline = time.monotonic() + 20
-    while not tools.running.is_set():
-        assert time.monotonic() < deadline, "the tool never started"
-        await asyncio.sleep(0.01)
-    await asyncio.sleep(0.1)
-    began = time.monotonic()
-    stop.set()
-    tools.release.set()
-    text, _u, trace = await asyncio.wait_for(task, 10)
-    took = time.monotonic() - began
-
-    assert took < 1.0, f"the Stop waited {took:.1f}s, a collection's worth"
-    assert trace["turn_end"] == "stopped" and text == SUMMARY
-
-
-@pytest.mark.asyncio
-async def test_execute_with_timeout_skips_gc_when_stopped_and_collects_normally(tmp_path, monkeypatch):
-    """`_execute_with_timeout` runs gc.collect normally, and skips it when stopped via either
-    explicit `stop_event` (even with `ctx=None`) or `ctx.turn_stop_event`."""
-    from dpc_client_core.dpc_agent import loop as loop_module
-    from dpc_client_core.dpc_agent.tools.registry import ToolContext
+    class _OneTool(_Tools):
+        def execute(self, *args, **kwargs):
+            if fails:
+                raise RuntimeError("the tool failed")
+            return "done"
 
     logs_dir = tmp_path / "logs"
     logs_dir.mkdir(parents=True, exist_ok=True)
-    tools = _Tools()
-    gc_calls = 0
+    collected = []
+    monkeypatch.setattr(gc, "collect", lambda *a, **k: collected.append(a) or 0)
 
-    def fake_collect(*_args, **_kwargs):
-        nonlocal gc_calls
-        gc_calls += 1
-        return 0
+    out = await loop_module._execute_with_timeout(_OneTool(), _call("probe", "c1"), logs_dir, 5)
 
-    monkeypatch.setattr(loop_module.gc, "collect", fake_collect)
-
-    # 1. Normal completion (stop_event unset) -> collects once.
-    await loop_module._execute_with_timeout(
-        tools, _call("probe", "c1"), logs_dir, 5, stop_event=asyncio.Event(),
-    )
-    assert gc_calls == 1
-
-    # 2. Explicit stop_event set with ctx=None -> skips collection.
-    gc_calls = 0
-    stop_set = asyncio.Event()
-    stop_set.set()
-    await loop_module._execute_with_timeout(
-        tools, _call("probe", "c2"), logs_dir, 5, ctx=None, stop_event=stop_set,
-    )
-    assert gc_calls == 0
-
-    # 3. stop_event=None with ctx.turn_stop_event set -> skips collection.
-    gc_calls = 0
-    ctx = ToolContext(agent_root=tmp_path)
-    ctx.turn_stop_event = stop_set
-    await loop_module._execute_with_timeout(
-        tools, _call("probe", "c3"), logs_dir, 5, ctx=ctx, stop_event=None,
-    )
-    assert gc_calls == 0
+    assert out["tool_call_id"] == "c1" and out["is_error"] is fails
+    assert collected == []

@@ -66,13 +66,6 @@ def swap_on(settings, tmp_path, monkeypatch):
     assert base_mod._CARD_HOLDS == {}, "a hold outlived what it was taken for"
 
 
-@pytest.fixture(autouse=True)
-def no_full_collection_after_a_tool_call(monkeypatch):
-    """The loop runs `gc.collect()` on the event loop after each tool call. Late in a full run of
-    the suite one takes seconds, and nine rounds of it use up a test's whole budget."""
-    monkeypatch.setattr(loop_mod, "gc", SimpleNamespace(collect=lambda: 0))
-
-
 @pytest.fixture
 def swaps(monkeypatch):
     said = []
