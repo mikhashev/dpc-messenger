@@ -28,6 +28,7 @@ from .managers.file_transfer_manager import (
     MaxConcurrentTransfersExceeded, NO_ANSWER_REASON, NOT_OFFERED_SEND_ERROR,
     NOT_OFFERED_UPLOAD_LIMIT, UNANSWERED_UPLOAD_RELEASE_S,
 )
+from .sent_files import is_sent_file
 from .sent_file_status import (
     DELIVERED, NOT_DELIVERED, PEER_DISCONNECTED_REASON, SENDING, WAITING,
     note_status, own_record, settled_attachment,
@@ -191,11 +192,30 @@ def _image_metadata(attachment: Dict[str, Any], caption: str, timestamp: Any) ->
             "source": "clipboard", "captured_at": timestamp or "", "text": caption}
 
 
+def _lies_where_it_was_sent_from(manager: Any, conversation_id: str, message_id: str,
+                                 index: int, attachment: Dict[str, Any]) -> bool:
+    """Whether the attachment's path is one this node sent that file from, unchanged in size.
+
+    Asked of what the send noted, never of the record alone: a record can come from a peer.
+    """
+    path = attachment.get("file_path")
+    if not path:
+        return False
+    noted = manager.sent_from.get((conversation_id, message_id, index))
+    if noted is None or str(noted) != str(path):
+        return is_sent_file(conversation_id, attachment)
+    try:
+        return noted.is_file() and noted.stat().st_size == attachment.get("size_bytes")
+    except OSError:
+        return False
+
+
 def send_again(service: Any, conversation_id: str, message_id: str,
                attachment_indexes: Optional[List[int]] = None) -> Dict[str, Any]:
     """Offer again the files of a sent message that were not delivered.
 
-    From the copy kept in the conversation's files, under the message's own id,
+    From the copy kept in the conversation's files, or, for a one-to-one file that
+    has none, from where it was sent, under the message's own id,
     so a receiver files them with the ones it already has. The receiver is asked
     again: an earlier answer was about the earlier offer. In a group only the
     members who did not get a file are offered it, those connected now.
@@ -232,14 +252,16 @@ def send_again(service: Any, conversation_id: str, message_id: str,
         missing = [m for m in recipients if (rows.get(m) or {}).get("status") == NOT_DELIVERED]
         if not missing:
             continue
-        if not conversation_paths.is_file_inside(attachment.get("file_path"), kept_in):
+        if not (conversation_paths.is_file_inside(attachment.get("file_path"), kept_in)
+                or (not group_id and _lies_where_it_was_sent_from(
+                    manager, conversation_id, message_id, index, attachment))):
             gone.append(str(attachment.get("filename")))
             continue
         for member in missing:
             wanted.setdefault(member, []).append(index)
     if not wanted:
         return {"status": "error", "message": (
-            f"The file is not on this node any more: {', '.join(gone)}" if gone
+            f"The file is not on this node any more, or has changed: {', '.join(gone)}" if gone
             else "Nothing to send again to anyone connected now")}
 
     caption = _caption_of(record)
@@ -274,5 +296,5 @@ def send_again(service: Any, conversation_id: str, message_id: str,
     start_held_back(service, offers)
     result: Dict[str, Any] = {"status": "sending", "message_id": message_id}
     if gone:
-        result["warnings"] = [f"{name}: the file is not on this node any more" for name in gone]
+        result["warnings"] = [f"{name}: the file is not on this node any more, or has changed" for name in gone]
     return result

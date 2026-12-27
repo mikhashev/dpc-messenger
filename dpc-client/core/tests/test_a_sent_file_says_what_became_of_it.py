@@ -4,7 +4,9 @@ A message of several files was recorded `completed` the moment it was offered, s
 files nobody took read as sent. Each now says waiting, sending, delivered or not
 delivered with the reason (`sent_file_status.py`), in a group per member; the
 words survive a restart, never leave the node, and `Send again` offers the files
-that were not delivered from the kept copy.
+that were not delivered: a group's from the kept copy, a one-to-one file from where
+it lies (no copy of it is made: a 28 GB file waited almost five minutes for one and
+took its size twice, 2026-12-27).
 """
 
 import asyncio
@@ -109,7 +111,11 @@ async def test_an_offer_that_cannot_be_sent_frees_its_slot_and_says_so(net, tmp_
     await send(a, B, 5)
     await net.until(lambda: words(a.attachments(B)) == [("not_delivered", "send_error")] * 5, "all five end")
     assert not a.manager.active_transfers
-    assert a.received(B) == [f"clip{i}.mp4" for i in range(5)], "the kept copies are there to send again"
+    assert a.received(B) == [], "no copy is made"
+    net.refuse_to_send.clear()
+    message_id = a.monitor(B).message_history[-1]["id"]
+    assert (await a.service.send_attachments_again(B, message_id))["status"] == "sending"
+    await net.until(lambda: len(b.questions()) >= 3, "sent again, though never offered before")
 
 
 @pytest.mark.asyncio
@@ -214,8 +220,6 @@ async def test_send_again_offers_only_the_files_not_delivered_under_the_same_mes
     ids = [q["transfer_id"] for q in b.questions()]
     await b.service.answer_file_offers(accept=ids[:1], reject=ids[1:])
     await net.until(lambda: a.statuses(B) == ["delivered", "not_delivered", "not_delivered"], "the first answer")
-    (tmp_path / "a" / "outbox" / "clip1.mp4").unlink()  # the picked file is not needed
-
     result = await a.service.send_attachments_again(B, message_id)
     assert result["status"] == "sending", result
     await net.until(lambda: len(b.questions()) == 5, "asked again: an answer was about the earlier offer")
@@ -244,7 +248,8 @@ async def test_send_again_of_one_file_leaves_the_others_as_they_are(net, tmp_pat
 
 
 @pytest.mark.asyncio
-async def test_send_again_says_when_the_copy_is_gone_or_nobody_is_connected(net, tmp_path):
+@pytest.mark.parametrize("what", ["deleted", "changed"])
+async def test_send_again_says_when_the_file_is_gone_or_nobody_is_connected(net, tmp_path, what):
     a, b = pair(net, tmp_path)
     message_id = await send(a, B, 1)
     await net.settle()
@@ -253,7 +258,58 @@ async def test_send_again_says_when_the_copy_is_gone_or_nobody_is_connected(net,
     a.connected = []
     assert "Not connected" in (await a.service.send_attachments_again(B, message_id))["message"]
     a.connected = [B]
-    (a.conversation_dir(B) / "files" / "clip0.mp4").unlink()
+    where = tmp_path / "a" / "outbox" / "clip0.mp4"
+    where.unlink() if what == "deleted" else where.write_bytes(b"another file by now")
+    assert "not on this node" in (await a.service.send_attachments_again(B, message_id))["message"]
+
+
+@pytest.mark.asyncio
+async def test_a_one_to_one_file_is_sent_from_where_it_lies_and_never_deleted(net, tmp_path):
+    a, b = pair(net, tmp_path)
+    item = a.outbox(1)[0]
+    await send(a, B, 1)
+    await net.settle()
+    [att] = a.attachments(B)
+    assert (att["file_path"], a.received(B)) == (item["file_path"], [])
+    [up] = a.manager.active_transfers
+    await a.manager.cancel_transfer(up)
+    assert (tmp_path / "a" / "outbox" / "clip0.mp4").exists(), "it is the person's own file"
+    assert "available" not in (await shown(a, B))[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name,kept", [("song.mp3", True), ("photo.png", True), ("film.mp4", False), ("no-suffix", False)])
+async def test_only_a_file_the_window_plays_or_shows_is_copied_to_where_it_can_read_it(net, tmp_path, name, kept):
+    a, b = pair(net, tmp_path)
+    a.outbox(0)
+    path = tmp_path / "a" / "outbox" / name
+    path.write_bytes(b"bytes")
+    await a.service.send_p2p_attachments(B, [{"kind": "file", "file_path": str(path)}])
+    assert a.received(B) == ([name] if kept else [])
+    assert path.exists()
+
+
+@pytest.mark.asyncio
+async def test_a_file_not_delivered_is_sent_again_after_a_restart_from_where_it_lies(net, tmp_path):
+    a, b = pair(net, tmp_path)
+    message_id = await send(a, B, 1)
+    await net.settle()
+    await b.service.answer_file_offers(reject=[b.questions()[0]["transfer_id"]])
+    await net.until(lambda: a.statuses(B) == ["not_delivered"], "refused")
+    a.manager.sent_from.clear()  # what a restart forgets
+    assert (await a.service.send_attachments_again(B, message_id))["status"] == "sending"
+
+
+@pytest.mark.asyncio
+async def test_send_again_does_not_send_a_path_only_the_record_names(net, tmp_path):
+    a, b = pair(net, tmp_path)
+    message_id = await send(a, B, 1)
+    await net.settle()
+    await b.service.answer_file_offers(reject=[b.questions()[0]["transfer_id"]])
+    await net.until(lambda: a.statuses(B) == ["not_delivered"], "refused")
+    secret = tmp_path / "node.key"
+    secret.write_bytes(bytes([65]) * 1000)  # the size of the file sent
+    a.attachments(B)[0]["file_path"] = str(secret)
     assert "not on this node" in (await a.service.send_attachments_again(B, message_id))["message"]
 
 

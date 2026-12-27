@@ -154,8 +154,10 @@ def remember_sent_file(conversation_id: Optional[str], file_path: Any, *,
                        store: Optional[Path] = None) -> bool:
     """Note that this node sent the file at `file_path` in `conversation_id`.
 
-    Called by the send path once the peer has the file (FileCompleteHandler),
-    from the transfer this node made: never from a record. Nothing is noted
+    Called by the send path when a one-to-one file is offered
+    (`FileTransferManager.send_file`) and once the peer has a file
+    (FileCompleteHandler), from the transfer this node made: never from a
+    record. Nothing is noted
     for a file that is not here or whose size is not `size_bytes`. Answers
     whether the note was written; a failure to write is logged, never raised,
     since the send itself has succeeded.

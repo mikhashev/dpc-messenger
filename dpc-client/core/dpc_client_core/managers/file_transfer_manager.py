@@ -80,6 +80,7 @@ from .chunk_window import (
     MAX_CHUNKS_PER_OFFER, SMALL_FILE_CHUNK_BYTES, description_chunk_size,
 )
 from .transfer_speed import TransferSpeed
+from ..sent_files import remember_sent_file
 from ..sent_file_status import (
     DELIVERED, NOT_DELIVERED, PEER_DISCONNECTED_REASON, SENDING, WAITING, note_transfer,
 )
@@ -868,6 +869,10 @@ class FileTransferManager:
         # What this run still owes a word on: (conversation, message, attachment
         # index, node). See sent_file_status.py.
         self.open_sent_files: set = set()
+        # Where each file of this run's one-to-one messages lies, by the same key
+        # without the node: "Send again" reads one that was never offered from here
+        # (`sent_files` knows the offered ones, over a restart too).
+        self.sent_from: Dict[Tuple[str, str, int], Path] = {}
         self.background_tasks: set = set()  # held so a task is not collected while it runs
         # The person's answers to the files of a message, for the offers still to come.
         from .offer_answers import OfferAnswers
@@ -1440,6 +1445,12 @@ class FileTransferManager:
 
         logger.info(f"File transfer initiated: {file_path.name} ({file_size} bytes) to {node_id}")
         self._start_answer_timer(transfer, UNANSWERED_UPLOAD_RELEASE_S, self._release_unanswered_upload)
+        if not (group_id or request_id or image_metadata or voice_metadata):
+            # A one-to-one file goes from where it lies: noted now and not only when it
+            # is delivered, so that one not delivered can be sent again after a restart.
+            await asyncio.to_thread(
+                remember_sent_file, node_id, file_path,
+                size_bytes=file_size, file_hash=file_hash, transfer_id=transfer_id)
         return transfer_id
 
     @contextlib.asynccontextmanager

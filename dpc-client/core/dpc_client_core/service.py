@@ -744,6 +744,12 @@ def _only_remembered_targets_changed(before: Dict[str, Any], after: Dict[str, An
     return before != after and rest(before) == rest(after)
 
 
+def chat_window_shows(mime_type: str) -> bool:
+    """Whether the chat plays or previews a file of this type in the message itself. The
+    window may read only `~/.dpc` (`assetProtocol.scope`), so such a file is kept there."""
+    return mime_type.startswith(("audio/", "image/"))
+
+
 def keep_copy_under_a_free_name(source: Path, directory: Path, name: str) -> Path:
     """Copy `source` into `directory` as `name`, or as `<stem>_N<suffix>` when taken.
 
@@ -11557,10 +11563,16 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                     cap_err = file_transfer_cap_refusal(src.stat().st_size, file_cap_mb)
                     if cap_err:
                         raise ValueError(cap_err)
-                    local_path = await asyncio.to_thread(keep_copy_under_a_free_name, src, peer_files_dir, src.name)
-                    created_paths.append(local_path)
+                    mime_type = mimetypes.guess_type(str(src))[0] or "application/octet-stream"
+                    # Sent from where it lies: a copy of a large file holds the send for
+                    # minutes and takes its size twice (Mike's call, 2026-12-13). The
+                    # person's own file, so never in `created_paths`.
+                    local_path = src.absolute()
+                    if chat_window_shows(mime_type):
+                        local_path = await asyncio.to_thread(
+                            keep_copy_under_a_free_name, src, peer_files_dir, src.name)
+                        created_paths.append(local_path)
                     size_bytes = local_path.stat().st_size
-                    mime_type = mimetypes.guess_type(str(local_path))[0] or "application/octet-stream"
                     prepared.append({
                         "kind": "file",
                         "attachment": {
@@ -11602,6 +11614,8 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             )
             created_paths.clear()
             note_recorded(self.file_transfer_manager, node_id, bundle_msg_id, built_attachments)
+            for idx, prep in enumerate(prepared):
+                self.file_transfer_manager.sent_from[(node_id, bundle_msg_id, idx)] = prep["file_path"]
             if monitor.save_history() is False:
                 logger.warning("P2P bundle %s recorded for %s but history save returned False", bundle_msg_id, node_id)
             msg_index = monitor.get_last_msg_index()
