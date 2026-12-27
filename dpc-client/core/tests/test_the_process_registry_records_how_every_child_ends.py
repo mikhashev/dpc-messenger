@@ -1278,18 +1278,19 @@ class TestGitGetsTimeToFinishAtTheStop:
     `.git/index.lock`, and every later git command in that repository fails until a
     person removes it. Git is given `GIT_STOP_GRACE_S`, one budget for the stop."""
 
-    def test_a_git_tool_that_ends_inside_the_grace_is_not_killed_and_ends_exited(self, registry, tmp_path):
+    def test_a_git_tool_that_ends_inside_the_grace_is_not_killed_and_ends_exited(
+            self, registry, tmp_path, monkeypatch):
         running = _git_tool(1.5, tmp_path)
         (entry,) = _open_by_launcher(registry, 1)
+        clock = _SleptClock()
+        monkeypatch.setattr(pr, "time", clock)
         registry.begin_shutdown()
-        start = time.monotonic()
         killed = registry.stop_commands()
-        took = time.monotonic() - start
         run = running.join()
         (done,) = registry.entries()
         assert killed == [] and run.exit_reason == "exited"
         assert (done.launcher, done.exit_reason, done.exit_code) == ("git_tool(sandbox)", "exited", 0)
-        assert took < pr.GIT_STOP_GRACE_S, "the stop waited out the whole grace for a git that had ended"
+        assert clock.slept < pr.GIT_STOP_GRACE_S, "the stop waited out the whole grace for a git that had ended"
 
     def test_a_git_helper_that_outlives_the_grace_is_killed_and_the_warning_names_index_lock(
             self, registry, tmp_path, monkeypatch, caplog):
@@ -1349,15 +1350,16 @@ class TestGitGetsTimeToFinishAtTheStop:
         git = _git_tool(600, tmp_path)
         _open_by_launcher(registry, 2)
         launchers = {e.pid: e.launcher for e in registry.open_entries()}
+        clock = _SleptClock()
+        monkeypatch.setattr(pr, "time", clock)
         registry.begin_shutdown()
         killed_at = {}
-        start = time.monotonic()
 
         def kill_tree(target):
-            killed_at[launchers[target.pid]] = time.monotonic() - start
+            killed_at[launchers[target.pid]] = clock.slept
             return pr._kill_tree_of(target)
 
         registry.stop_commands(kill_tree=kill_tree)
         shell.join(), git.join()
-        assert killed_at["run_shell"] < 1.0, killed_at
+        assert killed_at["run_shell"] < 0.5, killed_at
         assert killed_at["git_tool(sandbox)"] >= grace, killed_at

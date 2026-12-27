@@ -167,7 +167,41 @@ class TestMemoryIdleUnloadSettings:
 # --- Idle unload & reload ---
 
 
-def test_idle_timer_unloads_and_calls_model_dropped_then_reloads_on_use(monkeypatch):
+class HeldTimer:
+    """`threading.Timer` that fires when the test says so, not while the machine pauses."""
+
+    made: list = []
+
+    def __init__(self, delay, function, args=()):
+        self.delay, self.function, self.args = delay, function, args
+        self.daemon = self.started = self.cancelled = False
+        HeldTimer.made.append(self)
+
+    def start(self):
+        self.started = True
+
+    def cancel(self):
+        self.cancelled = True
+
+    def fire(self):
+        self.function(*self.args)
+
+
+class _ThreadingWithHeldTimers:
+    Timer = HeldTimer
+
+    def __getattr__(self, name):
+        return getattr(threading, name)
+
+
+@pytest.fixture
+def held_timers(monkeypatch):
+    monkeypatch.setattr(HeldTimer, "made", [])
+    monkeypatch.setattr(memory, "threading", _ThreadingWithHeldTimers())
+    return HeldTimer.made
+
+
+def test_idle_timer_unloads_and_calls_model_dropped_then_reloads_on_use(monkeypatch, held_timers):
     p, freed, loads = _make_provider(monkeypatch, device="cuda", idle_unload_s=0.05)
     dropped = []
 
@@ -198,7 +232,9 @@ def test_idle_timer_unloads_and_calls_model_dropped_then_reloads_on_use(monkeypa
     assert len(loads) == 1
     assert p._model is not None
 
-    assert _wait_until(lambda: p._model is None and freed == [True])
+    assert held_timers[-1].started and held_timers[-1].delay == 0.05
+    held_timers[-1].fire()
+    assert p._model is None
     assert dropped == [True]
     assert freed == [True]
 
@@ -209,18 +245,22 @@ def test_idle_timer_unloads_and_calls_model_dropped_then_reloads_on_use(monkeypa
     p.unload()
 
 
-def test_repeated_embeds_reset_timer_and_keep_model_warm_until_quiet(monkeypatch):
+def test_repeated_embeds_reset_timer_and_keep_model_warm_until_quiet(monkeypatch, held_timers):
     p, _freed, loads = _make_provider(monkeypatch, device="cpu", idle_unload_s=0.12)
     p.embed("call 0")
     assert len(loads) == 1
 
     for i in range(4):
-        time.sleep(0.05)
+        before = held_timers[-1]
         p.embed(f"call {i + 1}")
+        assert before.cancelled and held_timers[-1] is not before
+        before.fire()  # it was already firing when the call cancelled it
         assert p._model is not None
         assert len(loads) == 1  # never reloaded between calls
 
-    assert _wait_until(lambda: p._model is None)
+    assert not held_timers[-1].cancelled
+    held_timers[-1].fire()
+    assert p._model is None
     p.embed("after quiet")
     assert len(loads) == 2
     p.unload()
