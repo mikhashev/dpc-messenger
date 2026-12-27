@@ -61,35 +61,46 @@ class SendTextHandler(MessageHandler):
         # Add to processed ids (bounds itself, oldest out first)
         self.service._processed_message_ids.add(message_id)
 
-        # Broadcast to UI with sender name
         sender_name = self.service.peer_metadata.get(sender_node_id, {}).get("name") or sender_node_id
+        timestamp = datetime.now(timezone.utc).isoformat()
+        monitor = None
+        msg_index = None
+
+        # Into the history before the UI hears of it, so the event says the record's own number.
+        # Always buffered (even when auto-detection is OFF) to enable manual extraction
+        try:
+            monitor = self.service._get_or_create_conversation_monitor(sender_node_id)
+            monitor.buffer_message(ConvMessage(
+                message_id=message_id,
+                conversation_id=sender_node_id,
+                sender_node_id=sender_node_id,
+                sender_name=sender_name,
+                text=text,
+                timestamp=timestamp,
+                reply_to_message_id=reply_to_message_id,
+            ))
+            history = monitor.get_message_history()
+            if history and history[-1].get("id") == message_id:
+                msg_index = history[-1].get("msg_index")
+        except Exception as e:
+            self.logger.error("Error in conversation monitoring: %s", e, exc_info=True)
+
+        # Shown also when it could not be stored: the peer will not send it again
         await self.service.local_api.broadcast_event("new_p2p_message", {
             "sender_node_id": sender_node_id,
             "sender_name": sender_name,
             "text": text,
             "message_id": message_id,
-            "reply_to_message_id": reply_to_message_id
+            "reply_to_message_id": reply_to_message_id,
+            "timestamp": timestamp,
+            "msg_index": msg_index,
         })
 
-        # Feed to conversation monitor for knowledge extraction (Phase 4.2)
-        # Always buffer messages (even when auto-detection is OFF) to enable manual extraction
-        try:
-            monitor = self.service._get_or_create_conversation_monitor(sender_node_id)
-
-            # Create ConvMessage object for monitor
-            conv_message = ConvMessage(
-                message_id=message_id,
-                conversation_id=sender_node_id,
-                sender_node_id=sender_node_id,
-                sender_name=self.service.peer_metadata.get(sender_node_id, {}).get("name", sender_node_id),
-                text=text,
-                timestamp=datetime.now(timezone.utc).isoformat(),
-                reply_to_message_id=reply_to_message_id,
-            )
-
-            # Buffer message for manual extraction
-            await monitor.on_message(conv_message)
-        except Exception as e:
-            self.logger.error("Error in conversation monitoring: %s", e, exc_info=True)
+        # Knowledge extraction (Phase 4.2) comes last: it may wait for a model
+        if monitor is not None:
+            try:
+                await monitor.detect_knowledge()
+            except Exception as e:
+                self.logger.error("Error in conversation monitoring: %s", e, exc_info=True)
 
         return None

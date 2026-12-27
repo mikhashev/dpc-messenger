@@ -14072,6 +14072,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                 sender_node_id="cc",
                 sender_name=cc_name,
                 sender_type="agent",
+                message_id=message_id,
             )
             monitor.save_history()
 
@@ -14206,6 +14207,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                             conversation_id, len(response))
 
                 # Extract thinking/streaming_raw from monitor history (reliable source)
+                message_id = None
                 thinking_text = None
                 streaming_raw = None
                 turn_end = None
@@ -14213,6 +14215,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                 if monitor and monitor.message_history:
                     last_msg = monitor.message_history[-1]
                     if last_msg.get("role") == "assistant":
+                        message_id = last_msg.get("id")
                         thinking_text = last_msg.get("thinking")
                         streaming_raw = last_msg.get("streaming_raw")
                         turn_end = last_msg.get("turn_end")
@@ -14226,7 +14229,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                 msg_index = monitor.get_last_msg_index() if monitor else 0
                 await self.local_api.broadcast_event("agent_chat_message", {
                     "conversation_id": conversation_id,
-                    "message_id": str(uuid.uuid4()),
+                    "message_id": message_id or str(uuid.uuid4()),
                     "role": "assistant",
                     "content": response,
                     "sender_name": agent_name,

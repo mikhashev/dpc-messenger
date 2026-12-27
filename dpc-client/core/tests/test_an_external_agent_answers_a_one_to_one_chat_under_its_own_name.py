@@ -159,3 +159,34 @@ async def test_a_turn_woken_under_a_tag_is_still_an_external_agent_turn():
     assert kwargs["message_source"] == "external_agent"
     assert kwargs["sender_name"] == "Zcode"
     assert _history(service)[-1]["message_source"] == "external_agent"
+
+
+@pytest.mark.asyncio
+async def test_the_event_names_the_record_by_its_own_id():
+    service = _service()
+    await service.send_cc_agent_response("agent_001", "@Ark look", sender_name="Zcode")
+    assert service.local_api.broadcast_event.await_args.args[1]["message_id"] == _history(service)[-1]["message_id"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("last, told", [
+    ({"id": "answer-1", "role": "assistant", "content": "looked"}, "answer-1"),
+    # the turn left no record of its answer: the last one is the question's
+    ({"id": "question-1", "role": "user", "content": "later"}, None),
+])
+async def test_the_agents_answer_is_told_by_its_records_id(last, told):
+    service = _service()
+    await service.send_cc_agent_response("agent_001", "@Ark look", sender_name="Zcode")
+
+    async def answer(**_):
+        _history(service).append(dict(last))
+        return "looked"
+
+    service.manager.process_message = answer
+    await service._invoke_agent_in_agent_chat("agent_001", "@Ark look", service.manager)
+    event = next(call.args[1] for call in service.local_api.broadcast_event.await_args_list
+                 if call.args[0] == "agent_chat_message" and call.args[1]["role"] == "assistant")
+    if told:
+        assert event["message_id"] == told
+    else:
+        assert event["message_id"] not in ("", None, last["id"])

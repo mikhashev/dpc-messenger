@@ -7,9 +7,13 @@ by that write. Both send paths already fed the monitor first and said so in a
 comment; the receive path did the opposite.
 """
 
+import asyncio
+
 import pytest
 
+from dpc_client_core.conversation_monitor import ConversationMonitor
 from dpc_client_core.message_handlers.group_handler import GroupTextHandler
+from dpc_client_core.message_handlers.text_handler import SendTextHandler
 
 
 GROUP = "group-1234"
@@ -127,6 +131,76 @@ async def test_the_record_is_written_before_the_screen_is_told(monkeypatch):
 
     assert service.monitor.get_message_history(), "nothing was stored"
     assert service.local_api.events, "nothing was broadcast"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sent, told", [("m-0", "m-0"), (None, None), ("", None), (7, None)])
+async def test_a_group_message_says_which_one_it_answers(monkeypatch, sent, told):
+    service = _Service()
+    handler = GroupTextHandler(service)
+    monkeypatch.setattr(handler, "_handle_agent_mentions", _noop)
+
+    await handler.handle(PEER, {**_payload(), "reply_to_message_id": sent})
+
+    assert service.local_api.events[-1][1]["reply_to_message_id"] == told
+
+
+def _direct_service():
+    """A service whose chat with PEER is a real monitor."""
+    service = _Service()
+    service.peer_metadata = {}
+    service.monitor = ConversationMonitor(
+        conversation_id=PEER, participants=[{"node_id": PEER, "name": "Mike (linux)", "context": "peer"}],
+        llm_manager=None, auto_detect=False,
+    )
+    return service
+
+
+@pytest.mark.asyncio
+async def test_a_direct_message_is_broadcast_with_the_number_and_time_of_its_record():
+    service = _direct_service()
+    handler = SendTextHandler(service)
+
+    await handler.handle(PEER, {"text": "first", "message_id": "m-1"})
+    await handler.handle(PEER, {"text": "second"})
+
+    records = service.monitor.get_message_history()
+    events = [event for name, event in service.local_api.events if name == "new_p2p_message"]
+    assert [event["msg_index"] for event in events] == [1, 2]
+    for event, record in zip(events, records, strict=True):
+        assert (event["message_id"], event["msg_index"], event["timestamp"]) == (
+            record["id"], record["msg_index"], record["timestamp"])
+
+
+@pytest.mark.asyncio
+async def test_a_direct_message_that_could_not_be_stored_is_shown_all_the_same(monkeypatch):
+    service = _direct_service()
+
+    def refuse(_message):
+        raise OSError("no room")
+
+    monkeypatch.setattr(service.monitor, "buffer_message", refuse)
+    await SendTextHandler(service).handle(PEER, {"text": "hi", "message_id": "m-1"})
+
+    (_, event), = service.local_api.events
+    assert (event["text"], event["msg_index"]) == ("hi", None)
+
+
+@pytest.mark.asyncio
+async def test_a_direct_message_does_not_wait_for_the_knowledge_detection(monkeypatch):
+    service = _direct_service()
+    looking, done = asyncio.Event(), asyncio.Event()
+
+    async def slow_model():
+        looking.set()
+        await done.wait()
+
+    monkeypatch.setattr(service.monitor, "detect_knowledge", slow_model)
+    task = asyncio.create_task(SendTextHandler(service).handle(PEER, {"text": "hi", "message_id": "m-1"}))
+    await asyncio.wait_for(looking.wait(), timeout=5.0)
+    assert [event["msg_index"] for _, event in service.local_api.events] == [1]
+    done.set()
+    await task
 
 
 async def _noop(*args, **kwargs):

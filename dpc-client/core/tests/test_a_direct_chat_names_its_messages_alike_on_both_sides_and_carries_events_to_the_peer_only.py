@@ -35,8 +35,14 @@ class _Monitor:
     def get_message_history(self):
         return self.history
 
-    async def on_message(self, message):
+    def buffer_message(self, message):
         self.seen.append(message)
+
+    async def on_message(self, message):
+        self.buffer_message(message)
+
+    async def detect_knowledge(self):
+        return None
 
     def save_history(self):
         return True

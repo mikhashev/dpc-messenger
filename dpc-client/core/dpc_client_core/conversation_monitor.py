@@ -1069,6 +1069,11 @@ class ConversationMonitor:
         Returns:
             KnowledgeCommitProposal if knowledge detected (when auto_detect=True), None otherwise
         """
+        self.buffer_message(message)
+        return await self.detect_knowledge()
+
+    def buffer_message(self, message: Message) -> None:
+        """Put a message into the history and the extraction buffers; it waits for nothing."""
         # Always buffer messages (even if auto_detect is disabled, for manual extraction)
         self.message_buffer.append(message)  # For incremental auto-detection
         self.full_conversation.append(message)  # For manual "End Session" extraction
@@ -1107,6 +1112,8 @@ class ConversationMonitor:
                         author_kind=getattr(message, "author_kind", None))
         logger.debug(f"Added message to history: role={role}, text_len={len(message.text)}")
 
+    async def detect_knowledge(self) -> Optional[KnowledgeCommitProposal]:
+        """Look for knowledge in the messages buffered so far; with auto_detect on it may ask a model."""
         # Only run automatic detection if enabled
         if not self.auto_detect:
             return None

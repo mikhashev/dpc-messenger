@@ -721,6 +721,7 @@ class GroupTextHandler(MessageHandler):
             "message_id": message_id,
             "timestamp": timestamp,
             "mentions": payload.get("mentions", []),
+            "reply_to_message_id": clean_reply_to(payload.get("reply_to_message_id")),
             "verification": verification,
             "msg_index": msg_index,
         })
