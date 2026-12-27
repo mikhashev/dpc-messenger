@@ -86,14 +86,8 @@ SENTINELS: Dict[str, Tuple[bool, str]] = {
     "write_index_async": (False, "an agent's index writer thread, possibly draining a rebuild"),
 }
 
-# Handlers that reach a sentinel and stay on the read loop, each with why.
-_WHOLE_FILE_HASH = (
-    "Hashes the whole file in the executor before FILE_OFFER (`send_file` > "
-    "`compute_file_fingerprint` > `_hash_in_executor`, a read of the file that takes as "
-    "long as the file is big) and stays inline so that a text sent next cannot overtake "
-    "the offer. Card A-SEND-KEEPS-ITS-PLACE-IN-A-CHAT-ONLY-BY-HOLDING-THE-UI-SOCKETS-READ-LOOP."
-)
-# The handlers that hash a whole file before an offer, by the walk's own finding.
+# The handlers that hash a whole file before an offer, by the walk's own finding. They
+# leave the read loop and keep their place in the chat by `@in_chat_order`.
 HASHES_A_WHOLE_FILE = (
     "send_file", "send_p2p_image", "send_voice_message",
     "send_group_file", "send_group_voice_message", "send_p2p_attachments",
@@ -106,8 +100,8 @@ _STATUS_PUSH_SCAN = (
     "a 2 s timeout); a scan under 30 s old is reused."
 )
 
+# Handlers that reach a sentinel and stay on the read loop, each with why.
 INLINE_ON_PURPOSE: Dict[str, str] = {
-    **{c: _WHOLE_FILE_HASH for c in HASHES_A_WHOLE_FILE},
     "get_providers_list": (
         "Reaches the Ollama daemon in a thread (`_provider_rows` > `supports_vision`, "
         "service.py:2774). A read that sets a store: answers arriving out of order could "
@@ -120,16 +114,6 @@ INLINE_ON_PURPOSE: Dict[str, str] = {
         "Local work in a thread, kept on the read loop (Mike's call, 2026-10-30): the psutil "
         "walk of the process registry and the nvidia-smi reads (service.py:10604, `read` > "
         "`read_vram_mib`, each probe capped at 10 s, a reading reused for 30 s)."
-    ),
-    "send_group_image": (
-        "Keeps the group's order: with 'Describe for agents' on it waits for a vision "
-        "model, and a text the user sends after the image must not land before it."
-    ),
-    "send_group_attachments": (
-        "send_group_image's reason for each image of the message (it waits for a vision "
-        "model with 'Describe for agents' on) and send_group_file's for each file (a whole-"
-        "file hash before the offer): a text sent next must not land before the message. "
-        "Card A-SEND-KEEPS-ITS-PLACE-IN-A-CHAT-ONLY-BY-HOLDING-THE-UI-SOCKETS-READ-LOOP."
     ),
 }
 
@@ -494,8 +478,9 @@ def test_the_handlers_that_hash_a_file_are_found_reaching_the_executor():
              if not any(p.endswith(RUN_IN_EXECUTOR) and "_hash_in_executor" in p
                         for p in _REACH.get(c, []))]
     assert not blind, f"the walk no longer sees these hash a file in the executor: {blind}"
-    for c in HASHES_A_WHOLE_FILE:
-        assert c in INLINE_ON_PURPOSE and not _marks(_HANDLERS[c]), c
+    for c in HASHES_A_WHOLE_FILE + ("send_group_image", "send_group_attachments"):
+        assert "slow_command" in _marks(_HANDLERS[c]), c
+        assert "in_chat_order" in {getattr(d, "id", None) for d in _HANDLERS[c].decorator_list}, c
 
 
 def test_each_thread_sentinel_is_reached_by_a_handler():

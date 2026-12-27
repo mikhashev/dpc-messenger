@@ -898,7 +898,7 @@ Every term, alphabetically; a leading underscore or backtick is ignored for the 
 ### `slow_command`
 
 - **Met in:** code
-- **Meaning:** The decorator that takes a local API handler off the UI socket's read loop, where one waiting command held back every request behind it on the same socket, Stop included. Marked for waiting on something outside this process (an agent turn, a model, a peer, a remote API), not for being slow. It changes ordering — the command may finish after commands sent later — which is why `send_group_image` stays inline: a text sent after the image must not land before it in the group. It also lets two of the same command overlap, so a handler that must not overlap with itself takes its own lock (the Telegram link commands per agent, the Hub login). `3fc86a2d`, `1617e9e6`, 2026-10-29.
+- **Meaning:** The decorator that takes a local API handler off the UI socket's read loop, where one waiting command held back every request behind it on the same socket, Stop included. Marked for waiting on something outside this process (an agent turn, a model, a peer, a remote API), not for being slow. It changes ordering — the command may finish after commands sent later — so a send that prepares a file (`send_file`, `send_group_image` and the others) carries `@in_chat_order` beside it: the later sends and membership changes of the same chat, on the same connection, wait for it, and every other command goes on. It also lets two of the same command overlap, so a handler that must not overlap with itself takes its own lock (the Telegram link commands per agent, the Hub login). `3fc86a2d`, `1617e9e6`, 2026-10-29; the chat's order, 2026-12-27.
 - **Defined in:** code: `dpc-client/core/dpc_client_core/local_api.py`
 
 ### DHT / seed nodes

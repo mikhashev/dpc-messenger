@@ -98,6 +98,35 @@ def slow_command(handler):
     handler.dpc_slow = True
     return handler
 
+
+def in_chat_order(handler):
+    """Keep this command's place among the commands of its chat.
+
+    Beside `@slow_command`, on a send that prepares a file for minutes: it leaves
+    the read loop, and the later commands of the same chat that carry this mark
+    wait for it. Alone, on a quick command (a text, a membership change): it runs
+    inline as before, and as a task only while an earlier one of its chat is still
+    at work. Other chats, and commands without the mark (Stop, a cancel, a status
+    read), wait for neither. The order is that of one connection.
+    """
+    handler.dpc_in_chat_order = True
+    return handler
+
+
+# The payload field that names the chat, in the order to look: a membership change
+# carries the group and the node, and its chat is the group.
+_CHAT_FIELDS = ("group_id", "conversation_id", "node_id", "target_node_id")
+
+
+def _chat_of(payload) -> Optional[str]:
+    """The chat a command is for: a group id, or the peer's node id in a one-to-one chat."""
+    if isinstance(payload, dict):
+        for field in _CHAT_FIELDS:
+            if isinstance(payload.get(field), str) and payload[field]:
+                return payload[field]
+    return None
+
+
 _UI_LOG_LEVELS = {
     "debug": ui_logger.debug,
     "info":  ui_logger.info,
@@ -1028,12 +1057,16 @@ class LocalApiServer:
         payload: dict,
         client_name: str = "unknown",
         remote: str = "unknown",
+        after: Optional[asyncio.Task] = None,
     ) -> None:
         """Await a slow handler off the read loop and answer when it returns.
 
         Same response and error shapes as the inline path, so a caller cannot
-        tell which way its command was dispatched.
+        tell which way its command was dispatched. `after`: the command of the same
+        chat this one must not overtake; however that one ends, this one runs.
         """
+        if after is not None:
+            await asyncio.wait({after})
         target, agent_id, meta = _extract_command_metadata(command, payload, remote)
         record_it = is_recorded_command(command)
         try:
@@ -1138,6 +1171,8 @@ class LocalApiServer:
         await self._register(websocket)
         client_name = self._client_names.get(websocket, "unknown")
         remote = _peer_addr_str(websocket)
+        # chat -> the last `@in_chat_order` command of this connection still at work
+        at_work: Dict[str, asyncio.Task] = {}
         try:
             async for message_str in websocket:
                 command_id = None
@@ -1228,6 +1263,9 @@ class LocalApiServer:
                             logger.debug("Executing command '%s' from '%s' with payload: %s", command, client_name, sanitized_payload)
 
                         target, agent_id, meta = _extract_command_metadata(command, payload, remote)
+                        chat = (_chat_of(payload)
+                                if getattr(handler_method, "dpc_in_chat_order", False) else None)
+                        ahead = at_work.get(chat) if chat else None
 
                         if getattr(handler_method, "dpc_sends_own_response", False):
                             payload['command_id'] = command_id
@@ -1237,12 +1275,20 @@ class LocalApiServer:
                                 command_id, command, handler_method, payload,
                                 target, agent_id, meta, client_name,
                             ))
-                        elif getattr(handler_method, "dpc_slow", False):
+                        elif getattr(handler_method, "dpc_slow", False) or ahead is not None:
                             recorded = True
-                            asyncio.create_task(self._run_and_respond(
+                            task = asyncio.create_task(self._run_and_respond(
                                 websocket, command_id, command, handler_method, payload,
-                                client_name=client_name, remote=remote,
+                                client_name=client_name, remote=remote, after=ahead,
                             ))
+                            if chat:
+                                at_work[chat] = task
+
+                                def _forget(done, chat=chat):
+                                    if at_work.get(chat) is done:
+                                        del at_work[chat]
+
+                                task.add_done_callback(_forget)
                         else:
                             # For short tasks, await the result and send it back
                             result = await handler_method(**payload)

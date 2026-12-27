@@ -69,7 +69,7 @@ from .providers.base import (
     declared_reasoning_words,
     effective_reasoning_default,
 )
-from .local_api import ENV_VAR_NAME_RE as _ENV_VAR_NAME, LocalApiServer, sends_own_response, slow_command
+from .local_api import ENV_VAR_NAME_RE as _ENV_VAR_NAME, LocalApiServer, in_chat_order, sends_own_response, slow_command
 from .file_server import FileServer
 from .card_lease_commands import CardLeaseCommandsMixin
 from .process_commands import ProcessCommandsMixin
@@ -5517,6 +5517,8 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             logger.error("Error in AI-assisted instruction creation (remote): %s", e, exc_info=True)
             return {"status": "error", "message": str(e)}
 
+    @slow_command
+    @in_chat_order
     async def send_p2p_image(self, node_id: str, image_base64: str, filename: str = None, text: str = "") -> dict:
         """
         Send screenshot/image to peer via file transfer with inline preview support.
@@ -5659,6 +5661,8 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             "mime_type": mime_type
         }
 
+    @slow_command
+    @in_chat_order
     async def send_voice_message(
         self,
         node_id: str,
@@ -8654,6 +8658,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             "store_error": rejected_records.last_failure(),
         }
 
+    @in_chat_order
     async def propose_new_session(self, conversation_id: str) -> Dict[str, Any]:
         """Propose a new session to connected peers (mutual approval flow).
 
@@ -8858,6 +8863,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         """Delegated to KnowledgeService."""
         return await self.knowledge_service.set_conversation_persist_history(conversation_id, persist)
 
+    @in_chat_order
     async def delete_conversation(self, conversation_id: str) -> Dict[str, Any]:
         """Delegated to KnowledgeService."""
         return await self.knowledge_service.delete_conversation(conversation_id)
@@ -9219,6 +9225,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             fields["tool_calls_digest"] = digest
         return fields
 
+    @in_chat_order
     async def send_group_message(self, group_id: str, text: str) -> Dict[str, Any]:
         """Send a text message to all group members.
 
@@ -9831,6 +9838,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                 f"only under an external-agent tag this node registered in Group Settings; "
                 f"'{agent_name}' is not one (registered: {', '.join(sorted(tags)) or 'none'})"}
 
+    @in_chat_order
     async def send_group_agent_message(
         self, group_id: str, agent_name: str, text: str,
         tool_calls: Optional[list] = None,
@@ -10152,6 +10160,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                     len(to_delete), group_id, agent_sender_name)
         return len(to_delete)
 
+    @in_chat_order
     async def add_group_member(self, group_id: str, node_id: str) -> Dict[str, Any]:
         """Add a member to a group and notify all members.
 
@@ -10209,6 +10218,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             logger.error("Error adding group member: %s", e, exc_info=True)
             return {"status": "error", "message": str(e)}
 
+    @in_chat_order
     async def remove_group_member(self, group_id: str, node_id: str) -> Dict[str, Any]:
         """Remove a member from a group and notify all members.
 
@@ -10401,6 +10411,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         await self.local_api.broadcast_event("group_updated", {"group_id": group_id, **result})
         return {"status": "success", **result}
 
+    @in_chat_order
     async def leave_group(self, group_id: str) -> Dict[str, Any]:
         """Leave a group and notify remaining members."""
         try:
@@ -10431,6 +10442,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             logger.error("Error leaving group: %s", e, exc_info=True)
             return {"status": "error", "message": str(e)}
 
+    @in_chat_order
     async def delete_group(self, group_id: str) -> Dict[str, Any]:
         """Delete a group (creator-only) and notify all members."""
         try:
@@ -10481,6 +10493,8 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                          message_id, conversation_id, e, exc_info=True)
             return {"status": "error", "message": str(e)}
 
+    @slow_command
+    @in_chat_order
     async def send_group_file(
         self, group_id: str, file_path: str, file_size_bytes: int = None, text: str = ""
     ) -> Dict[str, Any]:
@@ -10791,8 +10805,8 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             logger.error("Error sending group file: %s", e, exc_info=True)
             return {"status": "error", "message": str(e)}
 
-    # Not @slow_command on purpose: with 'Describe for agents' it waits on a vision
-    # model, and a text sent after the image must not land before it in the group.
+    @slow_command
+    @in_chat_order
     async def send_group_image(
         self, group_id: str, image_base64: str, filename: str = None, text: str = "",
         describe_for_agents: bool = False,
@@ -11206,6 +11220,8 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             "file_hash": file_hash,
         }
 
+    @slow_command
+    @in_chat_order
     async def send_group_attachments(
         self,
         group_id: str,
@@ -11517,6 +11533,8 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             logger.error("Error sending group attachments: %s", e, exc_info=True)
             return {"status": "error", "message": str(e)}
 
+    @slow_command
+    @in_chat_order
     async def send_p2p_attachments(
         self,
         node_id: str,
@@ -11721,6 +11739,8 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         desc = meta.get("response", "") if isinstance(meta, dict) else str(meta)
         return (desc or "").strip()[:MAX_VL_DESCRIPTION_CHARS]
 
+    @slow_command
+    @in_chat_order
     async def send_group_voice_message(
         self, group_id: str, audio_base64: str, duration_seconds: float, mime_type: str = "audio/webm"
     ) -> Dict[str, Any]:
@@ -12230,6 +12250,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         self._reconnect_slow_phase.discard(node_id)
         await self.p2p_coordinator.disconnect(node_id)
 
+    @in_chat_order
     async def send_p2p_message(self, target_node_id: str, text: str):
         """Send a text message to a connected peer."""
         await self.p2p_coordinator.send_message(target_node_id, text)
@@ -12262,6 +12283,8 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         except Exception as e:
             logger.error("Error tracking outgoing message in conversation monitor: %s", e, exc_info=True)
 
+    @slow_command
+    @in_chat_order
     async def send_file(self, node_id: str, file_path: str, file_size_bytes: int = None, text: str = ""):
         """Delegated to P2PCoordinator. `text`: what the person wrote with the file, one message with it.
 
@@ -12816,6 +12839,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                     "message": f"No transfer {transfer_id} since this node started."}
         return {"status": "success", "transfer": transfer}
 
+    @in_chat_order
     async def send_attachments_again(self, conversation_id: str, message_id: str,
                                      attachment_indexes: List[int] = None) -> Dict[str, Any]:
         """Offer again the files of this node's message that were not delivered."""
