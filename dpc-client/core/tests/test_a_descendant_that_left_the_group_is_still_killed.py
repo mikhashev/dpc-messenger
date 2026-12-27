@@ -12,6 +12,7 @@ The same probe on Windows found no gap: `taskkill /T` walks parent links, which
 prompted this named `CREATE_BREAKAWAY_FROM_JOB`, which concerns Job objects and
 defeats neither.
 """
+import os
 import platform
 import subprocess
 import sys
@@ -25,29 +26,35 @@ from dpc_client_core.dpc_agent.tools import process as proc
 IS_WINDOWS = platform.system() == "Windows"
 
 
-# --- the walk itself, on any platform ---
+# --- the walk of the whole process table, on any platform ---
 
 
-def test_the_walk_finds_a_grandchild_and_not_only_a_child(monkeypatch):
+@pytest.fixture
+def no_children_file(monkeypatch):
+    """A kernel built without `/proc/<pid>/task/<tid>/children`, or no `/proc` at all."""
+    monkeypatch.setattr(proc, "_descendants_from_proc", lambda pid: None)
+
+
+def test_the_walk_finds_a_grandchild_and_not_only_a_child(monkeypatch, no_children_file):
     """A child that called setsid keeps its parent link — that is the whole point."""
     monkeypatch.setattr(proc, "_parent_map_from_proc",
                         lambda: {10: [11, 12], 11: [13], 13: [14], 99: [100]})
     assert sorted(proc._descendants(10)) == [11, 12, 13, 14]
 
 
-def test_a_process_with_no_children_walks_to_nothing(monkeypatch):
+def test_a_process_with_no_children_walks_to_nothing(monkeypatch, no_children_file):
     monkeypatch.setattr(proc, "_parent_map_from_proc", lambda: {10: [11]})
     assert proc._descendants(11) == []
 
 
-def test_the_walk_falls_back_to_ps_where_there_is_no_proc(monkeypatch):
+def test_the_walk_falls_back_to_ps_where_there_is_no_proc(monkeypatch, no_children_file):
     """macOS has no /proc and always has ps; a slim container is the reverse."""
     monkeypatch.setattr(proc, "_parent_map_from_proc", lambda: {})
     monkeypatch.setattr(proc, "_parent_map_from_ps", lambda pid: {7: [8]})
     assert proc._descendants(7) == [8]
 
 
-def test_neither_source_is_an_empty_answer_rather_than_a_crash(monkeypatch):
+def test_neither_source_is_an_empty_answer_rather_than_a_crash(monkeypatch, no_children_file):
     monkeypatch.setattr(proc, "_parent_map_from_proc", lambda: {})
     monkeypatch.setattr(proc, "_parent_map_from_ps", lambda pid: {})
     assert proc._descendants(7) == []
@@ -79,6 +86,88 @@ def test_a_torn_proc_entry_does_not_lose_the_rest(monkeypatch, tmp_path):
 
     monkeypatch.setattr("builtins.open", _open)
     assert proc._parent_map_from_proc() == {1: [10]}
+
+
+# --- the walk of the command's own tree ---
+
+
+def _a_kernel_with_children_files(monkeypatch, lists):
+    """`lists`: pid -> what its children read as, one answer per walk; the last one repeats."""
+    monkeypatch.setattr(proc.os.path, "exists", lambda p: True)
+    answers = {pid: list(reads) for pid, reads in lists.items()}
+
+    def children(pid):
+        left = answers.get(pid, [[]])
+        return left.pop(0) if len(left) > 1 else left[0]
+
+    monkeypatch.setattr(proc, "_children_from_proc", children)
+
+
+def test_a_child_the_kernel_left_out_of_one_read_is_found_by_the_other(monkeypatch):
+    _a_kernel_with_children_files(monkeypatch, {10: [[11], [11, 12]], 12: [[13]]})
+    assert sorted(proc._descendants(10)) == [11, 12, 13]
+
+
+def test_a_child_gone_by_the_second_read_is_still_named(monkeypatch):
+    """Its own children are reparented by then, so the first answer is the only one with them."""
+    _a_kernel_with_children_files(monkeypatch, {10: [[11], []], 11: [[12]]})
+    assert sorted(proc._descendants(10)) == [11, 12]
+
+
+def test_a_command_with_no_children_does_not_send_the_walk_over_the_whole_table(monkeypatch):
+    """An empty answer is an answer; only None asks the other sources."""
+    _a_kernel_with_children_files(monkeypatch, {})
+    monkeypatch.setattr(proc, "_parent_map_from_proc", lambda: pytest.fail("the whole table was read"))
+    monkeypatch.setattr(proc, "_parent_map_from_ps", lambda pid: pytest.fail("ps was asked"))
+    assert proc._descendants(10) == []
+
+
+HAS_CHILDREN_FILE = os.path.exists(f"/proc/{os.getpid()}/task/{os.getpid()}/children")
+
+
+@pytest.mark.skipif(not HAS_CHILDREN_FILE, reason="this kernel keeps no `children` file")
+def test_the_walk_reads_only_the_commands_own_processes(monkeypatch):
+    """Beside busy threads a kill waits for the GIL once per file it opens, so what bounds the
+    kill is the number of files. The grandchild is started by a thread that is not the main one:
+    the kernel lists it under that thread."""
+    code = ("import subprocess, sys, threading, time\n"
+            "def child():\n"
+            "    p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'],"
+            " start_new_session=True)\n"
+            "    print(p.pid, flush=True)\n"
+            "    time.sleep(60)\n"
+            "threading.Thread(target=child).start()\n"
+            "time.sleep(60)\n")
+    strangers = [subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"]) for _ in range(5)]
+    command = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, text=True)
+    grandchild = int(command.stdout.readline())
+    opened = []
+    real_open, real_os_open = open, os.open
+
+    def counted(path, *args, **kwargs):
+        opened.append(str(path))
+        return real_open(path, *args, **kwargs)
+
+    def os_counted(path, *args, **kwargs):
+        opened.append(str(path))
+        return real_os_open(path, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.open", counted)
+    monkeypatch.setattr(proc.os, "open", os_counted)
+    try:
+        found = proc._descendants(command.pid)
+    finally:
+        monkeypatch.undo()
+        for one in (command, *strangers):
+            one.kill()
+            one.wait()
+        try:
+            os.kill(grandchild, 9)
+        except ProcessLookupError:
+            pass
+    assert found == [grandchild]
+    of = {int(path.split("/")[2]) for path in opened if path.startswith("/proc/")}
+    assert of == {command.pid, grandchild}
 
 
 # --- and the thing itself, where the platform allows it ---
