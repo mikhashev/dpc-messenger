@@ -57,8 +57,12 @@ class FileNetwork:
         self.refuse_to_send = set()  # (sender, command): the connection fails under it
         self.cut = False             # no connection: a send fails, what is on its way is lost
         self.lose = None             # (sender, command, payload) -> bool: lost without a word
+        self.chunks_go = asyncio.Event()  # cleared: a chunk stays with its sender, which is held under way
+        self.chunks_go.set()
 
     async def send(self, me, to, message):
+        if message["command"] == "FILE_CHUNK":
+            await self.chunks_go.wait()
         if (me, message["command"]) in self.refuse_to_send:
             raise ConnectionError("the connection is gone")
         if self.cut:

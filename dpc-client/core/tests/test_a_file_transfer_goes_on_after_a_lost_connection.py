@@ -292,12 +292,14 @@ async def test_a_late_word_of_the_old_connection_does_not_stop_the_new_one(net, 
     a, b = pair(net, tmp_path)
     up, down = await sending(net, a, b, 8)
     net.cut = False
+    net.chunks_go.clear()  # or a fast machine sends the rest between two looks
     connected(a, B)
     connected(b, A)
     await net.until(lambda: up.stream is not None, "it goes on")
     await a.service._handle_peer_disconnected(B)
     await b.service._handle_peer_disconnected(A)
     assert up.stream is not None and down.peer_lost_at is None
+    net.chunks_go.set()
     await net.until(lambda: arrived(a, b), "the file arrives")
 
 
