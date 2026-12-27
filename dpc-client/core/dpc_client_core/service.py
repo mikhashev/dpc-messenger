@@ -8648,6 +8648,10 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                     "content": msg["content"],
                     "message_id": msg.get("id"),  # Expose stable ID for frontend dedup
                 }
+                # The number the live events give the record, and the record it answers.
+                for named in ("msg_index", "reply_to_message_id"):
+                    if msg.get(named):
+                        message_dict[named] = msg[named]
                 # Add timestamp if present (v0.15.3)
                 if "timestamp" in msg:
                     message_dict["timestamp"] = msg["timestamp"]

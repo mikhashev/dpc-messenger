@@ -376,3 +376,28 @@ async def test_a_real_peer_monitor_pages_and_names_its_boundary(tmp_path, monkey
     assert ids_of(pages) == [f"m{i}" for i in range(12)]
     assert pages[0]["live_history_boundary"] == BOUNDARY
     assert str(settings).startswith(str(tmp_path))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cid", MONITOR_KINDS)
+async def test_a_record_comes_with_its_number_and_the_record_it_answers(cid):
+    history = records(3)
+    for index, record in enumerate(history, 1):
+        record["msg_index"] = index
+    history[2]["reply_to_message_id"] = "m0"
+    svc, cid = monitor_service(cid, history)
+
+    messages = (await svc.get_conversation_history(cid))["messages"]
+
+    assert [m["msg_index"] for m in messages] == [1, 2, 3]
+    assert [m.get("reply_to_message_id") for m in messages] == [None, None, "m0"]
+
+
+@pytest.mark.asyncio
+async def test_a_record_with_no_number_is_given_none():
+    svc, cid = monitor_service("dpc-node-" + "c" * 32, [
+        {k: v for k, v in r.items() if k != "msg_index"} for r in records(2)])
+
+    messages = (await svc.get_conversation_history(cid))["messages"]
+
+    assert all("msg_index" not in m and "reply_to_message_id" not in m for m in messages)

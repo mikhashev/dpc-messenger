@@ -99,6 +99,7 @@ async def test_a_later_hello_changes_nothing_the_handshake_stated():
     service = SimpleNamespace(
         p2p_manager=SimpleNamespace(peers={PEER: direct, OTHER: hub}, _pending_webrtc={}),
         relay_manager=None, set_peer_metadata=lambda *a, **k: None,
+        peer_metadata={}, set_peer_username=lambda *a: None,
         on_peer_list_change=on_peer_list_change,
     )
     handler = HelloHandler(service)
