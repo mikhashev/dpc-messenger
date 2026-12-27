@@ -314,3 +314,140 @@ async def test_an_ask_for_no_chunk_of_the_file_starts_nothing(net, tmp_path, ask
     await a.manager.handle_file_chunk_retry(node_id("c"), {"transfer_id": up.transfer_id, "chunk_index": 8})
     assert up.stream is None and up.status == TransferStatus.TRANSFERRING
     assert chunks_sent(net) == []
+
+
+# --- what the review of 2026-12-27 found --------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("by_hand", [False, True])
+async def test_a_peer_only_gone_from_the_list_does_not_keep_the_slot(net, tmp_path, monkeypatch, by_hand):
+    """A closed WebRTC connection changes the list and says no more."""
+    monkeypatch.setattr(ftm, "TRANSFER_RECONNECT_WAIT_S", 0.3)
+    a, b = pair(net, tmp_path)
+    up, _down = await sending(net, a, b, 8)
+    a.manager._stop_reconnect_wait(up)  # the failed write had not started it
+    a.service.p2p_manager.peers.pop(B)
+    a.manager.peers_changed({B} if by_hand else ())
+    assert (up.reconnect_wait is None) == by_hand, "a disconnect by hand ends it on its own path"
+    if not by_hand:
+        await net.until(lambda: not a.manager.active_transfers, "the slot is free")
+
+
+@pytest.mark.asyncio
+async def test_a_window_that_cannot_be_told_does_not_keep_the_slot(net, tmp_path, monkeypatch):
+    monkeypatch.setattr(ftm, "TRANSFER_RECONNECT_WAIT_S", 0.3)
+    a, b = pair(net, tmp_path)
+    await sending(net, a, b, 8)
+    tell = a.manager.local_api.broadcast_event
+
+    async def broken(name, payload):
+        if payload.get("peer_disconnected"):
+            raise RuntimeError("the window is gone")
+        await tell(name, payload)
+
+    monkeypatch.setattr(a.manager.local_api, "broadcast_event", broken)
+    a.manager._stop_reconnect_wait(next(iter(a.manager.active_transfers.values())))
+    await lost(a, B)
+    await net.until(lambda: not a.manager.active_transfers, "the slot is free")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("further", [False, True])
+async def test_an_upload_asked_for_the_same_chunk_time_and_again_ends(net, tmp_path, monkeypatch, further):
+    monkeypatch.setattr(ftm, "MAX_FRUITLESS_ASKS", 3)
+    a, b = pair(net, tmp_path)
+    up, _down = await sending(net, a, b, 8)
+    net.cut, net.lose = False, lambda frm, command, p: command == "FILE_CHUNK"
+    for n in range(4):
+        assert up.transfer_id in a.manager.active_transfers
+        connected(a, B, tell=False)
+        await a.manager.handle_file_chunk_retry(
+            B, {"transfer_id": up.transfer_id, "chunk_index": 8 + n * further})
+    assert (up.transfer_id in a.manager.active_transfers) == further
+    if not further:
+        assert a.statuses(B) == ["not_delivered"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("further", [False, True])
+async def test_a_download_no_connection_brings_a_chunk_of_ends(net, tmp_path, monkeypatch, further):
+    monkeypatch.setattr(ftm, "MAX_FRUITLESS_ASKS", 3)
+    a, b = pair(net, tmp_path)
+    _up, down = await sending(net, a, b, 8)
+    net.cut, net.lose = False, lambda frm, command, p: command == "FILE_CHUNK"
+    for n in range(4):
+        assert down.transfer_id in b.manager.active_transfers
+        if further:
+            down.chunks_received.add(8 + n)
+        connected(b, A)
+        await net.settle(quiet_s=0.1)
+    assert (down.transfer_id in b.manager.active_transfers) == further
+    if not further:
+        assert b.named("file_transfer_cancelled")[-1]["reason"] == "missing_chunks"
+
+
+@pytest.mark.asyncio
+async def test_a_second_accept_does_not_start_a_waiting_upload_over(net, tmp_path):
+    a, b = pair(net, tmp_path)
+    up, _down = await sending(net, a, b, 8)
+    await lost(a, B)
+    net.cut = False
+    net.frames.clear()
+    connected(a, B)
+    await a.manager.handle_file_accept(B, up.transfer_id)
+    assert up.stream is None and chunks_sent(net) == []
+
+
+@pytest.mark.asyncio
+async def test_only_the_peer_that_was_offered_a_file_can_accept_it(net, tmp_path):
+    a, b = pair(net, tmp_path)
+    await a.service.send_p2p_attachments(B, a.outbox(1, SIZE))
+    await net.settle()
+    [up] = a.manager.active_transfers.values()
+    await a.manager.handle_file_accept(node_id("c"), up.transfer_id)
+    assert up.status == TransferStatus.PENDING and chunks_sent(net) == []
+    await a.manager.handle_file_accept(B, up.transfer_id)
+    assert up.status != TransferStatus.PENDING
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("now", ["shorter", "other bytes"])
+async def test_a_file_changed_while_the_peer_was_away_is_not_sent_on(net, tmp_path, now):
+    a, b = pair(net, tmp_path)
+    up, _down = await sending(net, a, b, 8)
+    if now == "shorter":
+        up.chunk_hashes = []  # the length alone has to tell
+    await lost(a, B)
+    await lost(b, A)
+    where = tmp_path / "a" / "outbox" / "clip0.mp4"
+    where.write_bytes(bytes([65]) * (SMALL_FILE_CHUNK_BYTES * 10) if now == "shorter" else bytes([90]) * SIZE)
+    net.cut = False
+    net.frames.clear()
+    connected(a, B)
+    connected(b, A)
+    await net.until(lambda: not a.manager.active_transfers and not b.manager.active_transfers, "both let go")
+    assert a.statuses(B) == ["not_delivered"] and b.received(A) == []
+    assert [p["reason"] for p in net.sent(A, "FILE_CANCEL")] == ["send_error"]
+
+
+@pytest.mark.asyncio
+async def test_the_pause_is_no_part_of_the_receivers_speed(net, tmp_path, monkeypatch):
+    a, b = pair(net, tmp_path)
+    _up, down = await sending(net, a, b, 8)
+    done, before = down.speed.done, down.speed
+    await lost(b, A)
+    net.cut, net.lose = False, lambda frm, command, p: command == "FILE_CHUNK"
+    connected(b, A)
+    await net.until(lambda: down.speed is not before, "it asks again")
+    assert down.speed.done == done and down.speed.moved == 0
+
+
+@pytest.mark.asyncio
+async def test_the_waiting_row_counts_only_what_was_handed_over(net, tmp_path):
+    a, b = pair(net, tmp_path)
+    up, _down = await sending(net, a, b, 8)
+    up.unsent_from = CHUNKS  # the window that was cut reached to the end
+    await lost(a, B)
+    await a.manager._tell_ui_waiting(up)
+    assert a.named("file_transfer_progress")[-1]["progress_percent"] == int(up.speed.done / SIZE * 100) < 100

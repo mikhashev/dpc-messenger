@@ -11,11 +11,13 @@ took its size twice, 2026-12-27).
 
 import asyncio
 import json
+import os
+from types import SimpleNamespace
 
 import pytest
 import pytest_asyncio
 
-from dpc_client_core import attachment_offers
+from dpc_client_core import attachment_offers, sent_files
 from dpc_client_core import service as service_mod
 from dpc_client_core.conversation_monitor import ConversationMonitor
 from dpc_client_core.managers import file_transfer_manager as ftm
@@ -278,7 +280,7 @@ async def test_a_one_to_one_file_is_sent_from_where_it_lies_and_never_deleted(ne
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("name,kept", [("song.mp3", True), ("photo.png", True), ("film.mp4", False), ("no-suffix", False)])
+@pytest.mark.parametrize("name,kept", [("song.mp3", True), ("photo.png", True), ("photo.webp", True), ("song.opus", True), ("film.mp4", False), ("no-suffix", False)])
 async def test_only_a_file_the_window_plays_or_shows_is_copied_to_where_it_can_read_it(net, tmp_path, name, kept):
     a, b = pair(net, tmp_path)
     a.outbox(0)
@@ -313,6 +315,75 @@ async def test_send_again_does_not_send_a_path_only_the_record_names(net, tmp_pa
     assert "not on this node" in (await a.service.send_attachments_again(B, message_id))["message"]
 
 
+@pytest.mark.asyncio
+async def test_a_file_of_the_same_size_written_since_is_not_sent_again_as_the_old_one(net, tmp_path):
+    a, b = pair(net, tmp_path)
+    message_id = await send(a, B, 1)
+    await net.settle()
+    await b.service.answer_file_offers(reject=[b.questions()[0]["transfer_id"]])
+    await net.until(lambda: a.statuses(B) == ["not_delivered"], "refused")
+    where = tmp_path / "a" / "outbox" / "clip0.mp4"
+    then = where.stat().st_mtime_ns
+    where.write_bytes(bytes([90]) * 1000)
+    os.utime(where, ns=(then, then + 2_000_000_000))
+    assert "not on this node" in (await a.service.send_attachments_again(B, message_id))["message"]
+
+
+async def ask_for(net, asker, holder, message_id):
+    """FILE_REQUEST for the file of a one-to-one message; what the holder answers it with."""
+    [att] = holder.attachments(asker.me)
+    net.frames.clear()
+    said = []
+    send_to = holder.manager.p2p_manager.send_message_to_peer
+
+    async def spy(to, message):
+        said.append((message["command"], message["payload"].get("reason")))
+        await send_to(to, message)
+
+    holder.manager.p2p_manager.send_message_to_peer = spy
+    await holder.manager.file_requests.handle_request(asker.me, {
+        "request_id": "r-1", "message_id": message_id, "filename": att["filename"],
+        "size_bytes": att["size_bytes"], "attachment_index": 0})
+    holder.manager.p2p_manager.send_message_to_peer = send_to
+    return said
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("what", ["unchanged", "other bytes", "cancelled"])
+async def test_a_peer_gets_by_asking_only_the_file_that_was_sent_to_it(net, tmp_path, what):
+    """The file lies where its owner writes, and the owner may have taken the offer back."""
+    a, b = pair(net, tmp_path)
+    message_id = await send(a, B, 1)
+    await net.settle()
+    if what == "cancelled":
+        await a.manager.cancel_transfer(next(iter(a.manager.active_transfers)))
+        await net.until(lambda: not sent_files._read(sent_files.default_path()), "taken back")
+    else:
+        await b.service.answer_file_offers(reject=[b.questions()[0]["transfer_id"]])
+    await net.until(lambda: a.statuses(B) == ["not_delivered"], "not delivered")
+    if what == "other bytes":
+        (tmp_path / "a" / "outbox" / "clip0.mp4").write_bytes(bytes([90]) * 1000)
+    said = await ask_for(net, b, a, message_id)
+    assert said == ([("FILE_OFFER", None)] if what == "unchanged" else [("FILE_REQUEST_DECLINED", "not_held")])
+
+
+@pytest.mark.asyncio
+async def test_a_cancel_takes_back_its_own_offer_and_not_an_earlier_one(net, tmp_path):
+    a, b = pair(net, tmp_path)
+    message_id = await send(a, B, 1)
+    await net.settle()
+    await b.service.answer_file_offers(reject=[b.questions()[0]["transfer_id"]])
+    await net.until(lambda: a.statuses(B) == ["not_delivered"], "refused")
+    first = a.attachments(B)[0]["transfer_id"]
+    await a.service.send_attachments_again(B, message_id)
+    await net.until(lambda: a.manager.active_transfers, "offered again")
+    await net.settle()
+    await a.manager.cancel_transfer(next(iter(a.manager.active_transfers)))
+    await net.settle()
+    [noted] = sent_files._read(sent_files.default_path())
+    assert noted["transfer_ids"] == [first]
+
+
 # --- a group ------------------------------------------------------------------------
 
 
@@ -339,6 +410,42 @@ async def test_a_group_file_says_who_got_it_and_send_again_goes_to_the_others(ne
     await c.service.answer_file_offers(accept=[c.questions()[0]["transfer_id"]])
     await net.until(lambda: rows()[C]["status"] == "delivered", "and gets it")
     assert len(b.questions()) == 1, "who has the file is not offered it again"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("how", ["one file", "a bundle", "held back"])
+async def test_a_member_removed_while_the_file_is_hashed_is_not_offered_it(net, tmp_path, monkeypatch, how):
+    a = Node(net, tmp_path, "a", "bc", max_uploads=1 if how == "held back" else 3)
+    b, c = Node(net, tmp_path, "b", "a"), Node(net, tmp_path, "c", "a")
+    group = SimpleNamespace(group_id=GROUP, members=[A, B, C], name="team")
+    for node in (a, b, c):
+        node.service.group_manager.get_group = lambda _g: group
+    hashed = a.manager.compute_file_fingerprint
+
+    async def remove_b_meanwhile(*args, **kw):
+        if how != "held back" and B in group.members:
+            group.members.remove(B)
+        return await hashed(*args, **kw)
+
+    monkeypatch.setattr(a.manager, "compute_file_fingerprint", remove_b_meanwhile)
+    [item] = a.outbox(1)
+    if how == "one file":
+        await a.service.send_group_file(GROUP, item["file_path"])
+    else:
+        await a.service.send_group_attachments(GROUP, [item])
+    if how == "held back":  # B holds the only slot; C waits for it and leaves
+        group.members.remove(C)
+        await net.settle()
+        await b.service.answer_file_offers(accept=[b.questions()[0]["transfer_id"]])
+    gone, stays = (C, b) if how == "held back" else (B, c)
+
+    def rows():
+        return a.attachments(GROUP)[0]["member_status"]
+
+    await net.until(lambda: rows()[gone]["status"] == "not_delivered", "the one who left")
+    assert rows()[gone]["reason"] == "not_a_member"
+    assert not net.nodes[gone].questions()
+    await net.until(lambda: stays.questions(), "the next member is offered it")
 
 
 # --- history sync and the signature ------------------------------------------------------

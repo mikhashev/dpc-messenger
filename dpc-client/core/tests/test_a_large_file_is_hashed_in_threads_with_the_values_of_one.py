@@ -54,6 +54,9 @@ def test_a_value_nobody_asked_for_is_left_out(tmp_path, size):
     sha, crcs, _ = _plain(data, 1024, 1024)
     assert ftm.hash_file_in_one_pass(path, 1024, with_chunk_crcs=False) == (sha, [])
     assert ftm.hash_file_in_one_pass(path, 1024, with_sha256=False) == (None, crcs)
+    # What a receiver asks for after the last chunk
+    assert ftm.hash_file_in_one_pass(path, 1024, with_chunk_crcs=False, description_chunk_size=700) == \
+        (sha, [], _plain(data, 1024, 700)[2])
     assert ftm.hash_file_in_one_pass(path, 1024, with_sha256=False, with_chunk_crcs=False) == (None, [])
 
 

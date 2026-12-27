@@ -517,6 +517,8 @@ export interface FileTransferProgressEvent {
     bytes_total?: number;
     bytes_per_second?: number;
     seconds_left?: number | null;
+    /** The connection is lost and the transfer waits for the peer. */
+    peer_disconnected?: boolean;
 }
 
 export interface FileTransferCompleteEvent {

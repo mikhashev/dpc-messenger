@@ -898,7 +898,7 @@ Every term, alphabetically; a leading underscore or backtick is ignored for the 
 ### `slow_command`
 
 - **Met in:** code
-- **Meaning:** The decorator that takes a local API handler off the UI socket's read loop, where one waiting command held back every request behind it on the same socket, Stop included. Marked for waiting on something outside this process (an agent turn, a model, a peer, a remote API), not for being slow. It changes ordering — the command may finish after commands sent later — so a send that prepares a file (`send_file`, `send_group_image` and the others) carries `@in_chat_order` beside it: the later sends and membership changes of the same chat, on the same connection, wait for it, and every other command goes on. It also lets two of the same command overlap, so a handler that must not overlap with itself takes its own lock (the Telegram link commands per agent, the Hub login). `3fc86a2d`, `1617e9e6`, 2026-10-29; the chat's order, 2026-12-27.
+- **Meaning:** The decorator that takes a local API handler off the UI socket's read loop, where one waiting command held back every request behind it on the same socket, Stop included. Marked for waiting on something outside this process (an agent turn, a model, a peer, a remote API), not for being slow. It changes ordering — the command may finish after commands sent later — so a send that prepares a file (`send_file`, `send_group_image` and the others) carries `@in_chat_order` beside it: the later sends and membership changes of the same chat, from the same client, wait for it, and every other command goes on. The end of a session carries `@in_chat_order(holds_later=False)`: it waits for the earlier sends, and nothing waits for its vote. It also lets two of the same command overlap, so a handler that must not overlap with itself takes its own lock (the Telegram link commands per agent, the Hub login). `3fc86a2d`, `1617e9e6`, 2026-10-29; the chat's order, 2026-12-27.
 - **Defined in:** code: `dpc-client/core/dpc_client_core/local_api.py`
 
 ### DHT / seed nodes
@@ -1228,13 +1228,13 @@ Every term, alphabetically; a leading underscore or backtick is ignored for the 
 ### `member_status` / sent file status
 
 - **Met in:** code, screen
-- **Meaning:** What became of a file this node sent, one of `waiting`, `sending`, `delivered`, `not_delivered` (with `reason`, the FILE_CANCEL word or `offline`, `node_stopped`, `peer_disconnected`, `max_concurrent_transfers`, `send_error`). It is `status` on a one-to-one attachment and a row per member node in `member_status` on a group's; the UI hears each change as `attachment_status`. This node's own words: outside the signature, never exported, dropped when they arrive. `completed` on older records said nothing about delivery.
+- **Meaning:** What became of a file this node sent, one of `waiting`, `sending`, `delivered`, `not_delivered` (with `reason`, the FILE_CANCEL word or `offline`, `node_stopped`, `peer_disconnected`, `not_a_member`, `max_concurrent_transfers`, `send_error`). It is `status` on a one-to-one attachment and a row per member node in `member_status` on a group's; the UI hears each change as `attachment_status`. This node's own words: outside the signature, never exported, dropped when they arrive. `completed` on older records said nothing about delivery.
 - **Defined in:** [`sent_file_status.py`](../dpc-client/core/dpc_client_core/sent_file_status.py), [GROUP_CHAT.md — File Transfer / Voice / Screenshots](GROUP_CHAT.md#file-transfer--voice--screenshots--voice-transcription)
 
 ### `send_attachments_again`
 
 - **Met in:** code, screen
-- **Meaning:** The WebSocket command behind "Send again": it offers the files of a sent message that were not delivered, from the copy kept in the chat's folder and under the message's own id, so the receiver files them with the ones it has. The receiver is asked again. In a group only the connected members who lack a file are offered it.
+- **Meaning:** The WebSocket command behind "Send again": it offers the files of a sent message that were not delivered, from the copy kept in the chat's folder, or, for a one-to-one file that was sent from where it lies, from there while it is unchanged, and under the message's own id, so the receiver files them with the ones it has. The receiver is asked again. In a group only the connected members who lack a file are offered it.
 - **Defined in:** [`attachment_offers.py`](../dpc-client/core/dpc_client_core/attachment_offers.py)
 
 ### FILE_REQUEST / FILE_REQUEST_DECLINED

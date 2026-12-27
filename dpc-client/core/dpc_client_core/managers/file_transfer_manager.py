@@ -81,7 +81,7 @@ from .chunk_window import (
     MAX_CHUNKS_PER_OFFER, SMALL_FILE_CHUNK_BYTES, description_chunk_size,
 )
 from .transfer_speed import TransferSpeed
-from ..sent_files import remember_sent_file
+from ..sent_files import forget_sent_file, remember_sent_file
 from ..sent_file_status import (
     DELIVERED, NOT_DELIVERED, PEER_DISCONNECTED_REASON, SENDING, WAITING, note_transfer,
 )
@@ -143,6 +143,9 @@ REASK_WAIT_S = 75.0
 RECEIVER_CHECK_BYTES_PER_S = 20_000_000
 # How often a waiting side looks whether the peer is back.
 RECONNECT_POLL_S = 1.0
+# Connections in a row after which the receiver asked again for nothing further than
+# before: a peer that only comes and goes must not keep a transfer, and its slot, for good.
+MAX_FRUITLESS_ASKS = 10
 # Rounds in a row with no new chunk before the receiver gives up. With the
 # timeout above a chunk that is never sent ends the transfer within
 # (rounds + 1) * timeout = 120 s of the last chunk that did arrive.
@@ -708,6 +711,18 @@ class FileTransfer:
     reconnect_wait: Any = field(default=None, repr=False, compare=False)  # asyncio.Task
     # Download: `_monotonic` time the peer was lost, None while it is connected.
     peer_lost_at: Optional[float] = None
+    # How far it was at the last ask after a lost connection (upload: the chunk asked
+    # for; download: the chunks received), and how many asks in a row found it no further.
+    asked_at: int = -1
+    fruitless_asks: int = 0
+    # Upload cancelled by this node's owner: the file is not to be had by asking either.
+    withdrawn: bool = False
+
+    def asks_in_vain(self, reached: int) -> bool:
+        """Count an ask after a lost connection; True once MAX_FRUITLESS_ASKS brought nothing."""
+        self.fruitless_asks = 0 if reached > self.asked_at else self.fruitless_asks + 1
+        self.asked_at = max(self.asked_at, reached)
+        return self.fruitless_asks >= MAX_FRUITLESS_ASKS
 
 
 class _TransferTable(dict):
@@ -1519,6 +1534,8 @@ class FileTransferManager:
             await asyncio.to_thread(
                 remember_sent_file, node_id, file_path,
                 size_bytes=file_size, file_hash=file_hash, transfer_id=transfer_id)
+            if transfer.withdrawn:  # cancelled while the note was being written
+                await asyncio.to_thread(forget_sent_file, transfer_id)
         return transfer_id
 
     @contextlib.asynccontextmanager
@@ -1809,9 +1826,13 @@ class FileTransferManager:
         if not transfer or transfer.direction != "upload":
             logger.warning(f"FILE_ACCEPT for unknown upload: {transfer_id}")
             return
+        if transfer.node_id != node_id:
+            logger.warning(f"FILE_ACCEPT for {transfer_id} from {node_id}, which was not offered it")
+            return
 
-        if transfer.stream is not None:
-            logger.info(f"FILE_ACCEPT again for {transfer.filename}, already sending")
+        if transfer.status != TransferStatus.PENDING:
+            # Also while it waits for a lost peer: only FILE_CHUNK_RETRY says where to go on
+            logger.info(f"FILE_ACCEPT again for {transfer.filename}, already accepted")
             return
 
         transfer.status = TransferStatus.TRANSFERRING
@@ -2014,7 +2035,7 @@ class FileTransferManager:
             # Bounded: on a connection that stopped taking data the cancel
             # would wait behind the file forever.
             await asyncio.wait_for(
-                self._send_file_cancel(transfer.node_id, transfer.transfer_id, "send_error"), SEND_CANCEL_TIMEOUT_S)
+                self._send_file_cancel(transfer.node_id, transfer.transfer_id, reason), SEND_CANCEL_TIMEOUT_S)
         except asyncio.TimeoutError:
             logger.info(f"FILE_CANCEL for {transfer.filename} could not be sent within "
                         f"{SEND_CANCEL_TIMEOUT_S:.0f}s; the connection is not taking data")
@@ -2059,12 +2080,17 @@ class FileTransferManager:
             kept.add(transfer.transfer_id)
         return kept
 
-    def peers_changed(self) -> None:
+    def peers_changed(self, closed_by_owner=()) -> None:
         """The peer list changed: go on with what a lost connection stopped.
 
         Called for a new connection that replaced a live one too: whatever was on
-        its way over the old one may be lost, and nobody reported a disconnect.
+        its way over the old one may be lost, and nobody reported a disconnect. Nor
+        does a closed WebRTC connection report one; the peer is only gone from the list.
+        `closed_by_owner`: the peers whose transfers end with the disconnect instead.
         """
+        for node_id in {t.node_id for t in self.active_transfers.values()}:
+            if self._peer_of(node_id) is None and node_id not in closed_by_owner:
+                self.keep_for_reconnect(node_id)
         for transfer in list(self.active_transfers.values()):
             current = self._peer_of(transfer.node_id)
             if current is None or transfer.link is current:
@@ -2105,8 +2131,15 @@ class FileTransferManager:
         transfer.stall_rounds = 0
         transfer.reasked = set()
         received = transfer.chunks_received
+        if transfer.speed is not None:  # the pause is not a part of the speed
+            transfer.speed = TransferSpeed(_monotonic(), done=transfer.speed.done)
         index = next((i for i in range(transfer.total_chunks) if i not in received), None)
         if index is None:
+            return
+        if transfer.asks_in_vain(len(received)):
+            logger.error("Giving up on %s: %d connections with %s in a row brought no chunk",
+                         transfer.filename, MAX_FRUITLESS_ASKS, transfer.node_id[:20])
+            await self._fail_download(transfer.node_id, transfer, "missing_chunks")
             return
         logger.info("Connected with %s again: asking for %s from chunk %d of %d",
                     transfer.node_id[:20], transfer.filename, index, transfer.total_chunks)
@@ -2169,18 +2202,21 @@ class FileTransferManager:
         """The row keeps its percent and says that the peer is gone."""
         if not self.local_api:
             return
-        done = (len(transfer.chunks_received) if transfer.direction == "download"
-                else min(transfer.unsent_from or 0, transfer.total_chunks))
-        await self.local_api.broadcast_event("file_transfer_progress", {
-            "transfer_id": transfer.transfer_id,
-            "node_id": transfer.node_id,
-            "filename": transfer.filename,
-            "direction": transfer.direction,
-            "progress_percent": int(done / max(1, transfer.total_chunks) * 100),
-            "peer_disconnected": True,
-            "bytes_per_second": 0,
-            "seconds_left": None,
-        })
+        # Not `unsent_from`: that counts the window that was being handed over
+        done = transfer.speed.done if transfer.speed is not None else 0
+        try:
+            await self.local_api.broadcast_event("file_transfer_progress", {
+                "transfer_id": transfer.transfer_id,
+                "node_id": transfer.node_id,
+                "filename": transfer.filename,
+                "direction": transfer.direction,
+                "progress_percent": min(100, int(done / max(1, transfer.size_bytes) * 100)),
+                "peer_disconnected": True,
+                "bytes_per_second": 0,
+                "seconds_left": None,
+            })
+        except Exception as e:  # noqa: BLE001 - the wait that ends the upload runs after this
+            logger.warning("The window was not told that %s waits: %s", transfer.filename, e)
 
     async def _send_file_complete(self, node_id: str, payload: Dict[str, Any]) -> None:
         """FILE_COMPLETE, remembered so that a new connection gets it again (`peers_changed`):
@@ -2198,12 +2234,20 @@ class FileTransferManager:
 
     @staticmethod
     def _read_chunk_frames(transfer: FileTransfer, first: int, count: int) -> List[Tuple[int, int, Dict[str, Any]]]:
-        """Chunks `first`.. `first + count - 1` read and framed: (index, bytes, FILE_CHUNK); in a worker thread."""
+        """Chunks `first`.. `first + count - 1` read and framed: (index, bytes, FILE_CHUNK); in a worker thread.
+
+        Raises OSError for a file that is not the one offered any more: it lies where its
+        owner keeps it, and the receiver would wait for chunks that cannot come.
+        """
         frames = []
         with open(transfer.file_path, 'rb') as f:
             f.seek(first * transfer.chunk_size)
             for index in range(first, first + count):
                 data = f.read(transfer.chunk_size)
+                crcs = transfer.chunk_hashes
+                if (len(data) != min(transfer.chunk_size, transfer.size_bytes - index * transfer.chunk_size)
+                        or (crcs and f"{zlib.crc32(data) & 0xffffffff:08x}" != crcs[index])):
+                    raise OSError(f"{transfer.filename} has changed since it was offered (chunk {index})")
                 frames.append((index, len(data), FileTransferManager._chunk_frame(transfer, index, data)))
         return frames
 
@@ -3540,10 +3584,13 @@ class FileTransferManager:
 
         transfer.status = TransferStatus.CANCELLED
         transfer.end_reason = reason
+        if transfer.direction == "upload":
+            transfer.withdrawn = True
+            self._in_background(asyncio.to_thread(forget_sent_file, transfer_id))
         await self._send_file_cancel(transfer.node_id, transfer_id, reason, denial_reason)
 
         # Cleanup
-        del self.active_transfers[transfer_id]
+        self.active_transfers.pop(transfer_id, None)
         logger.info(f"Transfer cancelled: {transfer_id} (reason: {reason})")
 
     async def _send_file_cancel(self, node_id: str, transfer_id: str, reason: str,
@@ -3611,6 +3658,14 @@ class FileTransferManager:
         waiting = transfer.reconnect_wait is not None and transfer.stream is None
         if transfer.status == TransferStatus.TRANSFERRING and transfer.unsent_from is not None and (
                 waiting or self._peer_of(node_id) is not transfer.link):
+            if transfer.asks_in_vain(chunk_index):
+                self._stop_reconnect_wait(transfer)
+                transfer.stream = None
+                transfer.status = TransferStatus.FAILED
+                logger.warning("Upload %s to %s ends: %d connections in a row took no chunk",
+                               transfer.filename, node_id[:20], MAX_FRUITLESS_ASKS)
+                await self._end_failed_upload(transfer, "send_error")
+                return
             logger.info("Upload %s to %s goes on from chunk %d of %d",
                         transfer.filename, node_id[:20], chunk_index, transfer.total_chunks)
             await self._stream_chunks(node_id, transfer, chunk_index)

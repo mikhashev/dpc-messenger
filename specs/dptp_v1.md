@@ -2018,7 +2018,11 @@ Cancels an in-progress or pending file transfer.
   - `missing_chunks` - Reassembly timed out with chunks still missing: after 30 s with
     no chunk the receiver re-asks up to 64 missing indices through FILE_CHUNK_RETRY, and
     after 3 such rounds with no new chunk it cancels
-  - `send_error` - Error occurred while sending
+  - `send_error` - Error occurred while sending. Also sent for a file that changed after
+    it was offered, and for an upload whose receiver connected again ten times in a row
+    without taking a chunk
+  - `peer_disconnected` - The connection was lost and the receiver did not ask to go on
+    in time (see *After a lost connection*). An older node takes it as any other cancel
   - `receive_error` - The receiver could not write the file to its own disk (no space,
     no permission, the final rename failed); the sibling of `send_error`
   - The handler's own docstring (`file_cancel_handler.py`) additionally lists `timeout`

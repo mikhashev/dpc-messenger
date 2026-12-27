@@ -927,6 +927,20 @@ _AUDIO_MIME_BY_SUFFIX = {
 }
 
 
+def _mime_type_of(path: Path) -> str:
+    """The MIME type of a file sent to a person, by its name.
+
+    `mimetypes` names no `.webp` on some machines (Python 3.12 on Windows is one), and
+    the chat window shows a picture or a player only for a type it is told.
+    """
+    import mimetypes
+
+    return (mimetypes.guess_type(str(path))[0]
+            or _AUDIO_MIME_BY_SUFFIX.get(path.suffix.lower())
+            or {".webp": "image/webp", ".avif": "image/avif"}.get(path.suffix.lower())
+            or "application/octet-stream")
+
+
 def file_sha256(path: Path) -> str:
     """The hex SHA-256 of a file's bytes, read in 1 MiB pieces. Blocking."""
     import hashlib
@@ -3070,7 +3084,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
 
         file_transfers = getattr(self, "file_transfer_manager", None)
         if file_transfers is not None:
-            file_transfers.peers_changed()
+            file_transfers.peers_changed(getattr(self, "_user_disconnected_peers", ()))
 
         # First, the removals a returning node missed while offline.
         await self._deliver_removals_owed()
@@ -8289,6 +8303,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         return self.knowledge_service._get_or_create_conversation_monitor(conversation_id, instruction_set_name)
 
     @slow_command
+    @in_chat_order(holds_later=False)
     async def end_conversation_session(
         self,
         conversation_id: str,
@@ -9111,6 +9126,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             groups.append(record)
         return {"status": "success", "groups": groups}
 
+    @in_chat_order
     async def set_group_agents(self, group_id: str, agent_ids: list = None) -> Dict[str, Any]:
         """Set which agents from this node participate in a group.
 
@@ -10566,7 +10582,6 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             for connected members the offer failed for. An offer is not a delivery:
             a member has the file when its FILE_COMPLETE arrives.
         """
-        import mimetypes
 
         try:
             group = self.group_manager.get_group(group_id)
@@ -10622,7 +10637,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                 size_bytes = local_path.stat().st_size
                 size_mb = round(size_bytes / (1024 * 1024), 2)
                 # The same guess send_file makes for the offer (_detect_mime_type).
-                mime_type = mimetypes.guess_type(str(local_path))[0] or "application/octet-stream"
+                mime_type = _mime_type_of(local_path)
                 # No hash yet: hashing a large file is a pass of its own and the
                 # record is written first. The hash is noted on it after the
                 # fan-out (note_record_hash), from the fan-out's own pass, or from
@@ -10709,7 +10724,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             # The description's own chunk size, by the file's size alone (ADR-047 phase 1)
             slice_size = description_chunk_size(size_bytes)
 
-            for node_id in group.members:
+            for node_id in list(group.members):
                 if node_id == self.p2p_manager.node_id:
                     continue
                 if node_id not in connected_peers:
@@ -10732,6 +10747,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                             chunk_size=slice_size, hash=fingerprint[0],
                             chunks_hash=fingerprint[2], filename=final_filename,
                             mime_type=mime_type) or None
+                    attachment_offers.require_member(self, group_id, node_id)
                     tid = await self.file_transfer_manager.send_file(
                         node_id=node_id,
                         file_path=local_path,
@@ -11010,7 +11026,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             # Held for the whole fan-out: a member that completes while the next
             # is being offered must not delete a file that is not kept yet.
             with self.file_transfer_manager.using_file(file_path):
-                for node_id in group.members:
+                for node_id in list(group.members):
                     if node_id == self.p2p_manager.node_id:
                         continue
                     if node_id not in connected_peers:
@@ -11043,6 +11059,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                                     filename=file_path.name, vision_result=vl_description)
                                 if signed_vl:
                                     image_metadata["vision_signed"] = signed_vl
+                        attachment_offers.require_member(self, group_id, node_id)
                         tid = await self.file_transfer_manager.send_file(
                             node_id=node_id,
                             file_path=file_path,
@@ -11231,7 +11248,6 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
     ) -> Dict[str, Any]:
         """Send an ordered batch of images and/or files into a group as ONE message."""
         import base64 as b64
-        import mimetypes
         from PIL import Image
 
         if not isinstance(attachments, list) or not attachments:
@@ -11281,7 +11297,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                     final_filename = local_path.name
                     size_bytes = local_path.stat().st_size
                     size_mb = round(size_bytes / (1024 * 1024), 2)
-                    mime_type = mimetypes.guess_type(str(local_path))[0] or "application/octet-stream"
+                    mime_type = _mime_type_of(local_path)
                     att = {
                         "type": "file",
                         "filename": final_filename,
@@ -11446,6 +11462,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                                         filename=fp.name, vision_result=prep["vision_result"])
                                     if signed_vl:
                                         image_metadata["vision_signed"] = signed_vl
+                            attachment_offers.require_member(self, group_id, node_id)
                             offer = {
                                 "node_id": node_id,
                                 "file_path": fp,
@@ -11542,7 +11559,6 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         text: str = "",
     ) -> Dict[str, Any]:
         """Send an ordered batch of images and/or files to one peer as ONE local-first message."""
-        import mimetypes
         if not isinstance(attachments, list) or not attachments:
             return {"status": "error", "message": "Provide at least one attachment"}
         if len(attachments) > MAX_MULTI_ATTACHMENTS:
@@ -11581,7 +11597,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                     cap_err = file_transfer_cap_refusal(src.stat().st_size, file_cap_mb)
                     if cap_err:
                         raise ValueError(cap_err)
-                    mime_type = mimetypes.guess_type(str(src))[0] or "application/octet-stream"
+                    mime_type = _mime_type_of(src)
                     # Sent from where it lies: a copy of a large file holds the send for
                     # minutes and takes its size twice (Mike's call, 2026-12-13). The
                     # person's own file, so never in `created_paths`.
@@ -11633,7 +11649,8 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             created_paths.clear()
             note_recorded(self.file_transfer_manager, node_id, bundle_msg_id, built_attachments)
             for idx, prep in enumerate(prepared):
-                self.file_transfer_manager.sent_from[(node_id, bundle_msg_id, idx)] = prep["file_path"]
+                attachment_offers.note_sent_from(
+                    self.file_transfer_manager, node_id, bundle_msg_id, idx, prep["file_path"])
             if monitor.save_history() is False:
                 logger.warning("P2P bundle %s recorded for %s but history save returned False", bundle_msg_id, node_id)
             msg_index = monitor.get_last_msg_index()
@@ -11869,13 +11886,14 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             transfer_ids = []
             not_offered = NotOfferedReport(self.file_transfer_manager.peer_label)
 
-            for node_id in group.members:
+            for node_id in list(group.members):
                 if node_id == self.p2p_manager.node_id:
                     continue
                 if node_id not in connected_peers:
                     continue
 
                 try:
+                    attachment_offers.require_member(self, group_id, node_id)
                     tid = await self.file_transfer_manager.send_file(
                         node_id=node_id,
                         file_path=file_path,
@@ -11907,6 +11925,8 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
 
     # Telegram Bot Integration Commands (v0.14.0+)
 
+    @slow_command
+    @in_chat_order
     async def send_to_telegram(
         self,
         conversation_id: str,

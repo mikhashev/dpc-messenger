@@ -21,10 +21,11 @@ pytestmark = pytest.mark.asyncio
 
 FILE_SENDS = ("send_file", "send_p2p_image", "send_voice_message", "send_p2p_attachments",
               "send_group_file", "send_group_image", "send_group_voice_message",
-              "send_group_attachments")
+              "send_group_attachments", "send_to_telegram")
 QUICK = ("send_p2p_message", "send_group_message", "send_group_agent_message",
          "send_attachments_again", "propose_new_session", "delete_conversation",
-         "add_group_member", "remove_group_member", "leave_group", "delete_group")
+         "add_group_member", "remove_group_member", "leave_group", "delete_group",
+         "set_group_agents")
 
 
 class _Window:
@@ -99,6 +100,11 @@ class _Core:
     async def remove_group_member(self, group_id, node_id):
         self.done.append(f"removed {node_id}")
 
+    @slow_command
+    @in_chat_order(holds_later=False)
+    async def end_conversation_session(self, conversation_id):
+        return await self._file(conversation_id, "vote")
+
     async def cancel_file_transfer(self, transfer_id):
         self.done.append("cancelled")
 
@@ -128,6 +134,7 @@ async def window():
     ws.frames.put_nowait(None)
     await asyncio.wait_for(task, 5)
     await _settle()
+    assert not server._at_work, "nothing that is done is kept"
 
 
 async def test_other_commands_are_answered_while_a_file_is_prepared(window):
@@ -216,6 +223,55 @@ async def test_a_send_waiting_its_turn_goes_out_after_the_window_closed(window):
     window.core.gates["big"].set()
     await _settle()
     assert window.core.done == ["big", "after"]
+
+
+async def _another(window, client):
+    ws = _Window()
+    ws.frames.put_nowait(json.dumps({"id": "a", "command": "auth", "token": "tok", "client": client}))
+    return ws, asyncio.create_task(window.server._handler(ws))
+
+
+@pytest.mark.parametrize("client, waits", [("ui", True), ("group_bridge:CC", False)])
+async def test_the_order_outlives_a_window_that_connects_again_and_is_not_a_bridges(window, client, waits):
+    window.say("send_group_file", group_id="group-1", file_path="big")
+    await _settle()
+    again, task = await _another(window, client)
+    # Both may call it: the bridge posts through the agent's command
+    command = "send_group_message" if client == "ui" else "send_group_agent_message"
+
+    @in_chat_order
+    async def agent_message(group_id, text, **_from_bridge):
+        window.core.done.append(text)
+
+    window.core.send_group_agent_message = agent_message
+    again.say(command, group_id="group-1", text="after")
+    await _settle()
+    assert ("after" in window.core.done) != waits
+    window.core.gates["big"].set()
+    await _settle()
+    assert "after" in window.core.done
+    again.frames.put_nowait(None)
+    await asyncio.wait_for(task, 5)
+
+
+async def test_the_end_of_a_session_waits_for_the_file_and_holds_nothing(window):
+    window.say("send_group_file", group_id="group-1", file_path="big")
+    window.say("end_conversation_session", conversation_id="group-1")
+    window.say("send_group_message", group_id="group-1", text="before the vote ends")
+    await _settle()
+    assert window.core.started == ["big"] and window.core.done == []
+    window.core.gates["big"].set()
+    await _settle()
+    assert window.core.started == ["big", "vote"]
+    assert window.core.done == ["big", "before the vote ends"]
+    window.say("send_group_message", group_id="group-1", text="and later")
+    await _settle()
+    assert window.core.done[-1] == "and later"
+
+
+async def test_the_real_end_of_a_session_holds_no_later_send():
+    handler = CoreService.end_conversation_session
+    assert handler.dpc_slow and handler.dpc_in_chat_order and not handler.dpc_holds_later
 
 
 async def test_the_real_handlers_carry_the_marks():

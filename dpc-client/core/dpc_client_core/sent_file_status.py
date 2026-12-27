@@ -38,6 +38,7 @@ SENT_STATUSES = (WAITING, SENDING, DELIVERED, NOT_DELIVERED)
 # Reasons this node gives by itself, beside the FILE_CANCEL words.
 PEER_DISCONNECTED_REASON = "peer_disconnected"  # the word the UI event already uses
 OFFLINE_REASON = "offline"                      # a group member that was not connected
+NOT_A_MEMBER_REASON = "not_a_member"            # it left the group before the offer
 NODE_STOPPED_REASON = "node_stopped"            # this node stopped with the offer open
 
 _STATUS_FIELDS = ("status", "reason", "denial_reason", "transfer_id")

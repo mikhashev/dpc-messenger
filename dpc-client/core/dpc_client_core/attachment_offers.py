@@ -30,7 +30,7 @@ from .managers.file_transfer_manager import (
 )
 from .sent_files import is_sent_file
 from .sent_file_status import (
-    DELIVERED, NOT_DELIVERED, PEER_DISCONNECTED_REASON, SENDING, WAITING,
+    DELIVERED, NOT_A_MEMBER_REASON, NOT_DELIVERED, PEER_DISCONNECTED_REASON, SENDING, WAITING,
     note_status, own_record, settled_attachment,
 )
 
@@ -47,6 +47,25 @@ class _NotOffered(Exception):
     def __init__(self, reason: str):
         self.reason = reason
         super().__init__(reason)
+
+
+def _left_the_group(service: Any, group_id: Optional[str], node_id: str) -> bool:
+    if not group_id:
+        return False
+    group = service.group_manager.get_group(group_id)
+    return group is None or node_id not in group.members
+
+
+def require_member(service: Any, group_id: str, node_id: str) -> None:
+    """Raise when the node left the group while its file was being hashed: it gets no offer."""
+    if _left_the_group(service, group_id, node_id):
+        raise _NotOffered(NOT_A_MEMBER_REASON)
+
+
+def note_sent_from(manager: Any, conversation_id: str, message_id: str, index: int, path: Path) -> None:
+    """Note in memory which file this one-to-one attachment is, as it is on disk now."""
+    stat = path.stat()
+    manager.sent_from[(conversation_id, message_id, index)] = (path, stat.st_size, stat.st_mtime_ns)
 
 
 def attachment_list_of(attachments: List[Dict[str, Any]],
@@ -148,13 +167,15 @@ async def _send_when_free(service: Any, offer: Dict[str, Any]) -> str:
 def _no_longer_wanted(service: Any, offer: Dict[str, Any]) -> Optional[str]:
     """Why a held-back file is not to be offered any more, or None.
 
-    The peer has gone; or it let an offer of this very message lapse and took
+    The peer has gone, or is not in the group any more; or it let an offer of this very message lapse and took
     none of its files: the question listed them all and nobody was there, so
     asking about the rest would only start another two minutes of the same.
     """
     node_id = offer["node_id"]
     if node_id not in service.p2p_coordinator.get_connected_peers():
         return PEER_DISCONNECTED_REASON
+    if _left_the_group(service, offer.get("group_id"), node_id):
+        return NOT_A_MEMBER_REASON
     conversation_id = _conversation(offer)
     monitor = service._get_or_create_conversation_monitor(conversation_id)
     record = own_record(service.file_transfer_manager, monitor, _message_id(offer))
@@ -194,7 +215,7 @@ def _image_metadata(attachment: Dict[str, Any], caption: str, timestamp: Any) ->
 
 def _lies_where_it_was_sent_from(manager: Any, conversation_id: str, message_id: str,
                                  index: int, attachment: Dict[str, Any]) -> bool:
-    """Whether the attachment's path is one this node sent that file from, unchanged in size.
+    """Whether the attachment's path is one this node sent that file from, unchanged since.
 
     Asked of what the send noted, never of the record alone: a record can come from a peer.
     """
@@ -202,10 +223,11 @@ def _lies_where_it_was_sent_from(manager: Any, conversation_id: str, message_id:
     if not path:
         return False
     noted = manager.sent_from.get((conversation_id, message_id, index))
-    if noted is None or str(noted) != str(path):
+    if noted is None or str(noted[0]) != str(path):
         return is_sent_file(conversation_id, attachment)
     try:
-        return noted.is_file() and noted.stat().st_size == attachment.get("size_bytes")
+        stat = noted[0].stat()
+        return noted[0].is_file() and (stat.st_size, stat.st_mtime_ns) == noted[1:]
     except OSError:
         return False
 
