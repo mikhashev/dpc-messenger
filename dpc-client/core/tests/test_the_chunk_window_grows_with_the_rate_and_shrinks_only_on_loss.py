@@ -344,12 +344,19 @@ async def test_a_window_that_times_out_halves_and_the_upload_resumes_where_it_st
 
 
 @pytest.mark.asyncio
-async def test_a_peer_that_takes_nothing_for_three_windows_ends_the_upload(tmp_path):
+async def test_a_peer_that_takes_nothing_for_three_windows_and_asks_for_nothing_ends_the_upload(tmp_path, monkeypatch):
+    from dpc_client_core.managers import file_transfer_manager as ftm
     from dpc_client_core.managers.file_transfer_manager import SEND_STALL_WINDOWS
+    monkeypatch.setattr(ftm, "RECONNECT_POLL_S", 0.01)
+    monkeypatch.setattr(ftm, "REASK_WAIT_S", 0.1)
+    monkeypatch.setattr(ftm, "TRANSFER_RECONNECT_WAIT_S", 0.1)
     wire = _StalledWire([2] + [0] * 10)
     manager, peer, transfer = _upload(tmp_path, wire, 20 * 1024)
+    wire.peers[peer] = object()  # still connected
     await manager.handle_file_accept(peer, transfer.transfer_id)
-    assert transfer.status == TransferStatus.FAILED
+    assert transfer.status == TransferStatus.TRANSFERRING, "it may still ask"
+    await transfer.reconnect_wait
+    assert transfer.status == TransferStatus.FAILED and not manager.active_transfers
     assert len(wire.windows) == 1 + SEND_STALL_WINDOWS
     cancels = [m for m in wire.priority if m["command"] == "FILE_CANCEL"]
     assert [c["payload"]["reason"] for c in cancels] == ["send_error"]

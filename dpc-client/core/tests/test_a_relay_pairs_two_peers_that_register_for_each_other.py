@@ -148,7 +148,8 @@ async def test_a_lost_peer_is_forgotten_by_the_service_disconnect_callback():
     service.relay_manager = relay
     service._history_requested_peers = set()
     service.history_requests = SimpleNamespace(forget_peer=lambda peer: None)
-    service.file_transfer_manager = SimpleNamespace(active_transfers={}, offer_answers=OfferAnswers())
+    service.file_transfer_manager = SimpleNamespace(
+        active_transfers={}, offer_answers=OfferAnswers(), keep_for_reconnect=lambda peer: set())
     service.local_api = SimpleNamespace(broadcast_event=AsyncMock())
     service.connection_orchestrator = None  # no redial: the relay step is what is under test
 

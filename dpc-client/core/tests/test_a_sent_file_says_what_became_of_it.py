@@ -16,6 +16,7 @@ import pytest_asyncio
 from dpc_client_core import attachment_offers
 from dpc_client_core import service as service_mod
 from dpc_client_core.conversation_monitor import ConversationMonitor
+from dpc_client_core.managers import file_transfer_manager as ftm
 from dpc_client_core.managers.file_transfer_manager import (
     UNANSWERED_UPLOAD_RELEASE_S,
 )
@@ -112,7 +113,9 @@ async def test_an_offer_that_cannot_be_sent_frees_its_slot_and_says_so(net, tmp_
 
 
 @pytest.mark.asyncio
-async def test_a_connection_that_fails_under_the_chunks_frees_the_slot(net, tmp_path):
+async def test_a_connection_that_fails_under_the_chunks_frees_the_slot(net, tmp_path, monkeypatch):
+    monkeypatch.setattr(ftm, "RECONNECT_POLL_S", 0.01)
+    monkeypatch.setattr(ftm, "REASK_WAIT_S", 0.1)  # nobody asks for the rest within it
     a, b = pair(net, tmp_path)
     net.refuse_to_send.add((A, "FILE_CHUNK"))
     await send(a, B, 1)

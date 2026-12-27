@@ -3062,6 +3062,10 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
 
         self._settle_reconnects_for_connected_peers()
 
+        file_transfers = getattr(self, "file_transfer_manager", None)
+        if file_transfers is not None:
+            file_transfers.peers_changed()
+
         # First, the removals a returning node missed while offline.
         await self._deliver_removals_owed()
 
@@ -3219,7 +3223,8 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
     async def _handle_peer_disconnected(self, peer_id: str):
         """
         Callback triggered when a peer disconnects (intentionally or connection lost).
-        Cleans up all active file transfers with the disconnected peer.
+        Ends its file transfers; after a lost connection those under way are kept
+        for its return (`FileTransferManager.keep_for_reconnect`).
         """
         logger.info(f"Handling peer disconnection cleanup for {peer_id}")
 
@@ -3228,11 +3233,15 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         if relay_manager:
             relay_manager.forget_peer(peer_id)
 
-        # Find all active transfers with this peer
+        kept = set()
+        if peer_id not in getattr(self, "_user_disconnected_peers", ()):
+            kept = self.file_transfer_manager.keep_for_reconnect(peer_id)
+
+        # Find all other transfers with this peer
         transfers_to_cancel = [
             (transfer_id, transfer)
             for transfer_id, transfer in self.file_transfer_manager.active_transfers.items()
-            if transfer.node_id == peer_id
+            if transfer.node_id == peer_id and transfer_id not in kept
         ]
 
         # An answer given for files still to come was given on this connection.

@@ -2026,8 +2026,9 @@ Cancels an in-progress or pending file transfer.
 
 **Behavior:**
 - Both sender and receiver can send FILE_CANCEL
-- Receiver deletes its partial file on any cancel, failure or disconnect; there is no
-  resume, a transfer that ends starts over
+- Receiver deletes its partial file on any cancel or failure; a transfer that ends
+  starts over. A lost connection does not end a transfer under way: see *After a lost
+  connection* under FILE_CHUNK_RETRY
 - Sender stops sending chunks
 - Transfer marked as failed in UI
 
@@ -2057,6 +2058,19 @@ Requests re-transmission of a specific chunk that failed verification (v0.11.1+)
 - Sender re-transmits the specific chunk via FILE_CHUNK
 - Maximum 3 retry attempts per chunk
 - After max retries: receiver sends FILE_CANCEL with reason `chunk_verification_failed`
+- A sender that has cancelled the upload answers with FILE_CANCEL and the same reason
+
+**After a lost connection:** both sides keep a transfer that was accepted. When the two
+nodes are connected again, or a new connection replaced the old one, the receiver sends one
+FILE_CHUNK_RETRY with the first index it lacks, and the sender, which had stopped, sends
+every chunk from that index on; the receiver ignores a chunk it already has. The sender goes
+on only when asked, so nothing is streamed to a receiver that dropped the download. It ends
+the upload when the peer stays away for 600 s, or is connected for 75 s without asking (longer
+after the last chunk, while the receiver may be checking the file); the receiver ends the download after the same 600 s. A receiver that has all the chunks sends
+FILE_COMPLETE again on the new connection. No message or field is new: a receiver of an
+older version that kept its download asks after 30 s of silence, and the upload goes on
+from its lowest missing chunk; an older sender does not know the transfer any more, and the
+receiver ends it with `missing_chunks`. A node that restarts keeps nothing.
 
 **Use Case:**
 - Large file transfers over unreliable connections
@@ -4688,6 +4702,10 @@ DPTP is designed to be extensible. New commands can be added by:
 - **§3.1 HELLO, HELLO_ACK (direct TLS)** — optional `version`, `commit` and `modified`: the code the
   sender says it runs, sent only to a node its own rules name (Mike's call, 2026-12-26).
   **Additive:** an older receiver ignores the fields; an older sender does not send them.
+- **§3.11 FILE_CHUNK_RETRY, *After a lost connection*** — an accepted file transfer outlives a lost
+  connection: the receiver asks for the first chunk it lacks and the sender goes on from it
+  (Mike's call, 2026-12-27). No message or field is new, and an older node on either side ends the
+  transfer or takes the rest as it always did.
 
 ### v1.25 (December 2026)
 - **§3.4 REMOTE_INFERENCE_RESPONSE** — optional `speed` and `cached_tokens`: the rates of the

@@ -28,7 +28,10 @@ export function formatTimeLeft(seconds: number): string {
 }
 
 /** The row's text beside the percent, or '' while the speed is not known. */
-export function speedAndTimeLeft(transfer: { bytes_per_second?: number | null; seconds_left?: number | null }): string {
+export function speedAndTimeLeft(transfer: {
+    bytes_per_second?: number | null; seconds_left?: number | null; peer_disconnected?: boolean;
+}): string {
+    if (transfer.peer_disconnected) return 'interrupted, waiting for the peer';
     const left = transfer.seconds_left;
     if (left === null || left === undefined || !Number.isFinite(left)) return '';
     return `${formatSpeed(transfer.bytes_per_second ?? 0)} · ${formatTimeLeft(left)} left`;
