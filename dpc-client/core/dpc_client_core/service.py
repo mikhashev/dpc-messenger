@@ -819,10 +819,15 @@ def file_transfer_cap_mb(rules: Any, default_mb: Optional[float] = None) -> floa
 
 
 def file_transfer_cap_refusal(size_bytes: int, max_file_mb: float) -> Optional[str]:
-    """The refusal of a file over `max_file_mb` (`file_transfer_cap_mb`), or None."""
+    """The refusal of a file over `max_file_mb` (`file_transfer_cap_mb`), or None.
+
+    It says "send limit" and where the field is: the node, group and direct-connection
+    entries hold a key of the same name, and that one bounds what is received."""
     size_mb = size_bytes / (1024 * 1024)
     if size_mb > max_file_mb:
-        return f"File too large ({size_mb:.2f} MB > {max_file_mb:g} MB limit, file_transfer.max_size_mb)"
+        return (f"File too large ({size_mb:.2f} MB > {max_file_mb:.10g} MB send limit; change it in "
+                "Firewall → File Transfer → Files You Send, or as the top-level "
+                "file_transfer.max_size_mb of privacy_rules.json)")
     return None
 # The fallback for `voice_messages.max_duration_seconds` when it is not a finite positive number.
 AGENT_CHAT_VOICE_DEFAULT_MAX_SECONDS = 300.0

@@ -587,7 +587,7 @@ async def test_a_picked_file_over_the_file_transfer_cap_is_refused_and_not_copie
 
     await _send(w, attachment={"kind": "file", "file_path": str(big)})
 
-    _refused(w, "File too large (1.00 MB > 1 MB limit, file_transfer.max_size_mb)")
+    _refused(w, service_mod.file_transfer_cap_refusal(1024 * 1024 + 1, 1))
     assert not (w.conv_dir / "files").exists()
     assert big.exists()
 

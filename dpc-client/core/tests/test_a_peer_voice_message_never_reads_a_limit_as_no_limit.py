@@ -40,7 +40,7 @@ async def test_an_invalid_firewall_cap_is_the_default_not_no_cap(cap, monkeypatc
     monkeypatch.setattr(service_mod, "AGENT_CHAT_FILE_DEFAULT_MAX_MB", 1)
     svc = _service({"file_transfer": {"max_size_mb": cap}}, {("voice_messages", "max_size_mb"): "50"})
 
-    with pytest.raises(ValueError, match=r"File too large \(2\.00 MB > 1 MB limit, file_transfer\.max_size_mb\)"):
+    with pytest.raises(ValueError, match=r"File too large \(2\.00 MB > 1 MB send limit"):
         await _send(svc)
 
 

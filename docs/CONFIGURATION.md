@@ -2379,6 +2379,18 @@ exactly as listed (FILE_OFFER `attachment_list`,
 [specs/dptp_v1.md §3.11](../specs/dptp_v1.md#file_offer)). These rules are checked on every
 offer first, so a file they refuse is refused whatever was answered.
 
+**What this node sends has a limit of its own**: the top-level `file_transfer.max_size_mb`, in
+MB, which the editor shows as *Files You Send*. The key of the same name inside
+`proved_connection`, `groups` and `nodes` bounds only what is received, so raising those does
+not raise this one. It holds a file sent to a person or to a group, a voice message to a
+person, a file attached in an agent's chat and a file an agent posts. With no key a file to a
+person or a group may be 1000 MB and the rest 100 MB. The receiver applies its own limit as
+well. Mike's call, 2026-12-27.
+
+```json
+"file_transfer": {"max_size_mb": 30000}
+```
+
 ### Agent tools: `default_enabled` is required (S148)
 
 The canonical default for whether an agent tool is enabled in `privacy_rules.json` lives on `ToolEntry.default_enabled` (single source of truth). When you register a new `ToolEntry` in any `dpc_agent/tools/*.py` module, you **must** pass `default_enabled=True|False` explicitly — there is no derived fallback. `True` = safe-by-default (read-only introspection, sandbox-confined reads, etc.); `False` = opt-in (anything destructive, network-egress, restricted, or that touches user-visible state outside the sandbox). The field defaults to `False` (fail-closed) if omitted, so a forgotten tool will be invisible to agents until the user toggles it on in the UI.

@@ -20,6 +20,7 @@ Real FileTransferManager over the in-process network of
 test_a_group_file_crosses_a_full_mesh_once.
 """
 
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -75,10 +76,35 @@ def test_a_senders_rules_without_a_cap_are_1000_mb(rules):
 # The paperclip's own default and parsing: test_the_file_transfer_cap_never_reads_as_no_cap.
 
 
-def test_the_refusal_reads_as_the_paperclips():
-    assert service_mod.file_transfer_cap_refusal(MB + 1, 1) == \
-        "File too large (1.00 MB > 1 MB limit, file_transfer.max_size_mb)"
+def test_the_refusal_says_send_limit_and_names_the_field_and_the_key():
+    """The entries for what is received hold a key of the same name; a person raised those
+    and was refused again."""
+    assert service_mod.file_transfer_cap_refusal(MB + 1, 1) == (
+        "File too large (1.00 MB > 1 MB send limit; change it in Firewall \u2192 File Transfer \u2192 "
+        "Files You Send, or as the top-level file_transfer.max_size_mb of privacy_rules.json)")
     assert service_mod.file_transfer_cap_refusal(MB, 1) is None
+
+
+@pytest.mark.parametrize("cap", [100000, 1000000, 28241.5])
+def test_the_refusal_writes_a_large_limit_in_full(cap):
+    """`:g` keeps six digits: a limit of 1000000 MB read as 1e+06."""
+    assert f"> {cap} MB send limit" in service_mod.file_transfer_cap_refusal(int((cap + 1) * MB), cap)
+
+
+def test_the_limits_for_receiving_do_not_raise_what_is_sent():
+    receiving = {"file_transfer.allow": "allow", "file_transfer.max_size_mb": 100000}
+    rules = {"file_transfer": {"proved_connection": receiving, "groups": {"friends": receiving},
+                               "nodes": {"dpc-node-" + "b" * 32: receiving}}}
+    assert service_mod.file_transfer_cap_mb(rules, service_mod.SENDER_FILE_DEFAULT_MAX_MB) == 1000
+    rules["file_transfer"]["max_size_mb"] = 100000
+    assert service_mod.file_transfer_cap_mb(rules, service_mod.SENDER_FILE_DEFAULT_MAX_MB) == 100000
+
+
+@pytest.mark.parametrize("said", ["Files You Send", "File Transfer"])
+def test_the_place_the_refusal_names_is_in_the_editor(said):
+    editor = Path(__file__).resolve().parents[2] / "ui" / "src" / "lib" / "components" / "FirewallEditor.svelte"
+    assert said in service_mod.file_transfer_cap_refusal(MB + 1, 1)
+    assert said in editor.read_text(encoding="utf-8")
 
 
 # --- a group file --------------------------------------------------------------------
@@ -96,7 +122,7 @@ async def test_a_group_file_over_the_cap_is_refused_before_any_copy_hash_or_offe
     result = await CoreService.send_group_file(a.service, GROUP, str(big))
 
     assert result == {"status": "error",
-                      "message": "File too large (1.00 MB > 1 MB limit, file_transfer.max_size_mb)"}
+                      "message": service_mod.file_transfer_cap_refusal(MB + 1, 1)}
     assert not (a.root / GROUP / "files").exists(), "nothing copied"
     assert records(a) == [] and a.api.named("group_file_received") == []
     assert net.frames == [] and not a.manager.active_transfers, "nothing offered"
@@ -124,7 +150,7 @@ async def test_a_group_files_invalid_cap_falls_back_to_the_senders_default_not_t
     result = await CoreService.send_group_file(a.service, GROUP, str(_picked(root, MB + 1)))
 
     assert result["status"] == "error"
-    assert "1.00 MB > 1 MB limit, file_transfer.max_size_mb" in result["message"]
+    assert "1.00 MB > 1 MB send limit" in result["message"]
     assert net.frames == [] and not (a.root / GROUP / "files").exists()
 
 
@@ -137,7 +163,7 @@ async def test_a_group_file_with_no_cap_in_the_rules_is_held_to_the_senders_defa
     result = await CoreService.send_group_file(a.service, GROUP, str(_picked(root, MB + 1)))
 
     assert result == {"status": "error",
-                      "message": "File too large (1.00 MB > 1 MB limit, file_transfer.max_size_mb)"}
+                      "message": service_mod.file_transfer_cap_refusal(MB + 1, 1)}
     assert net.frames == [] and not (a.root / GROUP / "files").exists()
 
 
@@ -171,7 +197,7 @@ def _peer_send_stub(cap):
 async def test_a_peer_file_over_the_cap_is_refused_and_not_offered(root):
     service, coordinator = _peer_send_stub(1)
 
-    with pytest.raises(ValueError, match=r"File too large \(1\.00 MB > 1 MB limit, file_transfer\.max_size_mb\)"):
+    with pytest.raises(ValueError, match=r"File too large \(1\.00 MB > 1 MB send limit"):
         await CoreService.send_file(service, "dpc-node-" + "b" * 32, str(_picked(root, MB + 1)))
 
     coordinator.send_file.assert_not_awaited()
@@ -193,7 +219,7 @@ async def test_a_peer_files_invalid_or_absent_cap_falls_back_to_the_senders_defa
     monkeypatch.setattr(service_mod, "SENDER_FILE_DEFAULT_MAX_MB", 1)
     service, coordinator = _peer_send_stub(cap)
 
-    with pytest.raises(ValueError, match="1 MB limit"):
+    with pytest.raises(ValueError, match="1 MB send limit"):
         await CoreService.send_file(service, "dpc-node-" + "b" * 32, str(_picked(root, MB + 1)))
 
     coordinator.send_file.assert_not_awaited()
