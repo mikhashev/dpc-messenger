@@ -31,7 +31,7 @@ has, grep before you coin.
 
 Every term, alphabetically; a leading underscore or backtick is ignored for the order.
 
-**A** — [accepted_request](#accepted_request) · [`ace_step` / `acestep`](#ace_step--acestep) · [`acemusic`](#acemusic) · [action ledger](#action-ledger) · [action row](#action-row) · [Active Recall](#active-recall) · [ADR](#adr) · [agent](#agent) · [agent alias role](#agent-alias-role) · [agent profile](#agent-profile) · [agent_lifetime_tokens](#agent_lifetime_tokens) · [already_received](#already_received) · [`answer_file_offers` / `get_file_offers`](#answer_file_offers--get_file_offers) · [approved origin / moved-off mark](#approved-origin--moved-off-mark) · [`archive_include_groups`](#archive_include_groups) · [asker / who asked](#asker--who-asked) · [`attachment_list`](#attachment_list) · [`audience`](#audience) · [audio.cpp](#audiocpp) · [`audiocpp` / `audiocpp_server`](#audiocpp--audiocpp_server) · [`author_kind`](#author_kind) · [available / content_verified](#available--content_verified) · [awaiting_permission](#awaiting_permission) · [axis](#axis)
+**A** — [accepted_request](#accepted_request) · [`ace_step` / `acestep`](#ace_step--acestep) · [`acemusic`](#acemusic) · [action ledger](#action-ledger) · [action row](#action-row) · [Active Recall](#active-recall) · [ADR](#adr) · [agent](#agent) · [agent alias role](#agent-alias-role) · [agent node](#agent-node) · [agent profile](#agent-profile) · [agent_lifetime_tokens](#agent_lifetime_tokens) · [already_received](#already_received) · [`answer_file_offers` / `get_file_offers`](#answer_file_offers--get_file_offers) · [approved origin / moved-off mark](#approved-origin--moved-off-mark) · [`archive_include_groups`](#archive_include_groups) · [asker / who asked](#asker--who-asked) · [`attachment_list`](#attachment_list) · [`audience`](#audience) · [audio.cpp](#audiocpp) · [`audiocpp` / `audiocpp_server`](#audiocpp--audiocpp_server) · [`author_kind`](#author_kind) · [available / content_verified](#available--content_verified) · [awaiting_permission](#awaiting_permission) · [axis](#axis)
 
 **B** — [background call](#background-call) · [`batch`](#batch) · [`before_message_id`](#before_message_id) · [billing](#billing) · [Block / Unblock](#block--unblock) · [`block_peer` / `unblock_peer`](#block_peer--unblock_peer) · [`blocked_nodes`](#blocked_nodes) · [board / backlog](#board--backlog) · [bridge](#bridge) · [burst](#burst) · [bytes_per_second](#bytes_per_second)
 
@@ -39,13 +39,13 @@ Every term, alphabetically; a leading underscore or backtick is ignored for the 
 
 **D** — [decision status](#decision-status) · [deferred](#deferred) · [`describe_alias`](#describe_alias) · [DHT / seed nodes](#dht--seed-nodes) · [document pipeline](#document-pipeline) · [`dpc_postprocess.level`](#dpc_postprocesslevel) · [DPTP](#dptp)
 
-**E** — [edit zones](#edit-zones) · [effort channel](#effort-channel) · [endpoint_not_served](#endpoint_not_served) · [engine](#engine) · [engine backend](#engine-backend) · [engine time / round trip](#engine-time--round-trip) · [engine_version](#engine_version) · [entry](#entry) · [Execute Agent](#execute-agent) · [exit reason](#exit-reason) · [explicit action (DDA)](#explicit-action-dda) · [extended sandbox path](#extended-sandbox-path) · [external agent](#external-agent) · [`extra_args`](#extra_args) · [extraction target](#extraction-target) · [extraction_not_running](#extraction_not_running)
+**E** — [edit zones](#edit-zones) · [effort channel](#effort-channel) · [endpoint_not_served](#endpoint_not_served) · [engine](#engine) · [engine backend](#engine-backend) · [engine_state](#engine_state) · [engine time / round trip](#engine-time--round-trip) · [engine_version](#engine_version) · [entry](#entry) · [Execute Agent](#execute-agent) · [exit reason](#exit-reason) · [explicit action (DDA)](#explicit-action-dda) · [extended sandbox path](#extended-sandbox-path) · [external agent](#external-agent) · [`extra_args`](#extra_args) · [extraction target](#extraction-target) · [extraction_not_running](#extraction_not_running)
 
 **F** — [feed](#feed) · [FILE_OFFER `text`](#file_offer-text) · [FILE_REQUEST / FILE_REQUEST_DECLINED](#file_request--file_request_declined) · [firewall / privacy rules](#firewall--privacy-rules) · [free commit](#free-commit) · [free_nodes / free_groups](#free_nodes--free_groups)
 
 **G** — [gateway / IDE door](#gateway--ide-door) · [`generate_from_workflow`](#generate_from_workflow) · [generated block](#generated-block) · [group](#group) · [group `chat_context`](#group-chat_context) · [group knowledge](#group-knowledge) · [guest_conversation_cache](#guest_conversation_cache)
 
-**H** — [`hardware.display`](#hardwaredisplay) · [`has_older`](#has_older) · [HELLO](#hello) · [HELLO preimage](#hello-preimage) · [history sync](#history-sync) · [honesty](#honesty) · [host_scope](#host_scope) · [Hub](#hub) · [Human Coordinator](#human-coordinator)
+**H** — [`hardware.display`](#hardwaredisplay) · [`has_older`](#has_older) · [HELLO](#hello) · [HELLO `version`, `commit`, `modified`](#hello-version-commit-modified) · [HELLO preimage](#hello-preimage) · [history sync](#history-sync) · [honesty](#honesty) · [host_scope](#host_scope) · [Hub](#hub) · [Human Coordinator](#human-coordinator)
 
 **I** — [in flight](#in-flight) · [in_local_networks](#in_local_networks) · [`include_group_knowledge`](#include_group_knowledge) · [Inference Sharing](#inference-sharing) · [`install_dir` (`[comfyui]`)](#install_dir-comfyui) · [`instructions.json:<set_key>.primary`](#instructionsjsonset_keyprimary) · [interaction pattern (A–E)](#interaction-pattern-ae) · [is_connected](#is_connected)
 
@@ -799,6 +799,12 @@ Every term, alphabetically; a leading underscore or backtick is ignored for the 
 - **Meaning:** One running D-PC client with its own cryptographic identity: a human and their agents on one machine. A container does not change that: one machine runs one node, and a container is a way to run it, never a way to run several (Mike's call, 2026-11-01). Not the XML or DOM sense of the word used in other codebases.
 - **Defined in:** [specs/dptp_v1.md §4](../specs/dptp_v1.md#4-node-identity-system)
 
+### agent node
+
+- **Met in:** code, rules, screen
+- **Meaning:** A **node** whose day-to-day user is an agent, marked so by its owner with `[node] agent_node`; `owner_node_id` holds the node id of the person who answers for it (no name: names change), and a mark without it counts as off. Its external agent votes on a group's knowledge proposals through the group bridge. Not a person's node on which an **external agent** posts under its tag. Other nodes are not told of the mark yet. Mike's call, 2026-12-26.
+- **Defined in:** [agent/EXTERNAL_HARNESS_INTEGRATION_GUIDE.md — Vote on knowledge proposals](agent/EXTERNAL_HARNESS_INTEGRATION_GUIDE.md#vote-on-knowledge-proposals)
+
 ### node_id
 
 - **Met in:** code, rules, screen, wire
@@ -821,6 +827,12 @@ Every term, alphabetically; a leading underscore or backtick is ignored for the 
 
 - **Met in:** code, rules, wire
 - **Meaning:** The first DPTP message on a connection, carrying the sender's `node_id` and display name. On direct TLS only the dialler sends one, in answer to the listener's HELLO_CHALLENGE, and proves its key with a **HELLO preimage** signature; the listener answers HELLO_ACK. On Hub WebRTC it is a lighter, unsigned display-name exchange.
+- **Defined in:** [specs/dptp_v1.md §3.1](../specs/dptp_v1.md#31-connection-establishment)
+
+### HELLO `version`, `commit`, `modified`
+
+- **Met in:** code, screen, wire
+- **Meaning:** The code a node says it runs, in the direct-TLS `HELLO` and `HELLO_ACK`: the release, the git commit, and whether the backend's own files had uncommitted changes, all read once when the process starts (`running_code`). The receiver keeps them on the connection as `stated_code`: the peer's word, by which nothing is allowed or refused. Sent only to a node the sender's rules name (`names_node`). Mike's call, 2026-12-26.
 - **Defined in:** [specs/dptp_v1.md §3.1](../specs/dptp_v1.md#31-connection-establishment)
 
 ### HELLO preimage
@@ -886,7 +898,7 @@ Every term, alphabetically; a leading underscore or backtick is ignored for the 
 ### `slow_command`
 
 - **Met in:** code
-- **Meaning:** The decorator that takes a local API handler off the UI socket's read loop, where one waiting command held back every request behind it on the same socket, Stop included. Marked for waiting on something outside this process (an agent turn, a model, a peer, a remote API), not for being slow. It changes ordering — the command may finish after commands sent later — which is why `send_group_image` stays inline: a text sent after the image must not land before it in the group. It also lets two of the same command overlap, so a handler that must not overlap with itself takes its own lock (the Telegram link commands per agent, the Hub login). `3fc86a2d`, `1617e9e6`, 2026-10-29.
+- **Meaning:** The decorator that takes a local API handler off the UI socket's read loop, where one waiting command held back every request behind it on the same socket, Stop included. Marked for waiting on something outside this process (an agent turn, a model, a peer, a remote API), not for being slow. It changes ordering — the command may finish after commands sent later — so a send that prepares a file (`send_file`, `send_group_image` and the others) carries `@in_chat_order` beside it: the later sends and membership changes of the same chat, from the same client, wait for it, and every other command goes on. The end of a session carries `@in_chat_order(holds_later=False)`: it waits for the earlier sends, and nothing waits for its vote. It also lets two of the same command overlap, so a handler that must not overlap with itself takes its own lock (the Telegram link commands per agent, the Hub login). `3fc86a2d`, `1617e9e6`, 2026-10-29; the chat's order, 2026-12-27.
 - **Defined in:** code: `dpc-client/core/dpc_client_core/local_api.py`
 
 ### DHT / seed nodes
@@ -972,6 +984,12 @@ Every term, alphabetically; a leading underscore or backtick is ignored for the 
 - **Met in:** code, rules
 - **Meaning:** The two columns of a **usage row** that together say whose call it was and where it ran: `caller_kind` is `agent`, `peer`, `gateway` or `owner` — who asked — and `route` is `local` or `peer` — whose engine answered. There is no `gateway` route: the gateway is a caller, never a destination. `owner` is this node's own person: in the ledger only on the consumed row of a music job they asked for that ran on another node (ADR-054 S2; the job records that person as `person`, the row as `owner`); their chat on a local engine still writes no usage row. The **KV snapshot** record of the last call per alias (`kv_snapshots.SNAPSHOT_CALLER_KINDS`, the ledger's words) uses `owner` for the owner's own chat. Three independent axes use the word: who called the engine (this record's `owner`), whose turn it is for memory layers (`OWNER_TURN`, `dpc_agent/agent.py`), and which door a message came through (`is_owner_caller`, the UI, an external agent or the owner's Telegram) (team naming check, 2026-11-13). The pair is what the ledger reads itself by (`node_ledger.usage_by_role`): `route=local` with `caller_kind=peer` is what this node *served*, `route=peer` is what it *consumed*, and the rest is its *own*. A value outside either vocabulary is refused at write time rather than written, because a row nothing can read is not a record.
 - **Defined in:** [decisions/041 D3](decisions/041-openai-compatible-gateway-as-a-dpc-surface.md#d3--one-usage-row-per-model-call-on-the-node-that-ran-it-carrying-who-called)
+
+### engine_state
+
+- **Met in:** code, wire
+- **Meaning:** Whether the engine a node runs behind an alias is loaded: `running`, `starting`, `stopped`, `draining` or `failed`. The host puts it on the alias's **menu row** and sends the menu again when it changes; `/v1/models` shows it for this node's own engines and for a peer's, with `engine_state_at`, the time this node read it or was told it. Absent means nobody stated it, never `running`. It informs and does not promise: the host may still refuse the call. Not the `engine_state` field that a draft of DPTP v1.9 put on a refusal and dropped for `provider_loading`. Mike's call, 2026-12-26.
+- **Defined in:** [specs/dptp_v1.md §3.5](../specs/dptp_v1.md#35-provider-discovery)
 
 ### provider_kind
 
@@ -1210,13 +1228,13 @@ Every term, alphabetically; a leading underscore or backtick is ignored for the 
 ### `member_status` / sent file status
 
 - **Met in:** code, screen
-- **Meaning:** What became of a file this node sent, one of `waiting`, `sending`, `delivered`, `not_delivered` (with `reason`, the FILE_CANCEL word or `offline`, `node_stopped`, `peer_disconnected`, `max_concurrent_transfers`, `send_error`). It is `status` on a one-to-one attachment and a row per member node in `member_status` on a group's; the UI hears each change as `attachment_status`. This node's own words: outside the signature, never exported, dropped when they arrive. `completed` on older records said nothing about delivery.
+- **Meaning:** What became of a file this node sent, one of `waiting`, `sending`, `delivered`, `not_delivered` (with `reason`, the FILE_CANCEL word or `offline`, `node_stopped`, `peer_disconnected`, `not_a_member`, `max_concurrent_transfers`, `send_error`). It is `status` on a one-to-one attachment and a row per member node in `member_status` on a group's; the UI hears each change as `attachment_status`. This node's own words: outside the signature, never exported, dropped when they arrive. `completed` on older records said nothing about delivery.
 - **Defined in:** [`sent_file_status.py`](../dpc-client/core/dpc_client_core/sent_file_status.py), [GROUP_CHAT.md — File Transfer / Voice / Screenshots](GROUP_CHAT.md#file-transfer--voice--screenshots--voice-transcription)
 
 ### `send_attachments_again`
 
 - **Met in:** code, screen
-- **Meaning:** The WebSocket command behind "Send again": it offers the files of a sent message that were not delivered, from the copy kept in the chat's folder and under the message's own id, so the receiver files them with the ones it has. The receiver is asked again. In a group only the connected members who lack a file are offered it.
+- **Meaning:** The WebSocket command behind "Send again": it offers the files of a sent message that were not delivered, from the copy kept in the chat's folder, or, for a one-to-one file that was sent from where it lies, from there while it is unchanged, and under the message's own id, so the receiver files them with the ones it has. The receiver is asked again. In a group only the connected members who lack a file are offered it.
 - **Defined in:** [`attachment_offers.py`](../dpc-client/core/dpc_client_core/attachment_offers.py)
 
 ### FILE_REQUEST / FILE_REQUEST_DECLINED
@@ -1276,7 +1294,7 @@ Every term, alphabetically; a leading underscore or backtick is ignored for the 
 ### served_effort
 
 - **Met in:** code, rules, wire
-- **Meaning:** The usage-row column and `REMOTE_INFERENCE_RESPONSE` field naming the **reasoning effort** the host actually ran a call at — the rung its provider reports having sent, where the provider reports one, and otherwise the guest's word clamped to the host's cap or the alias's configured word. Null means no word describes the call — the alias has no **effort channel**, or its host could not read its own configured word — and is never the same as `off`. Distinct from the word the caller asked for and from the alias's configured word.
+- **Meaning:** The usage-row column and `REMOTE_INFERENCE_RESPONSE` field naming the **reasoning effort** the host actually ran a call at — the rung its provider reports having sent, where the provider reports one, and otherwise the guest's word, or the alias's configured word where the guest asked for none. Null means no word describes the call — the alias has no **effort channel**, or its host could not read its own configured word — and is never the same as `off`. Distinct from the word the caller asked for and from the alias's configured word.
 - **Defined in:** [specs/dptp_v1.md §3.4](../specs/dptp_v1.md#34-remote-ai-inference)
 
 ### effort channel
@@ -1495,7 +1513,7 @@ Every term, alphabetically; a leading underscore or backtick is ignored for the 
 ### sent file
 
 - **Met in:** code
-- **Meaning:** A file this node sent in a chat, remembered with where it lay when it was sent: the chat (`conversation_id`), the file's identity as the send computed it (`size_bytes`, the SHA-256 `hash` when the send had one, the `transfer_ids` of its offers) and the local `file_path`. A file is sent from where it lies and not copied into the chat's `files` folder (Mike's call, DPC Project #364: a large file would be kept twice), so an own record that comes back from a peer after a restart, carrying the peer's path, is pointed at that remembered path, and the file may be served again to a member of that chat after its hash is checked. Only a path written here at send time is used, never a record's own `file_path`; an entry answers only for its own chat, and not once its file is gone or no longer has its size. Kept in `<dpc home>/state/sent_files.json` beside `rejected_records.json`, where no agent sandbox reads; at most 1000 entries; never on the wire.
+- **Meaning:** A file this node sent in a chat, remembered with where it lay when it was sent: the chat (`conversation_id`), the file's identity as the send computed it (`size_bytes`, the SHA-256 `hash` when the send had one, the `transfer_ids` of its offers) and the local `file_path`. A one-to-one file is sent from where it lies and not copied into the chat's `files` folder (Mike's call, DPC Project #364: a large file would be kept twice), except audio and images, which the chat window can show only from `~/.dpc`; so an own record that comes back from a peer after a restart, carrying the peer's path, is pointed at that remembered path, and the file may be served again to a member of that chat after its hash is checked. Only a path written here at send time is used, never a record's own `file_path`; an entry answers only for its own chat, and not once its file is gone or no longer has its size. Kept in `<dpc home>/state/sent_files.json` beside `rejected_records.json`, where no agent sandbox reads; at most 1000 entries; never on the wire.
 - **Defined in:** [`sent_files.py`](../dpc-client/core/dpc_client_core/sent_files.py), [`conversation_monitor.py` `_remap_attachment_paths`](../dpc-client/core/dpc_client_core/conversation_monitor.py), [`file_request.py` `_served_attachment`](../dpc-client/core/dpc_client_core/managers/file_request.py)
 
 ### config_version
@@ -1519,7 +1537,7 @@ Every term, alphabetically; a leading underscore or backtick is ignored for the 
 ### CLI
 
 - **Met in:** code, rules
-- **Meaning:** The backend's command-line client, `dpc_client_core/cli.py`, run as `python -m dpc_client_core.cli`: a client of a backend that is already running on the same machine (token from `.ws_token`, local API on 9999), not a second backend. It connects to a peer, reports which transport the link uses, and reads or rotates the gateway key.
+- **Meaning:** The backend's command-line client, `dpc_client_core/cli.py`, run as `python -m dpc_client_core.cli`: a client of a backend that is already running on the same machine (token from `.ws_token`, local API on 9999), not a second backend. It connects to a peer and reports which transport the link uses, shows peers, chats and file offers and answers the offers, prints messages and files as they come (`watch`: after a lost connection it reads what came meanwhile and marks it `missed`), registers an external agent's tag, checks the node's health (`doctor`, `gateway state --check`: exit code 1 on a failed check), and reads or rotates the gateway key. `--json` prints JSON.
 - **Defined in:** [QUICK_START.md — Backend only](../QUICK_START.md#backend-only-a-peers-models-for-your-own-tools)
 
 ## Processes the backend starts

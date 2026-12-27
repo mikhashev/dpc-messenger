@@ -29,11 +29,11 @@ SPEED_MIN_SPAN_S = 1.0
 class TransferSpeed:
     """Bytes done so far and the samples of the last SPEED_WINDOW_S."""
 
-    __slots__ = ("done", "_samples", "_last_event")
+    __slots__ = ("done", "_start", "_samples", "_last_event")
 
-    def __init__(self, now: float):
-        self.done = 0
-        self._samples = deque([(now, 0)])
+    def __init__(self, now: float, done: int = 0):
+        self.done = self._start = done  # above 0 when a transfer goes on after a lost connection
+        self._samples = deque([(now, done)])
         self._last_event: Optional[float] = None
 
     def add(self, nbytes: int, now: float) -> None:
@@ -45,6 +45,11 @@ class TransferSpeed:
         # Keep one sample at or before the edge, so the span covers the window
         while len(samples) > 2 and samples[1][0] <= edge:
             samples.popleft()
+
+    @property
+    def moved(self) -> int:
+        """Bytes counted here, without those that were done before."""
+        return self.done - self._start
 
     def bytes_per_second(self) -> int:
         """The rate over the window; 0 while it is not known yet."""

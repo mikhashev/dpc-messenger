@@ -69,7 +69,7 @@
     type ParkedComposerAttachments,
   } from '$lib/utils/chatDraftInputs';
   import { chatInstructionSet, DEFAULT_AI_CHAT_NAME } from '$lib/utils/aiChatStore';
-  import { agentAliasToSend } from '$lib/utils/rememberedProvider';
+  import { agentAliasToSend, chatTextSelection, providerSelection } from '$lib/utils/rememberedProvider';
   import { applyUserMessageConfirmed, unconfirmedUserBubbles } from '$lib/utils/liveMessageIdentity';
   import { checkSendCommandResult, setSendingChat, settlePendingBubbleByResult } from '$lib/utils/liveBundleMerge';
   import type { Message, Mention, MessageAttachment } from '$lib/types.js';
@@ -863,7 +863,7 @@
       describeForAgents = false;
 
       const visionChatId = activeChatId;
-      const visionChatProvider = get(chatProviders).get(visionChatId) || null;
+      const visionChatProvider = providerSelection(get(chatProviders).get(visionChatId)).alias || null;
       const bubbleId = crypto.randomUUID();
       unconfirmedUserBubbles.set(bubbleId, null);
       chatHistories.update(h => {
@@ -1187,19 +1187,18 @@
     // An agent chat runs on the agent's own configuration (Agent Configuration,
     // 2026-11-25): an alias left in the map by the removed Text selector is not sent.
     const chatSpecificProvider = targetIsAgentChat ? 'dpc_agent' : get(chatProviders).get(targetChatId);
-    if (chatSpecificProvider) {
+    if (chatSpecificProvider === 'dpc_agent') {
       payload.provider = chatSpecificProvider;
       if (chatMeta?.compute_host) payload.compute_host = chatMeta.compute_host;
       const agentAlias = agentAliasToSend(chatSpecificProvider, chatMeta?.llm_provider, targetIsAgentChat);
       if (agentAlias) payload.agent_llm_provider = agentAlias;
     } else {
-      const textProvider = parseProviderSelection(selectedTextProvider);
-      if (textProvider.source === 'remote' && textProvider.nodeId) {
-        payload.compute_host = textProvider.nodeId;
-        payload.provider = textProvider.alias;
-      } else if (textProvider.alias) {
-        payload.provider = textProvider.alias;
-      }
+      // The same function sets the header's Text, so the model shown is the one asked.
+      const chosen = providerSelection(
+        chatTextSelection(chatSpecificProvider, chatMeta?.compute_host) ?? selectedTextProvider,
+      );
+      if (chosen.alias) payload.provider = chosen.alias;
+      if (chosen.nodeId) payload.compute_host = chosen.nodeId;
     }
 
     const success = sendCommand('execute_ai_query', payload, commandId);

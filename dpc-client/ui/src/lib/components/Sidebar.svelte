@@ -12,6 +12,7 @@
   } from '$lib/utils/cachedPeers';
   import { copyText } from '$lib/utils/clipboard';
   import { peerRowLabel } from '$lib/utils/peerRowLabel';
+  import { codeLabel, peerCodeTitle, windowCommit, windowMismatch, type RunningCode } from '$lib/utils/runningCode';
   import { buildAgentModelConfigPayload } from '$lib/agentModelConfig';
   import { accountLevel, formatQuotaLine, providerTypeLabel } from './inferenceSharing';
   import { agentTurns } from '$lib/services/agents';
@@ -369,7 +370,7 @@
   }
 
   // Type definitions
-  type NodeStatus = {
+  type NodeStatus = RunningCode & {
     node_id: string;
     dpc_uris?: Array<{ ip: string; uri: string }>;
     external_uris?: Array<{ ip: string; uri: string }>;
@@ -379,7 +380,7 @@
     operation_mode?: string;
     connection_status?: string;
     available_features?: Record<string, boolean>;
-    peer_info?: Array<{ node_id: string; name?: string }>;
+    peer_info?: Array<{ node_id: string; name?: string; stated_code?: RunningCode }>;
     p2p_peers?: string[];
     cached_peers_count?: number;
     voice_memory_installed?: boolean;
@@ -746,6 +747,12 @@
           📋
         </button>
       </div>
+      {#if codeLabel(nodeStatus)}
+        <p class="code-line" title="The version and commit the backend was started from">{codeLabel(nodeStatus)}</p>
+      {/if}
+      {#if windowMismatch(windowCommit, nodeStatus)}
+        <p class="code-line code-mismatch" role="status">{windowMismatch(windowCommit, nodeStatus)}</p>
+      {/if}
 
       <!-- Direct TLS Connection URIs (Local Network) -->
       {#if nodeStatus.dpc_uris && nodeStatus.dpc_uris.length > 0}
@@ -1209,6 +1216,7 @@
         <!-- P2P Peer Chats -->
         {#if nodeStatus.p2p_peers && nodeStatus.p2p_peers.length > 0}
           {#each nodeStatus.p2p_peers as peerId (`${peerId}-${peerDisplayNames.get(peerId)}`)}
+            {@const peerCode = nodeStatus.peer_info?.find((p) => p.node_id === peerId)?.stated_code}
             <li class="peer-item">
               <button
                 type="button"
@@ -1218,9 +1226,12 @@
                   activeChatId = peerId;
                   onResetUnreadCount(peerId);
                 }}
-                title={peerId}
+                title={peerCodeTitle(peerId, peerCode)}
               >
-                <span class="peer-name">👤 {peerRowLabel(onGetPeerDisplayName(peerId))}</span>
+                <span class="peer-name">
+                  👤 {peerRowLabel(onGetPeerDisplayName(peerId))}
+                  {#if codeLabel(peerCode)}<span class="peer-code">{codeLabel(peerCode)}</span>{/if}
+                </span>
                 {#if (unreadMessageCounts.get(peerId) ?? 0) > 0}
                   <span class="unread-badge">{unreadMessageCounts.get(peerId)}</span>
                 {/if}
@@ -1928,6 +1939,25 @@
     color: #555;
     word-break: break-all;
     margin: 0;
+  }
+
+  .code-line {
+    margin: 0.25rem 0 0;
+    font-size: 0.75rem;
+    color: #555;
+  }
+
+  .code-mismatch {
+    color: #92400e;
+  }
+
+  .peer-code {
+    display: block;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    font-size: 0.7rem;
+    font-weight: normal;
+    color: #555;
   }
 
   .node-id-container {

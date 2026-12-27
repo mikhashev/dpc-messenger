@@ -8262,7 +8262,11 @@ async def test_wake48_r1_same_turn_wait_and_check_read_both_prev_turn_jobs_zero_
             wake_requested=True,
         )
         await coord.enqueue(b_job)
-        await until(lambda: b_job.state == "done")
+        # The state is `done` a few awaits before the wake for it goes out. Let that wake land
+        # first: one still on its way would read the marks reset below and wake for them.
+        await until(
+            lambda: a_job.wake_state == b_job.wake_state == "notified" and not coord._waking_keys
+        )
         # Agent had not read either job yet when starting a new turn.
         a_job.wake_state = "pending"
         b_job.wake_state = "pending"

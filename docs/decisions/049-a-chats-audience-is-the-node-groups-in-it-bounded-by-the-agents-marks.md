@@ -332,3 +332,17 @@ command, the roster, the node groups and the mark included (Zcode #151, Anti #17
 `secret_redaction` than on wide patterns: Zcode measured misses and false hits), an approval card
 for the first post into such a room in a session (option `C`), and sending a group bridge only the
 `cc_group_mention` events instead of every event.
+
+## Amendment 2 — On an agent node the group bridge also votes (2026-12-26)
+
+Mike's call, 2026-12-26. Amendment 1 let the group bridge call two commands. A node without a
+window could then receive a knowledge proposal and never answer it: the vote ended in a timeout.
+
+- The bridge may also call `get_open_proposals` and `vote_knowledge_commit`.
+- The backend refuses both unless the node is marked `[node] agent_node` with an `owner_node_id`. The
+  bridge cannot change these keys.
+- A bridge's vote names its group, carries no edit of the text, and passes the same history
+  check as a vote cast in the window.
+
+The limit of Amendment 1 stands: the bridge is known by the name it gives itself, so this guards
+against a mistake or an instruction read in a chat, not against code that holds the token.

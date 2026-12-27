@@ -55,10 +55,18 @@ class FileNetwork:
         self.errors = []
         self.change_offer = {}   # sender -> payload -> payload, what that node puts on the wire
         self.refuse_to_send = set()  # (sender, command): the connection fails under it
+        self.cut = False             # no connection: a send fails, what is on its way is lost
+        self.lose = None             # (sender, command, payload) -> bool: lost without a word
+        self.chunks_go = asyncio.Event()  # cleared: a chunk stays with its sender, which is held under way
+        self.chunks_go.set()
 
     async def send(self, me, to, message):
+        if message["command"] == "FILE_CHUNK":
+            await self.chunks_go.wait()
         if (me, message["command"]) in self.refuse_to_send:
             raise ConnectionError("the connection is gone")
+        if self.cut:
+            raise OSError(64, "the network name is no longer available")
         # As bytes would be: nothing on one node is an object of the other
         command, payload = message["command"], json.loads(json.dumps(message["payload"]))
         if command == "FILE_OFFER" and me in self.change_offer:
@@ -69,6 +77,8 @@ class FileNetwork:
     async def _deliver(self, to, frm, command, payload):
         try:
             await asyncio.sleep(0)
+            if self.cut or (self.lose and self.lose(frm, command, payload)):
+                return
             node = self.nodes[to]
             self.frames.append((to, frm, command, payload))
             service, manager = node.service, node.manager
@@ -78,6 +88,8 @@ class FileNetwork:
                 await manager.handle_file_accept(frm, payload["transfer_id"])
             elif command == "FILE_CHUNK":
                 await manager.handle_file_chunk(frm, payload)
+            elif command == "FILE_CHUNK_RETRY":
+                await manager.handle_file_chunk_retry(frm, payload)
             elif command == "FILE_COMPLETE":
                 await FileCompleteHandler(service).handle(frm, payload)
             elif command == "FILE_CANCEL":
@@ -185,8 +197,6 @@ class Node:
             folder = self.conversation_dir(conversation_id)
             folder.mkdir(parents=True, exist_ok=True)
             monitor._get_conversation_dir = lambda: folder
-            if not monitor.persist_history:
-                assert monitor.set_persist_history(True)
             monitor.load_history()
             self.monitors[conversation_id] = monitor
         return self.monitors[conversation_id]

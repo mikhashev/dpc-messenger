@@ -3,7 +3,7 @@
 
 <script lang="ts">
   import { onMount, untrack } from "svelte";
-  import { providerToRemember } from '$lib/utils/rememberedProvider';
+  import { chatTextSelection, providerSelection, providerToRemember } from '$lib/utils/rememberedProvider';
   import { DEFAULT_AI_CHAT_NAME, DEFAULT_CHAT_INSTRUCTION_SET } from '$lib/utils/aiChatStore';
   import { voteStatusAppliesTo } from '$lib/utils/voteStatusIdentity';
   import { writable, get } from "svelte/store";
@@ -515,17 +515,23 @@
     // The rule — which selections are worth storing and in what shape — lives in
     // `providerToRemember` with its tests. Which chat it belongs to is the only
     // part that needs this component.
-    const alias = providerToRemember(uniqueId, $chatProviders.get(chatId));
-    if (!alias) return;
-    chatProviders.update(m => new Map(m).set(chatId, alias));
+    const entry = providerToRemember(uniqueId, $chatProviders.get(chatId));
+    if (!entry) return;
+    chatProviders.update(m => new Map(m).set(chatId, entry));
   }
 
   // Reactive: Sync provider dropdown with chat-specific provider when switching chats
   $effect(() => {
-    const chatProvider = $chatProviders.get(activeChatId);
-    if (chatProvider && chatProvider !== 'local_ai') {
-      // Update dropdown to show chat-specific provider (e.g., dpc_agent)
-      selectedTextProvider = `local:${chatProvider}`;
+    const chatId = activeChatId;
+    const selection = chatTextSelection(
+      $chatProviders.get(chatId),
+      untrack(() => $aiChats.get(chatId)?.compute_host),
+    );
+    if (selection) {
+      selectedTextProvider = selection;
+      // The Text list holds a peer's models only while AI Host names that peer.
+      const { nodeId } = providerSelection(selection);
+      if (nodeId) selectedComputeHost = nodeId;
     } else if ($availableProviders?.default_provider) {
       // The default now belongs to the one case it describes: a chat that has
       // never been given a provider. `local_ai` is a sentinel rather than an

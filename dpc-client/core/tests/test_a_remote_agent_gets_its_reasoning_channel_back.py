@@ -62,7 +62,7 @@ def test_empty_content_is_not_an_error():
     assert agent_loop._prose_outside_tool_calls(None) == ""
 
 
-# --- the host serves the peer's effort, capped by its own --------------------
+# --- the host serves the effort the peer asked for ---------------------------
 
 
 def _coordinator(configured_effort=None, alias="qwen", provider=None):
@@ -105,25 +105,15 @@ class _ModelWithItsOwnLadder:
         return {"high": "xhigh", "max": "xhigh"}.get(word)
 
 
+@pytest.mark.parametrize("configured", [None, "off", "low", "high", "ultra-deep"])
 @pytest.mark.parametrize("wanted", ["off", "low", "medium", "high", "max"])
-def test_an_uncapped_host_serves_exactly_what_the_peer_asked(wanted):
-    coord = _coordinator(configured_effort=None)
+def test_the_host_serves_what_the_peer_asked_whatever_its_own_level_is(wanted, configured):
+    """The alias's own word is its default and no cap: until 2026-12-26 a host
+    set to `low` served `low` to an agent that asked `xhigh`. A word this node
+    cannot read back (`ultra-deep`) is no cap either."""
+    coord = _coordinator(configured_effort=configured)
 
     assert coord._effort_for_peer("peer", wanted, "qwen") == wanted
-
-
-def test_the_host_caps_downwards():
-    """A request cannot make this node spend more than it chose to."""
-    coord = _coordinator(configured_effort="low")
-
-    assert coord._effort_for_peer("peer", "max", "qwen") == "low"
-
-
-def test_the_host_does_not_raise_a_smaller_request():
-    """The whole point of the entry: `off` must stay `off`."""
-    coord = _coordinator(configured_effort="high")
-
-    assert coord._effort_for_peer("peer", "off", "qwen") == "off"
 
 
 def test_an_unknown_word_is_refused_by_name_not_guessed_at():
@@ -185,11 +175,12 @@ def test_a_word_the_guest_asked_for_is_served_on_the_models_own_rung():
     assert coord._effort_for_peer("peer", "max", "qwen") == "xhigh"
 
 
-def test_the_cap_is_applied_inside_the_models_own_ladder():
-    coord = _coordinator(provider=_ModelWithItsOwnLadder(configured="medium"))
+def test_the_models_own_level_does_not_hold_a_peer_down_on_its_own_ladder():
+    coord = _coordinator(provider=_ModelWithItsOwnLadder(configured="low"))
 
-    assert coord._effort_for_peer("peer", "max", "qwen") == "medium"
-    assert coord._effort_for_peer("peer", "low", "qwen") == "low"
+    assert coord._effort_for_peer("peer", "xhigh", "qwen") == "xhigh"
+    assert coord._effort_for_peer("peer", "medium", "qwen") == "medium"
+    assert coord._effort_for_peer("peer", None, "qwen") == "low"
 
 
 def test_xhigh_is_folded_the_way_the_scale_folds_it():
@@ -315,26 +306,6 @@ def test_thinking_and_preamble_are_joined_and_deduped():
     got = agent_loop._round_reasoning("одно", "одно", "два\n\n" + FENCED, CALL)
 
     assert got == "одно\n\nдва"
-
-
-def test_a_cap_this_node_cannot_read_is_not_an_open_door():
-    """llamacpp_server's ladder is the model's jinja template, not our scale.
-
-    `xhigh` normalises to `high` and clamps fine; a word that does not, such as
-    a template-only rung, used to mean «no cap» and served the peer whatever it
-    asked for. A stated ceiling nobody could read must fall back to this node's
-    own default, never to the request.
-    """
-    coord = _coordinator(configured_effort="ultra-deep")
-
-    assert coord._effort_for_peer("peer", "max", "qwen") is None
-
-
-def test_xhigh_configured_still_caps_because_the_scale_folds_it():
-    coord = _coordinator(configured_effort="xhigh")
-
-    assert coord._effort_for_peer("peer", "max", "qwen") == "high"
-    assert coord._effort_for_peer("peer", "low", "qwen") == "low"
 
 
 # --- the row the guest chooses on names the rung the door serves -------------

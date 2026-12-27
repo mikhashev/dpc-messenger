@@ -474,20 +474,20 @@ async def test_a_holder_hashes_an_unchanged_file_once_and_a_changed_one_again(tm
     held.write_bytes(data)
     att = _att("report.bin", data, held)
 
-    assert await requests._bytes_are_the_records(att, held)
-    assert await requests._bytes_are_the_records(att, held)
+    assert await requests._bytes_are_the_records(att, held, GROUP)
+    assert await requests._bytes_are_the_records(att, held, GROUP)
     assert hashed == ["report.bin"], "two requests for an unchanged file hash it once"
 
     # The same size, another mtime: read again, and found not to be the record's.
     held.write_bytes(b"other bytes of the very same len")
     st = held.stat()
     os.utime(held, ns=(st.st_atime_ns, st.st_mtime_ns + 2_000_000_000))
-    assert not await requests._bytes_are_the_records(att, held)
+    assert not await requests._bytes_are_the_records(att, held, GROUP)
     assert hashed == ["report.bin", "report.bin"], "a changed file is hashed again"
 
     # Another size: read again too.
     held.write_bytes(data + b"!")
-    assert not await requests._bytes_are_the_records(att, held)
+    assert not await requests._bytes_are_the_records(att, held, GROUP)
     assert len(hashed) == 3
 
 
@@ -503,6 +503,6 @@ async def test_the_hash_cache_is_bounded(tmp_path, monkeypatch):
         data = f"file {i}".encode()
         path = tmp_path / f"f{i}.bin"
         path.write_bytes(data)
-        assert await requests._bytes_are_the_records(_att(path.name, data, path), path)
+        assert await requests._bytes_are_the_records(_att(path.name, data, path), path, GROUP)
     assert len(requests._hashes) == 3
     assert [Path(k[0]).name for k in requests._hashes] == ["f2.bin", "f3.bin", "f4.bin"]

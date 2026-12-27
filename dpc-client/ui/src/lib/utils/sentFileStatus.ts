@@ -19,6 +19,7 @@ function reasonText(row: SentFileStatus): string {
         case 'user_cancelled': return 'cancelled';
         case 'peer_disconnected': return 'the connection was lost';
         case 'offline': return 'was not connected';
+        case 'not_a_member': return 'not a member of the group any more';
         case 'node_stopped': return 'this app stopped before it was delivered';
         case 'max_concurrent_transfers': return 'no upload slot became free';
         case 'send_error': return 'sending failed';

@@ -586,7 +586,7 @@ named its rungs — the same `declared_reasoning_words` that puts
 the shared scale stands in only for an alias that named none. On the peer route
 the menu row's `reasoning_words` bound the request the same way when the row
 carries them, and where it does not the word travels and the host caps it
-(`_effort_for_peer`, unchanged: the host's own settings remain the guest's,
+(no cap since the D4 amendment of 2026-12-26; `_effort_for_peer`, unchanged: the host's own settings remain the guest's,
 the effort excepted — Mike's call, 2026-09-14). The local usage row's
 `served_effort` names the rung the call ran on, not the word that asked for it,
 and where nothing was asked it names what the alias runs at by itself — its
@@ -795,6 +795,16 @@ call». What was wrong before: the doors derived the word from the alias's
 configured `reasoning_effort`, a key six of the ten classes never read, so a
 billed row could name a rung the engine was never asked for
 ([[SERVED-EFFORT-REPORTS-THE-OWNERS-INTENT-ON-AN-ALIAS-WHOSE-PROVIDER-NEVER-READS-IT]]).*
+
+*(**Amendment, 2026-12-26 — a guest gets the reasoning effort it asks for; the
+host has no cap on it.** The code read the alias's `reasoning_effort` as a cap, so
+an alias set to `low` for its owner held every guest at `low`. That key is the
+level a call runs at when nobody asks for one, and nothing more. This replaces
+"bounded by the host's cap" wherever this document says it of the effort. What a
+guest may spend is bounded where it already was: the serving lists, and the daily
+quotas of a vendor alias. A word the alias has no rung for is still refused by
+name, and `served_effort` still tells the guest what ran. The wire does not
+change. Mike's call, 2026-12-26.)*
 
 *(**Amendment, 2026-09-28 — the host's own cost carries its own currency, the
 provider's report wins by its presence, and the burn series stops asserting a
@@ -1693,7 +1703,7 @@ together with M6's table above and D2's proof gate:
    stop sequences) and the output ceiling are the host's configuration on this node,
    not a per-guest choice — the wire carries no `max_tokens` at all. The one
    exception is reasoning effort, the caller's own preference, bounded by the host's
-   cap (`_effort_for_peer`; D4's 2026-09-14 amendment above already put this in
+   cap (no cap since the D4 amendment of 2026-12-26; `_effort_for_peer`; D4's 2026-09-14 amendment above already put this in
    words: "the host's own settings remain the guest's, the effort excepted"). A
    guest's protection against an unbounded reply is the declared tariff and the
    host's own ceiling, not a number the guest sends.

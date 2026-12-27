@@ -35,6 +35,7 @@ logger = logging.getLogger(__name__)
 _BACKEND_OWNED_PROFILE_KEYS = frozenset()
 
 from .__version__ import __version__
+from .running_code import code_line, running_code
 from .firewall import (
     KNOWLEDGE_EXTRACTION_KEY, NODE_ID_RE, VENDOR_PROVIDER_TYPES, ContextFirewall, get_own_node_group,
     is_blocked_by,
@@ -68,7 +69,7 @@ from .providers.base import (
     declared_reasoning_words,
     effective_reasoning_default,
 )
-from .local_api import ENV_VAR_NAME_RE as _ENV_VAR_NAME, LocalApiServer, sends_own_response, slow_command
+from .local_api import ENV_VAR_NAME_RE as _ENV_VAR_NAME, LocalApiServer, in_chat_order, sends_own_response, slow_command
 from .file_server import FileServer
 from .card_lease_commands import CardLeaseCommandsMixin
 from .process_commands import ProcessCommandsMixin
@@ -80,6 +81,7 @@ from .music.commands import (
 from .music.qc_commands import MusicQcCommandsMixin
 from .gateway import (
     GATEWAY_HOST,
+    local_engine_state,
     GATEWAY_KEY_NAME,
     Gateway,
     GatewayConfigError,
@@ -576,6 +578,8 @@ HOSTNAME_LOOKUP_DEADLINE_S = 3.0
 #: On waiting and not on work: a description running on the card is not cut, and neither is a
 #: start past the claim (ADR-044, the card queue). `swap_wait_s` still wins where it is less.
 GROUP_IMAGE_CARD_WAIT_S = 30
+# How often the states of lent engines are read for the peers that see them.
+ENGINE_STATE_POLL_S = 2.0
 #: The most attachments one chat message carries (group, one-to-one, agent and AI chats).
 MAX_MULTI_ATTACHMENTS = 10
 
@@ -762,6 +766,12 @@ def _only_remembered_targets_changed(before: Dict[str, Any], after: Dict[str, An
     return before != after and rest(before) == rest(after)
 
 
+def chat_window_shows(mime_type: str) -> bool:
+    """Whether the chat plays or previews a file of this type in the message itself. The
+    window may read only `~/.dpc` (`assetProtocol.scope`), so such a file is kept there."""
+    return mime_type.startswith(("audio/", "image/"))
+
+
 def keep_copy_under_a_free_name(source: Path, directory: Path, name: str) -> Path:
     """Copy `source` into `directory` as `name`, or as `<stem>_N<suffix>` when taken.
 
@@ -837,10 +847,15 @@ def file_transfer_cap_mb(rules: Any, default_mb: Optional[float] = None) -> floa
 
 
 def file_transfer_cap_refusal(size_bytes: int, max_file_mb: float) -> Optional[str]:
-    """The refusal of a file over `max_file_mb` (`file_transfer_cap_mb`), or None."""
+    """The refusal of a file over `max_file_mb` (`file_transfer_cap_mb`), or None.
+
+    It says "send limit" and where the field is: the node, group and direct-connection
+    entries hold a key of the same name, and that one bounds what is received."""
     size_mb = size_bytes / (1024 * 1024)
     if size_mb > max_file_mb:
-        return f"File too large ({size_mb:.2f} MB > {max_file_mb:g} MB limit, file_transfer.max_size_mb)"
+        return (f"File too large ({size_mb:.2f} MB > {max_file_mb:.10g} MB send limit; change it in "
+                "Firewall → File Transfer → Files You Send, or as the top-level "
+                "file_transfer.max_size_mb of privacy_rules.json)")
     return None
 # The fallback for `voice_messages.max_duration_seconds` when it is not a finite positive number.
 AGENT_CHAT_VOICE_DEFAULT_MAX_SECONDS = 300.0
@@ -932,6 +947,20 @@ _AUDIO_MIME_BY_SUFFIX = {
     ".ogg": "audio/ogg", ".oga": "audio/ogg", ".opus": "audio/opus",
     ".m4a": "audio/mp4", ".aac": "audio/aac",
 }
+
+
+def _mime_type_of(path: Path) -> str:
+    """The MIME type of a file sent to a person, by its name.
+
+    `mimetypes` names no `.webp` on some machines (Python 3.12 on Windows is one), and
+    the chat window shows a picture or a player only for a type it is told.
+    """
+    import mimetypes
+
+    return (mimetypes.guess_type(str(path))[0]
+            or _AUDIO_MIME_BY_SUFFIX.get(path.suffix.lower())
+            or {".webp": "image/webp", ".avif": "image/avif"}.get(path.suffix.lower())
+            or "application/octet-stream")
 
 
 def file_sha256(path: Path) -> str:
@@ -2180,6 +2209,8 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             return
 
         logger.info("D-PC Messenger v%s initializing...", __version__)
+        # Read now, before a `git pull` under the running process can change the answer.
+        logger.info("This node runs %s", code_line(await asyncio.to_thread(running_code)))
 
         self._shutdown_event = asyncio.Event()
 
@@ -2432,6 +2463,10 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         browser_cleanup_task = asyncio.create_task(self._browser_idle_cleanup_loop())
         browser_cleanup_task.set_name("browser_idle_cleanup")
         self._background_tasks.add(browser_cleanup_task)
+
+        engine_state_task = asyncio.create_task(self._tell_peers_engine_states())
+        engine_state_task.set_name("engine_states_to_peers")
+        self._background_tasks.add(engine_state_task)
 
         self._is_running = True
         logger.info("D-PC Core Service started")
@@ -3077,6 +3112,10 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
 
         self._settle_reconnects_for_connected_peers()
 
+        file_transfers = getattr(self, "file_transfer_manager", None)
+        if file_transfers is not None:
+            file_transfers.peers_changed(getattr(self, "_user_disconnected_peers", ()))
+
         # First, the removals a returning node missed while offline.
         await self._deliver_removals_owed()
 
@@ -3243,7 +3282,8 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
     async def _handle_peer_disconnected(self, peer_id: str):
         """
         Callback triggered when a peer disconnects (intentionally or connection lost).
-        Cleans up all active file transfers with the disconnected peer.
+        Ends its file transfers; after a lost connection those under way are kept
+        for its return (`FileTransferManager.keep_for_reconnect`).
         """
         logger.info(f"Handling peer disconnection cleanup for {peer_id}")
 
@@ -3252,11 +3292,15 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         if relay_manager:
             relay_manager.forget_peer(peer_id)
 
-        # Find all active transfers with this peer
+        kept = set()
+        if peer_id not in getattr(self, "_user_disconnected_peers", ()):
+            kept = self.file_transfer_manager.keep_for_reconnect(peer_id)
+
+        # Find all other transfers with this peer
         transfers_to_cancel = [
             (transfer_id, transfer)
             for transfer_id, transfer in self.file_transfer_manager.active_transfers.items()
-            if transfer.node_id == peer_id
+            if transfer.node_id == peer_id and transfer_id not in kept
         ]
 
         # An answer given for files still to come was given on this connection.
@@ -3701,6 +3745,8 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                 # the connections that exist; the field says so rather than
                 # leaving each reader to infer it from the list it came in.
                 "is_connected": True,
+                # What the peer says it runs: `version`, `commit`, `modified`; {} when not stated.
+                "stated_code": getattr(peer_conn, "stated_code", None) or {},
             }
             peer_info.append(peer_data)
 
@@ -3771,6 +3817,10 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
 
         status_result = {
             "node_id": self.p2p_manager.node_id,
+            # The version that runs, which an update on disk does not change.
+            "version": __version__,
+            # Absent when this is not a git checkout.
+            **{k: v for k, v in running_code().items() if k != "version"},
             "hub_status": "Connected" if hub_connected else "Disconnected",
             "p2p_peers": list(self.p2p_manager.peers.keys()),
             "peer_info": peer_info,
@@ -4229,7 +4279,10 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         `type` (Mike's call, 2026-09-28). Present if and only if the alias is
         on a serving list: a transcription alias listed in
         `compute.serving_local` therefore carries `self_hosted`, and one on
-        neither list carries nothing. The host's word, not the type's: an
+        neither list carries nothing. `engine_state` is the state of the engine
+        this node runs behind the alias, absent for an alias it runs none for;
+        `_tell_peers_engine_states` sends the menu again when it changes.
+        The host's word, not the type's: an
         `openai_compatible` alias may be a vendor or a server on the host's
         own card, and only the host knows which list it filed it under.
         """
@@ -4263,6 +4316,9 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         settings = menu_settings_row(provider)
         if settings:
             info["settings"] = settings
+        state = local_engine_state(provider)
+        if state is not None:
+            info["engine_state"] = state
 
         return info
 
@@ -5574,6 +5630,8 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             logger.error("Error in AI-assisted instruction creation (remote): %s", e, exc_info=True)
             return {"status": "error", "message": str(e)}
 
+    @slow_command
+    @in_chat_order
     async def send_p2p_image(self, node_id: str, image_base64: str, filename: str = None, text: str = "") -> dict:
         """
         Send screenshot/image to peer via file transfer with inline preview support.
@@ -5716,6 +5774,8 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             "mime_type": mime_type
         }
 
+    @slow_command
+    @in_chat_order
     async def send_voice_message(
         self,
         node_id: str,
@@ -8199,6 +8259,14 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         """Delegated to FeatureSettingsService."""
         return await self.feature_settings_service.save_history_sync_config(config)
 
+    async def get_node_config(self) -> dict:
+        """Delegated to FeatureSettingsService."""
+        return await self.feature_settings_service.get_node_config()
+
+    async def save_node_config(self, config: dict) -> dict:
+        """Delegated to FeatureSettingsService."""
+        return await self.feature_settings_service.save_node_config(config)
+
     async def get_hf_config(self) -> dict:
         """Delegated to FeatureSettingsService."""
         return await self.feature_settings_service.get_hf_config()
@@ -8246,11 +8314,47 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         comment: str = None,
         entries: list = None,
         summary: str = None,
+        group_id: str = None,
+        from_bridge: bool = False,
     ) -> Dict[str, Any]:
-        """Delegated to KnowledgeService."""
+        """Delegated to KnowledgeService. `from_bridge` is set by the local API, never by the
+        client: the group bridge votes only on an agent node, only in the group it names, and
+        never with an edit of the text."""
+        if from_bridge:
+            refused = self._bridge_vote_refusal(group_id)
+            if refused is None:
+                refused = self.knowledge_service.bridge_vote_refusal(
+                    proposal_id, group_id, edited=entries is not None or summary is not None)
+            if refused is not None:
+                return refused
         return await self.knowledge_service.vote_knowledge_commit(
             proposal_id, vote, comment, entries=entries, summary=summary
         )
+
+    async def get_open_proposals(self, group_id: str, from_bridge: bool = False) -> Dict[str, Any]:
+        """The knowledge proposals of a group still being voted on, with their text, the votes
+        so far and the seconds left. The group bridge gets them only on an agent node."""
+        if from_bridge:
+            refused = self._bridge_vote_refusal(group_id)
+            if refused is not None:
+                return refused
+        if self.group_manager.get_group(group_id) is None:
+            return {"status": "error", "message": f"This node has no group {group_id}"}
+        return {"status": "success", "group_id": group_id,
+                "proposals": self.knowledge_service.open_proposals(group_id)}
+
+    def _bridge_vote_refusal(self, group_id: Any) -> Optional[Dict[str, Any]]:
+        """Why the group bridge may not see or answer a vote here, or None."""
+        if not self.settings.is_agent_node():
+            return {
+                "status": "error",
+                "reason": "not_an_agent_node",
+                "message": ("this node is a person's: its votes are cast in the window. An agent votes "
+                            "only on a node its owner marked with [node] agent_node and owner_node_id"),
+            }
+        if not isinstance(group_id, str) or not group_id.startswith("group-"):
+            return {"status": "error", "message": "the group bridge votes only in a group it names"}
+        return None
 
     async def _broadcast_to_peers(self, message: Dict[str, Any]) -> None:
         """Broadcast message to all connected peers.
@@ -8267,15 +8371,17 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         """Forget a refusal — the same peer has just synced us a roster we are in."""
         self._group_access_denied.discard((peer_id, group_id))
 
-    async def _broadcast_to_group(self, group_id: str, message: Dict[str, Any]) -> None:
+    async def _broadcast_to_group(self, group_id: str, message: Dict[str, Any]) -> Dict[str, List[str]]:
         """Broadcast message to all connected members of a group (except self).
 
-        Used for group chat fan-out messaging.
+        Used for group chat fan-out messaging. Answers which members it was sent to, which are
+        not connected and which send failed; a sent frame is not yet a read one.
         """
+        reached: Dict[str, List[str]] = {"sent": [], "not_connected": [], "failed": []}
         group = self.group_manager.get_group(group_id)
         if not group:
             logger.warning("Cannot broadcast: group %s not found", group_id)
-            return
+            return reached
 
         for node_id in group.members:
             if node_id == self.p2p_manager.node_id:
@@ -8283,14 +8389,20 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             if node_id in self.p2p_manager.peers:
                 try:
                     await self.p2p_manager.send_message_to_peer(node_id, message)
+                    reached["sent"].append(node_id)
                 except Exception as e:
+                    reached["failed"].append(node_id)
                     logger.error("Failed to send group message to %s: %s", node_id[:20], e)
+            else:
+                reached["not_connected"].append(node_id)
+        return reached
 
     def _get_or_create_conversation_monitor(self, conversation_id: str, instruction_set_name: str = None) -> ConversationMonitor:
         """Delegated to KnowledgeService."""
         return self.knowledge_service._get_or_create_conversation_monitor(conversation_id, instruction_set_name)
 
     @slow_command
+    @in_chat_order(holds_later=False)
     async def end_conversation_session(
         self,
         conversation_id: str,
@@ -8660,6 +8772,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             "store_error": rejected_records.last_failure(),
         }
 
+    @in_chat_order
     async def propose_new_session(self, conversation_id: str) -> Dict[str, Any]:
         """Propose a new session to connected peers (mutual approval flow).
 
@@ -8864,6 +8977,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         """Delegated to KnowledgeService."""
         return await self.knowledge_service.set_conversation_persist_history(conversation_id, persist)
 
+    @in_chat_order
     async def delete_conversation(self, conversation_id: str) -> Dict[str, Any]:
         """Delegated to KnowledgeService."""
         return await self.knowledge_service.delete_conversation(conversation_id)
@@ -9111,6 +9225,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             groups.append(record)
         return {"status": "success", "groups": groups}
 
+    @in_chat_order
     async def set_group_agents(self, group_id: str, agent_ids: list = None) -> Dict[str, Any]:
         """Set which agents from this node participate in a group.
 
@@ -9281,6 +9396,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             fields["tool_calls_digest"] = digest
         return fields
 
+    @in_chat_order
     async def send_group_message(self, group_id: str, text: str,
                                  reply_to_message_id: Optional[str] = None) -> Dict[str, Any]:
         """Send a text message to all group members.
@@ -9902,6 +10018,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                 f"only under an external-agent tag this node registered in Group Settings; "
                 f"'{agent_name}' is not one (registered: {', '.join(sorted(tags)) or 'none'})"}
 
+    @in_chat_order
     async def send_group_agent_message(
         self, group_id: str, agent_name: str, text: str,
         tool_calls: Optional[list] = None,
@@ -10223,6 +10340,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                     len(to_delete), group_id, agent_sender_name)
         return len(to_delete)
 
+    @in_chat_order
     async def add_group_member(self, group_id: str, node_id: str) -> Dict[str, Any]:
         """Add a member to a group and notify all members.
 
@@ -10280,6 +10398,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             logger.error("Error adding group member: %s", e, exc_info=True)
             return {"status": "error", "message": str(e)}
 
+    @in_chat_order
     async def remove_group_member(self, group_id: str, node_id: str) -> Dict[str, Any]:
         """Remove a member from a group and notify all members.
 
@@ -10494,6 +10613,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         await self.local_api.broadcast_event("group_updated", {"group_id": group_id, **result})
         return {"status": "success", **result}
 
+    @in_chat_order
     async def leave_group(self, group_id: str) -> Dict[str, Any]:
         """Leave a group and notify remaining members."""
         try:
@@ -10524,6 +10644,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             logger.error("Error leaving group: %s", e, exc_info=True)
             return {"status": "error", "message": str(e)}
 
+    @in_chat_order
     async def delete_group(self, group_id: str) -> Dict[str, Any]:
         """Delete a group (creator-only) and notify all members."""
         try:
@@ -10574,6 +10695,8 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                          message_id, conversation_id, e, exc_info=True)
             return {"status": "error", "message": str(e)}
 
+    @slow_command
+    @in_chat_order
     async def send_group_file(
         self, group_id: str, file_path: str, file_size_bytes: int = None, text: str = ""
     ) -> Dict[str, Any]:
@@ -10645,7 +10768,6 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             for connected members the offer failed for. An offer is not a delivery:
             a member has the file when its FILE_COMPLETE arrives.
         """
-        import mimetypes
 
         try:
             group = self.group_manager.get_group(group_id)
@@ -10701,7 +10823,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                 size_bytes = local_path.stat().st_size
                 size_mb = round(size_bytes / (1024 * 1024), 2)
                 # The same guess send_file makes for the offer (_detect_mime_type).
-                mime_type = mimetypes.guess_type(str(local_path))[0] or "application/octet-stream"
+                mime_type = _mime_type_of(local_path)
                 # No hash yet: hashing a large file is a pass of its own and the
                 # record is written first. The hash is noted on it after the
                 # fan-out (note_record_hash), from the fan-out's own pass, or from
@@ -10788,7 +10910,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             # The description's own chunk size, by the file's size alone (ADR-047 phase 1)
             slice_size = description_chunk_size(size_bytes)
 
-            for node_id in group.members:
+            for node_id in list(group.members):
                 if node_id == self.p2p_manager.node_id:
                     continue
                 if node_id not in connected_peers:
@@ -10811,6 +10933,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                             chunk_size=slice_size, hash=fingerprint[0],
                             chunks_hash=fingerprint[2], filename=final_filename,
                             mime_type=mime_type) or None
+                    attachment_offers.require_member(self, group_id, node_id)
                     tid = await self.file_transfer_manager.send_file(
                         node_id=node_id,
                         file_path=local_path,
@@ -10884,8 +11007,8 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             logger.error("Error sending group file: %s", e, exc_info=True)
             return {"status": "error", "message": str(e)}
 
-    # Not @slow_command on purpose: with 'Describe for agents' it waits on a vision
-    # model, and a text sent after the image must not land before it in the group.
+    @slow_command
+    @in_chat_order
     async def send_group_image(
         self, group_id: str, image_base64: str, filename: str = None, text: str = "",
         describe_for_agents: bool = False,
@@ -11089,7 +11212,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             # Held for the whole fan-out: a member that completes while the next
             # is being offered must not delete a file that is not kept yet.
             with self.file_transfer_manager.using_file(file_path):
-                for node_id in group.members:
+                for node_id in list(group.members):
                     if node_id == self.p2p_manager.node_id:
                         continue
                     if node_id not in connected_peers:
@@ -11122,6 +11245,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                                     filename=file_path.name, vision_result=vl_description)
                                 if signed_vl:
                                     image_metadata["vision_signed"] = signed_vl
+                        attachment_offers.require_member(self, group_id, node_id)
                         tid = await self.file_transfer_manager.send_file(
                             node_id=node_id,
                             file_path=file_path,
@@ -11299,6 +11423,8 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             "file_hash": file_hash,
         }
 
+    @slow_command
+    @in_chat_order
     async def send_group_attachments(
         self,
         group_id: str,
@@ -11308,7 +11434,6 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
     ) -> Dict[str, Any]:
         """Send an ordered batch of images and/or files into a group as ONE message."""
         import base64 as b64
-        import mimetypes
         from PIL import Image
 
         if not isinstance(attachments, list) or not attachments:
@@ -11358,7 +11483,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                     final_filename = local_path.name
                     size_bytes = local_path.stat().st_size
                     size_mb = round(size_bytes / (1024 * 1024), 2)
-                    mime_type = mimetypes.guess_type(str(local_path))[0] or "application/octet-stream"
+                    mime_type = _mime_type_of(local_path)
                     att = {
                         "type": "file",
                         "filename": final_filename,
@@ -11523,6 +11648,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                                         filename=fp.name, vision_result=prep["vision_result"])
                                     if signed_vl:
                                         image_metadata["vision_signed"] = signed_vl
+                            attachment_offers.require_member(self, group_id, node_id)
                             offer = {
                                 "node_id": node_id,
                                 "file_path": fp,
@@ -11610,6 +11736,8 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             logger.error("Error sending group attachments: %s", e, exc_info=True)
             return {"status": "error", "message": str(e)}
 
+    @slow_command
+    @in_chat_order
     async def send_p2p_attachments(
         self,
         node_id: str,
@@ -11617,7 +11745,6 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         text: str = "",
     ) -> Dict[str, Any]:
         """Send an ordered batch of images and/or files to one peer as ONE local-first message."""
-        import mimetypes
         if not isinstance(attachments, list) or not attachments:
             return {"status": "error", "message": "Provide at least one attachment"}
         if len(attachments) > MAX_MULTI_ATTACHMENTS:
@@ -11656,10 +11783,16 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                     cap_err = file_transfer_cap_refusal(src.stat().st_size, file_cap_mb)
                     if cap_err:
                         raise ValueError(cap_err)
-                    local_path = await asyncio.to_thread(keep_copy_under_a_free_name, src, peer_files_dir, src.name)
-                    created_paths.append(local_path)
+                    mime_type = _mime_type_of(src)
+                    # Sent from where it lies: a copy of a large file holds the send for
+                    # minutes and takes its size twice (Mike's call, 2026-12-13). The
+                    # person's own file, so never in `created_paths`.
+                    local_path = src.absolute()
+                    if chat_window_shows(mime_type):
+                        local_path = await asyncio.to_thread(
+                            keep_copy_under_a_free_name, src, peer_files_dir, src.name)
+                        created_paths.append(local_path)
                     size_bytes = local_path.stat().st_size
-                    mime_type = mimetypes.guess_type(str(local_path))[0] or "application/octet-stream"
                     prepared.append({
                         "kind": "file",
                         "attachment": {
@@ -11701,6 +11834,9 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             )
             created_paths.clear()
             note_recorded(self.file_transfer_manager, node_id, bundle_msg_id, built_attachments)
+            for idx, prep in enumerate(prepared):
+                attachment_offers.note_sent_from(
+                    self.file_transfer_manager, node_id, bundle_msg_id, idx, prep["file_path"])
             if monitor.save_history() is False:
                 logger.warning("P2P bundle %s recorded for %s but history save returned False", bundle_msg_id, node_id)
             msg_index = monitor.get_last_msg_index()
@@ -11806,6 +11942,8 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         desc = meta.get("response", "") if isinstance(meta, dict) else str(meta)
         return (desc or "").strip()[:MAX_VL_DESCRIPTION_CHARS]
 
+    @slow_command
+    @in_chat_order
     async def send_group_voice_message(
         self, group_id: str, audio_base64: str, duration_seconds: float, mime_type: str = "audio/webm"
     ) -> Dict[str, Any]:
@@ -11934,13 +12072,14 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             transfer_ids = []
             not_offered = NotOfferedReport(self.file_transfer_manager.peer_label)
 
-            for node_id in group.members:
+            for node_id in list(group.members):
                 if node_id == self.p2p_manager.node_id:
                     continue
                 if node_id not in connected_peers:
                     continue
 
                 try:
+                    attachment_offers.require_member(self, group_id, node_id)
                     tid = await self.file_transfer_manager.send_file(
                         node_id=node_id,
                         file_path=file_path,
@@ -11972,6 +12111,8 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
 
     # Telegram Bot Integration Commands (v0.14.0+)
 
+    @slow_command
+    @in_chat_order
     async def send_to_telegram(
         self,
         conversation_id: str,
@@ -12315,6 +12456,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         self._reconnect_slow_phase.discard(node_id)
         await self.p2p_coordinator.disconnect(node_id)
 
+    @in_chat_order
     async def send_p2p_message(self, target_node_id: str, text: str, reply_to_message_id: Optional[str] = None):
         """Send a text message to a connected peer.
 
@@ -12376,6 +12518,8 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         line = await self.agent_status.set(agent_id, agent_name, conversation_id, text)
         return {"status": "success", "text": line}
 
+    @slow_command
+    @in_chat_order
     async def send_file(self, node_id: str, file_path: str, file_size_bytes: int = None, text: str = ""):
         """Delegated to P2PCoordinator. `text`: what the person wrote with the file, one message with it.
 
@@ -12921,6 +13065,16 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         asks for them, since each was announced once."""
         return {"status": "success", "offers": self.file_transfer_manager.open_file_offers()}
 
+    async def get_file_transfer(self, transfer_id: str) -> Dict[str, Any]:
+        """What a file transfer is doing or how it ended, by its id. The ends are kept in
+        memory: after a restart an old id is unknown."""
+        transfer = self.file_transfer_manager.file_transfer_state(transfer_id)
+        if transfer is None:
+            return {"status": "error", "reason": "unknown_transfer",
+                    "message": f"No transfer {transfer_id} since this node started."}
+        return {"status": "success", "transfer": transfer}
+
+    @in_chat_order
     async def send_attachments_again(self, conversation_id: str, message_id: str,
                                      attachment_indexes: List[int] = None) -> Dict[str, Any]:
         """Offer again the files of this node's message that were not delivered."""
@@ -13065,10 +13219,36 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         """Delegated to KnowledgeService."""
         await self.knowledge_service._broadcast_context_updated_to_peers(context_hash)
 
-    async def _notify_peers_of_provider_changes(self):
+    def _served_engine_states(self) -> Dict[str, str]:
+        """alias -> state of every engine of this node whose alias it lends."""
+        providers = getattr(self.llm_manager, "providers", None) or {}
+        served = getattr(self.firewall, "compute_serving_local", None) or ()
+        states = {alias: local_engine_state(providers.get(alias)) for alias in served}
+        return {alias: state for alias, state in states.items() if state is not None}
+
+    async def _tell_peers_engine_states(self) -> None:
+        """Send the menu again to the peers that see an engine whose state has changed.
+
+        Read on a clock: an engine changes state in many places, and one that dies does so in
+        none of them.
+        """
+        told = self._served_engine_states()
+        while not self._shutdown_event.is_set():
+            await asyncio.sleep(ENGINE_STATE_POLL_S)
+            try:
+                now = self._served_engine_states()
+                changed = {alias for alias in told.keys() | now.keys() if told.get(alias) != now.get(alias)}
+                if changed:
+                    await self._notify_peers_of_provider_changes(only_aliases=changed)
+                told = now  # only now: a send that raised is tried again
+            except Exception as e:  # noqa: BLE001 - one bad read must not end the loop
+                logger.warning("Could not tell peers the engine states: %s", e)
+
+    async def _notify_peers_of_provider_changes(self, only_aliases: Optional[Set[str]] = None):
         """
         Notify all connected peers of provider changes (e.g., after firewall settings change).
         Sends updated PROVIDERS_RESPONSE to each peer so they can update their cached providers list.
+        With `only_aliases`, only to the peers whose list holds one of them.
         """
         from dpc_protocol.protocol import create_providers_response
 
@@ -13083,6 +13263,8 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             logger.debug("Processing notification for %s", peer_id)
             try:
                 rows, reason = self.menu_for_peer(peer_id)
+                if only_aliases is not None and not any(row["alias"] in only_aliases for row in rows):
+                    continue
                 if not rows and reason:
                     logger.info("Notifying %s with an empty menu: %s", peer_id[:20], reason)
                 response = create_providers_response(rows)

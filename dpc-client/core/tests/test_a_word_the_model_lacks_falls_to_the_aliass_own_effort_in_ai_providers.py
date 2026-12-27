@@ -13,7 +13,7 @@ import pytest
 
 from dpc_client_core.providers.llamacpp_server_provider import LlamaServerProvider
 
-from tests.test_an_effort_nobody_chose_is_never_sent_and_a_peers_cap_ranks_by_depth import (
+from tests.test_an_effort_nobody_chose_is_never_sent import (
     QWEN4, _clean_registry, _strata,  # noqa: F401 - the fixture is autouse
 )
 

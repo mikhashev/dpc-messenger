@@ -8,6 +8,7 @@
   import type { CachedPeerRow } from '$lib/utils/cachedPeers';
   import AgentPermissionsPanel from './AgentPermissionsPanel.svelte';
   import InferenceSharingEditor from './InferenceSharingEditor.svelte';
+  import AgentNodeSettings from '$lib/panels/AgentNodeSettings.svelte';
   import type { ComputeRules } from './inferenceSharing';
   import {
     MUSIC_STEP_CHOICES,
@@ -21,7 +22,7 @@
   import type { MusicCapabilities } from '$lib/utils/musicCreate';
   import { confirmAsync } from '$lib/utils/dialog';
   import { logAction } from '$lib/utils/actionLog';
-  import { PROVED_CONNECTION_ALLOW_VALUES, provedConnectionEntry, setProvedConnectionRule } from '$lib/fileTransferPermission';
+  import { PROVED_CONNECTION_ALLOW_VALUES, SEND_LIMIT_DEFAULT_MB, provedConnectionEntry, sendLimitMb, setProvedConnectionRule, setSendLimitMb } from '$lib/fileTransferPermission';
   import { rememberedEntryLine, withCurrentRemembered, type RememberedEntry } from '$lib/extractionConsent';
   import {
     NODE_OWN_NODE_GROUP_HINT,
@@ -117,6 +118,7 @@
     }>;
     file_transfer?: {
       _comment?: string;
+      max_size_mb?: number; // what this node sends; the entries below bound what it receives
       proved_connection?: Record<string, any>;
       groups?: Record<string, any>;
       nodes?: Record<string, any>;
@@ -550,6 +552,7 @@
   $: displayRules = editMode && editedRules ? editedRules : rules;
   // File Transfer tab: the direct-connection entry, or the default while the file has none
   $: proved = provedConnectionEntry(displayRules);
+  $: sendLimit = sendLimitMb(displayRules);
 
   // Helper functions for editing
   function addNodeGroup() {
@@ -1172,6 +1175,11 @@
 
   function setProvedRule(key: string, value: any) {
     setProvedConnectionRule(editedRules, key, value);
+    editedRules = editedRules;  // Trigger Svelte reactivity
+  }
+
+  function setSendLimit(typed: string) {
+    setSendLimitMb(editedRules, typed);
     editedRules = editedRules;  // Trigger Svelte reactivity
   }
 
@@ -2146,7 +2154,31 @@
         {:else if selectedTab === 'file-transfer'}
           <div class="section">
             <h3>File Transfer Permissions</h3>
-            <p class="help-text">Control who can send/receive files with you and set size/type limits.</p>
+            <p class="help-text">Set how large a file you may send, and who may send files to you, of what size and type.</p>
+
+            <h4>Files You Send</h4>
+            <p class="help-text-small">
+              The largest file this node sends, to a person or to a group. The other side holds it to its own limit as well. With no value here it is {SEND_LIMIT_DEFAULT_MB} MB, and 100 MB for a voice message to a person, a file you attach in an agent's chat and a file an agent posts; a value set here applies to them too.
+            </p>
+            <div class="peer-card">
+              <div class="subsection">
+                <div class="setting-item">
+                  <span><strong>Max Size to Send (MB):</strong></span>
+                  {#if editMode && editedRules}
+                    <input
+                      type="number"
+                      min="1"
+                      aria-label="Max size to send, MB"
+                      value={editedRules.file_transfer?.max_size_mb ?? ''}
+                      on:input={(e) => setSendLimit(e.currentTarget.value)}
+                      placeholder={`${SEND_LIMIT_DEFAULT_MB} (default)`}
+                    />
+                  {:else}
+                    <span class="value">{sendLimit.mb} MB{sendLimit.isDefault ? ' (default)' : ''}</span>
+                  {/if}
+                </div>
+              </div>
+            </div>
 
             <!-- Peers on a direct connection: decides after node and group entries -->
             <h4>Peers on a Direct Connection</h4>
@@ -2171,7 +2203,7 @@
                   {/if}
                 </div>
                 <div class="setting-item">
-                  <span><strong>Max File Size (MB):</strong></span>
+                  <span><strong>Max Size to Receive (MB):</strong></span>
                   {#if editMode && editedRules}
                     <input
                       type="number"
@@ -2247,7 +2279,7 @@
                           {/if}
                         </div>
                         <div class="setting-item">
-                          <span><strong>Max File Size (MB):</strong></span>
+                          <span><strong>Max Size to Receive (MB):</strong></span>
                           {#if editMode && editedRules?.file_transfer?.groups?.[groupName]}
                             <input
                               type="number"
@@ -2332,7 +2364,7 @@
                           {/if}
                         </div>
                         <div class="setting-item">
-                          <span><strong>Max File Size (MB):</strong></span>
+                          <span><strong>Max Size to Receive (MB):</strong></span>
                           {#if editMode && editedRules?.file_transfer?.nodes?.[nodeId]}
                             <input
                               type="number"
@@ -2385,7 +2417,7 @@
 
             {#if !editMode}
               <div class="info-box">
-                <strong>Info:</strong> File transfer permissions control who can send you files and what types/sizes are allowed. The first that names the sender decides: its node entry, then its first group with an entry, then the direct-connection entry (ask unless you change it); anyone else is asked on their first offer, and "Always allow" there adds a node entry. MIME type wildcards are supported (e.g., "image/*", "application/pdf"). Use Edit mode to modify permissions.
+                <strong>Info:</strong> Apart from Files You Send, these permissions control who can send you files and what types/sizes are allowed. The first that names the sender decides: its node entry, then its first group with an entry, then the direct-connection entry (ask unless you change it); anyone else is asked on their first offer, and "Always allow" there adds a node entry. MIME type wildcards are supported (e.g., "image/*", "application/pdf"). Use Edit mode to modify permissions.
               </div>
             {/if}
           </div>
@@ -2633,6 +2665,7 @@
                 <span style="color: var(--success-color, #4caf50); font-size: 0.85rem;">Saved</span>
               {/if}
             </div>
+            <AgentNodeSettings />
           </div>
 
           <div class="section">

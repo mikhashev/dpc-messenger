@@ -260,6 +260,7 @@ export interface FileTransfer {
     mime_type?: string;
     bytes_per_second?: number;     // From file_transfer_progress: speed over the last 5 s
     seconds_left?: number | null;  // From file_transfer_progress: null while the speed is not known
+    peer_disconnected?: boolean;   // From file_transfer_progress: kept until the peer comes back
     group_id?: string;             // A group file, either direction
     sender_name?: string;          // An incoming offer's name for node_id
     sender_node_id?: string;       // A group file's author as the offer claims it (unsigned); node_id is the hop
@@ -294,12 +295,18 @@ export interface PeerInfo {
     display_name?: string;
     connection_strategy?: string;
     is_connected: boolean;
+    /** What the peer says it runs; {} when it did not say. */
+    stated_code?: { version?: string; commit?: string; modified?: boolean };
 }
 
 export interface NodeStatus {
     node_id: string;
     display_name?: string;
     mode: 'online' | 'offline' | 'degraded';
+    version?: string;
+    /** The commit the backend was started from; absent outside a git checkout. */
+    commit?: string;
+    modified?: boolean;
     peer_info?: PeerInfo[];
     connected_peers?: string[];
     p2p_peers?: string[];      // Legacy: flat list of connected peer node_ids
@@ -510,6 +517,8 @@ export interface FileTransferProgressEvent {
     bytes_total?: number;
     bytes_per_second?: number;
     seconds_left?: number | null;
+    /** The connection is lost and the transfer waits for the peer. */
+    peer_disconnected?: boolean;
 }
 
 export interface FileTransferCompleteEvent {

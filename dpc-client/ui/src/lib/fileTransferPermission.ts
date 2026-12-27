@@ -21,6 +21,31 @@ export const PROVED_CONNECTION_DEFAULT: Readonly<Record<string, any>> = Object.f
     'file_transfer.allowed_mime_types': ['*'],
 });
 
+/** Mirrors service.py SENDER_FILE_DEFAULT_MAX_MB: the send limit while the rules name none. */
+export const SEND_LIMIT_DEFAULT_MB = 1000;
+
+/**
+ * The largest file this node sends, `file_transfer.max_size_mb` at the top level of the
+ * section. The entries below it hold a key of the same name for what is received.
+ * A value the backend would not take reads as the default, as it does there.
+ */
+export function sendLimitMb(rules: any): { mb: number; isDefault: boolean } {
+    const own = rules?.file_transfer?.max_size_mb;
+    if (typeof own === 'number' && Number.isFinite(own) && own > 0) return { mb: own, isDefault: false };
+    return { mb: SEND_LIMIT_DEFAULT_MB, isDefault: true };
+}
+
+/** Set the send limit from its field; an empty field removes the key, which means the default. */
+export function setSendLimitMb(rules: any, typed: string): void {
+    if (!rules) return;
+    if (typed.trim() === '') {
+        if (rules.file_transfer) delete rules.file_transfer.max_size_mb;
+        return;
+    }
+    if (!rules.file_transfer || typeof rules.file_transfer !== 'object') rules.file_transfer = { groups: {}, nodes: {} };
+    rules.file_transfer.max_size_mb = Number(typed);
+}
+
 export interface IncomingOffer {
     transfer_id?: string;
     node_id: string;

@@ -39,7 +39,7 @@ class FakeGLiNER:
         if self.predict_entered is not None:
             self.predict_entered.set()
         if self.pause_on_predict is not None:
-            self.pause_on_predict.wait(2.0)
+            self.pause_on_predict.wait(20.0)
         return [{"text": "Ada Lovelace", "label": "person", "score": 0.9}]
 
 
@@ -80,7 +80,7 @@ def _write_old_config(home, kg_section=None):
     (home / "config.ini").write_text("\n".join(lines), encoding="utf-8")
 
 
-def _wait_until(predicate, timeout_s=2.0):
+def _wait_until(predicate, timeout_s=20.0):
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
         if predicate():
@@ -153,7 +153,41 @@ class TestGlinerIdleUnloadSettings:
         assert Settings(tmp_path).get_gliner_idle_unload_s() == 300.0
 
 
-def test_idle_timer_unloads_gliner_and_notifies_card_then_reloads_on_use(fake_gliner, monkeypatch):
+class HeldTimer:
+    """`threading.Timer` that fires when the test says so, not while the machine pauses."""
+
+    made: list = []
+
+    def __init__(self, delay, function, args=()):
+        self.delay, self.function, self.args = delay, function, args
+        self.daemon = self.started = self.cancelled = False
+        HeldTimer.made.append(self)
+
+    def start(self):
+        self.started = True
+
+    def cancel(self):
+        self.cancelled = True
+
+    def fire(self):
+        self.function(*self.args)
+
+
+class _ThreadingWithHeldTimers:
+    Timer = HeldTimer
+
+    def __getattr__(self, name):
+        return getattr(threading, name)
+
+
+@pytest.fixture
+def held_timers(monkeypatch):
+    monkeypatch.setattr(HeldTimer, "made", [])
+    monkeypatch.setattr(kg, "threading", _ThreadingWithHeldTimers())
+    return HeldTimer.made
+
+
+def test_idle_timer_unloads_gliner_and_notifies_card_then_reloads_on_use(fake_gliner, held_timers):
     loads, freed = fake_gliner
     dropped = []
 
@@ -180,7 +214,9 @@ def test_idle_timer_unloads_gliner_and_notifies_card_then_reloads_on_use(fake_gl
     kg._GLINER_CARD = fake_card
     kg.schedule_gliner_idle_unload()
 
-    assert _wait_until(lambda: kg._GLINER_MODEL is None and freed != [], timeout_s=2.0)
+    assert held_timers[-1].started and held_timers[-1].delay == 0.05
+    held_timers[-1].fire()
+    assert kg._GLINER_MODEL is None and freed == [True]
     assert dropped == [True]
     assert kg.loaded_gliner_models() == []
 
@@ -191,7 +227,7 @@ def test_idle_timer_unloads_gliner_and_notifies_card_then_reloads_on_use(fake_gl
     assert kg._GLINER_CARD is fake_card
 
 
-def test_repeated_extractions_reset_timer_and_keep_gliner_warm(fake_gliner):
+def test_repeated_extractions_reset_timer_and_keep_gliner_warm(fake_gliner, held_timers):
     loads, _freed = fake_gliner
     kg.set_gliner_idle_unload_source(lambda: 0.5)
 
@@ -199,12 +235,16 @@ def test_repeated_extractions_reset_timer_and_keep_gliner_warm(fake_gliner):
     assert len(loads) == 1
 
     for _ in range(4):
-        time.sleep(0.05)
+        before = held_timers[-1]
         _extract("cpu", 1)
+        assert before.cancelled and held_timers[-1] is not before
+        before.fire()  # it was already firing when the call cancelled it
         assert kg._GLINER_MODEL is not None
         assert len(loads) == 1
 
-    assert _wait_until(lambda: kg._GLINER_MODEL is None, timeout_s=2.0)
+    assert not held_timers[-1].cancelled
+    held_timers[-1].fire()
+    assert kg._GLINER_MODEL is None
     _extract("cpu", 1)
     assert len(loads) == 2
 
@@ -223,16 +263,16 @@ def test_active_extraction_holds_off_idle_unload_until_exit(fake_gliner):
 
     worker = threading.Thread(target=lambda: _extract("cpu", 1), daemon=True)
     worker.start()
-    assert entered.wait(2.0)
+    assert entered.wait(20.0)
 
     time.sleep(0.12)  # longer than idle_unload_s while predict_entities is still running
     assert kg._GLINER_MODEL is not None
     assert kg.unload_gliner_if_idle() is False
 
     release.set()
-    worker.join(timeout=2.0)
+    worker.join(timeout=20.0)
 
-    assert _wait_until(lambda: kg._GLINER_MODEL is None and freed != [], timeout_s=2.0)
+    assert _wait_until(lambda: kg._GLINER_MODEL is None and freed != [])
 
 
 def test_zero_or_unwired_source_does_not_auto_unload(fake_gliner):
@@ -275,7 +315,7 @@ def test_shutdown_unload_defers_while_extraction_active_then_unloads(fake_gliner
     results = []
     worker = threading.Thread(target=lambda: results.append(_extract("cpu", 1)), daemon=True)
     worker.start()
-    assert entered.wait(2.0)
+    assert entered.wait(20.0)
 
     # Shutdown unload during active extraction defers instead of clearing _GLINER_MODEL mid-call.
     assert kg.unload_gliner_model() is False
@@ -283,7 +323,7 @@ def test_shutdown_unload_defers_while_extraction_active_then_unloads(fake_gliner
     assert kg._GLINER_UNLOAD_WHEN_IDLE is True
 
     release.set()
-    worker.join(timeout=2.0)
+    worker.join(timeout=20.0)
 
     assert len(results) == 1 and len(results[0]) == 1
     assert kg._GLINER_MODEL is None

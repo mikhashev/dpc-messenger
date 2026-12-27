@@ -311,6 +311,58 @@ def _parent_map_from_ps(pid: int) -> dict:
     return children
 
 
+def _children_from_proc(pid: int) -> list:
+    """The children of one process, as each of its threads lists them; [] once it is gone.
+
+    `os.open` and not `open`: a text file costs twice the system calls, and each gives the
+    GIL away (`_descendants_from_proc`)."""
+    found = []
+    tasks = f"/proc/{pid}/task"
+    try:
+        threads = os.listdir(tasks)
+    except OSError:
+        return found
+    for tid in threads:
+        try:
+            fd = os.open(f"{tasks}/{tid}/children", os.O_RDONLY)
+            try:
+                listed = b""
+                while part := os.read(fd, 65536):
+                    listed += part
+            finally:
+                os.close(fd)
+            found.extend(int(child) for child in listed.split())
+        except (OSError, ValueError):
+            continue  # the thread ended while we were reading it
+    return found
+
+
+def _descendants_from_proc(pid: int) -> Optional[list]:
+    """`_descendants` read from the command's own processes only; None where the kernel
+    keeps no `children` file (built without it, or no `/proc`).
+
+    Every open and read gives the GIL away, and beside a busy thread it comes back
+    milliseconds later. Reading all of `/proc` (181 processes) took 8 s beside two busy
+    threads and 21 s beside four (Linux container, 2026-12-27), before each kill.
+
+    Walked twice, and the two answers joined: the kernel may leave a child out of the
+    list when a sibling exits while it is being read (proc(5))."""
+    me = os.getpid()
+    if not os.path.exists(f"/proc/{me}/task/{me}/children"):
+        return None
+    found: list = []
+    for _ in range(2):
+        seen, stack = {pid}, [pid]
+        while stack:
+            for child in _children_from_proc(stack.pop()):
+                if child not in seen:
+                    seen.add(child)
+                    stack.append(child)
+                    if child not in found:
+                        found.append(child)
+    return found
+
+
 def _descendants(pid: int) -> list:
     """Every descendant of `pid`, by parent link, collected before any kill.
 
@@ -325,6 +377,9 @@ def _descendants(pid: int) -> list:
     to a warning and the escaped grandchild lived. `/proc` is part of Linux;
     `ps` is the fallback for macOS, which has no `/proc` and always has `ps`.
     """
+    own = _descendants_from_proc(pid)
+    if own is not None:
+        return own
     children = _parent_map_from_proc() or _parent_map_from_ps(pid)
     if not children:
         return []

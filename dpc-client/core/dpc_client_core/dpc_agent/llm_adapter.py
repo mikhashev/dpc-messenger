@@ -48,6 +48,8 @@ from ..node_ledger import (
     response_counts,
     stated_output_includes_thinking,
     stated_thinking_source,
+    stated_cached_tokens,
+    stated_speed,
     usage_row,
 )
 from ..providers.base import image_pixel_limit_of
@@ -694,7 +696,7 @@ class DpcLlmAdapter:
                 # The engine's word on the round, where the provider's usage
                 # dict carries it (llama-server and Strata today), with a
                 # vendor's cache split in the two prompt columns; the peer
-                # route copies only `finish_reason`, the one the wire carries.
+                # route copies `finish_reason` and `cached_tokens`, the two the wire carries.
                 **{**{name: usage.get(name) for name in ENGINE_FIELDS}, **prompt_cache_split(usage)},
                 # Copied from the wire on the peer route, never computed here.
                 **{name: facts.get(name) for name in TARIFF_FIELDS},
@@ -1482,6 +1484,20 @@ class DpcLlmAdapter:
                 # the peer sent a count rather than defaulted to zero.
                 if remote_thinking_tokens:
                     usage["reasoning_tokens"] = remote_thinking_tokens
+                # The header's rates and cache figure, as a local engine's usage has
+                # them. Only beside the host's own counts: they describe those tokens.
+                speed = stated_speed(_peer.get("speed"))
+                if speed:
+                    usage["speed"] = {
+                        **speed,
+                        "alias": self._provider_alias or "",
+                        "model": _peer.get("model") or "",
+                        "prompt_tokens": remote_prompt_tokens,
+                        "completion_tokens": remote_response_tokens,
+                    }
+                cached = stated_cached_tokens(_peer.get("cached_tokens"), remote_prompt_tokens)
+                if cached is not None:
+                    usage["cached_tokens"] = cached
                 if _peer.get("output_includes_thinking") is not None:
                     # The host's word about its count, checked: the wire can carry anything.
                     usage["output_includes_thinking"] = stated_output_includes_thinking(

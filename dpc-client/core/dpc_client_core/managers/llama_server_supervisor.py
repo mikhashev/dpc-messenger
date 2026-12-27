@@ -691,6 +691,22 @@ _SAVE_BY: contextvars.ContextVar = contextvars.ContextVar("dpc_kv_save_by", defa
 _CARD_CLAIMS: Dict["LlamaServerSupervisor", str] = {}
 
 
+ENGINE_STATES = ("running", "starting", "stopped", "draining", "failed")
+
+
+def engine_state(sup: Any) -> str:
+    """One word of ENGINE_STATES for a supervised engine. Also the word a peer is told
+    (`engine_state`, DPTP §3.5). Only a Strata supervisor keeps a failure."""
+    proc = sup._proc
+    if getattr(sup, "failure", None) is not None:
+        return "failed"
+    if proc is not None and proc.returncode is None:
+        if sup._draining:
+            return "draining"
+        return "running" if sup.props else "starting"
+    return "stopped"
+
+
 def _live_claims() -> List[Tuple["LlamaServerSupervisor", str]]:
     """(supervisor, state) for each claim; a child that exited on its own holds
     nothing any more and is dropped here."""

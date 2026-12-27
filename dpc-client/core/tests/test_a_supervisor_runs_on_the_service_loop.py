@@ -55,6 +55,9 @@ def home(tmp_path, monkeypatch):
 
 @pytest.fixture(autouse=True)
 def unbound_after():
+    # The tasks earlier tests left on their closed loops go now, not in the collection of a
+    # test here, which would read them as its own (the full run of 2026-12-27).
+    gc.collect()
     yield
     bind_owner_loop(None)
 

@@ -746,6 +746,7 @@ export async function connectToCoreService() {
                             newMap.set(message.payload.transfer_id, {
                                 ...transfer,
                                 ...message.payload,
+                                peer_disconnected: message.payload.peer_disconnected === true,  // the next chunk clears it
                                 progress: message.payload.progress_percent  // Map progress_percent to progress for UI
                             });
                         }
@@ -2069,6 +2070,14 @@ export async function getHistorySyncConfig(): Promise<any> {
 
 export async function saveHistorySyncConfig(config: any): Promise<any> {
     return sendCommand('save_history_sync_config', { config });
+}
+
+export async function getNodeConfig(): Promise<any> {
+    return sendCommand('get_node_config', {});
+}
+
+export async function saveNodeConfig(config: any): Promise<any> {
+    return sendCommand('save_node_config', { config });
 }
 
 export async function getHfConfig(): Promise<any> {

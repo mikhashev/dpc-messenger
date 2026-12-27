@@ -243,6 +243,8 @@ TARIFF_CURRENCY_EXPLICIT = 'explicit'
 TARIFF_CURRENCY_PROVIDER = 'provider'
 TARIFF_CURRENCY_NODE = 'node'
 FREE_NODES_KEY = 'free_nodes'
+# The lists of node ids, in any section, by which the owner lets a node in or sends to it.
+NODE_ALLOW_LISTS = ('allow_nodes', 'send_to_nodes')
 FREE_GROUPS_KEY = 'free_groups'
 
 # `file_transfer.proved_connection`: the entry that decides for a sender no node
@@ -3520,6 +3522,29 @@ class ContextFirewall:
         os.replace(tmp, self.access_file_path)
 
     # --- Block / Unblock (blocked_nodes) ---
+
+    def names_node(self, node_id: Any) -> bool:
+        """Whether the owner put `node_id` into these rules: a member of a node group, in
+        an allow list (`NODE_ALLOW_LISTS`), or with an `allow` of its own. A blocked node
+        is not named, whatever else names it, and neither is one that is only denied."""
+        if not isinstance(node_id, str) or not NODE_ID_RE.fullmatch(node_id) or self.is_blocked(node_id):
+            return False
+
+        def section(rules: Any, key: str) -> Dict[str, Any]:
+            value = rules.get(key) if isinstance(rules, dict) else None
+            return value if isinstance(value, dict) else {}
+
+        lists = [members for group, members in section(self.rules, 'node_groups').items()
+                 if not group.startswith('_')]
+        for name in self.rules:
+            lists.extend(section(self.rules, name).get(key) for key in NODE_ALLOW_LISTS)
+        if any(isinstance(members, list) and node_id in members for members in lists):
+            return True
+        return any(
+            isinstance(value, str) and value.lower() == 'allow'
+            for entries in (section(self.rules, 'nodes'), section(section(self.rules, 'file_transfer'), 'nodes'))
+            for key, value in section(entries, node_id).items() if not key.startswith('_')
+        )
 
     def is_blocked(self, node_id: Any) -> bool:
         """`node_id` is in `blocked_nodes`: no session, no dial, no relay, no gossip,

@@ -1,6 +1,7 @@
 # dpc-client/core/dpc_client_core/local_api.py
 
 import asyncio
+import functools
 import json
 import logging
 import os
@@ -97,6 +98,43 @@ def slow_command(handler):
     """
     handler.dpc_slow = True
     return handler
+
+
+def in_chat_order(handler=None, *, holds_later: bool = True):
+    """Keep this command's place among the commands of its chat.
+
+    Beside `@slow_command`, on a send that prepares a file for minutes: it leaves
+    the read loop, and the later commands of the same chat that carry this mark
+    wait for it. Alone, on a quick command (a text, a membership change): it runs
+    inline as before, and as a task only while an earlier one of its chat is still
+    at work. Other chats, and commands without the mark (Stop, a cancel, a status
+    read), wait for neither. The order is that of one client: a window that connects
+    again meanwhile still waits, another client (a bridge) does not.
+
+    `@in_chat_order(holds_later=False)`: it waits for the earlier ones, and the later
+    ones do not wait for it. For the end of a session, whose vote takes minutes in
+    which the chat goes on.
+    """
+    if handler is None:
+        return functools.partial(in_chat_order, holds_later=holds_later)
+    handler.dpc_in_chat_order = True
+    handler.dpc_holds_later = holds_later
+    return handler
+
+
+# The payload field that names the chat, in the order to look: a membership change
+# carries the group and the node, and its chat is the group.
+_CHAT_FIELDS = ("group_id", "conversation_id", "node_id", "target_node_id")
+
+
+def _chat_of(payload) -> Optional[str]:
+    """The chat a command is for: a group id, or the peer's node id in a one-to-one chat."""
+    if isinstance(payload, dict):
+        for field in _CHAT_FIELDS:
+            if isinstance(payload.get(field), str) and payload[field]:
+                return payload[field]
+    return None
+
 
 _UI_LOG_LEVELS = {
     "debug": ui_logger.debug,
@@ -265,6 +303,8 @@ ALLOWED_COMMANDS: frozenset = frozenset({
     # One answer to the files of a message; the questions still open, for a reloaded UI
     "answer_file_offers",
     "get_file_offers",
+    # What a transfer is doing or how it ended, for a client that missed the event
+    "get_file_transfer",
     # Offer again what a sent message did not deliver
     "send_attachments_again",
     # Ask the peers online for a file this node has a record of and not the bytes
@@ -319,6 +359,8 @@ ALLOWED_COMMANDS: frozenset = frozenset({
     "save_knowledge_extraction_config",
     "get_history_sync_config",
     "save_history_sync_config",
+    "get_node_config",
+    "save_node_config",
     "get_hf_config",
     "save_hf_config",
     # This node's ComfyUI address and its queue watch (Mike, DPC Project #173, #182)
@@ -355,6 +397,7 @@ ALLOWED_COMMANDS: frozenset = frozenset({
     "set_group_audience",
     # Knowledge
     "vote_knowledge_commit",
+    "get_open_proposals",
     # Group knowledge (ADR-056): a member reads its group's approved commits
     "list_group_knowledge",
     "get_group_knowledge_commit",
@@ -494,6 +537,7 @@ READ_ONLY_COMMANDS: frozenset = frozenset({
     "list_all_tools",
     "get_cc_config",
     "get_conversation_history",
+    "get_file_transfer",
     "get_rejected_records",
     "list_ai_chats",
     "get_conversation_settings",
@@ -508,6 +552,8 @@ READ_ONLY_COMMANDS: frozenset = frozenset({
     "get_vision_config",
     "get_knowledge_extraction_config",
     "get_history_sync_config",
+    "get_node_config",
+    "get_open_proposals",
     "get_hf_config",
     "get_comfyui_config",
     "get_conversation_transcription",
@@ -640,17 +686,32 @@ def _log_error_under_ok(command: str, result, envelope: str = "OK") -> None:
     )
 
 
-# ADR-049 Amendment 1: the group bridge reads a group's block and posts into it, and needs
-# nothing else (and a status line for the agent it speaks for); a client that names itself `group_bridge` or
-# `group_bridge:<tag>` is held to these three. The name is the client's own word, so this guards against a mistake or an
-# instruction the bridge picked up, not against code holding the token.
-GROUP_BRIDGE_COMMANDS: frozenset = frozenset({"get_group_chat_context", "send_group_agent_message", "set_agent_status"})
+# ADR-049 Amendments 1 and 2: the group bridge reads a group's block and posts into it, and on
+# an agent node reads and answers the group's votes, and sets the status line of the agent it
+# speaks for; a client that names itself `group_bridge` or `group_bridge:<tag>` is held to
+# these. The name is the client's own word, so this guards against a mistake or an instruction
+# the bridge picked up, not against code holding the token.
+GROUP_BRIDGE_COMMANDS: frozenset = frozenset({
+    "get_group_chat_context", "send_group_agent_message",
+    "get_open_proposals", "vote_knowledge_commit", "set_agent_status",
+})
+
+# Handlers that ask whether the caller is the bridge. The server says so; the client cannot.
+FROM_BRIDGE_COMMANDS: frozenset = frozenset({
+    "send_group_agent_message", "get_open_proposals", "vote_knowledge_commit",
+})
 
 
 def is_group_bridge_client(client_name: str) -> bool:
     """Whether a client label is the group bridge's (`group_bridge` or `group_bridge:<tag>`)."""
     name = client_name.lower()
     return name == "group_bridge" or name.startswith("group_bridge:")
+
+
+def _can_show_a_question(client_name: str) -> bool:
+    """Whether this client may put an approval card before a person. The command line and the
+    bridges cannot; any other name may be somebody's window, so it counts as one."""
+    return client_name.lower().split(":", 1)[0] not in ("cli", "group_bridge", "agent_bridge")
 
 
 def _normalize_client_name(raw: Any) -> str:
@@ -759,6 +820,8 @@ class LocalApiServer:
         # the WebSocketServerProtocol is garbage-collected.
         self._client_locks: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
         self._client_names: Dict[Any, str] = {}
+        # (client, chat) -> its last `@in_chat_order` command still at work
+        self._at_work: Dict[Tuple[str, str], asyncio.Task] = {}
         # The loop the locks belong to. A send arriving from another loop
         # cannot take them, and until now that meant sending unlocked — see
         # _send_locked.
@@ -1017,12 +1080,16 @@ class LocalApiServer:
         payload: dict,
         client_name: str = "unknown",
         remote: str = "unknown",
+        after: Optional[asyncio.Task] = None,
     ) -> None:
         """Await a slow handler off the read loop and answer when it returns.
 
         Same response and error shapes as the inline path, so a caller cannot
-        tell which way its command was dispatched.
+        tell which way its command was dispatched. `after`: the command of the same
+        chat this one must not overtake; however that one ends, this one runs.
         """
+        if after is not None:
+            await asyncio.wait({after})
         target, agent_id, meta = _extract_command_metadata(command, payload, remote)
         record_it = is_recorded_command(command)
         try:
@@ -1127,6 +1194,7 @@ class LocalApiServer:
         await self._register(websocket)
         client_name = self._client_names.get(websocket, "unknown")
         remote = _peer_addr_str(websocket)
+        at_work = self._at_work
         try:
             async for message_str in websocket:
                 command_id = None
@@ -1183,10 +1251,10 @@ class LocalApiServer:
                             )
                             recorded = True
                             raise ValueError(f"the group bridge may not call {command}")
-                        if command == "send_group_agent_message" and isinstance(payload, dict):
+                        if command in FROM_BRIDGE_COMMANDS and isinstance(payload, dict):
                             # Set here and never taken from the client (ADR-049 Amendment 1).
                             payload["from_bridge"] = True
-                    elif command == "send_group_agent_message" and isinstance(payload, dict):
+                    elif command in FROM_BRIDGE_COMMANDS and isinstance(payload, dict):
                         payload.pop("from_bridge", None)
 
                     # ui_log is handled directly here — never dispatched to CoreService
@@ -1217,6 +1285,10 @@ class LocalApiServer:
                             logger.debug("Executing command '%s' from '%s' with payload: %s", command, client_name, sanitized_payload)
 
                         target, agent_id, meta = _extract_command_metadata(command, payload, remote)
+                        chat = (_chat_of(payload)
+                                if getattr(handler_method, "dpc_in_chat_order", False) else None)
+                        place = (client_name, chat)
+                        ahead = at_work.get(place) if chat else None
 
                         if getattr(handler_method, "dpc_sends_own_response", False):
                             payload['command_id'] = command_id
@@ -1226,12 +1298,20 @@ class LocalApiServer:
                                 command_id, command, handler_method, payload,
                                 target, agent_id, meta, client_name,
                             ))
-                        elif getattr(handler_method, "dpc_slow", False):
+                        elif getattr(handler_method, "dpc_slow", False) or ahead is not None:
                             recorded = True
-                            asyncio.create_task(self._run_and_respond(
+                            task = asyncio.create_task(self._run_and_respond(
                                 websocket, command_id, command, handler_method, payload,
-                                client_name=client_name, remote=remote,
+                                client_name=client_name, remote=remote, after=ahead,
                             ))
+                            if chat and handler_method.dpc_holds_later:
+                                at_work[place] = task
+
+                                def _forget(done, place=place):
+                                    if at_work.get(place) is done:
+                                        del at_work[place]
+
+                                task.add_done_callback(_forget)
                         else:
                             # For short tasks, await the result and send it back
                             result = await handler_method(**payload)
@@ -1335,16 +1415,20 @@ class LocalApiServer:
 
     @property
     def has_clients(self) -> bool:
-        """Whether any UI client is connected right now.
+        """Whether a client that can show a question to a person is connected right now.
 
         Callers that broadcast a request and then *wait* for an answer need
         this: broadcast_event drops the message when nobody is listening, so
-        without the check the wait can only end in a timeout."""
-        return bool(self._clients)
+        without the check the wait can only end in a timeout. A node without a window
+        often has a `watch` or a bridge connected, and neither can answer."""
+        return any(_can_show_a_question(self._client_names.get(client, "unknown"))
+                   for client in list(self._clients))
 
-    async def broadcast_event(self, event_name: str, payload: dict):
+    async def broadcast_event(self, event_name: str, payload: dict) -> list:
+        """Send an event to every client; the names of those it was sent to, sorted (`ui`,
+        `group_bridge:<tag>`, ...). An empty list means nobody was there to show it."""
         if not self._clients:
-            return
+            return []
         message = json.dumps({"event": event_name, "payload": payload})
         _warn_if_oversized(event_name, message)
         self._debug_ws(f"broadcast {event_name}", message)
@@ -1353,14 +1437,20 @@ class LocalApiServer:
         # broadcast callers (e.g. agent_manager._emit_progress) create
         # concurrent broadcast_event coroutines that would otherwise interleave
         # WS frame bytes on the same client connection.
+        # Named before the send: a client that leaves meanwhile takes its name with it.
+        clients = [(client, self._client_names.get(client, "unknown")) for client in self._clients]
         results = await asyncio.gather(
-            *(self._send_locked(client, message) for client in self._clients),
+            *(self._send_locked(client, message) for client, _ in clients),
             return_exceptions=True
         )
         # Log any errors but don't crash
-        for i, result in enumerate(results):
+        reached = []
+        for (_, name), result in zip(clients, results):
             if isinstance(result, Exception):
                 logger.warning("Failed to send broadcast to client: %s", result)
+            else:
+                reached.append(name)
+        return sorted(reached)
 
     async def send_response_to_all(self, command_id: str, command: str, status: str, payload: dict):
         """Helper to send a response to all connected UI clients."""

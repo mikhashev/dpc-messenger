@@ -603,7 +603,10 @@ def _history_is_kept_in(store_dir: Path, conversation_id: str) -> bool:
     """`persist_history` of the conversation whose folder is `store_dir`, read
     off its `settings.json` the way `ConversationMonitor.persist_history` reads
     it, for the keepers that hold no monitor (the repair). A missing or
-    unreadable file answers the default of the id."""
+    unreadable file answers the default of the id, and a one-to-one chat is
+    never kept."""
+    if conversation_id.startswith("dpc-node-"):
+        return False
     default = persisted_by_default(conversation_id)
     try:
         data = json.loads((Path(store_dir) / "settings.json").read_text(encoding="utf-8"))
@@ -4217,11 +4220,10 @@ PARTICIPANTS' CULTURAL CONTEXTS:
 
     @property
     def persist_history(self) -> bool:
-        """Check if history should be persisted for this conversation.
-
-        Returns:
-            True if history should be saved to disk
-        """
+        """Whether this conversation's history is saved to disk. A one-to-one chat with a peer
+        never is, whatever its settings.json says (Mike's call, 2026-12-25)."""
+        if self.conversation_id.startswith("dpc-node-"):
+            return False
         settings = self._load_conversation_settings()
         return settings.get("persist_history", self._is_group_conversation())
 

@@ -1,6 +1,6 @@
-# DPTP Specification: D-PC Transfer Protocol v1.24
+# DPTP Specification: D-PC Transfer Protocol v1.27
 
-**Version:** 1.24
+**Version:** 1.27
 **Status:** Draft / PoC
 **Date:** December 2026
 **License:** CC0 1.0 Universal (Public Domain)
@@ -149,7 +149,10 @@ node's nonce through and present the dialler's HELLO there.
     "hello_signature": "base64-encoded RSA-PSS signature over hello_content_hash",
     "local_addresses": ["192.168.1.10:8888"],
     "link_ping": 1,
-    "file_bundles": 1
+    "file_bundles": 1,
+    "version": "0.32.0",
+    "commit": "[40 hex characters]",
+    "modified": false
   }
 }
 ```
@@ -187,6 +190,8 @@ node's nonce through and present the dialler's HELLO there.
 - `reply_expected` (boolean, optional, v1.22): when `true` on a post-connect relay/UDP `HELLO`,
   the receiver replies once with its own `HELLO` (omitting `reply_expected`) so capability discovery
   is symmetric for both dialler and callee.
+- `version`, `commit`, `modified` (optional, v1.26, direct TLS only): the code the dialler says
+  it runs; see **version, commit and modified** below.
 
 A direct-TLS HELLO lacking `cert_pem`, `hello_signature` or `hello_preimage_version`
 `dptp-hello-v1` is rejected — "sent HELLO without cert_pem, hello_signature or
@@ -209,7 +214,10 @@ and the claimed `node_id` as field 4. Any failure closes the connection.
   "node_id": "dpc-node-[32 hex characters]",
   "local_addresses": ["10.1.2.3:9001", "192.168.1.20:9001"],
   "link_ping": 1,
-  "file_bundles": 1
+  "file_bundles": 1,
+  "version": "0.32.0",
+  "commit": "[40 hex characters]",
+  "modified": false
 }
 ```
 - `status` (string, required): `"OK"`
@@ -223,6 +231,8 @@ and the claimed `node_id` as field 4. Any failure closes the connection.
   **LINK_PING and LINK_PONG** below.
 - `file_bundles` (integer, optional, v1.22): `1` — the listener understands multi-attachment
   `FILE_OFFER` bundles (`bundle_message_id`, `attachment_index`, `attachment_count`).
+- `version`, `commit`, `modified` (optional, v1.26): the code the listener says it runs; see
+  **version, commit and modified** below.
 
 **local_addresses** (direct TLS, HELLO from the dialler and HELLO_ACK from the listener,
 v1.12). The sender's own addresses on its local networks, as `"ip:port"` strings — the
@@ -263,6 +273,26 @@ left out for any other node.
   and `name` of HELLO_ACK (`p2p_manager.py`, `_handle_direct_connection` and
   `connect_directly`, by `dict.get`). A v1.12 node handles a frame without the field as
   before and stores nothing.
+
+**version, commit and modified** (direct TLS, HELLO from the dialler and HELLO_ACK from the
+listener, v1.26). Which code the sender runs, so that a person sees which of two nodes was not
+updated.
+
+- `version` (string): the release, 1–32 characters of letters, digits, `.`, `+`, `-`, starting
+  with a letter or a digit.
+- `commit` (string): the full git commit, 40 or 64 lowercase hex characters; left out when the
+  sender does not run from a git checkout. It is needed beside `version`, which every commit
+  between two releases shares.
+- `modified` (boolean): the backend's own files had uncommitted changes. Sent only with `commit`.
+- **Read once, when the process starts**: files updated under a running process do not change
+  what it runs.
+- **The sender's own word.** Outside the HELLO preimage and proved by nothing: a changed node can
+  send any value. A receiver shows it as stated by the peer and allows or refuses nothing by it.
+- **Only to a node the sender's rules name** (`privacy_rules.json`: a node group, an allow list, or
+  an `allow` of its own), judged on the proven `node_id`. Any node may connect,
+  and an old version tells a stranger which holes are still open.
+- **Receiver.** A value of another shape is dropped, and `modified` without a usable `commit` too.
+  What is left is kept with the connection and ends with it.
 
 **Response:** Hub WebRTC — none, fire-and-forget. Direct TLS — HELLO_CHALLENGE precedes
 HELLO and HELLO_ACK follows it; the connection is not usable before HELLO_ACK.
@@ -530,7 +560,9 @@ Returns the result of a remote inference request. When the request asked for `st
     "tool_calls": [            // Optional: calls the model made (v1.7+)
       {"type": "tool_use", "id": "toolu_01", "name": "get_weather", "input": {"city": "Paris"}}
     ],
-    "finish_reason": "tool_calls" // Optional: what the model stopped on (v1.7+)
+    "finish_reason": "tool_calls", // Optional: what the model stopped on (v1.7+)
+    "speed": {"prefill_tok_s": 9800, "decode_tok_s": 62, "total_tok_s": 5900, "elapsed_s": 9.7}, // Optional (v1.25+)
+    "cached_tokens": 8         // Optional: how much of the prompt the cache held (v1.25+)
   }
 }
 ```
@@ -571,10 +603,12 @@ Returns the result of a remote inference request. When the request asked for `st
 - `tariff_at` (string, optional, v1.7+): The `from` day (`YYYY-MM-DD`) of the dated tariff entry that applied, so a row can name which line of the declaration priced it.
 - `tariff_amount` (number, optional, v1.7+): What the tariff came to on this call's own counts, in `tariff_currency`, computed by the host at the moment of the call and never re-derived. Rides only with the group above. Absent beside a present group means the call could not be priced — `output_includes_thinking` is `unknown`, so nothing may be billed from the counts — and is not the same as `0`, which is a price.
 - `billing` (string, optional, v1.7+): The billing model the host priced the call under, `pay_per_use` or `subscription`, so the requester's own usage row copies the host's answer instead of guessing one from the model's name. Absent when the host did not say. Never sent on an error.
-- `served_effort` (string, optional, v1.7+): The reasoning effort the host actually ran the call at — the rung its provider reports having sent, where the provider reports one, and otherwise the guest's word clamped to the host's cap, or the word the host's own configuration runs that alias at. The provider's word wins because an entry point may run a rung the configuration does not name. This is the guest's only way to check the depth it paid for against the depth it asked for; the host's usage row and the guest's carry the same word under the same `request_id`. Present on every served call the host can name a rung for, whether or not the guest asked; absent means no word describes the call — the alias has no effort channel, or its host could not read its own configured word — and is not the same as `off`. Never sent on an error.
+- `served_effort` (string, optional, v1.7+): The reasoning effort the host actually ran the call at — the rung its provider reports having sent, where the provider reports one, and otherwise the guest's word, or the word the host's own configuration runs that alias at. The provider's word wins because an entry point may run a rung the configuration does not name. This is the guest's only way to check the depth it paid for against the depth it asked for; the host's usage row and the guest's carry the same word under the same `request_id`. Present on every served call the host can name a rung for, whether or not the guest asked; absent means no word describes the call — the alias has no effort channel, or its host could not read its own configured word — and is not the same as `off`. Never sent on an error.
 
 - `tool_calls` (array, optional, v1.7+): The calls the model made, as Anthropic `tool_use` blocks — `type` (always `tool_use`), `id`, `name`, `input` (an object). Absent or empty means the model called nothing. The guest runs them and sends the results back in the next request's `messages`; nothing on this wire executes a tool.
 - `finish_reason` (string, optional, v1.7+): What the host's provider said the model stopped on, in the providers' own vocabulary — `stop`, `length`, `tool_calls`. Absent means the provider said nothing, which is not `stop`: a receiver rendering a shape that must print a word chooses its own constant and knows it is choosing one. A turn that returned a `tool_calls` array stopped on it, whatever else was reported.
+- `speed` (object, optional, v1.25+): How fast the host's engine ran this call, so the guest can show it beside its own agent's round. Keys, all optional numbers above zero: `prefill_tok_s` and `decode_tok_s` (tokens per second reading the prompt and writing the answer, sent together or not at all), `total_tok_s` (all tokens over the whole call), `elapsed_s` (the call's length on the host, without the network). Absent means the host did not measure it, which is every vendor alias today and every older host. A measurement, not a promise about the next call. Never sent on an error.
+- `cached_tokens` (integer, optional, v1.25+): How many of `prompt_tokens` the host's cache already held and did not read again, as its engine or vendor reported. `0` is a real zero; absent means not stated. Never larger than `prompt_tokens`: a receiver drops a value that is. It does not change the tariff, which is counted on `prompt_tokens`.
 
 What the call cost the *host* is not on the wire. A `cost_usd` field was added here on 2026-09-10 and removed on 2026-09-14, while v1.7 is unreleased: the host's own cost is the host's economy and stays in the host's ledger, and what the guest is asked for is the tariff above (ADR-041 D3, amendment). A requester's usage row therefore carries `cost_usd = null` — it spent nothing of its own — and the tariff fields copied from this message.
 
@@ -872,6 +906,17 @@ Returns a list of AI providers available on the peer's system.
     one of the sender's serving lists, so a transcription alias listed in
     `compute.serving_local` carries `self_hosted`; absent on a row on neither list and on a
     sender that predates the field — absent is not `self_hosted`
+  - `engine_state` (string, optional, v1.24+): The state of the engine the sender runs behind
+    this alias, at the moment of sending: `running` (loaded), `starting` (loading), `stopped`
+    (not loaded; a request may start it where the sender allows that), `draining` (finishing
+    its calls before it stops) or `failed` (it waits for the sender's owner; only an engine whose
+    failure the sender keeps says so, and any other one reads `stopped`). Absent for an alias
+    without an engine of the sender's own, such as a vendor's model or a server the sender did
+    not start, and on an older sender: absent means «not stated», never `running`. A receiver
+    treats an unknown word as absent. When a state changes, the sender sends PROVIDERS_RESPONSE
+    again, unasked, to the connected peers whose list holds the alias; a receiver should keep
+    the time it was told beside the word. It is information, not a permission: a request on a
+    `running` alias may still be refused (§3.4)
 
 ---
 
@@ -1973,7 +2018,11 @@ Cancels an in-progress or pending file transfer.
   - `missing_chunks` - Reassembly timed out with chunks still missing: after 30 s with
     no chunk the receiver re-asks up to 64 missing indices through FILE_CHUNK_RETRY, and
     after 3 such rounds with no new chunk it cancels
-  - `send_error` - Error occurred while sending
+  - `send_error` - Error occurred while sending. Also sent for a file that changed after
+    it was offered, and for an upload whose receiver connected again ten times in a row
+    without taking a chunk
+  - `peer_disconnected` - The connection was lost and the receiver did not ask to go on
+    in time (see *After a lost connection*). An older node takes it as any other cancel
   - `receive_error` - The receiver could not write the file to its own disk (no space,
     no permission, the final rename failed); the sibling of `send_error`
   - The handler's own docstring (`file_cancel_handler.py`) additionally lists `timeout`
@@ -1981,8 +2030,9 @@ Cancels an in-progress or pending file transfer.
 
 **Behavior:**
 - Both sender and receiver can send FILE_CANCEL
-- Receiver deletes its partial file on any cancel, failure or disconnect; there is no
-  resume, a transfer that ends starts over
+- Receiver deletes its partial file on any cancel or failure; a transfer that ends
+  starts over. A lost connection does not end a transfer under way: see *After a lost
+  connection* under FILE_CHUNK_RETRY
 - Sender stops sending chunks
 - Transfer marked as failed in UI
 
@@ -2012,6 +2062,19 @@ Requests re-transmission of a specific chunk that failed verification (v0.11.1+)
 - Sender re-transmits the specific chunk via FILE_CHUNK
 - Maximum 3 retry attempts per chunk
 - After max retries: receiver sends FILE_CANCEL with reason `chunk_verification_failed`
+- A sender that has cancelled the upload answers with FILE_CANCEL and the same reason
+
+**After a lost connection:** both sides keep a transfer that was accepted. When the two
+nodes are connected again, or a new connection replaced the old one, the receiver sends one
+FILE_CHUNK_RETRY with the first index it lacks, and the sender, which had stopped, sends
+every chunk from that index on; the receiver ignores a chunk it already has. The sender goes
+on only when asked, so nothing is streamed to a receiver that dropped the download. It ends
+the upload when the peer stays away for 600 s, or is connected for 75 s without asking (longer
+after the last chunk, while the receiver may be checking the file); the receiver ends the download after the same 600 s. A receiver that has all the chunks sends
+FILE_COMPLETE again on the new connection. No message or field is new: a receiver of an
+older version that kept its download asks after 30 s of silence, and the upload goes on
+from its lowest missing chunk; an older sender does not know the transfer any more, and the
+receiver ends it with `missing_chunks`. A node that restarts keeps nothing.
 
 **Use Case:**
 - Large file transfers over unreliable connections
@@ -4096,7 +4159,7 @@ call runs to its end; its output then waits 120 s for an ACK that does not come.
 `music/remote_engine.py` (the peer's side); `managers/card_lease.py`
 (`why_a_peer_may_not_have_the_card`).
 
-### 3.20 Message Events (v1.24)
+### 3.20 Message Events (v1.27)
 
 A group record is signed by its author and never changes. A reaction, a read mark, an edit
 and a deletion are separate objects, **message events**, signed by whoever made the change and
@@ -4186,7 +4249,7 @@ which no event can name. A message under an id the chat already holds is dropped
 **Source:** `dpc_protocol/message_signing.py` (`event_preimage`), `dpc_client_core/message_events.py`
 (the rules and the store), `message_event_service.py`, `message_handlers/message_event_handler.py`.
 
-### 3.21 Agent Status (v1.24)
+### 3.21 Agent Status (v1.27)
 
 The few words an agent says of what it is doing, shown beside its name while it works in a group.
 
@@ -4749,7 +4812,7 @@ DPTP is designed to be extensible. New commands can be added by:
 
 ## 9. Changelog
 
-### v1.24 (December 2026)
+### v1.27 (December 2026)
 - **§3.20 MESSAGE_EVENT** — reactions, read marks, edits and deletions of group records as signed
   events beside the records, the latest per key winning in any arrival order. **Additive:** an
   older node ignores the command.
@@ -4757,6 +4820,28 @@ DPTP is designed to be extensible. New commands can be added by:
   and never kept. **Additive:** an older node ignores the command.
 - **§3.18 `reply_to_message_id`** of `GROUP_TEXT` — the record a post answers, outside the
   signing preimage. **§3.1 `username`** of `HELLO` and `HELLO_ACK`. **Additive:** older nodes drop both.
+
+### v1.26 (December 2026)
+- **§3.1 HELLO, HELLO_ACK (direct TLS)** — optional `version`, `commit` and `modified`: the code the
+  sender says it runs, sent only to a node its own rules name (Mike's call, 2026-12-26).
+  **Additive:** an older receiver ignores the fields; an older sender does not send them.
+- **§3.11 FILE_CHUNK_RETRY, *After a lost connection*** — an accepted file transfer outlives a lost
+  connection: the receiver asks for the first chunk it lacks and the sender goes on from it
+  (Mike's call, 2026-12-27). No message or field is new, and an older node on either side ends the
+  transfer or takes the rest as it always did.
+
+### v1.25 (December 2026)
+- **§3.4 REMOTE_INFERENCE_RESPONSE** — optional `speed` and `cached_tokens`: the rates of the
+  host's engine and the part of the prompt its cache held, so an agent that runs on a peer's
+  model shows the same figures as one on a local model (Mike's call, 2026-12-26).
+  **Additive:** an older receiver ignores the fields; an older sender does not send them.
+
+### v1.24 (December 2026)
+- **§3.5 PROVIDERS_RESPONSE** — optional `engine_state` on a provider row: whether the sender's
+  own engine behind the alias is loaded, so a guest sees it before it sends a prompt (Mike's
+  call, 2026-12-26). The sender sends the list again when the state changes. It informs and does
+  not promise: the host's refusal (§3.4, `provider_loading`, `provider_unavailable`) stays the
+  gate. **Additive:** an older receiver ignores the field; an older sender does not send it.
 
 ### v1.23 (December 2026)
 - **§3.11 FILE_OFFER `attachment_list`** — the files of a multi-attachment message, on each of

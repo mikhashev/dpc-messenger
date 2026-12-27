@@ -267,7 +267,8 @@ async def test_an_outside_agent_sets_its_status_in_its_own_chat_and_in_no_other(
     assert service.sent == []
 
 
-def test_the_group_bridge_may_set_a_status_and_still_nothing_else_beyond_its_reads_and_posts():
+def test_the_group_bridge_may_set_a_status_and_still_nothing_else_beyond_its_reads_posts_and_votes():
     from dpc_client_core.local_api import GROUP_BRIDGE_COMMANDS
 
-    assert GROUP_BRIDGE_COMMANDS == {"get_group_chat_context", "send_group_agent_message", "set_agent_status"}
+    assert GROUP_BRIDGE_COMMANDS == {"get_group_chat_context", "send_group_agent_message", "set_agent_status",
+                                     "get_open_proposals", "vote_knowledge_commit"}

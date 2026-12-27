@@ -154,8 +154,10 @@ def remember_sent_file(conversation_id: Optional[str], file_path: Any, *,
                        store: Optional[Path] = None) -> bool:
     """Note that this node sent the file at `file_path` in `conversation_id`.
 
-    Called by the send path once the peer has the file (FileCompleteHandler),
-    from the transfer this node made: never from a record. Nothing is noted
+    Called by the send path when a one-to-one file is offered
+    (`FileTransferManager.send_file`) and once the peer has a file
+    (FileCompleteHandler), from the transfer this node made: never from a
+    record. Nothing is noted
     for a file that is not here or whose size is not `size_bytes`. Answers
     whether the note was written; a failure to write is logged, never raised,
     since the send itself has succeeded.
@@ -199,6 +201,31 @@ def remember_sent_file(conversation_id: Optional[str], file_path: Any, *,
         return False
 
 
+def forget_sent_file(transfer_id: str, store: Optional[Path] = None) -> None:
+    """Take back the note of one offer, for a file its sender cancelled.
+
+    A peer can ask for a file this node noted (FILE_REQUEST); what the sender took
+    back is not to be had that way. The entry stays while another offer made it.
+    """
+    store = store or default_path()
+    try:
+        with _LOCK:
+            entries = _read(store)
+            kept = []
+            for e in entries:
+                ids = [t for t in e.get("transfer_ids") or [] if isinstance(t, str)]
+                if transfer_id in ids:
+                    ids.remove(transfer_id)
+                    if not ids:
+                        continue
+                    e = {**e, "transfer_ids": ids}
+                kept.append(e)
+            if kept != entries:
+                _write(store, kept)
+    except OSError as exc:
+        logger.warning("sent files: could not take back %s: %s", transfer_id, exc)
+
+
 def _matches(entry: Dict[str, Any], attachment: Dict[str, Any]) -> bool:
     """Whether `entry` is the send `attachment` records, by the strongest field it has.
 
@@ -230,15 +257,35 @@ def sent_file_path(conversation_id: Optional[str], attachment: Any,
     """
     if not conversation_id or not isinstance(attachment, dict):
         return None
+    entry = _entry_of(conversation_id, attachment, store)
+    return _resolved(entry["file_path"]) if entry else None
+
+
+def sent_file_hash(conversation_id: Optional[str], attachment: Any,
+                   store: Optional[Path] = None) -> Optional[str]:
+    """The SHA-256 the file `attachment` records had when this node sent it, if it was taken.
+
+    The sender's own one-to-one record carries none, and the file lies where its owner
+    may write to it, so whoever serves it compares the bytes with this.
+    """
+    if not conversation_id or not isinstance(attachment, dict):
+        return None
+    entry = _entry_of(conversation_id, attachment, store)
+    return _real_hash(entry.get("hash")) if entry else None
+
+
+def _entry_of(conversation_id: str, attachment: Dict[str, Any],
+              store: Optional[Path]) -> Optional[Dict[str, Any]]:
+    """The newest entry of this file in this chat whose file is still there, by its size."""
     store = store or default_path()
     with _LOCK:
         entries = _read(store)
-    for entry in reversed(entries):  # the newest first
+    for entry in reversed(entries):
         if entry.get("conversation_id") != conversation_id or not _matches(entry, attachment):
             continue
         where = _resolved(entry.get("file_path"))
         if where is not None and _current_size(where) == _size(entry.get("size_bytes")):
-            return where
+            return entry
     return None
 
 

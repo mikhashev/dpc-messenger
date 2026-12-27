@@ -3,12 +3,15 @@ import {
     PROVED_CONNECTION_ALLOW_VALUES,
     PROVED_CONNECTION_DEFAULT,
     PROVED_CONNECTION_KEY,
+    SEND_LIMIT_DEFAULT_MB,
     alwaysAllowLabel,
     alwaysAllowLimits,
     offerOpensDialog,
     offerQuestion,
     provedConnectionEntry,
+    sendLimitMb,
     setProvedConnectionRule,
+    setSendLimitMb,
 } from './fileTransferPermission';
 
 const PEER = 'dpc-node-' + 'b'.repeat(32);
@@ -121,5 +124,40 @@ describe('the "Always allow" box says what it writes', () => {
     it('says the box remembers the node a group file came through', () => {
         const via = { node_id: PEER, sender_name: 'Bob', sender_node_id: 'dpc-node-x', group_id: 'g', awaiting_permission: true };
         expect(alwaysAllowLabel(via, alwaysAllowLimits(null))).toContain(', the node it came through:');
+    });
+});
+
+describe('the limit of what this node sends', () => {
+    const receiving = { 'file_transfer.allow': 'allow', 'file_transfer.max_size_mb': 100000 };
+
+    it('is not read from the entries for what is received', () => {
+        const rules = { file_transfer: { [PROVED_CONNECTION_KEY]: receiving, groups: { friends: receiving }, nodes: { [PEER]: receiving } } };
+        expect(sendLimitMb(rules)).toEqual({ mb: SEND_LIMIT_DEFAULT_MB, isDefault: true });
+        expect(sendLimitMb({ file_transfer: { ...rules.file_transfer, max_size_mb: 100000 } })).toEqual({ mb: 100000, isDefault: false });
+    });
+
+    it.each([0, -5, NaN, Infinity, true, '500', null])('reads %s as the default, as the backend does', (value) => {
+        expect(sendLimitMb({ file_transfer: { max_size_mb: value } })).toEqual({ mb: SEND_LIMIT_DEFAULT_MB, isDefault: true });
+    });
+
+    it('is written at the top level and touches no other entry', () => {
+        const rules: any = { file_transfer: { nodes: { [PEER]: { ...receiving } } } };
+        setSendLimitMb(rules, '30000');
+        expect(rules).toEqual({ file_transfer: { max_size_mb: 30000, nodes: { [PEER]: receiving } } });
+    });
+
+    it('is written into a rules file that has no file_transfer section', () => {
+        const rules: any = {};
+        setSendLimitMb(rules, '30000');
+        expect(rules.file_transfer.max_size_mb).toBe(30000);
+    });
+
+    it.each(['', '  '])('an empty field (%j) removes the key, which the backend would refuse as null', (typed) => {
+        const rules: any = { file_transfer: { max_size_mb: 30000, nodes: {} } };
+        setSendLimitMb(rules, typed);
+        expect(rules).toEqual({ file_transfer: { nodes: {} } });
+        const none: any = {};
+        setSendLimitMb(none, typed);
+        expect(none).toEqual({});
     });
 });

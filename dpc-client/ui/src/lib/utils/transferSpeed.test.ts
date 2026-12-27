@@ -38,4 +38,11 @@ describe('speedAndTimeLeft', () => {
         expect(speedAndTimeLeft({})).toBe('');
         expect(speedAndTimeLeft({ bytes_per_second: 5000 })).toBe('');
     });
+
+    it('says that the transfer waits for the peer, and stops saying it with the next chunk', () => {
+        expect(speedAndTimeLeft({ bytes_per_second: 0, seconds_left: null, peer_disconnected: true }))
+            .toBe('interrupted, waiting for the peer');
+        expect(speedAndTimeLeft({ bytes_per_second: 2048, seconds_left: 45, peer_disconnected: false }))
+            .toBe('2 KB/s · ~45 s left');
+    });
 });

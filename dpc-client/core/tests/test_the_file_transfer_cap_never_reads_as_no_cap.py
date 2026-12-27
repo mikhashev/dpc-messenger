@@ -15,7 +15,6 @@ import pytest
 
 from dpc_client_core import service as service_mod
 
-MB = 1024 * 1024
 INVALID_CAPS = [0, -5, "big", True, None, float("nan"), float("inf"), float("-inf")]
 
 
@@ -33,9 +32,3 @@ def test_rules_without_a_cap_have_the_default(rules):
 @pytest.mark.parametrize("cap", [1, 2.5, 1000])
 def test_a_positive_cap_is_kept(cap):
     assert service_mod.file_transfer_cap_mb({"file_transfer": {"max_size_mb": cap}}) == cap
-
-
-def test_the_refusal_reads_as_the_paperclips():
-    assert service_mod.file_transfer_cap_refusal(MB + 1, 1) == \
-        "File too large (1.00 MB > 1 MB limit, file_transfer.max_size_mb)"
-    assert service_mod.file_transfer_cap_refusal(MB, 1) is None

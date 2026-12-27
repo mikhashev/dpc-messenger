@@ -215,7 +215,7 @@ guess a scale.
 `reasoning_default`. A key the host did not state reads **"not stated by the host"** —
 never "default" or "none", because a vendor default the host never chose still applies at
 the vendor. The host's settings are what the guest gets; the one dial the guest owns is
-the header's Reasoning control, under the host's own cap.
+the header's Reasoning control: the host's own level is only the default.
 
 The reading itself is `dpc-client/ui/src/lib/components/peerMenu.ts` (`priceLine`,
 `settingsLines`, `menuSummary`), with no DOM in it, and the panel is in

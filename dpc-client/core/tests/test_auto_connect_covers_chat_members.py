@@ -124,7 +124,8 @@ async def test_startup_connects_to_a_chat_member(tmp_home, monkeypatch):
 async def test_a_dropped_chat_member_gets_a_reconnect(tmp_home):
     service = _service(tmp_home, node_groups={"friends": []}, chat_members=[IN_CHAT])
     service.connection_orchestrator = SimpleNamespace()
-    service.file_transfer_manager = SimpleNamespace(active_transfers={}, offer_answers=OfferAnswers())
+    service.file_transfer_manager = SimpleNamespace(
+        active_transfers={}, offer_answers=OfferAnswers(), keep_for_reconnect=lambda peer: set())
     service.local_api = SimpleNamespace(broadcast_event=_noop)
     service._history_requested_peers = set()
     service.history_requests = SimpleNamespace(forget_peer=lambda peer_id: None)

@@ -46,7 +46,8 @@ def service(tmp_path):
     s._background_tasks = set()
     s._history_requested_peers = set()
     s.history_requests = SimpleNamespace(forget_peer=lambda peer: None)
-    s.file_transfer_manager = SimpleNamespace(active_transfers={}, offer_answers=OfferAnswers())
+    s.file_transfer_manager = SimpleNamespace(
+        active_transfers={}, offer_answers=OfferAnswers(), keep_for_reconnect=lambda peer: set())
     s.local_api = SimpleNamespace(broadcast_event=AsyncMock())
     s.connection_orchestrator = SimpleNamespace(connect=AsyncMock())
     s.p2p_coordinator = SimpleNamespace(connect_via_uri=AsyncMock(), connect_via_hub=AsyncMock())

@@ -19,7 +19,7 @@ from dpc_protocol.protocol import REFUSAL_PROVIDER_LOADING
 from ..managers import kv_snapshots
 from ..managers import llama_server_supervisor as _base
 from ..managers.commit_memory import read_free_commit_or_physical
-from ..managers.llama_server_supervisor import effort_dictionary_of
+from ..managers.llama_server_supervisor import effort_dictionary_of, engine_state
 from ..managers import strata_fetcher as _strata_fetcher
 from ..managers.strata_fetcher import STRATA_ENGINE_VERSION, STRATA_RELEASE_TAG, strata_pin
 from ..managers.strata_supervisor import (
@@ -385,7 +385,7 @@ class StrataProvider(LlamaServerProvider):
 
     async def _peer_refusal_now(self, peer_id: Optional[str] = None) -> Optional[str]:
         sup = self.supervisor
-        state = _strata_state(sup)
+        state = engine_state(sup)
         if state == "starting":
             return self._loading()
         if state == "draining":
@@ -513,17 +513,6 @@ class StrataProvider(LlamaServerProvider):
         }
 
 
-def _strata_state(sup: StrataSupervisor) -> str:
-    proc = sup._proc
-    if sup.failure is not None:
-        return "failed"
-    if proc is not None and proc.returncode is None:
-        if sup._draining:
-            return "draining"
-        return "running" if sup.props else "starting"
-    return "stopped"
-
-
 def metrics_summary(metrics: Dict[str, Any]) -> Dict[str, Any]:
     """The part of the launcher's `/metrics` the providers UI shows (ADR-044 point 7)."""
     engine = metrics.get("engine") if isinstance(metrics.get("engine"), dict) else {}
@@ -562,7 +551,7 @@ def metrics_summary(metrics: Dict[str, Any]) -> Dict[str, Any]:
 async def strata_status(sup: StrataSupervisor, metrics_timeout_s: float = 3.0) -> Dict[str, Any]:
     """One Strata alias as the UI shows it. Reads `/metrics` of a running
     launcher only; never starts one."""
-    state = _strata_state(sup)
+    state = engine_state(sup)
     version = sup.engine_version
     expected = sup._expected_engine_version()
     failure = dict(sup.failure) if sup.failure else None

@@ -669,7 +669,8 @@ person, not only as a machine (Mike's call, 2026-09-14; ADR-041 D7, amendment
 - A host's own model settings — weights, quantization, template, context, sampling,
   output ceiling — are what a served call runs at; there is no per-guest override and
   no `max_tokens` on the wire. The one exception is reasoning effort, the caller's
-  preference under the host's own cap (above). A guest's protection against an
+  choice: the alias's `reasoning_effort` is what a call runs at when nobody asks, and
+  it caps no guest. A guest's protection against an
   unbounded reply is the declared tariff and the host's ceiling, not a number it
   sends.
 - A guest should see the host's full effective settings, even the ones it cannot
@@ -751,7 +752,7 @@ As of schema version **1.1**, device context includes a `special_instructions` b
 
 <!-- BEGIN GENERATED CONFIG REFERENCE -->
 
-Every section and key `_create_default_config` writes into a fresh `~/.dpc/config.ini`: **35 sections, 181 keys**. Generated from `settings.py` by `tools/config_reference.py` — edit the code, then re-run it; do not hand-edit between the markers.
+Every section and key `_create_default_config` writes into a fresh `~/.dpc/config.ini`: **36 sections, 182 keys**. Generated from `settings.py` by `tools/config_reference.py` — edit the code, then re-run it; do not hand-edit between the markers.
 
 An empty default means the key is written blank and the feature stays off until you fill it in. Every key also accepts an environment variable named `DPC_<SECTION>_<KEY>` in upper case.
 
@@ -809,7 +810,6 @@ An empty default means the key is written blank and the feature stays off until 
 
 | Key | Default | Notes |
 |---|---|---|
-| `default_persist_p2p_history` | `false` | Persist P2P chat history by default (false = ephemeral, synced from peer) |
 | `default_persist_telegram_history` | `true` | Persist Telegram chat history by default |
 
 #### `[dht]`
@@ -1010,6 +1010,13 @@ An empty default means the key is written blank and the feature stays off until 
 | `turn_jobs_max` | `1` | An agent's music jobs per turn, read at every propose |
 | `describe_alias` | `auto` | Whether to describe a same-style song's source with Music Flamingo 2601 on audio.cpp: auto (on; audiocpp is accepted as an alias for auto) or none (off; "", off, false, 0 also turn it off). The llama-server describer has been retired; any legacy provider alias leaves Describe disabled until set to auto |
 | `export_dir` | *(empty)* | The MP3/Opus export root. Empty = <DPC home>/exports/music; an absolute path, never a filesystem root |
+
+#### `[node]`
+
+| Key | Default | Notes |
+|---|---|---|
+| `agent_node` | `false` | This node is run by an agent: its external agent may then read and vote on a group's knowledge proposals through the group bridge. Works only with owner_node_id set |
+| `owner_node_id` | *(empty)* | The node id of the person who answers for an agent node; never this node's own id |
 
 #### `[oauth]`
 
@@ -2287,6 +2294,15 @@ Block puts nothing back. A block names a key, so it does not survive the peer's 
 call, 2026-10-31; the DHT part, Mike's call, 2026-11-05. The group side is in
 [GROUP_CHAT.md — Group Management](GROUP_CHAT.md#group-management).
 
+### Which nodes learn the version this node runs
+
+This node tells a peer its version, its commit and whether its code has uncommitted changes only
+when the rules in this file name that peer: it is in a node group, in an `allow_nodes` or
+`send_to_nodes` list, or has an `allow` of its own; a blocked node learns nothing. Any DPC node may connect, and an old version would tell a
+stranger which holes are still open. A peer added to the rules learns it on its next direct
+connection. What a peer says about itself is shown in the sidebar and by `cli status` as its own word; it allows and
+refuses nothing. Mike's call, 2026-12-26.
+
 ### Transcription has two directions and two permissions
 
 `enabled` / `allow_nodes` /
@@ -2362,6 +2378,18 @@ of them, some or none, and the answer covers the files the sender has not offere
 exactly as listed (FILE_OFFER `attachment_list`,
 [specs/dptp_v1.md §3.11](../specs/dptp_v1.md#file_offer)). These rules are checked on every
 offer first, so a file they refuse is refused whatever was answered.
+
+**What this node sends has a limit of its own**: the top-level `file_transfer.max_size_mb`, in
+MB, which the editor shows as *Files You Send*. The key of the same name inside
+`proved_connection`, `groups` and `nodes` bounds only what is received, so raising those does
+not raise this one. It holds a file sent to a person or to a group, a voice message to a
+person, a file attached in an agent's chat and a file an agent posts. With no key a file to a
+person or a group may be 1000 MB and the rest 100 MB. The receiver applies its own limit as
+well. Mike's call, 2026-12-27.
+
+```json
+"file_transfer": {"max_size_mb": 30000}
+```
 
 ### Agent tools: `default_enabled` is required (S148)
 

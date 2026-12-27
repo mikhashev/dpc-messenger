@@ -5,7 +5,12 @@ from typing import Dict, Any, Optional
 from dpc_protocol.protocol import PeerRefused
 
 from . import MessageHandler
-from ..node_ledger import stated_output_includes_thinking, stated_thinking_source
+from ..node_ledger import (
+    stated_cached_tokens,
+    stated_output_includes_thinking,
+    stated_speed,
+    stated_thinking_source,
+)
 
 
 class RemoteInferenceRequestHandler(MessageHandler):
@@ -35,7 +40,7 @@ class RemoteInferenceRequestHandler(MessageHandler):
         model = payload.get("model")
         provider = payload.get("provider")
         images = payload.get("images")  # Phase 2: Remote Vision support
-        # What the peer asked to spend on thinking. The host clamps it; absent
+        # What the peer asked to spend on thinking. The host runs at it; absent
         # means it did not choose.
         reasoning_effort = payload.get("reasoning_effort")
         messages = payload.get("messages")
@@ -185,13 +190,17 @@ class RemoteInferenceResponseHandler(MessageHandler):
         thinking_source = stated_thinking_source(
             payload.get("thinking_source"), peer=sender_node_id, log=self.logger,
         )
-        # The effort the host actually ran at, after its clamp (v1.7). Absent
+        # The effort the host actually ran at (v1.7). Absent
         # means the host applied no effort control, which is not `off`.
         served_effort = payload.get("served_effort")
         # The calls the model made, as `tool_use` blocks, and the word its
         # provider stopped on (v1.7). A host that ran no tools sends neither.
         tool_calls = payload.get("tool_calls")
         finish_reason = payload.get("finish_reason")
+        # How fast the host ran it and what its cache held (v1.25); anything that
+        # is not a usable number is dropped, as an older host's silence is.
+        speed = stated_speed(payload.get("speed"))
+        cached_tokens = stated_cached_tokens(payload.get("cached_tokens"), prompt_tokens)
 
         if request_id in self.service._pending_inference_requests:
             future = self.service._pending_inference_requests[request_id]
@@ -224,6 +233,10 @@ class RemoteInferenceResponseHandler(MessageHandler):
                         result_data["tool_calls"] = tool_calls
                     if finish_reason is not None:
                         result_data["finish_reason"] = finish_reason
+                    if speed:
+                        result_data["speed"] = speed
+                    if cached_tokens is not None:
+                        result_data["cached_tokens"] = cached_tokens
                     future.set_result(result_data)
                 else:
                     # `PeerRefused` is a `RuntimeError`: a caller that reads

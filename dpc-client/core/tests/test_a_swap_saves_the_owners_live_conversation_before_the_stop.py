@@ -143,31 +143,72 @@ async def test_the_swap_saves_the_live_slot_then_stops_the_holder(tmp_path, capl
     assert kv_snapshots.status_of(ALIAS)["last_save"] == saved
 
 
+def watch_the_bound(monkeypatch, holder):
+    """What `save_bound` was asked and said, the deadline the save step ran to, and when. How much
+    of the bound is left for the write depends on how long the machine paused, so the tests check
+    that each figure comes from the one before it, on the same clock, and allow no slack."""
+    seen = {"bounds": [], "deadlines": [], "wrote_at": []}
+    real_bound, real_within, real_action = kv_snapshots.save_bound, holder._kv_save_within, holder._slot_action
+
+    def save_bound(now, stop_bound, expected_stop_s, **kwargs):
+        said = real_bound(now, stop_bound, expected_stop_s, **kwargs)
+        seen["bounds"].append((now, stop_bound, expected_stop_s, said))
+        return said
+
+    async def within(folder, deadline, *args, **kwargs):
+        seen["deadlines"].append((time.monotonic(), deadline))
+        return await real_within(folder, deadline, *args, **kwargs)
+
+    async def action(*args):
+        seen["wrote_at"].append(time.monotonic())
+        return await real_action(*args)
+
+    monkeypatch.setattr(kv_snapshots, "save_bound", save_bound)
+    monkeypatch.setattr(holder, "_kv_save_within", within)
+    monkeypatch.setattr(holder, "_slot_action", action)
+    return seen
+
+
+def the_write_got_what_was_left(seen, fake):
+    """The write's timeout is the bound less the time spent before it; returns the bound."""
+    (asked_at, _stop_bound, _expected, bound), = seen["bounds"]
+    (within_at, deadline), = seen["deadlines"]
+    (wrote_at,) = seen["wrote_at"]
+    (_slot, _action, _name, timeout), = fake.calls
+    assert asked_at + bound <= deadline <= within_at + bound
+    assert max(deadline - wrote_at, 0.0) <= timeout <= max(deadline - within_at, 0.001)
+    return bound
+
+
 @pytest.mark.asyncio
-async def test_the_save_is_bounded_by_what_the_waiting_request_has_left_less_the_stop(tmp_path, settings):
+async def test_the_save_is_bounded_by_what_the_waiting_request_has_left_less_the_stop(
+        tmp_path, settings, monkeypatch):
     settings.set_local_engine_swap(True, 30)
     holder, new, fake, _folder = await saving_pair(tmp_path)
+    seen = watch_the_bound(monkeypatch, holder)
     note_call()
 
+    asked = time.monotonic()
     await new.ensure_running()
 
-    (_slot, _action, _name, timeout), = fake.calls
+    bound = the_write_got_what_was_left(seen, fake)
+    (now, stop_bound, expected_stop_s, _said), = seen["bounds"]
     # 30 s of the request's wait, less the 20 s a stop is given before one is measured.
-    assert 5.0 < timeout <= 10.0
+    assert asked + 30 <= stop_bound <= now + 30
+    assert expected_stop_s == 20.0
+    assert bound == max(0.0, stop_bound - now - 20.0)
 
 
 @pytest.mark.asyncio
-async def test_a_stop_engine_save_has_the_ceiling_alone(tmp_path):
+async def test_a_stop_engine_save_has_the_ceiling_alone(tmp_path, monkeypatch):
     holder, _new, fake, _folder = await saving_pair(tmp_path)
+    seen = watch_the_bound(monkeypatch, holder)
     note_call()
 
     outcome = await stop_by_hand(holder)
 
     assert outcome["outcome"] == kv_snapshots.SAVED
-    # The timeout is what is left of the ceiling when the write starts: a few ms
-    # under it on a loaded machine, never over it.
-    ceiling = kv_snapshots.KV_SNAPSHOT_WRITE_CEILING_S
-    assert ceiling - 2.0 <= fake.calls[0][3] <= ceiling
+    assert the_write_got_what_was_left(seen, fake) == kv_snapshots.KV_SNAPSHOT_WRITE_CEILING_S
     assert fake.events == ["save", "stop"]
 
 

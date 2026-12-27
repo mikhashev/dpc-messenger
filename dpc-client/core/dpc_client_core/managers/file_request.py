@@ -79,7 +79,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 from ..action_ledger import RepeatCollapser, record_and_log
 from ..conversation_paths import is_file_inside, store_files_dirs
-from ..sent_files import is_sent_file
+from ..sent_files import is_sent_file, sent_file_hash
 
 logger = logging.getLogger(__name__)
 
@@ -911,14 +911,24 @@ class FileRequests:
                     folders.append(folder)
         return folders
 
-    async def _bytes_are_the_records(self, att: Dict[str, Any], path: Path) -> bool:
-        """Whether the file at `path` hashes to the attachment's `hash`; True when it has none.
+    async def _bytes_are_the_records(self, att: Dict[str, Any], path: Path,
+                                     conversation_id: str) -> bool:
+        """Whether the file at `path` hashes to the attachment's `hash`.
+
+        With no hash on the record, a file kept in the conversation's folder passes. One
+        that lies elsewhere is its owner's to change, so it is held to the hash of the
+        send, and without one it does not pass.
 
         Hashed in a worker thread: a file may be gigabytes, and the event loop
         carries every other peer meanwhile. Hashed once while its size and
         mtime stay the same (`HASH_CACHE_ENTRIES`).
         """
         expected = _real_hash(att.get("hash"))
+        if not expected and not is_file_inside(
+                path, self._files_dirs(conversation_id, self._monitor(conversation_id))):
+            expected = await asyncio.to_thread(sent_file_hash, conversation_id, att)
+            if not expected:
+                return False
         if not expected:
             return True
         from .file_transfer_manager import HASH_READ_BLOCK_BYTES, hash_file_in_one_pass
@@ -986,7 +996,8 @@ class FileRequests:
         # After the lookup, never before: only a requester this node may serve
         # meets the wait, so `busy` here tells nobody else what this node holds.
         wait = self._same_file_wait(node_id, path)
-        if wait is None and not await self._bytes_are_the_records(att, path):
+        if wait is None and not await self._bytes_are_the_records(
+                att, path, payload.get("group_id") or node_id):
             # The file in the folder is not the one the record names (replaced,
             # or a record that points at another file of that name): the same
             # answer as no file at all.

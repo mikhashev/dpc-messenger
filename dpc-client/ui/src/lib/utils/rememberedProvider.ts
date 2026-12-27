@@ -1,15 +1,13 @@
 /**
  * Which provider choice is worth remembering for a chat.
  *
- * The Text dropdown's value is a `uniqueId` — `local:<alias>` for a provider on
- * this machine, `remote:…` for one served by a peer. The map it is remembered in
- * holds a bare alias, because that is what the query payload's `provider` field
- * expects; putting a `remote:` string there would send the prefix to the backend
- * as if it were an alias.
+ * The Text dropdown's value is a `uniqueId`: `local:<alias>` for a provider on
+ * this machine, `remote:<node>:<alias>` for one served by a peer. The map keeps a
+ * pick in that form. An entry without a prefix is the alias from the chat's own
+ * record, and the record's `compute_host` says which node serves it.
  *
- * Remote is therefore not remembered here at all: that selection is a
- * compute-host choice with a path of its own, and pretending to store it would
- * be worse than storing nothing.
+ * Remote picks were not stored until 2026-12-26: an earlier local pick stayed in
+ * the map and was sent, while the header showed the peer's model.
  *
  * The reason any of this exists: nothing used to store the choice, so the effect
  * that restores a selection on every chat switch had nothing to find and fell to
@@ -19,6 +17,8 @@
  */
 
 const LOCAL_PREFIX = 'local:';
+const REMOTE_PREFIX = 'remote:';
+const AGENT_ALIAS = 'dpc_agent';
 
 /**
  * The alias a message in this chat asks its agent to run on, or `null`: the agent's
@@ -39,7 +39,7 @@ export function agentAliasToSend(
 }
 
 /**
- * The alias to store for this chat, or `null` when nothing should be written.
+ * The entry to store for this chat, or `null` when nothing should be written.
  *
  * @param uniqueId the dropdown's value
  * @param existing what the map already holds for this chat
@@ -48,11 +48,52 @@ export function providerToRemember(
     uniqueId: string | null | undefined,
     existing: string | null | undefined,
 ): string | null {
-    if (!uniqueId || !uniqueId.startsWith(LOCAL_PREFIX)) return null;
-    const alias = uniqueId.slice(LOCAL_PREFIX.length);
-    if (!alias) return null;
+    const { alias } = providerSelection(uniqueId);
+    if (!uniqueId || !alias) return null;
+    // `dpc_agent` stays bare: the callers compare the entry with that word.
+    const entry = uniqueId === LOCAL_PREFIX + AGENT_ALIAS ? AGENT_ALIAS : uniqueId;
     // Writing the value it already holds would notify every subscriber for
     // nothing — including the effect that reads this map to set the dropdown.
-    if (alias === existing) return null;
-    return alias;
+    return entry === existing ? null : entry;
+}
+
+/** The alias a `uniqueId` names, and the peer that serves it when it is not this node. */
+export function providerSelection(uniqueId: string | null | undefined): { alias: string; nodeId?: string } {
+    if (!uniqueId) return { alias: '' };
+    if (uniqueId.startsWith(REMOTE_PREFIX)) {
+        const [, nodeId, ...rest] = uniqueId.split(':');
+        return { alias: rest.join(':'), nodeId };
+    }
+    return { alias: uniqueId.startsWith(LOCAL_PREFIX) ? uniqueId.slice(LOCAL_PREFIX.length) : uniqueId };
+}
+
+/**
+ * The `uniqueId` a chat runs on, or `null` when it has none of its own. The header
+ * shows this value and the query is built from it, so the two cannot differ.
+ *
+ * @param entry what the map holds for this chat
+ * @param recordHost the `compute_host` of the chat's record
+ */
+export function chatTextSelection(
+    entry: string | null | undefined,
+    recordHost: string | null | undefined,
+): string | null {
+    if (!entry || entry === 'local_ai') return null;
+    if (entry.startsWith(LOCAL_PREFIX) || entry.startsWith(REMOTE_PREFIX)) return entry;
+    if (recordHost && entry !== AGENT_ALIAS) return `${REMOTE_PREFIX}${recordHost}:${entry}`;
+    return LOCAL_PREFIX + entry;
+}
+
+/**
+ * A selection after AI Host changes: a peer's model leaves the list together with
+ * its host, so it gives way to this node's `fallbackAlias`. Anything else stays.
+ */
+export function selectionUnderHost(
+    uniqueId: string,
+    host: string,
+    fallbackAlias: string | null | undefined,
+): string {
+    const { nodeId } = providerSelection(uniqueId);
+    if (!nodeId || nodeId === host) return uniqueId;
+    return fallbackAlias ? LOCAL_PREFIX + fallbackAlias : '';
 }
