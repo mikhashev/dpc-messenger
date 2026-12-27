@@ -1255,6 +1255,24 @@ def _open_by_launcher(registry, count, seconds=20.0):
     return registry.open_entries()
 
 
+class _SleptClock:
+    """`time` for the registry, whose `monotonic` counts only what the registry slept. A machine
+    that stood still for half a minute (CI, 2026-12-27) then adds nothing to a wait."""
+
+    def __init__(self):
+        self.slept = 0.0
+
+    def __getattr__(self, name):
+        return getattr(time, name)
+
+    def monotonic(self):
+        return self.slept
+
+    def sleep(self, seconds):
+        time.sleep(seconds)
+        self.slept += seconds
+
+
 class TestGitGetsTimeToFinishAtTheStop:
     """ADR-046 point 7, steps 2 and 5: a git killed in the middle of a commit leaves
     `.git/index.lock`, and every later git command in that repository fails until a
@@ -1295,22 +1313,32 @@ class TestGitGetsTimeToFinishAtTheStop:
         helper still running at step 5 finds it spent and is killed at once."""
         grace = 3.0
         monkeypatch.setattr(pr, "GIT_STOP_GRACE_S", grace)
+        clock = _SleptClock()
+        waits = []
+        real_wait = registry._wait_for_git
+
+        def wait_for_git(entries, probe):
+            before = clock.monotonic()
+            still_running = real_wait(entries, probe)
+            waits.append((len(still_running), clock.monotonic() - before))
+            return still_running
+
+        monkeypatch.setattr(registry, "_wait_for_git", wait_for_git)
         tools = [_git_tool(600, tmp_path), _git_tool(600, tmp_path, launcher="git_tool(external)")]
         helper = _git_helper(600, tmp_path)
         _open_by_launcher(registry, 3)
+        monkeypatch.setattr(pr, "time", clock)
         registry.begin_shutdown()
         with caplog.at_level(logging.WARNING, logger=pr.logger.name):
-            start = time.monotonic()
             killed = registry.stop_commands()
-            step_2 = time.monotonic() - start
-            start = time.monotonic()
             registry.finish_shutdown()
-            step_5 = time.monotonic() - start
         for running in tools + [helper]:
             running.join()
         assert sorted(e.launcher for e in killed) == ["git_tool(external)", "git_tool(sandbox)"]
-        assert grace <= step_2 < 2 * grace, f"step 2 took {step_2:.1f}s for two git tools"
-        assert step_5 < grace / 2, f"step 5 took {step_5:.1f}s: the helper got a grace of its own"
+        (tools_left, step_2), (helpers_left, step_5) = waits
+        assert (tools_left, helpers_left) == (2, 1)
+        assert grace <= step_2 < grace + 0.2, f"step 2 waited {step_2:.1f}s for two git tools"
+        assert step_5 == 0, f"step 5 waited {step_5:.1f}s: the helper got a grace of its own"
         assert {e.exit_reason for e in registry.entries()} == {"backend_stop"}
         assert len([m for m in caplog.messages if "index.lock" in m]) == 3
 

@@ -66,6 +66,13 @@ def swap_on(settings, tmp_path, monkeypatch):
     assert base_mod._CARD_HOLDS == {}, "a hold outlived what it was taken for"
 
 
+@pytest.fixture(autouse=True)
+def no_full_collection_after_a_tool_call(monkeypatch):
+    """The loop runs `gc.collect()` on the event loop after each tool call. Late in a full run of
+    the suite one takes seconds, and nine rounds of it use up a test's whole budget."""
+    monkeypatch.setattr(loop_mod, "gc", SimpleNamespace(collect=lambda: 0))
+
+
 @pytest.fixture
 def swaps(monkeypatch):
     said = []
@@ -328,10 +335,8 @@ async def test_stop_while_waiting_in_card_queue_for_compaction_ends_stopped_with
     )
     try:
         try:
-            # 9 tool rounds precede compaction in round 10, and each tool call runs
-            # `gc.collect()` synchronously on the event loop (~1.2-1.5 s in a large CI
-            # process), which overflows `_until`'s 10 s default. Match the 30 s budget
-            # of `turn` and the other multi-round tests in this file.
+            # 9 tool rounds precede compaction in round 10: the 30 s budget of `turn` and
+            # the other multi-round tests in this file, not `_until`'s 10 s default.
             await _until(lambda: _in_line() == [B], timeout=30.0)
         except TimeoutError:
             # Elapsed time, not the pool queue: a queued call at the moment of the timeout

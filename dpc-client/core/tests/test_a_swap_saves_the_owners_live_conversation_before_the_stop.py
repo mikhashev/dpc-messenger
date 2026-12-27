@@ -157,17 +157,26 @@ async def test_the_save_is_bounded_by_what_the_waiting_request_has_left_less_the
 
 
 @pytest.mark.asyncio
-async def test_a_stop_engine_save_has_the_ceiling_alone(tmp_path):
+async def test_a_stop_engine_save_has_the_ceiling_alone(tmp_path, monkeypatch):
     holder, _new, fake, _folder = await saving_pair(tmp_path)
     note_call()
+    bounds = []
+    real = kv_snapshots.save_bound
+
+    def save_bound(*args, **kwargs):
+        bounds.append(real(*args, **kwargs))
+        return bounds[-1]
+
+    monkeypatch.setattr(kv_snapshots, "save_bound", save_bound)
 
     outcome = await stop_by_hand(holder)
 
     assert outcome["outcome"] == kv_snapshots.SAVED
-    # The timeout is what is left of the ceiling when the write starts: a few ms
-    # under it on a loaded machine, never over it.
+    # The bound is checked where it is set. The write gets what is left of it by then, and how
+    # much that is depends on how long the machine paused in between.
     ceiling = kv_snapshots.KV_SNAPSHOT_WRITE_CEILING_S
-    assert ceiling - 2.0 <= fake.calls[0][3] <= ceiling
+    assert bounds == [ceiling]
+    assert 0 < fake.calls[0][3] <= ceiling
     assert fake.events == ["save", "stop"]
 
 
