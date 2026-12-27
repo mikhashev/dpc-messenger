@@ -101,7 +101,7 @@ from .token_cache import TokenCache
 
 from .connection_status import ConnectionStatus, OperationMode
 from .consensus_manager import ConsensusManager
-from .conversation_monitor import TURN_END_VALUES, ConversationMonitor, Message as ConvMessage
+from .conversation_monitor import TURN_END_VALUES, ConversationMonitor
 from .dpc_agent.context import (
     COPIED_STOP_NOTICE_FALLBACK,
     FAILED_TURN_NOTICE,
@@ -14538,58 +14538,6 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             status=status,
             payload=response_payload
         )
-
-        # Feed local AI conversation to monitor (Phase 4.2 - Local AI support)
-        # Always buffer messages (even when auto-detection is OFF) to enable manual extraction
-        if status == "OK":
-            try:
-                # BUG FIX: Use actual conversation_id instead of hardcoded "local_ai"
-                # This ensures each AI chat (local_ai, ai_chat_xxx) maintains its own buffer and provider settings
-                monitor = self._get_or_create_conversation_monitor(conversation_id)
-                logger.debug("Monitor - buffering messages for %s (buffer size before: %d)",
-                           conversation_id, len(monitor.message_buffer))
-
-                # Update monitor's inference settings to match the query (for knowledge detection)
-                # Note: set_inference_settings is also called after query completion (line 2701)
-                # but we call it here too for buffering code path consistency
-                monitor.set_inference_settings(compute_host, model, provider)
-
-                # Feed user message
-                # Group chat support: Include short node_id prefix for global uniqueness
-                node_id_short = self.p2p_manager.node_id[-8:]
-                user_message = ConvMessage(
-                    message_id=f"{node_id_short}-{command_id}-user",
-                    conversation_id=conversation_id,  # BUG FIX: Use actual conversation_id
-                    sender_node_id=self.p2p_manager.node_id,  # BUG FIX: Use actual node ID
-                    sender_name=self.p2p_manager.get_display_name() or "User",  # BUG FIX: Use actual display name
-                    text=prompt,
-                    timestamp=datetime.now(timezone.utc).isoformat()
-                )
-                await monitor.on_message(user_message)
-
-                # Feed AI response
-                # Include model name in sender_name for visibility
-                model_name = response_payload.get("model", "unknown")
-                ai_name = f"AI ({model_name})" if model_name != "unknown" else "AI Assistant"
-
-                ai_message = ConvMessage(
-                    message_id=f"{node_id_short}-{command_id}-ai",
-                    conversation_id=conversation_id,  # BUG FIX: Use actual conversation_id
-                    sender_node_id="ai",
-                    sender_name=ai_name,
-                    text=response_payload.get("content", ""),
-                    timestamp=datetime.now(timezone.utc).isoformat()
-                )
-                proposal = await monitor.on_message(ai_message)
-
-                logger.debug("Monitor - buffer size after: %d, Score: %.2f",
-                           len(monitor.message_buffer), monitor.knowledge_score)
-
-                logger.debug("Monitor - messages buffered for manual extraction")
-            except Exception as e:
-                logger.error("Error in local AI conversation monitoring: %s", e, exc_info=True)
-        else:
-            logger.debug("Monitor - query failed (status=%s), not buffering messages", status)
 
     def _compute_context_hash(self) -> str:
         """Compute SHA256 hash of personal.json + device_context.json for change detection

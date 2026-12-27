@@ -11,6 +11,7 @@ test.
 
 import pytest
 
+from dpc_client_core.conversation_monitor import ConversationMonitor
 from dpc_client_core.firewall import ContextFirewall
 from dpc_client_core.managers.prompt_manager import PromptManager
 from tests.test_a_peer_routed_query_carries_only_the_context_its_node_rules_allow import (
@@ -82,6 +83,66 @@ async def test_the_message_is_still_recorded_in_the_conversation(service):
     await _prompt_for(service, MARKER, earlier=[("user", "earlier question")])
 
     assert [m["content"] for m in service.monitor.history] == ["earlier question", MARKER]
+
+
+def _with_a_real_monitor(service, conversation_id, answers):
+    """The harness with the monitor of the application and a model that gives `answers` in turn."""
+    monitor = ConversationMonitor(
+        conversation_id=conversation_id,
+        participants=[
+            {"node_id": "dpc-node-" + "a" * 32, "name": "User", "context": "local"},
+            {"node_id": "ai", "name": "AI Assistant", "context": "local"},
+        ],
+        llm_manager=None,
+    )
+    monitor.save_history = lambda: True
+    service.p2p_manager.node_id = "dpc-node-" + "a" * 32
+    service.p2p_manager.get_display_name = lambda: "Alice"
+    service.monitor = monitor
+    left = list(answers)
+
+    async def send_ai_query(prompt, **kwargs):
+        service.sent.append((None, None, prompt))
+        answer = left.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return {"response": answer, "model": "echo", "provider": "echo", "compute_host": "local"}
+
+    service.send_ai_query = send_ai_query
+    return monitor
+
+
+async def _ask(service, text, conversation_id, command_id):
+    await service.execute_ai_query(
+        command_id=command_id, prompt=text, context_ids=None, compute_host=None,
+        provider=None, include_context=False, conversation_id=conversation_id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cid", ["local_ai", "ai_1a2b3c4d5e6f"])
+async def test_a_question_and_its_answer_are_recorded_once_each(service, cid):
+    monitor = _with_a_real_monitor(service, cid, ["first answer", "second answer"])
+
+    await _ask(service, "first question", cid, "c1")
+    await _ask(service, "second question", cid, "c2")
+
+    said = [("user", "first question"), ("assistant", "first answer"),
+            ("user", "second question"), ("assistant", "second answer")]
+    assert [(m["role"], m["content"]) for m in monitor.message_history] == said
+    assert [m.text for m in monitor.full_conversation] == [text for _, text in said]
+    # and the model is told of the first exchange once
+    assert service.sent[1][2].count("first question") == 1
+    assert service.sent[1][2].count("first answer") == 1
+
+
+@pytest.mark.asyncio
+async def test_a_question_the_model_failed_on_is_recorded_once_and_the_next_one_too(service):
+    monitor = _with_a_real_monitor(service, "local_ai", [RuntimeError("no model"), "answer"])
+
+    await _ask(service, "lost question", "local_ai", "c1")
+    await _ask(service, "next question", "local_ai", "c2")
+
+    assert [m["content"] for m in monitor.message_history] == ["lost question", "next question", "answer"]
 
 
 def test_assemble_prompt_writes_what_it_is_given():
