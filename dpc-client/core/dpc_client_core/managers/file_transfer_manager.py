@@ -66,9 +66,10 @@ import time
 import uuid
 import zlib  # For CRC32 checksums
 from collections import deque
+from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional, Dict, Callable, List, Any, NamedTuple, Tuple, TYPE_CHECKING
+from typing import Deque, Optional, Dict, Callable, List, Any, NamedTuple, Tuple, TYPE_CHECKING
 from dataclasses import dataclass, field
 from enum import Enum
 
@@ -99,6 +100,9 @@ PREPARATION_PROGRESS_MIN_INTERVAL_S = 0.5
 
 # One read of the file serves both digests; the block is a multiple of the chunk size.
 HASH_READ_BLOCK_BYTES = 8 * 1024 * 1024
+# How many such blocks are read ahead of the threads that hash them: this times the
+# block is all the memory a hash takes, whatever the size of the file.
+HASH_READ_AHEAD_BLOCKS = 4
 
 _monotonic = time.monotonic  # Indirection so a test can drive the clock
 _answer_sleep = asyncio.sleep  # Indirection so a test can hold the answer clocks
@@ -274,6 +278,70 @@ class FileTransferDecision(NamedTuple):
     basis: str
 
 
+class _ChunkCrcs:
+    """The CRC32 of every `size` slice of a file fed block by block; a slice may span blocks."""
+
+    def __init__(self, size: int):
+        self._size = size
+        self._running = 0
+        self._filled = 0
+        self._values: List[str] = []
+
+    def feed(self, block: bytes) -> None:
+        view = memoryview(block)
+        pos = 0
+        while pos < len(block):
+            take = min(self._size - self._filled, len(block) - pos)
+            self._running = zlib.crc32(view[pos:pos + take], self._running)
+            self._filled += take
+            pos += take
+            if self._filled == self._size:
+                self._close_slice()
+
+    def _close_slice(self) -> None:
+        self._values.append(f"{self._running & 0xffffffff:08x}")
+        self._running = 0
+        self._filled = 0
+
+    def values(self) -> List[str]:
+        """The list, the short last slice included. Called once, after the last block."""
+        if self._filled:
+            self._close_slice()
+        return self._values
+
+
+class _SliceDigests:
+    """The SHA-256 of the SHA-256 digests of every `size` slice; a slice may span blocks."""
+
+    def __init__(self, size: int):
+        self._size = size
+        self._digests = hashlib.sha256()
+        self._slice = hashlib.sha256()
+        self._filled = 0
+
+    def feed(self, block: bytes) -> None:
+        view = memoryview(block)
+        pos = 0
+        while pos < len(block):
+            take = min(self._size - self._filled, len(block) - pos)
+            self._slice.update(view[pos:pos + take])
+            self._filled += take
+            pos += take
+            if self._filled == self._size:
+                self._close_slice()
+
+    def _close_slice(self) -> None:
+        self._digests.update(self._slice.digest())
+        self._slice = hashlib.sha256()
+        self._filled = 0
+
+    def hexdigest(self) -> str:
+        """The short last slice included. Called once, after the last block."""
+        if self._filled:
+            self._close_slice()
+        return self._digests.hexdigest()
+
+
 def hash_file_in_one_pass(
     file_path: Path,
     chunk_size: int,
@@ -306,8 +374,14 @@ def hash_file_in_one_pass(
     do not line up with the description's slices. An empty file has no
     slices: its ``chunks_hash`` is the SHA-256 of nothing.
 
+    A file longer than one block is hashed in up to three threads, one for each
+    value (the SHA-256, the CRCs, the description's digests), while this one
+    reads ahead by at most ``HASH_READ_AHEAD_BLOCKS``. On one thread a 28 GB
+    file went at 860 MB/s from a disk that reads 3300 (2026-12-27).
+
     ``on_progress(bytes_done, total_bytes)`` is called at most once per
-    ``min_interval_s`` of wall time, plus once at the end (100%).
+    ``min_interval_s`` of wall time, plus once at the end (100%); always from
+    the calling thread, for blocks that every value has taken in.
     """
     chunk_size = int(chunk_size)
     if chunk_size < 1:
@@ -317,66 +391,60 @@ def hash_file_in_one_pass(
     block_size = (chunk_size * (HASH_READ_BLOCK_BYTES // chunk_size)
                   if chunk_size <= HASH_READ_BLOCK_BYTES else HASH_READ_BLOCK_BYTES)
     sha256 = hashlib.sha256() if with_sha256 else None
-    chunk_hashes: List[str] = []
-    crc_running = 0
-    crc_filled = 0
-    digest_size = int(description_chunk_size) if description_chunk_size else 0
-    chunks_digest = hashlib.sha256() if digest_size else None
-    slice_digest = hashlib.sha256()
-    slice_filled = 0
+    crcs = _ChunkCrcs(chunk_size) if with_chunk_crcs else None
+    digests = _SliceDigests(int(description_chunk_size)) if description_chunk_size else None
+    # Each takes the blocks in file order, so the values are those of one thread.
+    feeds = [feed for feed in (sha256 and sha256.update, crcs and crcs.feed,
+                               digests and digests.feed) if feed]
     total_size = file_path.stat().st_size
     bytes_done = 0
     last_emit_at = _monotonic()
     last_emit_bytes = -1
 
-    with open(file_path, 'rb') as f:
-        while block := f.read(block_size):
-            if sha256 is not None:
-                sha256.update(block)
-            if with_chunk_crcs:
-                view = memoryview(block)
-                pos = 0
-                while pos < len(block):
-                    take = min(chunk_size - crc_filled, len(block) - pos)
-                    crc_running = zlib.crc32(view[pos:pos + take], crc_running)
-                    crc_filled += take
-                    pos += take
-                    if crc_filled == chunk_size:
-                        chunk_hashes.append(f"{crc_running & 0xffffffff:08x}")
-                        crc_running = 0
-                        crc_filled = 0
-            if chunks_digest is not None:
-                view = memoryview(block)
-                pos = 0
-                while pos < len(block):
-                    take = min(digest_size - slice_filled, len(block) - pos)
-                    slice_digest.update(view[pos:pos + take])
-                    slice_filled += take
-                    pos += take
-                    if slice_filled == digest_size:
-                        chunks_digest.update(slice_digest.digest())
-                        slice_digest = hashlib.sha256()
-                        slice_filled = 0
-            bytes_done += len(block)
+    def block_done(size: int) -> None:
+        nonlocal bytes_done, last_emit_at, last_emit_bytes
+        bytes_done += size
+        if on_progress is not None:
+            now = _monotonic()
+            if now - last_emit_at >= min_interval_s:
+                on_progress(bytes_done, total_size)
+                last_emit_at = now
+                last_emit_bytes = bytes_done
 
-            if on_progress is not None:
-                now = _monotonic()
-                if now - last_emit_at >= min_interval_s:
-                    on_progress(bytes_done, total_size)
-                    last_emit_at = now
-                    last_emit_bytes = bytes_done
+    with open(file_path, 'rb') as f, contextlib.ExitStack() as threads:
+        if total_size > block_size:
+            # One thread per value: hashlib and zlib let go of the GIL for a block.
+            workers = [threads.enter_context(ThreadPoolExecutor(1, "file-hash")) for _ in feeds]
+            under_way: Deque[Tuple[int, List[Future]]] = deque()
+
+            def finish_oldest() -> None:
+                size, parts = under_way.popleft()
+                for part in parts:
+                    part.result()
+                block_done(size)
+
+            while block := f.read(block_size):
+                under_way.append((len(block), [worker.submit(feed, block)
+                                               for worker, feed in zip(workers, feeds)]))
+                del block  # the workers hold it; it is freed when the last one has read it
+                if len(under_way) >= HASH_READ_AHEAD_BLOCKS:
+                    finish_oldest()
+            while under_way:
+                finish_oldest()
+        else:
+            while block := f.read(block_size):
+                for feed in feeds:
+                    feed(block)
+                block_done(len(block))
 
     if on_progress is not None and last_emit_bytes != bytes_done:
         on_progress(bytes_done, total_size)  # final 100% event
 
-    if crc_filled:
-        chunk_hashes.append(f"{crc_running & 0xffffffff:08x}")  # the short last slice
     file_hash = sha256.hexdigest() if sha256 is not None else None
-    if chunks_digest is None:
+    chunk_hashes = crcs.values() if crcs is not None else []
+    if digests is None:
         return file_hash, chunk_hashes
-    if slice_filled:
-        chunks_digest.update(slice_digest.digest())  # the short last slice
-    return file_hash, chunk_hashes, chunks_digest.hexdigest()
+    return file_hash, chunk_hashes, digests.hexdigest()
 
 
 class TransferStatus(Enum):
