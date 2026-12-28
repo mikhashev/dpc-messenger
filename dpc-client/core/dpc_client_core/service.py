@@ -6531,11 +6531,11 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             logger.debug(f"Auto-transcription disabled globally, skipping transfer {transfer_id}")
             return
 
-        # 2. Check per-conversation transcription setting (frontend checkbox)
-        # Default to True if not set (backward compatibility)
-        per_conversation_enabled = self._voice_transcription_settings.get(node_id, True)
+        # 2. Check per-conversation transcription setting (frontend checkbox), kept
+        # for a group under the group's id. Default to True if not set.
+        per_conversation_enabled = self._voice_transcription_settings.get(group_id or node_id, True)
         if not per_conversation_enabled:
-            logger.debug(f"Auto-transcription disabled for conversation with {node_id}, skipping transfer {transfer_id}")
+            logger.debug(f"Auto-transcription disabled for conversation {group_id or node_id}, skipping transfer {transfer_id}")
             return
 
         # 3. Check if already transcribed (deduplication)
@@ -6886,7 +6886,8 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                         file_path=voice_data["file_path"],
                         voice_metadata=voice_data["voice_metadata"],
                         is_sender=False,  # Treat as receiver (no delay)
-                        allow_model_load=True  # v0.13.3: Allow model loading for retroactive transcription
+                        allow_model_load=True,  # v0.13.3: Allow model loading for retroactive transcription
+                        group_id=node_id if node_id.startswith("group-") else None,
                     )
 
                     logger.debug(f"Retroactively transcribed {idx + 1}/{len(untranscribed_voices)} for {node_id}")

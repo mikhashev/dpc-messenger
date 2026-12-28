@@ -206,29 +206,23 @@ class FileCompleteHandler(MessageHandler):
             elif bundle_id and self._sender_record_exists(transfer):
                 self.logger.debug(f"P2P bundle file {transfer.filename} already recorded local-first, skipping echo")
             else:
-                await self.service.local_api.broadcast_event("new_p2p_message", message_event)
-
-                # Add to conversation history (SENDER SIDE, P2P only — group handled above)
+                # The record first: the event names it, so a window that hears of the
+                # message and later reads the history holds one message, not two, and
+                # shows it in the chat it was sent in rather than in the open one.
+                message_event["conversation_id"] = sender_node_id
                 conversation_monitor = self.service._get_or_create_conversation_monitor(sender_node_id)
                 if conversation_monitor:
                     file_type = 'screenshot' if is_image else ('voice message' if is_voice else 'file')
                     message_content = file_text or f"Sent {file_type}: {transfer.filename} ({size_mb} MB)"
-                    if own_description:
-                        # The record carries the id the description names, the one
-                        # the broadcast above carried too.
-                        conversation_monitor.add_message(
-                            "user", message_content, [attachment],
-                            timestamp=datetime.now(timezone.utc).isoformat(),
-                            sender_node_id=self.service.p2p_manager.node_id,
-                            message_id=message_id,
-                        )
-                    else:
-                        conversation_monitor.add_message(
-                            "user", message_content, [attachment],
-                            timestamp=datetime.now(timezone.utc).isoformat(),
-                            sender_node_id=self.service.p2p_manager.node_id,
-                        )
+                    conversation_monitor.add_message(
+                        "user", message_content, [attachment],
+                        timestamp=datetime.now(timezone.utc).isoformat(),
+                        sender_node_id=self.service.p2p_manager.node_id,
+                        message_id=message_id,
+                    )
+                    message_event["msg_index"] = conversation_monitor.get_last_msg_index()
                     self.logger.debug(f"Added sent {file_type} to conversation history: {transfer.filename}")
+                await self.service.local_api.broadcast_event("new_p2p_message", message_event)
 
             # Where this node's file lay when it was sent, so its own record
             # finds it again when it comes back from a peer naming the peer's
