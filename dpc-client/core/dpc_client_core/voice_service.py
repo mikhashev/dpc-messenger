@@ -22,6 +22,7 @@ NOT in scope (stays in service.py or handlers):
 import asyncio
 import json
 import logging
+import re
 from pathlib import Path
 from typing import Any, Callable, Coroutine, Dict, Optional
 
@@ -513,10 +514,8 @@ class VoiceService:
                 if value is None:
                     raise ValueError(f"voice_transcription.{key} has no value.")
                 if key in ("recipient_delay_seconds", "timeout_seconds"):
-                    try:
-                        int(str(value))
-                    except ValueError:
-                        raise ValueError(f"voice_transcription.{key} must be a whole number of seconds.") from None
+                    if not re.fullmatch(r"[0-9]+", str(value).strip()):
+                        raise ValueError(f"voice_transcription.{key} must be a whole number of seconds, 0 or more.")
                 # the get answers this switch as `cache_enabled`; config.ini holds it under its own name
                 name = "cache_transcriptions" if key == "cache_enabled" else key
                 writes[name] = str(value) if not isinstance(value, list) else ",".join(value)

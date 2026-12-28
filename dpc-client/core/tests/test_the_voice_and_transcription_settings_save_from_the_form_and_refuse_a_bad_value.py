@@ -159,6 +159,7 @@ class TestAVoiceTranscriptionSave:
     @pytest.mark.parametrize("key, value", [
         ("timeout_seconds", None), ("recipient_delay_seconds", None), ("provider_priority", None),
         ("timeout_seconds", ""), ("timeout_seconds", "soon"), ("recipient_delay_seconds", 1.5),
+        ("recipient_delay_seconds", -1), ("timeout_seconds", "-1"), ("timeout_seconds", True),
     ])
     async def test_a_value_the_reader_cannot_read_is_refused_and_writes_nothing(self, home, host, key, value):
         before = await CoreService.get_voice_transcription_config(host)
