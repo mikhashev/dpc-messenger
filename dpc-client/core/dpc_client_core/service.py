@@ -2070,6 +2070,9 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             except Exception as e:
                 logger.debug("Could not cross-check commit %s: %s", entry_commit_id[:12], e)
 
+        # The check ends before the local API listens, so `get_status` carries the result.
+        self._integrity_warnings = warnings
+
         # Report results
         if warnings:
             # Broadcast warning to UI
@@ -3841,6 +3844,9 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             # False when the optional voice-memory extra is missing: the voice
             # and memory toggles in the UI say so (older backends omit it).
             "voice_memory_installed": voice_memory_installed(),
+            # What the start-up check found wrong with the kept knowledge: no window
+            # is connected yet when `integrity_warnings` is broadcast.
+            "integrity_warnings": getattr(self, "_integrity_warnings", []),
         }
 
         # If running in background mode, send response via WebSocket

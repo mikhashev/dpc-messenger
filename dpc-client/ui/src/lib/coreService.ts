@@ -128,6 +128,7 @@ import { accountRowsFromBalances, accountLevel, balanceErrorText, providerTypeLa
 import { blockedNodeIds, loadBlockedNodes } from './services/blockedPeers';
 import { blockedIdsFromRules } from './utils/blockedPeers';
 import { isBlockedAuthor } from './utils/blockedRuns';
+import { integrityFromStatus } from './utils/integrityStatus';
 import { mergeGroupEvent } from './utils/groupEvents';
 import { kindFieldsOf } from './utils/chatKind';
 import { showNotificationIfBackground } from './notificationService';
@@ -450,6 +451,7 @@ export async function connectToCoreService() {
                         console.log('[StatusUpdate] Received status_update with peer_info:', message.payload.peer_info);
                     }
                     nodeStatus.set({ ...message.payload });
+                    integrityWarnings.update((held) => integrityFromStatus(held, message.payload));
                 }
                 // Handle get_telegram_status response to populate conversation links
                 else if (message.id && message.command === "get_telegram_status" && message.status === "OK") {
