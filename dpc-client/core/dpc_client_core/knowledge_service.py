@@ -2445,6 +2445,9 @@ class KnowledgeService:
         await self.local_api.broadcast_event("knowledge_commit_apply_failed", {
             "topic": getattr(commit, 'topic', 'unknown'),
             "commit_id": getattr(commit, 'commit_id', None),
+            # Which card it ends, and in which chat.
+            "proposal_id": getattr(commit, 'proposal_id', None),
+            "conversation_id": getattr(commit, 'conversation_id', None),
             "error": error_msg,
         })
 

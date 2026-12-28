@@ -138,3 +138,23 @@ async def test_a_knowledge_proposal_of_any_chat_is_told_until_this_node_has_vote
 def test_a_window_may_ask_and_the_group_bridge_may_not():
     assert "get_pending_approvals" in ALLOWED_COMMANDS
     assert "get_pending_approvals" not in GROUP_BRIDGE_COMMANDS
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ids", [{"proposal_id": "p1", "conversation_id": "group-1"}, {}])
+async def test_a_commit_that_could_not_be_saved_names_the_card_it_ends(ids):
+    from dpc_client_core.knowledge_service import KnowledgeService
+
+    sent = []
+
+    async def broadcast_event(event, payload):
+        sent.append((event, payload))
+
+    service = SimpleNamespace(local_api=SimpleNamespace(broadcast_event=broadcast_event))
+    commit = SimpleNamespace(topic="Tea", commit_id="c1", **ids)
+    await KnowledgeService._on_commit_apply_failed(service, commit, "disk full")
+
+    assert sent == [("knowledge_commit_apply_failed", {
+        "topic": "Tea", "commit_id": "c1", "error": "disk full",
+        "proposal_id": ids.get("proposal_id"), "conversation_id": ids.get("conversation_id"),
+    })]
