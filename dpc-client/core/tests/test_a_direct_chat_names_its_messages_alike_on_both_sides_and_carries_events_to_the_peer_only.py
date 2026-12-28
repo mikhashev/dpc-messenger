@@ -148,13 +148,6 @@ async def test_a_direct_chat_event_from_anyone_but_its_peer_is_dropped(host):
 
 
 @pytest.mark.asyncio
-async def test_only_the_author_edits_but_either_side_deletes_in_a_direct_chat(host):
-    assert (await CoreService.edit_message(host, PEER, "theirs", "rewritten"))["status"] == "error"
-    assert (await CoreService.edit_message(host, PEER, "mine", "fixed"))["outcome"] == "applied"
-    assert (await CoreService.delete_message(host, PEER, "theirs"))["outcome"] == "applied"
-
-
-@pytest.mark.asyncio
 async def test_a_read_mark_carries_the_record_id_beside_the_index(host):
     result = await CoreService.mark_conversation_read(host, PEER, 1, "theirs")
 

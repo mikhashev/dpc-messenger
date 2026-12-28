@@ -3229,7 +3229,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                 except Exception as e:
                     logger.debug("Failed to send history status for %s: %s", group.group_id, e)
 
-                # Reactions, read marks, edits and deletions made while the peer was away
+                # Reactions and read marks made while the peer was away
                 await self.message_events.send_winners(peer_id, group.group_id)
 
         # The same for the direct chat with each peer
@@ -5194,16 +5194,8 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             data["up_to_message_id"] = up_to_message_id
         return await self.message_events.make(conversation_id, "read", "", data)
 
-    async def edit_message(self, conversation_id: str, message_id: str, text: str) -> Dict[str, Any]:
-        """Show a new text for one of this node's own records. The record itself stays as signed."""
-        return await self.message_events.make(conversation_id, "edit", message_id, {"text": text})
-
-    async def delete_message(self, conversation_id: str, message_id: str) -> Dict[str, Any]:
-        """Delete a record for everyone: this node's own, or any as a group's creator or a direct chat's side."""
-        return await self.message_events.make(conversation_id, "delete", message_id, {})
-
     async def get_message_events(self, conversation_id: str) -> Dict[str, Any]:
-        """What reactions, read marks, edits and deletions add up to in a conversation."""
+        """What reactions and read marks add up to in a conversation."""
         return self.message_events.state(conversation_id)
 
     async def check_username(self, username: str) -> Dict[str, Any]:

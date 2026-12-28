@@ -1,4 +1,4 @@
-"""Handler for MESSAGE_EVENT: reactions, read marks, edits and deletions of group records."""
+"""Handler for MESSAGE_EVENT: reactions and read marks of group records."""
 
 from typing import Any, Dict, Optional
 

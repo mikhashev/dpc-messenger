@@ -249,8 +249,6 @@ ALLOWED_COMMANDS: frozenset = frozenset({
     "check_username",
     "react_to_message",
     "mark_conversation_read",
-    "edit_message",
-    "delete_message",
     "get_message_events",
     "get_instructions",
     "save_instructions",

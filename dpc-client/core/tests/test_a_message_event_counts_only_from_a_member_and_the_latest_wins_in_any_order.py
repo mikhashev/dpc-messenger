@@ -1,8 +1,7 @@
-"""A reaction, read mark, edit or deletion is an event laid over an immutable record.
+"""A reaction or a read mark is an event laid beside an immutable record.
 
-Whether one counts is decided in one place: only a member's, an edit only by the
-record's author, a deletion by its author or the group's creator, nothing dated
-ahead of the clock. Per key the latest wins whatever order the events arrive in, so
+Whether one counts is decided in one place: only a member's, nothing dated ahead of
+the clock. Per key the latest wins whatever order the events arrive in, so
 two nodes holding the same events show the same state, and a node that restarts
 replays its file to the state it had.
 """
@@ -14,7 +13,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from dpc_client_core.message_events import (
-    APPLIED, DELETE, DUPLICATE, EDIT, READ, REACTION, STALE,
+    APPLIED, DUPLICATE, READ, REACTION, STALE,
     EventRefused, EventStore,
 )
 
@@ -22,7 +21,7 @@ GROUP = "group-1234"
 ME = "dpc-node-" + "a" * 32
 FRIEND = "dpc-node-" + "b" * 32
 STRANGER = "dpc-node-" + "c" * 32
-AUTHORS = {"m1": FRIEND, "m2": ME}
+HELD = {"m1", "m2"}
 
 
 # A day back, so no test depends on the date it runs and nothing is dated ahead of the clock
@@ -55,8 +54,7 @@ def read(actor, index, seconds=0):
 
 RULES = dict(
     is_member=lambda actor: actor in (ME, FRIEND),
-    author_of=lambda message_id: AUTHORS.get(message_id),
-    can_moderate=lambda actor: actor == ME,
+    is_held=lambda message_id: message_id in HELD,
 )
 
 
@@ -70,36 +68,12 @@ def test_a_members_reaction_is_applied_and_shown_per_message_and_actor():
     assert s.state()["reactions"] == {"m1": {FRIEND: {"emojis": ["👍"], "at": at(0)}}}
 
 
-def test_a_stranger_cannot_react_read_edit_or_delete():
+def test_a_stranger_can_neither_react_nor_read():
     s = store()
-    for e in (react(STRANGER, ["👍"]), read(STRANGER, 5),
-              event(EDIT, STRANGER, "m1", {"text": "x"}), event(DELETE, STRANGER, "m1")):
+    for e in (react(STRANGER, ["👍"]), read(STRANGER, 5)):
         with pytest.raises(EventRefused):
             s.apply(e, **RULES)
-    assert s.state() == {"reactions": {}, "reads": {}, "edits": {}, "deleted": {}}
-
-
-def test_only_the_author_edits():
-    s = store()
-    with pytest.raises(EventRefused):
-        s.apply(event(EDIT, ME, "m1", {"text": "not yours"}), **RULES)
-    assert s.apply(event(EDIT, FRIEND, "m1", {"text": "mine"}), **RULES) == APPLIED
-    assert s.state()["edits"]["m1"]["text"] == "mine"
-
-
-def test_the_author_or_the_creator_deletes_and_no_one_else():
-    s = store()
-    assert s.apply(event(DELETE, ME, "m1"), **RULES) == APPLIED  # the creator moderates
-    other = EventStore(GROUP)
-    with pytest.raises(EventRefused):
-        other.apply(event(DELETE, FRIEND, "m2"), **RULES)  # a member deleting another's record
-    assert other.apply(event(DELETE, ME, "m2"), **RULES) == APPLIED  # the author
-
-
-def test_an_edit_or_deletion_of_a_record_not_held_here_is_refused():
-    s = store()
-    with pytest.raises(EventRefused):
-        s.apply(event(EDIT, FRIEND, "unknown", {"text": "x"}), **RULES)
+    assert s.state() == {"reactions": {}, "reads": {}}
 
 
 def test_an_event_for_another_conversation_is_refused():
@@ -130,12 +104,6 @@ def test_a_malformed_read_mark_is_refused(index):
         store().apply(read(FRIEND, index), **RULES)
 
 
-@pytest.mark.parametrize("text", ["", "   ", "x" * 65537, 5], ids=["empty", "spaces", "overlong", "not-text"])
-def test_an_empty_or_overlong_edit_is_refused(text):
-    with pytest.raises(EventRefused):
-        store().apply(event(EDIT, FRIEND, "m1", {"text": text}), **RULES)
-
-
 def test_the_same_event_twice_is_a_duplicate():
     s = store()
     e = react(FRIEND, ["👍"])
@@ -159,8 +127,8 @@ def test_every_arrival_order_ends_in_the_same_state():
         react(ME, ["🔥"], seconds=3),
         read(FRIEND, 4, seconds=4),
         read(FRIEND, 9, seconds=5),
-        event(EDIT, FRIEND, "m1", {"text": "v1"}, seconds=6),
-        event(EDIT, FRIEND, "m1", {"text": "v2"}, seconds=7),
+        react(FRIEND, ["a"], seconds=6, target="m2"),
+        react(FRIEND, ["b"], seconds=7, target="m2"),
     ]
     states = set()
     for order in itertools.permutations(events):
@@ -194,7 +162,7 @@ def test_a_restart_replays_the_file_to_the_same_state(tmp_path):
     s = store(tmp_path)
     s.apply(react(FRIEND, ["👍"], seconds=1), **RULES)
     s.apply(read(FRIEND, 3, seconds=2), **RULES)
-    s.apply(event(EDIT, FRIEND, "m1", {"text": "v2"}, seconds=3), **RULES)
+    s.apply(react(FRIEND, ["❤"], seconds=3, target="m2"), **RULES)
     s.apply(react(FRIEND, ["👍"], seconds=0), **RULES)  # older, never reaches the file
 
     again = store(tmp_path)

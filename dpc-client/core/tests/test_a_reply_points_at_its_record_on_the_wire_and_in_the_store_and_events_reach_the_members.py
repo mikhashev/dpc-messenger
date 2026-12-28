@@ -2,7 +2,7 @@
 
 The pointer is outside the signing preimage, so it is checked for being an id and
 nothing more. The events go through `MessageEventService` with the group's real
-roster rules: a member's count, a stranger's do not, and an edit is its author's.
+roster rules: a member's count, a stranger's do not.
 
 The collaborators are stubs; the service, the store and the handler are real.
 """
@@ -114,29 +114,6 @@ async def test_a_reaction_is_counted_sent_to_the_members_and_announced_to_the_in
     assert host.local_api.events[0][0] == "message_event_applied"
     state = (await CoreService.get_message_events(host, GROUP))
     assert state["reactions"]["theirs"][NODE]["emojis"] == ["👍"]
-
-
-@pytest.mark.asyncio
-async def test_a_member_may_not_edit_a_record_that_is_not_its_own(host):
-    result = await CoreService.edit_message(host, GROUP, "theirs", "rewritten")
-
-    assert result["status"] == "error"
-    assert not host.broadcast
-
-
-@pytest.mark.asyncio
-async def test_an_agent_post_is_edited_by_the_node_that_owns_the_agent(host):
-    result = await CoreService.edit_message(host, GROUP, "agent-post", "fixed")
-
-    assert result["outcome"] == "applied"
-
-
-@pytest.mark.asyncio
-async def test_the_creator_deletes_a_members_record_for_everyone(host):
-    result = await CoreService.delete_message(host, GROUP, "theirs")
-
-    assert result["outcome"] == "applied"
-    assert "theirs" in (await CoreService.get_message_events(host, GROUP))["deleted"]
 
 
 @pytest.mark.asyncio
@@ -262,7 +239,7 @@ async def test_a_link_that_drops_between_two_frames_gets_all_of_them_at_the_next
     assert [len(part) for part in _ids(host)] == [3, 3, 1]
 
 
-def test_long_edits_fill_a_frame_before_their_number_does_and_one_past_the_size_goes_alone(monkeypatch):
+def test_long_events_fill_a_frame_before_their_number_does_and_one_past_the_size_goes_alone(monkeypatch):
     monkeypatch.setattr(message_event_service, "MAX_BATCH_BYTES", 100)
     events = [{"t": "x" * n} for n in (30, 30, 30, 500, 1)]
     assert [len(part) for part in frames_of(events)] == [2, 1, 1, 1]

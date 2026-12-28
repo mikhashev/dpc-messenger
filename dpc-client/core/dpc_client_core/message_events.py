@@ -1,9 +1,8 @@
-"""Message events: reactions, read marks, edits and deletions of group records.
+"""Message events: reactions and read marks of group records.
 
-A group record is signed by its author and never changes. What people do to it
-afterwards is a separate object, an event, signed by whoever made the change and
-laid over the record by each node that holds both. The record stays as its author
-wrote it; an edit is shown, not applied to it.
+A group record is signed by its author and is never edited or deleted. What people do
+with it afterwards is a separate object, an event, signed by whoever made it and laid
+beside the record by each node that holds both.
 
 The rules live here, apart from the transport, so one function decides whether an
 event counts and the same decision is made for an event this node makes, one it
@@ -22,13 +21,10 @@ logger = logging.getLogger(__name__)
 
 REACTION = "reaction"
 READ = "read"
-EDIT = "edit"
-DELETE = "delete"
-EVENT_TYPES = (REACTION, READ, EDIT, DELETE)
+EVENT_TYPES = (REACTION, READ)
 
 MAX_REACTIONS_PER_USER = 3
 MAX_EMOJI_CHARS = 32
-MAX_EDIT_CHARS = 65536
 MAX_ID_CHARS = 128
 MAX_SIGNATURE_CHARS = 2048
 # An index past what a JavaScript number holds exactly is no index
@@ -56,7 +52,7 @@ SIGNATURE_FIELDS = {"event_hash": MAX_ID_CHARS, "signature": MAX_SIGNATURE_CHARS
 
 
 class EventRefused(ValueError):
-    """The event does not count: malformed, from a non-member, or not its author's to make."""
+    """The event does not count: malformed, of an unknown type, or from a non-member."""
 
 
 def now_iso() -> str:
@@ -107,13 +103,6 @@ def clean_data(event_type: str, data: Any, target_message_id: str) -> Dict[str, 
         if message_id:
             cleaned["up_to_message_id"] = message_id
         return cleaned
-    if event_type == EDIT:
-        text = data.get("text")
-        if not isinstance(text, str) or not text.strip() or len(text) > MAX_EDIT_CHARS:
-            raise EventRefused("an edit carries 1 to %d characters" % MAX_EDIT_CHARS)
-        return {"text": text}
-    if event_type == DELETE:
-        return {}
     raise EventRefused("unknown event type")
 
 
@@ -265,8 +254,6 @@ class EventStore:
         # key -> the winning event
         self._reactions: Dict[Tuple[str, str], Dict[str, Any]] = {}
         self._reads: Dict[str, Dict[str, Any]] = {}
-        self._edits: Dict[str, Dict[str, Any]] = {}
-        self._deleted: Dict[str, Dict[str, Any]] = {}
         # lines of the file that no longer count
         self._superseded = 0
         self._load()
@@ -281,14 +268,17 @@ class EventStore:
             return
         for line in lines:
             try:
-                self._index(json.loads(line))
+                event = json.loads(line)
+                # Test builds wrote `edit` and `delete` lines; they stay superseded until a rewrite drops them
+                if event["event_type"] in EVENT_TYPES:
+                    self._index(event)
             except (ValueError, KeyError, TypeError):
                 logger.warning("Skipped an unreadable line in %s", self._file)
         self._superseded = len(lines) - self._count()
         self._compact()
 
     def _count(self) -> int:
-        return len(self._reactions) + len(self._reads) + len(self._edits) + len(self._deleted)
+        return len(self._reactions) + len(self._reads)
 
     def _compact(self) -> None:
         """Keep only the events that still count once enough do not; the old file stays when the new one
@@ -312,12 +302,8 @@ class EventStore:
         kind, actor, target = event["event_type"], event["actor_node_id"], event["target_message_id"]
         if kind == REACTION:
             table, key = self._reactions, (actor, target)
-        elif kind == READ:
-            table, key = self._reads, actor
-        elif kind == EDIT:
-            table, key = self._edits, target
         else:
-            table, key = self._deleted, target
+            table, key = self._reads, actor
         held = table.get(key)
         if held is not None:
             if held["event_id"] == event["event_id"]:
@@ -332,15 +318,15 @@ class EventStore:
         table[key] = event
         return APPLIED
 
-    def _admit_unheld(self, actor: str, target: str, author_of: Callable[[str], Optional[str]]) -> None:
+    def _admit_unheld(self, actor: str, target: str, is_held: Callable[[str], bool]) -> None:
         """Count a reaction to a record not held here, or refuse it past the actor's bound."""
         waiting = self._unheld.get(actor)
         if waiting is None:
-            waiting = self._unheld[actor] = {t for a, t in self._reactions if a == actor and author_of(t) is None}
+            waiting = self._unheld[actor] = {t for a, t in self._reactions if a == actor and not is_held(t)}
         if target in waiting:
             return
         if len(waiting) >= MAX_UNHELD_REACTIONS:
-            waiting = self._unheld[actor] = {t for t in waiting if author_of(t) is None}
+            waiting = self._unheld[actor] = {t for t in waiting if not is_held(t)}
             if len(waiting) >= MAX_UNHELD_REACTIONS:
                 raise EventRefused("too many reactions to messages not held here")
         waiting.add(target)
@@ -350,30 +336,20 @@ class EventStore:
         event: Dict[str, Any],
         *,
         is_member: Callable[[str], bool],
-        author_of: Callable[[str], Optional[str]],
-        can_moderate: Callable[[str], bool] = lambda actor: False,
+        is_held: Callable[[str], bool],
     ) -> str:
         """Count one event: APPLIED, DUPLICATE or STALE, or raise EventRefused.
 
         `is_member` says whether a node is in the conversation; only a member's
-        events count. `author_of` names who wrote a record, or None for one this
-        node does not hold: an edit is its author's, and a deletion is its
-        author's or a moderator's (`can_moderate`, the group's creator).
+        events count. `is_held` says whether this node holds a record: reactions
+        to records it does not hold are bounded.
         """
         event = check_shape(event, self.conversation_id)
         actor, kind, target = event["actor_node_id"], event["event_type"], event["target_message_id"]
         if not is_member(actor):
             raise EventRefused("actor is not a member")
-        if kind in (EDIT, DELETE):
-            author = author_of(target)
-            if author is None:
-                raise EventRefused("target message is not held here")
-            if kind == EDIT and actor != author:
-                raise EventRefused("only the author edits a message")
-            if kind == DELETE and actor != author and not can_moderate(actor):
-                raise EventRefused("only the author or the group's creator deletes a message")
-        if kind == REACTION and author_of(target) is None:
-            self._admit_unheld(actor, target, author_of)
+        if kind == REACTION and not is_held(target):
+            self._admit_unheld(actor, target, is_held)
         before = self._count()
         outcome = self._index(event)
         if outcome == APPLIED:
@@ -395,11 +371,11 @@ class EventStore:
 
     def all_events(self) -> List[Dict[str, Any]]:
         """Every event that still wins a key: what a peer that missed some needs."""
-        winners = [*self._reactions.values(), *self._reads.values(), *self._edits.values(), *self._deleted.values()]
+        winners = [*self._reactions.values(), *self._reads.values()]
         return sorted(winners, key=lambda e: (e["timestamp"], e["event_id"]))
 
     def state(self) -> Dict[str, Any]:
-        """What the interface shows: per message its reactions, edit and tombstone, and each member's read position."""
+        """What the interface shows: per message its reactions, and each member's read position."""
         reactions: Dict[str, Dict[str, Any]] = {}
         for (actor, target), event in self._reactions.items():
             if event["data"]["emojis"]:
@@ -409,13 +385,5 @@ class EventStore:
             "reads": {
                 actor: {**e["data"], "at": e["timestamp"]}
                 for actor, e in self._reads.items()
-            },
-            "edits": {
-                target: {"text": e["data"]["text"], "edited_at": e["timestamp"], "by": e["actor_node_id"]}
-                for target, e in self._edits.items()
-            },
-            "deleted": {
-                target: {"by": e["actor_node_id"], "at": e["timestamp"]}
-                for target, e in self._deleted.items()
             },
         }

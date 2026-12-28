@@ -1,7 +1,7 @@
-"""MessageEventService: what this node does with reactions, read marks, edits and deletions.
+"""MessageEventService: what this node does with reactions and read marks.
 
 The rules for an event are in `message_events`; this is the part that knows the conversations: who
-is in one, who wrote a record, who may moderate, and how an event reaches the other side.
+is in one, which records it holds, and how an event reaches the other side.
 
 A conversation is a group, or a direct chat with one peer. A group is named by its id on both sides.
 A direct chat is named by each node by its peer's node id, which differs between the two, so on the
@@ -10,7 +10,7 @@ wire it is `dm:` and the two node ids in order: the one name both sides give it.
 
 import json
 import logging
-from typing import Any, Callable, Dict, Iterator, List, NamedTuple, Optional, Set, Tuple
+from typing import Any, Dict, Iterator, List, NamedTuple, Set, Tuple
 
 from . import message_events as events
 
@@ -20,7 +20,7 @@ COMMAND = "MESSAGE_EVENT"
 DM_PREFIX = "dm:"
 # One frame carries one live event, or a part of the winners a peer that was away needs
 MAX_BATCH = 2000
-# Long edits fill a frame before their number does; the protocol refuses one past MAX_FRAME_BYTES
+# Signed events may fill a frame before their number does; the protocol refuses one past MAX_FRAME_BYTES
 MAX_BATCH_BYTES = 4 * 1024 * 1024
 
 
@@ -48,8 +48,6 @@ class _Scope(NamedTuple):
     local_id: str
     wire_id: str
     members: Set[str]
-    #: who may delete a record that is not their own; a direct chat's either side may
-    moderators: Set[str]
     #: who an event of this node's own is sent to
     recipients: List[str]
     is_group: bool
@@ -70,13 +68,12 @@ class MessageEventService:
         """The conversation this node knows by `local_id` (a group id, or a peer's node id)."""
         group = self.service.group_manager.get_group(local_id)
         if group is not None:
-            moderators = {group.created_by} if group.created_by else set()
-            return _Scope(local_id, local_id, set(group.members), moderators,
+            return _Scope(local_id, local_id, set(group.members),
                           [m for m in group.members if m != self._my_id()], True)
         from dpc_protocol.crypto import is_valid_node_id
         if is_valid_node_id(local_id) and local_id != self._my_id():
             both = {self._my_id(), local_id}
-            return _Scope(local_id, dm_wire_id(self._my_id(), local_id), both, both, [local_id], False)
+            return _Scope(local_id, dm_wire_id(self._my_id(), local_id), both, [local_id], False)
         raise events.EventRefused("conversation is not held here")
 
     def _scope_of_wire(self, wire_id: str, transport_node_id: str) -> _Scope:
@@ -112,23 +109,17 @@ class MessageEventService:
             held = self._stores[scope.local_id] = events.EventStore(scope.wire_id, directory)
         return held
 
-    def _author_of(self, scope: _Scope) -> Callable[[str], Optional[str]]:
-        """Whose each held record is: its author's node, or an agent post's owner's."""
-        authors: Dict[str, Optional[str]] = {}
+    def _held(self, scope: _Scope) -> Set[str]:
+        """The ids of the records this node holds in the conversation."""
         monitor = self.service._get_or_create_conversation_monitor(scope.local_id)
-        for record in monitor.get_message_history():
-            author = record.get("agent_owner") or record.get("sender_node_id")
-            for message_id in (record.get("id"), record.get("message_id")):
-                if message_id:
-                    authors[message_id] = author
-        return authors.get
+        return {message_id for record in monitor.get_message_history()
+                for message_id in (record.get("id"), record.get("message_id")) if message_id}
 
-    def _apply(self, scope: _Scope, event: Dict[str, Any], author_of: Callable[[str], Optional[str]]) -> str:
+    def _apply(self, scope: _Scope, event: Dict[str, Any], held: Set[str]) -> str:
         return self.store(scope).apply(
             event,
             is_member=lambda actor: actor in scope.members,
-            author_of=author_of,
-            can_moderate=lambda actor: actor in scope.moderators,
+            is_held=held.__contains__,
         )
 
     # -- events from other nodes -------------------------------------------
@@ -149,8 +140,13 @@ class MessageEventService:
             logger.debug("Dropped events from %s: %s", str(transport_node_id)[:20], e)
             return 0
         applied = 0
-        author_of = self._author_of(scope)
+        unknown = 0
+        held = self._held(scope)
         for event in batch[:MAX_BATCH]:
+            # Counted, not logged one by one: a test build sends its edits and deletions at every connect
+            if isinstance(event, dict) and event.get("event_type") not in events.EVENT_TYPES:
+                unknown += 1
+                continue
             try:
                 # Only the fields an event has go on from here: into the check, the store and the UI
                 event = events.check_shape(event, scope.wire_id)
@@ -159,7 +155,7 @@ class MessageEventService:
                     raise events.EventRefused("signature does not check out")
                 if event.get("actor_node_id") != transport_node_id and verdict != events.VERIFIED:
                     raise events.EventRefused("event is neither from its actor nor signed by it")
-                if self._apply(scope, event, author_of) == events.APPLIED:
+                if self._apply(scope, event, held) == events.APPLIED:
                     applied += 1
                     await self.service.local_api.broadcast_event("message_event_applied", {
                         "conversation_id": scope.local_id,
@@ -168,6 +164,9 @@ class MessageEventService:
                     })
             except events.EventRefused as e:
                 logger.warning("Dropped an event for %s from %s: %s", scope.local_id, str(transport_node_id)[:20], e)
+        if unknown:
+            logger.debug("Dropped %d event(s) of an unknown type for %s from %s",
+                         unknown, scope.local_id, str(transport_node_id)[:20])
         return applied
 
     # -- events this node makes --------------------------------------------
@@ -191,7 +190,7 @@ class MessageEventService:
                 data=data,
                 actor_node_id=self._my_id(),
             )
-            outcome = self._apply(scope, event, self._author_of(scope))
+            outcome = self._apply(scope, event, self._held(scope))
         except events.EventRefused as e:
             return {"status": "error", "message": str(e)}
         if outcome == events.APPLIED:

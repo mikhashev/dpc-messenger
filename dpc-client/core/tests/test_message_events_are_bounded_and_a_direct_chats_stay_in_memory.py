@@ -110,7 +110,7 @@ def test_a_read_mark_past_any_real_index_is_refused():
 
 
 def _rules(held):
-    return dict(is_member=lambda actor: True, author_of=lambda m: ME if m in held else None)
+    return dict(is_member=lambda actor: True, is_held=lambda m: m in held)
 
 
 def test_reactions_to_records_not_held_stop_at_the_bound_and_go_on_once_the_records_came(monkeypatch):

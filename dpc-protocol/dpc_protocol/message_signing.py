@@ -455,9 +455,9 @@ def vision_content_hash(**fields: Any) -> str:
     return hashlib.sha256(vision_preimage(**fields)).hexdigest()
 
 
-# A message event is a reaction, a read mark, an edit or a deletion: a change to a
-# group record made after it was written. The record stays as its author signed it;
-# the event is its own object, signed by whoever made the change.
+# A message event is a reaction or a read mark, made after a group record was written.
+# The record stays as its author signed it; the event is its own object, signed by
+# whoever made it.
 EVENT_PREIMAGE_VERSION = "dptp-event-v1"
 
 
@@ -475,8 +475,8 @@ def event_preimage(
 
     `conversation_id` is covered so an event captured in one group cannot be
     replayed into another, and `actor_node_id` so a relay cannot credit a change
-    to someone else. `data` is the type's own payload (the emoji, the read position,
-    the edited text), spelled one way by ``_canonical_json``.
+    to someone else. `data` is the type's own payload (the emoji, the read position),
+    spelled one way by ``_canonical_json``.
 
     Own version tag: the field set must never be confusable with a message's.
     """

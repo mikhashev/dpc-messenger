@@ -4161,9 +4161,10 @@ call runs to its end; its output then waits 120 s for an ACK that does not come.
 
 ### 3.20 Message Events (v1.27)
 
-A group record is signed by its author and never changes. A reaction, a read mark, an edit
-and a deletion are separate objects, **message events**, signed by whoever made the change and
-laid over the record by each node that holds both.
+A group record is signed by its author and is never edited or deleted: no event does either, whoever
+sends it. The same holds for a message of a direct chat. A reaction and a read mark are separate
+objects, **message events**, signed by whoever made them and laid beside the record by each node that
+holds both.
 
 ```json
 {"command": "MESSAGE_EVENT", "payload": {"conversation_id": "group-... or dm:...", "events": [ { ... } ]}}
@@ -4175,11 +4176,11 @@ An event:
 |-------|---------|
 | `event_id` | UUID, unique per event |
 | `conversation_id` | the group id, or for a direct chat `dm:` and the two node ids joined by `:` in sorted order, the one name both sides give it; covered by the signature, so an event replayed into another conversation is refused |
-| `event_type` | `reaction`, `read`, `edit` or `delete` |
+| `event_type` | `reaction` or `read`; an event of any other type is refused, and the other events of its frame still count |
 | `target_message_id` | the record's `message_id`; empty for `read` |
-| `actor_node_id` | who made the change |
+| `actor_node_id` | who made the event |
 | `timestamp` | ISO 8601, UTC; refused when more than 5 minutes ahead of the receiver's clock |
-| `data` | `reaction`: `{"emojis": [...]}`, at most 3 of at most 32 characters, empty takes them back; `read`: `{"up_to_msg_index": n, "up_to_message_id": "..."}`, the id optional and preferred by a receiver that holds the record, since an index is each node's own count in a direct chat; `edit`: `{"text": "..."}`, at most 65 536 characters; `delete`: `{}` |
+| `data` | `reaction`: `{"emojis": [...]}`, at most 3 of at most 32 characters, empty takes them back; `read`: `{"up_to_msg_index": n, "up_to_message_id": "..."}`, the id optional and preferred by a receiver that holds the record, since an index is each node's own count in a direct chat |
 | `event_hash`, `signature`, `event_preimage_version` | the actor's signature over the preimage below |
 
 **Preimage** (`dptp-event-v1`, `dpc_protocol.message_signing.event_preimage`): length-prefixed
@@ -4194,17 +4195,13 @@ certificate), `unverified` (signed but no certificate cached here yet, or not si
 **What counts.** An event is counted when its `actor_node_id` is on the receiver's roster (in a direct chat, one of its two nodes) and it
 is either handed over by that node or `verified`, so a relay cannot put words in a member's mouth. A direct chat's event is
 counted only when its peer hands it over itself.
-An `edit` is its record's author's (for an agent post, the agent's owner), a `delete` its author's
-or the group creator's; in a direct chat either side deletes any record. Per key (actor and record for a reaction, actor for a read mark, record for
-an edit or a deletion) the latest `(timestamp, event_id)` wins, so every node holding the same
-events shows the same state in any arrival order; a read position only moves forward. The record
-itself is never rewritten: an edit is shown in its place, a deletion hides it.
+Per key (actor and record for a reaction, actor for a read mark) the latest `(timestamp, event_id)` wins,
+so every node holding the same events shows the same state in any arrival order; a read position only
+moves forward.
 
 **What a receiver refuses and keeps.** A group's events are taken only from a node on its roster, and a direct chat goes
 by its `dm:` name alone, never by a bare node id. Fields other than those above are dropped. A reaction may come before its
-record; at most 500 of one actor's reactions to records not held are kept, counted over a restart too. An edit or a deletion
-that comes before its record is dropped, as its author cannot be checked yet: the receiver gets it with the events of the
-next connection. A group's events are stored beside its history;
+record; at most 500 of one actor's reactions to records not held are kept, counted over a restart too. A group's events are stored beside its history;
 a direct chat's stay in memory, as the chat itself does.
 
 **Sync.** A node sends all the events that still win a key to a peer once per connection, oldest
@@ -4813,9 +4810,9 @@ DPTP is designed to be extensible. New commands can be added by:
 ## 9. Changelog
 
 ### v1.27 (December 2026)
-- **§3.20 MESSAGE_EVENT** — reactions, read marks, edits and deletions of group records as signed
-  events beside the records, the latest per key winning in any arrival order. **Additive:** an
-  older node ignores the command.
+- **§3.20 MESSAGE_EVENT** — reactions and read marks of group records as signed events beside the
+  records, the latest per key winning in any arrival order. A record is never edited or deleted.
+  **Additive:** an older node ignores the command.
 - **§3.21 AGENT_STATUS** — the short status line an agent shows while it works in a group; unsigned
   and never kept. **Additive:** an older node ignores the command.
 - **§3.18 `reply_to_message_id`** of `GROUP_TEXT` — the record a post answers, outside the
