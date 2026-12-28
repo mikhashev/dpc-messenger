@@ -2130,13 +2130,13 @@ PARTICIPANTS' CULTURAL CONTEXTS:
             else:  # general (fallback)
                 prompt = self._get_general_extraction_prompt(messages_text, cultural_section)
 
+            response = None  # the refusal below asks for it, and choosing the model may fail before there is one
             try:
                 # Infer inference settings (uses tracked settings if available, otherwise infers from conversation type)
                 compute_host, model, provider = self._infer_inference_settings()
 
                 # Use AI query function if available (supports remote inference), otherwise use llm_manager (local only)
                 inference_result = None  # Save for metadata extraction
-                response = None
                 primary_error = None
                 if self.ai_query_func:
                     try:

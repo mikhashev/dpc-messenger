@@ -1650,20 +1650,21 @@ class KnowledgeService:
                 )
 
                 if len(proposal.entries) == 0:
+                    # An extraction that failed comes back as a proposal of this topic, with
+                    # what went wrong for its summary.
+                    has_failed = proposal.topic == "error" and bool(proposal.summary)
                     logger.warning(
-                        "Skipping empty knowledge proposal for %s "
-                        "(0 entries — likely LLM format mismatch, see earlier warning for details)",
+                        "Skipping empty knowledge proposal for %s: %s",
                         conversation_id,
+                        proposal.summary if has_failed else "0 entries, likely LLM format mismatch, "
+                        "see earlier warning for details",
                     )
-                    await self.local_api.broadcast_event(
-                        "knowledge_extraction_failed",
-                        {
-                            "conversation_id": conversation_id,
-                            "reason": "no_entries",
-                            "message": "Knowledge extraction returned 0 entries. Try again or check the AI provider.",
-                        },
+                    return await self._refuse_extraction(
+                        conversation_id,
+                        "extraction_failed" if has_failed else "no_entries",
+                        proposal.summary if has_failed else
+                        "Knowledge extraction returned 0 entries. Try again or check the AI provider.",
                     )
-                    return
 
                 # ADR-009: AI, agent and Telegram chats = solo voting (the owner only).
                 # Set the roster rather than filter it: a Telegram chat names only its
