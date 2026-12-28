@@ -159,6 +159,11 @@ async def test_a_cancelled_unsaved_screenshot_is_released_when_the_loop_stops(tm
 # --- the receiver ---------------------------------------------------------------
 
 
+def _warnings(caplog):
+    """Of the file transfer alone: asyncio reports the tasks other tests left behind whenever they are collected."""
+    return [r for r in caplog.records if r.name == LOGGER and r.levelno >= logging.WARNING]
+
+
 @pytest.mark.asyncio
 async def test_many_chunks_of_a_cancelled_download_get_one_warning_and_one_more_cancel(tmp_path, caplog):
     manager, wire = _manager(tmp_path)
@@ -170,8 +175,7 @@ async def test_many_chunks_of_a_cancelled_download_get_one_warning_and_one_more_
         for i in range(50):
             await manager.handle_file_chunk(PEER, _chunk_payload("down-1", i))
 
-    warnings = [r for r in caplog.records if r.levelno >= logging.WARNING]
-    assert len(warnings) == 1
+    assert len(_warnings(caplog)) == 1
     assert [c["reason"] for c in wire.commands("FILE_CANCEL")] == ["user_cancelled", "user_cancelled"]
     assert sum("dropped" in r.getMessage() for r in caplog.records if r.levelno == logging.DEBUG) == 49
 
@@ -195,7 +199,7 @@ async def test_a_chunk_of_an_id_never_seen_is_logged_once_and_nothing_is_sent(tm
         for i in range(30):
             await manager.handle_file_chunk(PEER, _chunk_payload("who-knows", i))
 
-    assert len([r for r in caplog.records if r.levelno >= logging.WARNING]) == 1
+    assert len(_warnings(caplog)) == 1
     assert wire.sent == []  # DPTP has no reason word for an unknown transfer
 
 

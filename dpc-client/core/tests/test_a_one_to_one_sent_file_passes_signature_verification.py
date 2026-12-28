@@ -70,6 +70,7 @@ async def test_a_one_to_one_sent_file_carries_sender_node_id_and_verifies_on_syn
         text="listen to this" if with_own_description else "",
         file_description=own_description,
         message_id=None,
+        reply_to_message_id=None,
     )
 
     ftm = SimpleNamespace(
