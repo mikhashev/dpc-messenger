@@ -7547,6 +7547,54 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             return {"status": "success", "request_id": request_id, "approved": bool(approved)}
         return {"status": "error", "message": f"Unknown or expired request_id: {request_id}"}
 
+    async def _show_approval(self, event: str, payload: Dict[str, Any]) -> None:
+        """Broadcast an approval card and keep it, for a window opened while it waits."""
+        shown = self.__dict__.setdefault("_shown_approvals", {})
+        shown[payload["request_id"]] = (event, payload, time.monotonic())
+        await self.local_api.broadcast_event(event, payload)
+
+    async def get_pending_approvals(self) -> Dict[str, Any]:
+        """What waits for the owner's answer now: each as the event that announced it, oldest
+        first, so a window that was not open then shows the same card. A shell or schedule
+        approval still waited for, a proposed new session and a knowledge proposal this node
+        has not voted on; `timeout_seconds` is what is left."""
+        from .dpc_agent.tools.core import _pending_schedule_approvals
+        from .dpc_agent.tools.shell import APPROVAL_TTL_SECONDS, _pending_approvals
+
+        now = time.monotonic()
+        found = []
+        shown = self.__dict__.setdefault("_shown_approvals", {})
+        for request_id, (event, payload, shown_at) in list(shown.items()):
+            if event == "shell_approval_request":
+                entry, lasts = _pending_approvals.get(request_id), APPROVAL_TTL_SECONDS
+                answered = bool(entry and entry.get("decision"))
+            else:
+                entry, lasts = _pending_schedule_approvals.get(request_id), payload.get("timeout_seconds")
+                answered = bool(entry and entry.get("decided"))
+            left = lasts - (now - shown_at) if lasts else None
+            if entry is None or answered or (left is not None and left <= 0):
+                del shown[request_id]
+                continue
+            found.append({"event": event, "payload": {**payload, "timeout_seconds": left and math.ceil(left)}})
+
+        me = self.p2p_manager.node_id
+        for session in list(self.session_manager.active_sessions.values()):
+            proposal = session.proposal
+            left = proposal.deadline - time.time()
+            if me in proposal.votes or left <= 0:
+                continue
+            found.append({"event": "new_session_proposed", "payload": {
+                "proposal_id": proposal.proposal_id,
+                "initiator_node_id": proposal.initiator_node_id,
+                "conversation_id": proposal.conversation_id,
+                "timestamp": proposal.timestamp,
+                "participants": list(proposal.participants),
+                "timeout_seconds": math.ceil(left),
+            }})
+        found.extend({"event": "knowledge_commit_proposed", "payload": proposal}
+                     for proposal in self.knowledge_service.proposals_to_vote_on())
+        return {"status": "success", "approvals": found}
+
     def _conversation_display_name(self, conversation_id: str) -> str:
         """A name a person recognises for the chat a run came from.
 
@@ -7610,7 +7658,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             from .dpc_agent.tools.core import schedule_approval_words
 
             words = schedule_approval_words(task_type)
-            await self.local_api.broadcast_event("schedule_approval_request", {
+            await self._show_approval("schedule_approval_request", {
                 "request_id": request_id,
                 "task_type": task_type,
                 "when": when,
@@ -7685,6 +7733,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         resolution: str = "expired",
     ) -> None:
         """Withdraw a queue request from the surfaces still showing it."""
+        self.__dict__.setdefault("_shown_approvals", {}).pop(request_id, None)
         if self.local_api:
             await self.local_api.broadcast_event("schedule_approval_resolved", {
                 "request_id": request_id,
@@ -7748,7 +7797,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         """
         origin = conversation_title or self._conversation_display_name(conversation_id)
         if self.local_api:
-            await self.local_api.broadcast_event("shell_approval_request", {
+            await self._show_approval("shell_approval_request", {
                 "request_id": request_id,
                 "command": command,
                 "reason": reason,
@@ -7824,6 +7873,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         """
         if not outcome and resolution in ("approved", "rejected"):
             outcome = self._shell_decision_outcome(resolution, resolved_via)
+        self.__dict__.setdefault("_shown_approvals", {}).pop(request_id, None)
         if self.local_api:
             await self.local_api.broadcast_event("shell_approval_resolved", {
                 "request_id": request_id,

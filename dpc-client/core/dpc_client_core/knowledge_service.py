@@ -1819,6 +1819,19 @@ class KnowledgeService:
             })
         return sorted(found, key=lambda row: (row["seconds_left"] is None, row["seconds_left"] or 0))
 
+    def proposals_to_vote_on(self) -> List[Dict[str, Any]]:
+        """The open proposals of every chat this node takes part in and has neither voted on
+        nor holds a vote for."""
+        me = getattr(self.p2p_manager, "node_id", None)
+        return [
+            session.proposal.to_dict()
+            for session in list(self.consensus_manager.sessions.values())
+            if self._open_vote(session)
+            and me in (session.proposal.participants or ())
+            and me not in (session.votes or {})
+            and session.proposal.proposal_id not in self._pending_vote_store()
+        ]
+
     def bridge_vote_refusal(self, proposal_id: str, group_id: str, edited: bool) -> Optional[Dict[str, Any]]:
         """Why a vote the group bridge sent is refused before it is counted, or None. A closed
         vote is left to `vote_knowledge_commit`, which says how it ended."""

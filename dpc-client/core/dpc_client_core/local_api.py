@@ -462,6 +462,8 @@ ALLOWED_COMMANDS: frozenset = frozenset({
     "web_auth_list_domains",
     "web_auth_forget_cookies",
     "web_auth_restore_previous_cookies",
+    # What waits for the owner's answer, for a window opened after it was announced
+    "get_pending_approvals",
     # Shell approval (ADR-030 v2)
     "resolve_schedule_approval",
     "shell_approve_command",
@@ -552,6 +554,7 @@ READ_ONLY_COMMANDS: frozenset = frozenset({
     "get_history_sync_config",
     "get_node_config",
     "get_open_proposals",
+    "get_pending_approvals",
     "get_hf_config",
     "get_comfyui_config",
     "get_conversation_transcription",
