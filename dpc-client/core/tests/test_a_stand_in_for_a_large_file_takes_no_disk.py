@@ -45,3 +45,4 @@ def test_no_test_extends_a_file_without_the_helper():
 def test_the_folder_of_a_passed_test_is_not_kept(pytestconfig):
     """The folder of a passed test goes at once; pytest's default keeps the last three runs whole."""
     assert pytestconfig.getini("tmp_path_retention_policy") == "failed"
+    assert pytestconfig.getini("tmp_path_retention_count") == "1"

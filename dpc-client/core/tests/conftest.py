@@ -19,6 +19,13 @@ TEST_DOMAIN_WWW = f"www.{TEST_DOMAIN}"
 TEST_DOMAIN_URL = f"https://{TEST_DOMAIN}"
 
 
+@pytest.fixture(scope="session", autouse=True)
+def _no_folder_of_an_interrupted_run_is_kept(tmp_path_factory):
+    """A killed run leaves its temporary folder, and pytest alone keeps it for three days."""
+    from tests._run_folders import remove_abandoned_runs
+    remove_abandoned_runs(tmp_path_factory.getbasetemp())
+
+
 @pytest.fixture(scope="session")
 def _test_signing_key():
     """One RSA key for the whole session; generating it per test costs seconds."""
