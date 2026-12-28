@@ -506,12 +506,23 @@ class VoiceService:
             Dict with status and message
         """
         try:
-            # Update settings
+            writes = {}
             for key, value in config.items():
                 if key == "status":  # Skip status field from request
                     continue
-                config_value = str(value) if not isinstance(value, list) else ",".join(value)
-                self.settings.set('voice_transcription', key, config_value)
+                if value is None:
+                    raise ValueError(f"voice_transcription.{key} has no value.")
+                if key in ("recipient_delay_seconds", "timeout_seconds"):
+                    try:
+                        int(str(value))
+                    except ValueError:
+                        raise ValueError(f"voice_transcription.{key} must be a whole number of seconds.") from None
+                # the get answers this switch as `cache_enabled`; config.ini holds it under its own name
+                name = "cache_transcriptions" if key == "cache_enabled" else key
+                writes[name] = str(value) if not isinstance(value, list) else ",".join(value)
+            # nothing is written unless all of it can be
+            for name, config_value in writes.items():
+                self.settings.set('voice_transcription', name, config_value)
 
             # Broadcast update event to UI
             await self.local_api.broadcast_event("voice_transcription_config_updated", config)
@@ -521,6 +532,8 @@ class VoiceService:
                 "message": "Voice transcription settings saved successfully"
             }
 
+        except ValueError as e:
+            return {"status": "error", "message": str(e)}
         except Exception as e:
             logger.error("Error saving voice transcription config: %s", e, exc_info=True)
             return {

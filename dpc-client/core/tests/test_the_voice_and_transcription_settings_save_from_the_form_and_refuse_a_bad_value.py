@@ -146,6 +146,36 @@ class TestAVoiceTranscriptionSave:
         assert file.get_voice_transcription_provider_priority() == \
             ["whisper-large-v3-turbo", "whisper-small", "openai"]
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("name", ["cache_enabled", "cache_transcriptions"])
+    async def test_the_cache_switch_is_kept_under_the_name_of_the_get_and_of_the_file(self, home, host, name):
+        for wanted in (False, True):
+            out = await CoreService.save_voice_transcription_config(host, config={name: wanted})
+            assert out["status"] == "success"
+            assert (await CoreService.get_voice_transcription_config(host))["cache_enabled"] is wanted
+        assert Settings(home).get("voice_transcription", "cache_enabled", "absent") == "absent"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("key, value", [
+        ("timeout_seconds", None), ("recipient_delay_seconds", None), ("provider_priority", None),
+        ("timeout_seconds", ""), ("timeout_seconds", "soon"), ("recipient_delay_seconds", 1.5),
+    ])
+    async def test_a_value_the_reader_cannot_read_is_refused_and_writes_nothing(self, home, host, key, value):
+        before = await CoreService.get_voice_transcription_config(host)
+        out = await CoreService.save_voice_transcription_config(
+            host, config={"show_transcriber_name": not before["show_transcriber_name"], key: value})
+        assert out["status"] == "error" and f"voice_transcription.{key}" in out["message"]
+        assert await CoreService.get_voice_transcription_config(host) == before
+        assert host.voice_service.local_api.events == []
+
+    @pytest.mark.asyncio
+    async def test_zero_and_a_number_as_text_are_taken(self, home, host):
+        out = await CoreService.save_voice_transcription_config(
+            host, config={"recipient_delay_seconds": 0, "timeout_seconds": "90"})
+        assert out["status"] == "success"
+        config = await CoreService.get_voice_transcription_config(host)
+        assert (config["recipient_delay_seconds"], config["timeout_seconds"]) == (0, 90)
+
 
 class TestALocalTranscriptionSave:
     @pytest.mark.asyncio
