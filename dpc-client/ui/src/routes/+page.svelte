@@ -12,6 +12,8 @@
   import { connectionStatus, nodeStatus, sendCommand, resetReconnection, connectToCoreService, knowledgeCommitProposal, knowledgeVoteStatus, personalContext, tokenWarning, extractionFailure, extractionFallback, availableProviders, peerProviders, unreadMessageCounts, resetUnreadCount, setActiveChat, newSessionProposal, proposeNewSession, voteNewSession, defaultProviders, providersList, groupChats, listAgents, agentsList, sleepStateChanged, sleepProgress, sleepAgentStates, tokenUsageUpdated, setGroupReasoningEffort, setGroupAudience, updateAgentConfig, blockedNodeIds, loadGroups, noticeToast } from "$lib/coreService";
   import ComfyUIFailureToast from "$lib/components/ComfyUIFailureToast.svelte";
   import { loadBlockedNodes, resetBlockedNodesLoad, blockPeer, unblockPeer } from "$lib/services/blockedPeers";
+  import { cachedNamesKey, peerDisplayNameMap } from "$lib/utils/peerDisplayNames";
+  import type { CachedPeerRow } from "$lib/utils/cachedPeers";
   import { blockConfirmQuestion, blockedNotice, unblockedNotice, groupsWithMember, peerLabel } from "$lib/utils/blockedPeers";
   import { confirmAsync } from "$lib/utils/dialog";
   import { cancelOutcome, requestExtraction, type ConsentDecision } from "$lib/extractionConsent";
@@ -695,25 +697,34 @@
     }
   });
 
+  // The names of peers that are offline now, from the peer cache; read again when a peer comes, leaves
+  // or is renamed. A failed read keeps the names already read: they are a courtesy, not a state.
+  let cachedPeerRows = $state.raw<CachedPeerRow[]>([]);
+  let cachedPeersKey = $derived($connectionStatus === 'connected' ? cachedNamesKey($nodeStatus) : '');
+  $effect(() => {
+    if (!cachedPeersKey) return;
+    let current = true;
+    void (async () => {
+      try {
+        const answer: any = await sendCommand('list_cached_peers', {});
+        if (current && answer?.status === 'success' && Array.isArray(answer.peers)) cachedPeerRows = answer.peers;
+      } catch (e) {
+        console.warn('The names of offline peers were not read:', e);
+      }
+    })();
+    return () => { current = false; };
+  });
+
   // Reactive derived value that maps peer IDs to display names
   // Returns same reference when content unchanged to prevent reactive loops (FREEZE-1 fix)
   let _prevPeerDisplayNames = new Map<string, string>();
   let peerDisplayNames = $derived.by(() => {
-    const names = new Map<string, string>();
-
-    const selfId = $nodeStatus?.node_id;
-    const selfName = $personalContext?.profile?.name;
-    if (selfId && selfName) {
-      names.set(selfId, `${selfName} | ${selfId}`);
-    }
-
-    if ($nodeStatus?.peer_info) {
-      for (const peer of $nodeStatus.peer_info) {
-        const peerName = peer.name || peer.display_name;
-        const displayName = peerName ? `${peerName} | ${peer.node_id}` : peer.node_id;
-        names.set(peer.node_id, displayName);
-      }
-    }
+    const names = peerDisplayNameMap({
+      selfId: $nodeStatus?.node_id,
+      selfName: $personalContext?.profile?.name,
+      connected: $nodeStatus?.peer_info,
+      cached: cachedPeerRows,
+    });
 
     // Return same reference if content unchanged — prevents Svelte 5 reactive loop
     if (names.size === _prevPeerDisplayNames.size) {
@@ -728,7 +739,7 @@
   });
 
   function getPeerDisplayName(peerId: string): string {
-    // Use the reactive map, with fallback for peers not in peer_info yet
+    // The id stands for a node this one has never met, or whose name is not read yet
     return peerDisplayNames.get(peerId) || peerId;
   }
 

@@ -451,6 +451,9 @@
                   {#if memberId === group.created_by}
                     <span class="creator-badge">creator</span>
                   {/if}
+                  {#if memberId !== selfNodeId && !connectedPeers.some((p) => p.node_id === memberId)}
+                    <span class="offline-note">offline</span>
+                  {/if}
                 </span>
                 {#if isCreator && memberId !== selfNodeId}
                   <button
@@ -899,6 +902,11 @@
     display: flex;
     align-items: center;
     gap: 6px;
+  }
+
+  .offline-note {
+    font-size: 0.75rem;
+    color: #a6adc8;
   }
 
   .creator-badge {

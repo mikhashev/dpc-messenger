@@ -10,6 +10,7 @@
   import GroupInviteDialog from '$lib/components/GroupInviteDialog.svelte';
   import MentionAutocomplete from '$lib/components/MentionAutocomplete.svelte';
   import { confirmAsync } from '$lib/utils/dialog';
+  import { isOffline } from '$lib/utils/peerDisplayNames';
   import { mentionableMembers, type MentionableMember } from '$lib/utils/mentionableMembers';
   import {
     groupChats,
@@ -162,6 +163,7 @@
       $nodeStatus?.node_id || '',
       peerDisplayNames,
       (agentId) => $agentsList.find((a: any) => a.agent_id === agentId)?.name,
+      (nodeId) => isOffline(nodeId, $nodeStatus),
     );
   }
 
