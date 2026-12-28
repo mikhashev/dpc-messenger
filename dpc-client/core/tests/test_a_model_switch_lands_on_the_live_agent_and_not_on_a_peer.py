@@ -327,3 +327,45 @@ async def test_a_standing_pin_still_routes_to_the_peer():
     await adapter.chat([{"role": "user", "content": "hello"}])
 
     assert seen["peer"] == PEER
+
+
+# --- the caller says whose alias it is ---------------------------------------
+
+@pytest.mark.asyncio
+async def test_a_named_host_takes_the_peers_model_of_a_shared_name(saver):
+    """Two machines may use one alias; without the host the peer's could not be chosen."""
+    saver.configure(local_aliases=["shared"], peer_aliases=["shared"])
+
+    result = await saver.save(provider_alias="shared", compute_host=PEER)
+    assert result["status"] != "error"
+    assert saver.read()["compute_host"] == PEER and saver.read()["context_window"] == 40000
+
+    # and back: '' is this node, and no host at all still means this node first
+    await saver.save(provider_alias="shared", compute_host="")
+    assert saver.read()["compute_host"] == ""
+    await saver.save(provider_alias="shared")
+    assert saver.read()["compute_host"] == ""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("alias, host", [("only_theirs", ""), ("only_ours", PEER), ("shared", "dpc-node-" + "f" * 32)])
+async def test_a_host_that_does_not_serve_the_alias_is_refused_and_nothing_is_saved(saver, alias, host):
+    saver.configure(local_aliases=["only_ours", "shared"], peer_aliases=["only_theirs", "shared"])
+    before = saver.read()
+
+    result = await saver.save(provider_alias=alias, compute_host=host)
+
+    assert result["status"] == "error"
+    assert saver.read() == before
+
+
+@pytest.mark.asyncio
+async def test_the_model_an_agent_has_stays_when_its_named_host_is_offline(saver):
+    saver.configure(peer_aliases=["theirs"])
+    await saver.save(provider_alias="theirs", compute_host=PEER)
+    saver.configure(local_aliases=["ours"])
+
+    result = await saver.save(provider_alias="theirs", compute_host=PEER)
+
+    assert result["status"] != "error"
+    assert saver.read()["compute_host"] == PEER

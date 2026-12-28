@@ -15281,6 +15281,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         reasoning_effort: str = None,
         voice_provider_alias: str = None,
         research_limit_rounds: int = None,
+        compute_host: str = None,
     ) -> Dict[str, Any]:
         """Delegated to AgentService."""
         if not self.agent_service:
@@ -15301,6 +15302,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             reasoning_effort=reasoning_effort,
             voice_provider_alias=voice_provider_alias,
             research_limit_rounds=research_limit_rounds,
+            compute_host=compute_host,
             providers_getter=self.get_providers_list,
         )
 
@@ -15352,6 +15354,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             delay_seconds=delay_seconds,
         )
 
+    @slow_command
     async def cancel_agent_task(self, agent_id: str = None, task_id: str = "") -> Dict[str, Any]:
         """Delegates to AgentService."""
         if not self.agent_service:
@@ -15844,12 +15847,17 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                 pass
 
         from dpc_client_core.dpc_agent.llm_adapter import _llm_manager_for_agent
-        from dpc_client_core.dpc_agent.sleep_pipeline import run_sleep, _read_sleep_state
+        from dpc_client_core.dpc_agent.sleep_pipeline import (
+            _agent_has_pending_sleep,
+            _read_sleep_state,
+            left_asleep,
+            run_sleep,
+        )
         from dpc_client_core.dpc_agent.utils import load_agent_config
 
-        state = _read_sleep_state(conversation_dir)
-        if state.get("status") == "sleeping":
-            return {"status": "already_sleeping", "state": state}
+        # The state file alone kept an agent asleep for good once the node had stopped mid-sleep.
+        if _agent_has_pending_sleep(agent_id) or left_asleep(conversation_dir, agent_id):
+            return {"status": "already_sleeping", "state": _read_sleep_state(conversation_dir)}
 
         # Sleep consolidates the memory a turn reads, on the same provider, so it
         # does not start beside a turn in any chat — the 1:1 history above only
@@ -15897,7 +15905,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                         monitor.add_message(
                             "assistant", chat_text,
                             sender_node_id=agent_id,
-                            sender_name=agent_id,
+                            sender_name=self._get_agent_display_name(agent_id),
                             timestamp=datetime.now(timezone.utc).isoformat(),
                         )
                         monitor.save_history()
@@ -15909,6 +15917,9 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                     await self._emit_sleep_event(agent_id, done_data)
                 else:
                     other_data = {"agent_id": agent_id, "status": "awake", "result": result.get("status")}
+                    reason = result.get("reason") or result.get("error") or result.get("message")
+                    if result.get("status") == "error" and reason:
+                        other_data["error"] = str(reason)
                     await self.local_api.broadcast_event("sleep_state_changed", other_data)
                     await self._emit_sleep_event(agent_id, other_data)
             except Exception as e:

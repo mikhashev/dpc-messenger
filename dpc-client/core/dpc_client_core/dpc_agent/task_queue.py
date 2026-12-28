@@ -83,6 +83,18 @@ class TaskStatus(Enum):
     CANCELLED = "cancelled"
 
 
+def queued_text(data: Optional[Dict[str, Any]]) -> str:
+    """The description a task carries, whichever field holds it.
+
+    `text` is the field the chat handler actually reads (`agent.py` `_execute_task`), so a
+    task an agent deferred for itself had no preview at all and the board went blank on
+    exactly the tasks it exists to show. `message` stays first: that is what the UI
+    scheduling form writes.
+    """
+    data = data or {}
+    return data.get("message") or data.get("text") or data.get("task") or data.get("prompt") or ""
+
+
 @dataclass
 class Task:
     """A scheduled task for the agent."""
@@ -159,6 +171,9 @@ class TaskQueue:
         self._queue: List[Task] = []
         self._running: bool = False
         self._processor_task: Optional[asyncio.Task] = None
+        # The task under way with its run, and the id a person asked to cancel.
+        self._current: Optional[tuple] = None
+        self._cancel_requested: Optional[str] = None
         self._stop_event = asyncio.Event()
 
         # Callbacks
@@ -346,6 +361,18 @@ class TaskQueue:
                 return True
         return False
 
+    def cancel_running(self, task_id: str) -> bool:
+        """Cancel the run of the task under way, and leave the processor to the next one.
+
+        Cancelling the processor itself ended it for good: the tasks behind this one,
+        and every later one, waited until the node was restarted.
+        """
+        if self._current is None or self._current[0] != task_id or self._current[1].done():
+            return False
+        self._cancel_requested = task_id
+        self._current[1].cancel()
+        return True
+
     def get_next(self) -> Optional[Task]:
         """
         Get next runnable task.
@@ -416,12 +443,12 @@ class TaskQueue:
             except Exception as e:
                 log.error(f"on_task_complete callback error: {e}")
 
-    def mark_failed(self, task: Task, error: str) -> None:
-        """Mark task as failed, potentially retry."""
+    def mark_failed(self, task: Task, error: str, is_final: bool = False) -> None:
+        """Mark task as failed, potentially retry; `is_final` is not retried."""
         task.retry_count += 1
         task.error = error[:2000] if error else None  # Truncate error message
 
-        if task.retry_count < task.max_retries:
+        if not is_final and task.retry_count < task.max_retries:
             task.status = "pending"
             # The module docstring promised exponential backoff and there was
             # none: the one-second poll picked the task straight back up, three
@@ -534,7 +561,9 @@ class TaskQueue:
                             # processor forever, and every wake-up behind it
                             # never fires — with nothing in the log to say so.
                             limit = _task_timeout(task.task_type)
-                            result = await asyncio.wait_for(executor(task), timeout=limit)
+                            run = asyncio.ensure_future(executor(task))
+                            self._current = (task.id, run)
+                            result = await asyncio.wait_for(run, timeout=limit)
                             self.mark_complete(task, str(result) if result else "")
                         except asyncio.TimeoutError:
                             log.error("Task %s exceeded %ds and was abandoned",
@@ -542,10 +571,15 @@ class TaskQueue:
                             self.mark_failed(task, f"timed out after {limit}s")
                         except asyncio.CancelledError:
                             log.info(f"Task {task.id} cancelled during execution")
-                            self.mark_failed(task, "Cancelled")
-                            break
+                            if self._cancel_requested != task.id or not self._running:
+                                self.mark_failed(task, "Cancelled")
+                                break
+                            self.mark_failed(task, "Cancelled", is_final=True)
                         except Exception as e:
                             self.mark_failed(task, str(e))
+                        finally:
+                            self._current = None
+                            self._cancel_requested = None
 
                     # Wait for next poll or stop signal
                     try:

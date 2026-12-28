@@ -190,6 +190,11 @@ def sleep_pending(agent_id: str, group_id: Optional[str] = None) -> bool:
     return (str(agent_id), group_id or "") in _PENDING_SLEEPS
 
 
+def sleeping_for(agent_id: str) -> List[str]:
+    """The chats this agent's sleeps, running or queued, are for: a group's id, or its own."""
+    return sorted(group or agent for agent, group in _PENDING_SLEEPS if agent == agent_id)
+
+
 def _agent_has_pending_sleep(agent_key: str) -> bool:
     return any(agent == agent_key for agent, _ in _PENDING_SLEEPS)
 
@@ -1501,26 +1506,8 @@ async def run_sleep(
     pending = (agent_key, group_id or "")
     if pending in _PENDING_SLEEPS:
         return {"status": "already_sleeping"}
-    if not _agent_has_pending_sleep(agent_key):
-        # Nothing of this agent's runs here, so a "sleeping" state file was left
-        # by an earlier process: fresh, it still refuses; stale, it is reset.
-        state = _read_sleep_state(conversation_dir)
-        if state.get("status") == "sleeping":
-            started = state.get("started_at")
-            if started:
-                try:
-                    started_dt = datetime.fromisoformat(started)
-                    if started_dt.tzinfo is None:
-                        started_dt = started_dt.replace(tzinfo=timezone.utc)
-                    elapsed = (datetime.now(timezone.utc) - started_dt).total_seconds() / 60
-                    if elapsed > SLEEP_TIMEOUT_MINUTES:
-                        log.warning("Stuck sleep detected for %s (%.0f min), resetting", agent_id, elapsed)
-                    else:
-                        return {"status": "already_sleeping"}
-                except (ValueError, TypeError):
-                    log.warning("Sleep state has invalid started_at for %s, resetting", agent_id)
-            else:
-                log.warning("Sleep state missing started_at for %s, resetting", agent_id)
+    if not _agent_has_pending_sleep(agent_key) and left_asleep(conversation_dir, agent_key):
+        return {"status": "already_sleeping"}
 
     _PENDING_SLEEPS.add(pending)
     agent_lock = _AGENT_SLEEP_LOCKS.setdefault(agent_key, asyncio.Lock())
@@ -1554,6 +1541,30 @@ async def run_sleep(
             })
         else:
             _AGENT_SLEEP_LOCKS.pop(agent_key, None)
+
+
+def left_asleep(conversation_dir: Path, agent_id: str) -> bool:
+    """Whether a "sleeping" state file that no sleep of this process stands behind still
+    refuses a new one: left by an earlier process, fresh it does, stale it does not."""
+    state = _read_sleep_state(conversation_dir)
+    if state.get("status") != "sleeping":
+        return False
+    started = state.get("started_at")
+    if not started:
+        log.warning("Sleep state missing started_at for %s, resetting", agent_id)
+        return False
+    try:
+        started_dt = datetime.fromisoformat(started)
+        if started_dt.tzinfo is None:
+            started_dt = started_dt.replace(tzinfo=timezone.utc)
+        elapsed = (datetime.now(timezone.utc) - started_dt).total_seconds() / 60
+    except (ValueError, TypeError):
+        log.warning("Sleep state has invalid started_at for %s, resetting", agent_id)
+        return False
+    if elapsed <= SLEEP_TIMEOUT_MINUTES:
+        return True
+    log.warning("Stuck sleep detected for %s (%.0f min), resetting", agent_id, elapsed)
+    return False
 
 
 async def _run_one_sleep(

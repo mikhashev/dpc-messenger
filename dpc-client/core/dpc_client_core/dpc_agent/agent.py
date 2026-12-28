@@ -47,7 +47,7 @@ from .loop import (
 from .utils import (
     get_agent_root, ensure_agent_dirs, utc_now_iso, append_jsonl, load_agent_config
 )
-from .task_queue import TaskQueue, TaskPriority, Task
+from .task_queue import TaskQueue, TaskPriority, Task, queued_text
 from .task_types import TaskTypeDefinition, BUILTIN_TASK_TYPES
 from .events import EventType, get_event_emitter
 from .budget import BillingModel, HybridBudget
@@ -1620,13 +1620,8 @@ class DpcAgent:
                 "task_type": task.task_type,
             })
 
-        async def on_task_complete(task: Task) -> None:
-            await self.events.emit(EventType.TASK_COMPLETED, {
-                "task_id": task.id,
-                "task_type": task.task_type,
-                "result": task.result[:500] if task.result else None,
-            })
-            # Persist full result (scheduled tasks use task.id directly as task_id)
+        def keep_result(task: Task) -> None:
+            """The record the board reads (scheduled tasks use task.id directly as task_id)."""
             try:
                 import json as _json
                 results_dir = self.agent_root / "task_results"
@@ -1636,8 +1631,10 @@ class DpcAgent:
                     "task_type": task.task_type,
                     "started_at": getattr(task, "started_at", None),
                     "completed_at": utc_now_iso(),
-                    "prompt": str(task.data)[:2000] if task.data else "",
+                    # In the words it was given, not as the dict that carries them
+                    "prompt": (queued_text(task.data) or str(task.data or ""))[:2000],
                     "response": task.result or "",
+                    **({"status": "failed", "error": task.error or ""} if task.status != "completed" else {}),
                     "rounds": 0,
                     # Not measured here: this record holds no price, not a zero one,
                     # under the same keys a measured task's record carries.
@@ -1650,12 +1647,21 @@ class DpcAgent:
             except Exception as e:
                 log.warning("Failed to save scheduled task result: %s", e)
 
+        async def on_task_complete(task: Task) -> None:
+            await self.events.emit(EventType.TASK_COMPLETED, {
+                "task_id": task.id,
+                "task_type": task.task_type,
+                "result": task.result[:500] if task.result else None,
+            })
+            keep_result(task)
+
         async def on_task_failed(task: Task) -> None:
             await self.events.emit(EventType.TASK_FAILED, {
                 "task_id": task.id,
                 "task_type": task.task_type,
                 "error": task.error[:500] if task.error else None,
             })
+            keep_result(task)
 
         async def on_task_skipped(task: Task) -> None:
             await on_task_failed(task)

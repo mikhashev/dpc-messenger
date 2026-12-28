@@ -267,6 +267,7 @@ class AgentService:
         """List all registered DPC Agents."""
         from .dpc_agent.utils import AgentRegistry, load_agent_config
         from .dpc_agent.run_gate import agent_turn_fields
+        from .dpc_agent.sleep_pipeline import sleeping_for
 
         try:
             registry = AgentRegistry()
@@ -294,6 +295,9 @@ class AgentService:
                 # change arrives as `agent_turn_updated`.
                 agent.update(agent_turn_fields(agent_id) if agent_id
                              else {"turn": None, "waiting": []})
+                # The chats it sleeps for now, its own among them by its id; every later
+                # change arrives as `sleep_state_changed`.
+                agent["sleeping"] = sleeping_for(agent_id)
                 if agent_id:
                     cfg = load_agent_config(agent_id) or {}
                     if cfg.get("name"):
@@ -501,21 +505,10 @@ class AgentService:
 
     @staticmethod
     def _queued_text(task: Dict[str, Any]) -> str:
-        """The description a queued task carries, whichever field holds it.
+        """The description a queued task carries, whichever field holds it."""
+        from .dpc_agent.task_queue import queued_text
 
-        `text` is the field the chat handler actually reads (`agent.py`
-        `_execute_task`), so a task an agent deferred for itself had no preview
-        at all and the board went blank on exactly the tasks it exists to show.
-        `message` stays first: that is what the UI scheduling form writes.
-        """
-        data = task.get("data") or {}
-        return (
-            data.get("message")
-            or data.get("text")
-            or data.get("task")
-            or data.get("prompt")
-            or ""
-        )
+        return queued_text(task.get("data"))
 
     async def get_agent_tasks(self, agent_id: str = None) -> Dict[str, Any]:
         """Get agent task history for the Task Board panel.
@@ -574,6 +567,9 @@ class AgentService:
             # --- Completed/failed from task_results/ (primary source) ---
             results_dir = agent_root / "task_results"
             seen_task_ids: set = set()
+            # A queued run leaves two records: its own, and the turn's, whose conversation
+            # is the task when it has no chat to answer in. The task's own is shown.
+            turns_of: Dict[str, str] = {}
             if results_dir.exists():
                 try:
                     result_files = sorted(
@@ -586,19 +582,23 @@ class AgentService:
                             data = json.loads(rf.read_text(encoding="utf-8"))
                             tid = data.get("task_id", rf.stem)
                             seen_task_ids.add(tid)
-                            completed.append({
+                            turns_of[tid] = data.get("conversation_id") or ""
+                            is_failed = data.get("status") == "failed"
+                            (failed if is_failed else completed).append({
                                 "id": tid,
                                 "type": data.get("task_type", "chat"),
                                 "preview": (data.get("prompt") or "")[:120],
-                                "status": "completed",
+                                "status": "failed" if is_failed else "completed",
                                 "started_at": data.get("started_at"),
                                 "completed_at": data.get("completed_at"),
                                 "scheduled_at": None,
-                                "result_preview": (data.get("response") or "")[:200],
+                                "result_preview": (data.get("error") or data.get("response") or "")[:200],
                                 "has_full_result": True,
                             })
                         except Exception:
                             continue
+                    completed = [e for e in completed
+                                 if turns_of[e["id"]] == e["id"] or turns_of[e["id"]] not in seen_task_ids]
                 except Exception as e:
                     logger.warning("Failed to read task_results dir: %s", e)
 
@@ -635,17 +635,19 @@ class AgentService:
                                 })
                             pending_start = None
                         elif ev_type == "task_failed" and pending_start:
-                            tid = ev.get("task_id", "")
+                            # the event bus's line: what it tells is under `data`
+                            told = ev.get("data") or ev
+                            tid = told.get("task_id", "")
                             if tid not in seen_task_ids:
                                 failed.append({
                                     "id": tid,
-                                    "type": "chat",
+                                    "type": told.get("task_type") or "chat",
                                     "preview": pending_start.get("text_preview", "")[:120],
                                     "status": "failed",
                                     "started_at": pending_start.get("ts"),
-                                    "completed_at": ev.get("ts"),
+                                    "completed_at": ev.get("ts") or ev.get("timestamp"),
                                     "scheduled_at": None,
-                                    "result_preview": None,
+                                    "result_preview": (told.get("error") or "")[:200] or None,
                                     "has_full_result": False,
                                 })
                             pending_start = None
@@ -655,6 +657,7 @@ class AgentService:
             def _sort_key(e: dict) -> str:
                 return e.get("completed_at") or e.get("started_at") or ""
             completed.sort(key=_sort_key, reverse=True)
+            failed.sort(key=_sort_key, reverse=True)
 
             return {
                 "status": "success",
@@ -662,7 +665,7 @@ class AgentService:
                 "running": running,
                 "scheduled": scheduled,
                 "completed": completed[:50],
-                "failed": failed,
+                "failed": failed[:50],
                 "total_completed": len(completed),
             }
 
@@ -824,6 +827,21 @@ class AgentService:
             logger.error("Error in get_agent_learning: %s", e, exc_info=True)
             return {"status": "error", "message": str(e)}
 
+    @staticmethod
+    async def _started_manager(provider: Any, agent_id: str) -> Any:
+        """The agent's manager, started. After a node restart it is not loaded until its first
+        turn, and the board's commands are as good a reason. None for an agent this node does
+        not hold: `get_manager` would make one of any name."""
+        from .dpc_agent.utils import AgentRegistry
+
+        manager = provider._managers.get(agent_id)
+        if manager is None:
+            if not agent_id or not AgentRegistry().get_agent(agent_id):
+                return None
+            manager = provider.get_manager(agent_id)
+        await manager.ensure_started()
+        return manager
+
     async def schedule_agent_task(
         self,
         agent_id: str = None,
@@ -840,14 +858,12 @@ class AgentService:
             if not dpc_agent_provider:
                 return {"status": "error", "message": "DPC Agent provider not available"}
 
-            if agent_id not in dpc_agent_provider._managers:
-                return {"status": "error", "message": f"Agent '{agent_id}' not running. Open an agent chat first."}
-
-            agent_manager = dpc_agent_provider._managers[agent_id]
-            await agent_manager.ensure_started()
+            agent_manager = await self._started_manager(dpc_agent_provider, agent_id)
+            if agent_manager is None:
+                return {"status": "error", "message": f"Agent {agent_id} not found"}
 
             if not agent_manager._agent:
-                return {"status": "error", "message": "Agent not initialized"}
+                return {"status": "error", "message": "The agent did not start: it may be turned off in its rules"}
 
             try:
                 prio = TaskPriority[priority.upper()]
@@ -883,7 +899,7 @@ class AgentService:
             if not dpc_agent_provider or not hasattr(dpc_agent_provider, '_managers'):
                 return {"status": "error", "message": "Agent provider not available"}
 
-            agent_manager = dpc_agent_provider._managers.get(agent_id)
+            agent_manager = await self._started_manager(dpc_agent_provider, agent_id)
             if not agent_manager:
                 return {"status": "error", "message": f"Agent {agent_id} not found"}
 
@@ -897,16 +913,9 @@ class AgentService:
                 logger.info("Cancelled pending task %s for agent %s", task_id, agent_id)
                 return {"status": "success", "message": "Task cancelled"}
 
-            proc_task = getattr(queue, '_processor_task', None)
-            if proc_task and not proc_task.done():
-                running_task = next(
-                    (t for t in queue._queue if t.id == task_id and t.status == "running"),
-                    None,
-                )
-                if running_task:
-                    proc_task.cancel()
-                    logger.info("Cancelled running task %s for agent %s", task_id, agent_id)
-                    return {"status": "success", "message": "Running task cancelled"}
+            if queue.cancel_running(task_id):
+                logger.info("Cancelled running task %s for agent %s", task_id, agent_id)
+                return {"status": "success", "message": "Running task cancelled"}
 
             return {"status": "error", "message": "Task not found or already completed"}
 
@@ -1059,10 +1068,16 @@ class AgentService:
         reasoning_effort: str = None,
         voice_provider_alias: str = None,
         research_limit_rounds: int = None,
+        compute_host: str = None,
         providers_getter=None,
     ) -> Dict[str, Any]:
         """Save per-agent model configuration (Main LLM + Sleep LLM +
-        snapshot summarization LLM + threshold + retrieval backend)."""
+        snapshot summarization LLM + threshold + retrieval backend).
+
+        `compute_host` says whose model `provider_alias` is: a peer's id, or '' for this
+        node's own. Left out, the alias is looked for here first and then at the peers,
+        which cannot tell apart two machines that use the same one.
+        """
         try:
             from dpc_client_core.dpc_agent.utils import load_agent_config, save_agent_config, AgentRegistry
             registry = AgentRegistry()
@@ -1092,11 +1107,15 @@ class AgentService:
                 # peer ahead of every local branch, so it never came back.
                 local_providers = getattr(getattr(self, "llm_manager", None), "providers", None) or {}
                 resolved_peer = None
-                served_locally = provider_alias in local_providers
-                if served_locally:
+                served_locally = provider_alias in local_providers and not compute_host
+                if compute_host:
+                    offered = self.peer_metadata.get(compute_host, {}).get("providers", [])
+                    if any(p.get("alias") == provider_alias for p in offered):
+                        resolved_peer = compute_host
+                elif served_locally:
                     logger.info("Agent %s: '%s' is served locally — not resolving to a peer",
                                 agent_id, provider_alias)
-                else:
+                elif compute_host is None:
                     for peer_id, meta in self.peer_metadata.items():
                         if any(p.get("alias") == provider_alias for p in meta.get("providers", [])):
                             resolved_peer = peer_id
@@ -1110,8 +1129,10 @@ class AgentService:
                 keep_offline_host = (
                     not served_locally and not resolved_peer
                     and provider_alias == previous_alias and bool(previous_host)
+                    and compute_host in (None, previous_host)
                 )
-                if not served_locally and not resolved_peer and provider_alias != previous_alias:
+                if not served_locally and not resolved_peer and not keep_offline_host and (
+                        provider_alias != previous_alias or compute_host not in (None, previous_host)):
                     return {
                         "status": "error",
                         "message": (f"Model '{provider_alias}' is served neither locally nor by a "
