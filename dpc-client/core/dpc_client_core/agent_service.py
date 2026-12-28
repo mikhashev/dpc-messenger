@@ -15,6 +15,8 @@ Stays in CoreService (too coupled to inference stack):
 - _agent_auto_revise_proposal (knowledge consensus integration)
 """
 
+import asyncio
+import gc
 import json
 import logging
 import re
@@ -399,9 +401,27 @@ class AgentService:
                 "message": str(e),
             }
 
+    async def _let_go_of(self, agent_id: str) -> None:
+        """Close the files a stopped agent holds open."""
+        from dpc_protocol.paths import dpc_home
+        from .dpc_agent import context, knowledge_graph
+        from .dpc_agent.retrieval import grafeo as retrieval
+        from .dpc_agent.tools.browser import close_browser_sessions_of
+
+        root = dpc_home() / "agents" / agent_id
+        await close_browser_sessions_of(agent_id, why="Agent deleted")
+        context.forget_knowledge_graphs(root)
+        knowledge_graph.close_databases_under(knowledge_graph._grafeo_instance_cache, root)
+        knowledge_graph.close_databases_under(retrieval._grafeo_retrieval_db_cache, root)
+        gc.collect()
+
     async def delete_agent(self, agent_id: str) -> Dict[str, Any]:
-        """Delete a DPC Agent and its storage."""
-        from .dpc_agent.utils import delete_agent_storage, AgentRegistry
+        """Delete an agent: its storage, its rules and the cookies held for it.
+
+        Its groups and its chat are the caller's (`CoreService.delete_agent`).
+        """
+        from . import agent_profiles, web_auth
+        from .dpc_agent.utils import delete_agent_storage, mark_agent_deleted, AgentRegistry
 
         try:
             if agent_id == "default":
@@ -418,9 +438,29 @@ class AgentService:
                     "message": f"Agent not found: {agent_id}",
                 }
 
-            success = delete_agent_storage(agent_id)
+            others_profiles = {a.get("profile_name") for a in registry.list_agents() if a.get("agent_id") != agent_id}
+            provider = self.llm_manager.providers.get("dpc_agent") if self.llm_manager else None
+            mark_agent_deleted(agent_id)
+            success = was_running = False
+            try:
+                if hasattr(provider, "forget_manager"):
+                    was_running = await provider.forget_manager(agent_id)
+                await self._let_go_of(agent_id)
+                success = await asyncio.to_thread(delete_agent_storage, agent_id)
+            finally:
+                if not success:
+                    mark_agent_deleted(agent_id, False)
+                    if was_running:
+                        # its scheduled tasks and its Telegram bot go on
+                        await provider._ensure_manager(agent_id)
 
             if success:
+                for forget in (web_auth.forget_agent, agent_profiles.forget,
+                               *((self.firewall.delete_agent_profile,) if agent_id not in others_profiles else ())):
+                    try:
+                        forget(agent_id)
+                    except Exception as e:
+                        logger.error("Agent %s is deleted, but %s failed: %s", agent_id, forget.__qualname__, e)
                 await self.local_api.broadcast_event("agent_deleted", {
                     "agent_id": agent_id,
                 })
@@ -431,7 +471,8 @@ class AgentService:
             else:
                 return {
                     "status": "error",
-                    "message": "Failed to delete agent storage",
+                    "message": "Nothing was deleted: a file of this agent is still in use. Try again in a "
+                               "moment, or after the node is restarted",
                 }
 
         except Exception as e:

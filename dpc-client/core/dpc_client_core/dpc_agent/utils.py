@@ -48,6 +48,18 @@ def _git_helper(cmd: List[str], **kwargs: Any):
 
 AGENT_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 
+# The agents deleted since the start. `get_agent_root` makes the folder it is asked for,
+# so anything still holding a deleted agent's id would bring its folder back.
+_deleted_agents: set = set()
+
+
+def mark_agent_deleted(agent_id: str, deleted: bool = True) -> None:
+    (_deleted_agents.add if deleted else _deleted_agents.discard)(agent_id)
+
+
+def is_agent_deleted(agent_id: str) -> bool:
+    return agent_id in _deleted_agents
+
 
 def get_agent_root(agent_id: str) -> pathlib.Path:
     """
@@ -75,6 +87,8 @@ def get_agent_root(agent_id: str) -> pathlib.Path:
             "~/.dpc/agents, so it takes letters, digits, underscore and hyphen — "
             "an external agent's tag or a display name does not belong here."
         )
+    if is_agent_deleted(agent_id):
+        raise ValueError(f"The agent {agent_id} was deleted")
     from dpc_protocol.paths import dpc_home
     agent_root = dpc_home() / "agents" / agent_id
     agent_root.mkdir(parents=True, exist_ok=True)
@@ -903,27 +917,50 @@ def create_agent_storage(
     return config
 
 
+MOVE_ATTEMPTS = 10
+MOVE_PAUSE_S = 0.2
+
+
 def delete_agent_storage(agent_id: str) -> bool:
     """
     Delete an agent's storage folder and unregister it.
+
+    The folder is first moved to `~/.dpc/temp` whole. Windows refuses to move a folder a file
+    of which is open, and then nothing is lost: `rmtree` alone would remove everything up to
+    that file and leave half an agent.
 
     Args:
         agent_id: Agent to delete
 
     Returns:
-        True if deleted, False if not found
+        True if deleted, False if not found or in use
     """
     import shutil
-
-    agent_path = get_agent_root(agent_id)
-
-    if not agent_path.exists():
-        return False
+    from dpc_protocol.paths import dpc_home
 
     # Don't allow deleting the default agent's folder
-    if agent_id == "default":
-        log.warning("Cannot delete default agent storage")
+    if agent_id == "default" or not agent_id or not AGENT_ID_RE.match(agent_id):
+        log.warning("Cannot delete the storage of agent %r", agent_id)
         return False
+
+    agent_path = dpc_home() / "agents" / agent_id
+    if not agent_path.is_dir():
+        return False
+
+    set_aside = dpc_home() / "temp" / f"deleted-{agent_id}-{time.time_ns()}"
+    set_aside.parent.mkdir(parents=True, exist_ok=True)
+    for attempt in range(MOVE_ATTEMPTS):
+        try:
+            os.rename(agent_path, set_aside)
+            break
+        except OSError as e:
+            # a handle just closed, or a scanner reading the folder, lets go in a moment
+            if attempt == MOVE_ATTEMPTS - 1:
+                log.error("The storage of agent %s is in use, nothing was deleted: %s", agent_id, e)
+                return False
+            time.sleep(MOVE_PAUSE_S)
+
+    AgentRegistry().unregister_agent(agent_id)
 
     try:
         def _force_remove_readonly(func, path, exc_info):
@@ -931,17 +968,12 @@ def delete_agent_storage(agent_id: str) -> bool:
             os.chmod(path, stat.S_IWRITE)
             func(path)
 
-        shutil.rmtree(agent_path, onerror=_force_remove_readonly)
-
-        # Unregister from registry
-        registry = AgentRegistry()
-        registry.unregister_agent(agent_id)
-
+        shutil.rmtree(set_aside, onerror=_force_remove_readonly)
         log.info(f"Deleted agent storage for {agent_id}")
-        return True
     except Exception as e:
-        log.error(f"Failed to delete agent storage for {agent_id}: {e}")
-        return False
+        # the agent is gone all the same: its folder is no longer where agents are
+        log.error("What is left of the deleted agent %s could not be removed from %s: %s", agent_id, set_aside, e)
+    return True
 
 
 # ---------------------------------------------------------------------------

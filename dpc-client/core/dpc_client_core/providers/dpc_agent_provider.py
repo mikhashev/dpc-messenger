@@ -144,7 +144,10 @@ class DpcAgentProvider(AIProvider):
 
         # Import here to avoid circular imports
         from dpc_client_core.managers.agent_manager import DpcAgentManager
-        from dpc_client_core.dpc_agent.utils import load_agent_config
+        from dpc_client_core.dpc_agent.utils import is_agent_deleted, load_agent_config
+
+        if is_agent_deleted(agent_id):
+            raise RuntimeError("This agent was deleted")
 
         # Load per-agent config to pick up compute_host, provider_alias, context_window
         agent_file_config = load_agent_config(agent_id) or {}
@@ -421,6 +424,16 @@ class DpcAgentProvider(AIProvider):
             "alias": self.alias,
             "manager_status": self._manager.get_status(),
         }
+
+    async def forget_manager(self, agent_id: str) -> bool:
+        """Stop an agent that is being deleted: its task queue, its Telegram bot, its place here.
+        Returns whether it was running."""
+        manager = self._managers.pop(agent_id, None)
+        if manager is None:
+            return False
+        await manager.stop()
+        manager._agents.clear()
+        return True
 
     async def shutdown(self) -> None:
         """

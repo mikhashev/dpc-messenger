@@ -128,7 +128,7 @@
         return;
       }
 
-      const chatId = `agent_${agentId}`;
+      const chatId = agentId;  // an agent's chat is kept under its own id
       if ($aiChats.has(chatId)) {
         aiChats.update(chats => {
           const newMap = new Map(chats);

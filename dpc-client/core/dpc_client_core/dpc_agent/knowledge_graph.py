@@ -948,6 +948,17 @@ class SQLiteGraphBackend(GraphBackend):
 _grafeo_instance_cache: "Dict[str, Any]" = {}
 
 
+def close_databases_under(cache: "Dict[str, Any]", folder: Path) -> None:
+    """Close and drop the databases of a `path -> GrafeoDB` cache that lie in `folder`."""
+    root = folder.resolve()
+    for key in [k for k in list(cache) if root in Path(k).parents]:
+        db = cache.pop(key, None)
+        try:
+            db.close()
+        except Exception as e:
+            log.warning("Could not close %s: %s", key, e)
+
+
 class GrafeoGraphBackend(GraphBackend):
     """Grafeo-based graph storage (ADR-024 migration).
 

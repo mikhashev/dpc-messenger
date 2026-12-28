@@ -100,6 +100,16 @@ def _get_knowledge_graph(agent_root: pathlib.Path):
     return _kg_cache[key]
 
 
+def forget_knowledge_graphs(agent_root: pathlib.Path) -> None:
+    """Close what this process holds open of an agent's graph, for its folder to be removed."""
+    for key in [k for k in list(_kg_cache) if k[0] == str(agent_root)]:
+        graph = _kg_cache.pop(key, None)
+        try:
+            graph.close()
+        except Exception as e:  # an SQLite connection closes only in its own thread; dropped, it closes itself
+            log.debug("Graph of %s not closed here: %s", agent_root, e)
+
+
 def task_query(task: Dict[str, Any]) -> str:
     """What this task is asking, as one string, for whoever needs to search on it.
 

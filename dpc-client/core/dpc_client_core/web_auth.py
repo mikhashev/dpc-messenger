@@ -608,6 +608,18 @@ WEB_AUDIT_MAX_BYTES = 5 * 1024 * 1024
 WEB_AUDIT_KEEP = 3
 
 
+def forget_agent(agent_id: str) -> None:
+    """Remove every cookie held for an agent that was deleted, and the key they were kept under."""
+    path = _vault_path(agent_id)
+    if not path.exists():
+        return
+    path.unlink()
+    try:
+        keyring.delete_password(SERVICE, agent_id)
+    except Exception as exc:  # the key opens nothing any more
+        logging.getLogger(__name__).warning("The vault key of %s stayed in the keyring: %s", agent_id, exc)
+
+
 def audit_path(agent_id: str) -> Path:
     """`~/.dpc/agents/{agent_id}/web_audit.jsonl` — the one place both
     audit writers resolve, so rotation cannot apply to one and not the

@@ -77,6 +77,13 @@ def set_aliases(agent_id: str, aliases: List[str]) -> None:
     path.write_text(json.dumps(data, indent=2, sort_keys=True), encoding="utf-8")
 
 
+def forget(agent_id: str) -> None:
+    """Drop what is kept of an agent that was deleted."""
+    data = _load()
+    if data.pop(agent_id, None) is not None:
+        _path().write_text(json.dumps(data, indent=2, sort_keys=True), encoding="utf-8")
+
+
 def taken_in(group: Any, node_id: str, agent_id: str, alias: str) -> Optional[str]:
     """What in `group` already answers to `alias` besides this agent, or None.
 

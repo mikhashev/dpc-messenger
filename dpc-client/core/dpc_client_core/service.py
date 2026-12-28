@@ -14951,11 +14951,55 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             return {"status": "error", "message": "Agent service not available"}
         return await self.agent_service.update_agent_config(agent_id, updates)
 
+    @slow_command
     async def delete_agent(self, agent_id: str) -> Dict[str, Any]:
-        """Delegates to AgentService."""
+        """Delete an agent of this node with all that is its own: its storage, its rules, the
+        cookies held for it, its place in groups and its chat. Refused while it works or sleeps.
+        What it wrote in groups stays there."""
         if not self.agent_service:
             return {"status": "error", "message": "Agent service not available"}
-        return await self.agent_service.delete_agent(agent_id)
+        busy = self._why_agent_is_busy(agent_id)
+        if busy:
+            return {"status": "error", "message": f"{busy}: delete it after that ends"}
+        result = await self.agent_service.delete_agent(agent_id)
+        if result.get("status") != "success":
+            return result
+        me = self.p2p_manager.node_id
+        left = []
+        for group in list(self.group_manager.get_all_groups()):
+            agents = group.agents.get(me) or []
+            if agent_id in agents:
+                answer = await self.set_group_agents(group.group_id, [a for a in agents if a != agent_id])
+                if answer.get("status") != "success":
+                    left.append(f"it is still listed in {group.name}: {answer.get('message')}")
+        answer = await self.delete_conversation(agent_id)
+        if answer.get("status") != "success":
+            left.append(f"its chat was not removed: {answer.get('message')}")
+        if left:
+            result["message"] = "The agent is deleted, but " + "; ".join(left)
+            result["warnings"] = left
+        return result
+
+    def _why_agent_is_busy(self, agent_id: str) -> str:
+        """What an agent is doing that a change of its files must wait for; '' when nothing."""
+        from dpc_client_core.dpc_agent.sleep_pipeline import _agent_has_pending_sleep
+        name = self._get_agent_display_name(agent_id)
+        # Asked of this process and not of the state file, which a crash leaves at "sleeping"
+        if _agent_has_pending_sleep(agent_id):
+            return f"{name} is asleep"
+        chat = self._chat_agent_is_busy_in(agent_id)
+        return f"{name} is busy in {chat}" if chat else ""
+
+    @staticmethod
+    def _chat_agent_is_busy_in(agent_id: str) -> str:
+        """The chat of the agent's turn, else the first one waiting at its gate, whose
+        turn would start in a moment; '' when there is neither."""
+        from dpc_client_core.dpc_agent.run_gate import agent_turn_snapshot
+        snapshot = agent_turn_snapshot(agent_id)
+        busy = snapshot.get("turn") or (snapshot.get("waiting") or [None])[0]
+        if busy is None:
+            return ""
+        return busy.get("conversation_title") or busy.get("conversation_id") or "another chat"
 
     async def list_agent_profiles(self) -> Dict[str, Any]:
         """Delegates to AgentService."""
@@ -15809,15 +15853,9 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
 
         # Sleep consolidates the memory a turn reads, on the same provider, so it
         # does not start beside a turn in any chat — the 1:1 history above only
-        # knows this chat. A chat waiting at the agent's gate counts too: it would
-        # start its turn the moment sleep began. The message names the running
-        # turn's chat, else the first one in line.
-        from dpc_client_core.dpc_agent.run_gate import agent_turn_snapshot
-        snapshot = agent_turn_snapshot(agent_id)
-        busy = snapshot.get("turn") or (snapshot.get("waiting") or [None])[0]
-        if busy is not None:
-            chat = (busy.get("conversation_title") or busy.get("conversation_id")
-                    or "another chat")
+        # knows this chat.
+        chat = CoreService._chat_agent_is_busy_in(agent_id)
+        if chat:
             return {"status": "error",
                     "message": f"{self._get_agent_display_name(agent_id)} is busy in {chat}"
                                " — start sleep after the turn ends"}

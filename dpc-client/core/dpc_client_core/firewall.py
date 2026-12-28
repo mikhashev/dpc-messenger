@@ -1972,6 +1972,15 @@ class ContextFirewall:
         logger.info("Created agent profile: %s", profile_name)
         return True
 
+    def delete_agent_profile(self, profile_name: str) -> bool:
+        """Remove the rules of an agent that was deleted. Returns False if there were none."""
+        if profile_name not in (self.rules.get('agent_profiles') or {}):
+            return False
+        del self.rules['agent_profiles'][profile_name]
+        self.access_file_path.write_text(json.dumps(self.rules, indent=2))
+        logger.info("Deleted agent profile: %s", profile_name)
+        return True
+
     def _ensure_file_exists(self):
         """Creates a default, secure privacy_rules.json file if one doesn't exist."""
         if not self.access_file_path.exists():
