@@ -16,6 +16,7 @@ from dpc_client_core.managers import music_model_fetcher as mmf
 from dpc_client_core.model_download_service import ModelDownloadService
 from dpc_client_core.music import audiocpp as ac
 from dpc_client_core.settings import Settings
+from tests._stand_in_files import put_stand_in
 
 STOCK = "audiocpp-yue2-stock-models"
 
@@ -80,8 +81,7 @@ class TestTheSets:
             if f.name != "sidecars/yue2-vae-config.json":
                 target = tmp_path / f.target
                 target.parent.mkdir(parents=True, exist_ok=True)
-                with open(target, "wb") as out:
-                    out.truncate(f.size)          # sparse: the size is what presence reads
+                put_stand_in(target, f.size)
         assert stock.missing_files(config) == [{"name": "sidecars/yue2-vae-config.json", "size_bytes": 1378}]
         assert stock.file_count(config) == 6
 

@@ -14,6 +14,7 @@ import pytest
 from dpc_client_core import model_download_service as mds
 from dpc_client_core.managers import music_model_fetcher as mmf
 from dpc_client_core.music import audiocpp as ac
+from tests._stand_in_files import put_stand_in
 from tests.test_the_audio_cpp_server_is_started_by_dpc_and_unloads_its_model_when_it_lets_go_of_the_card import (
     install_binary, make_engine,
 )
@@ -34,8 +35,7 @@ def _engine(tmp_path):
 def _put(home, size):
     path = ac.default_models_dir(home) / FILE
     path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "wb") as out:
-        out.truncate(size)
+    put_stand_in(path, size)
     return path
 
 
