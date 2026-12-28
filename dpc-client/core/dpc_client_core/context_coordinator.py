@@ -181,6 +181,9 @@ class ContextCoordinator:
 
         # Convert to dict for JSON serialization
         context_dict = asdict(filtered_context)
+        # HELLO carries the username; here a build that does not know it would drop the whole context.
+        if context_dict.get('profile'):
+            context_dict['profile'].pop('username', None)
         disclosed_fields = sorted(k for k, v in context_dict.items() if v)
         describe_rules = getattr(self.firewall, "describe_context_allow_rules", None)
         rules = (

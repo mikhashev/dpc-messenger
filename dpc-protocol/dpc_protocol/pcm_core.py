@@ -292,7 +292,8 @@ class PersonalContext:
         # Handle None values (can occur when firewall filters fields)
         profile_data = data.get('profile')
         if profile_data:
-            profile = Profile(**profile_data)
+            # Filtered as a knowledge source is below: a field of a newer build is no reason to refuse the file.
+            profile = Profile(**{k: v for k, v in profile_data.items() if k in {f.name for f in fields(Profile)}})
         else:
             # Create empty profile if blocked by firewall
             profile = Profile(name="[Restricted]", description="[Access denied by firewall]")
@@ -465,8 +466,12 @@ class PCMCore:
         context.metadata['last_updated'] = datetime.now(timezone.utc).isoformat()
         context.metadata['format_version'] = '2.0'
 
+        data = asdict(context)
+        if not data['profile'].get('username'):
+            # A build that does not know the field refuses the whole file for it (v0.32.0 and before).
+            data['profile'].pop('username', None)
         with open(self.file_path, 'w', encoding='utf-8') as f:
-            json.dump(asdict(context), f, indent=2, ensure_ascii=False)
+            json.dump(data, f, indent=2, ensure_ascii=False)
 
     def create_template(self, overwrite: bool = False):
         if self.file_path.exists() and not overwrite:
