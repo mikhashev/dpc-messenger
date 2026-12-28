@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { cachedNamesKey, isOffline, peerDisplayNameMap } from './peerDisplayNames';
+import { cachedNamesKey, isOffline, offlineMembersOf, peerDisplayNameMap } from './peerDisplayNames';
 
 const SELF = 'dpc-node-aaaa';
 const BOB = 'dpc-node-bbbb';
@@ -68,5 +68,11 @@ describe('isOffline', () => {
 
   it('is not said before a status arrived', () => {
     expect(isOffline(BOB, null)).toBe(false);
+    expect(offlineMembersOf([SELF, BOB, NEVER_MET], null)).toEqual([]);
+  });
+
+  it('names the members of a group that are away', () => {
+    expect(offlineMembersOf([SELF, BOB, NEVER_MET], status)).toEqual([NEVER_MET]);
+    expect(offlineMembersOf(undefined, status)).toEqual([]);
   });
 });

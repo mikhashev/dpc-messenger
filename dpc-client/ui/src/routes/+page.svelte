@@ -12,7 +12,7 @@
   import { connectionStatus, nodeStatus, sendCommand, resetReconnection, connectToCoreService, knowledgeCommitProposal, knowledgeVoteStatus, personalContext, tokenWarning, extractionFailure, extractionFallback, availableProviders, peerProviders, unreadMessageCounts, resetUnreadCount, setActiveChat, newSessionProposal, proposeNewSession, voteNewSession, defaultProviders, providersList, groupChats, listAgents, agentsList, sleepStateChanged, sleepProgress, sleepAgentStates, tokenUsageUpdated, setGroupReasoningEffort, setGroupAudience, updateAgentConfig, blockedNodeIds, loadGroups, noticeToast } from "$lib/coreService";
   import ComfyUIFailureToast from "$lib/components/ComfyUIFailureToast.svelte";
   import { loadBlockedNodes, resetBlockedNodesLoad, blockPeer, unblockPeer } from "$lib/services/blockedPeers";
-  import { cachedNamesKey, peerDisplayNameMap } from "$lib/utils/peerDisplayNames";
+  import { cachedNamesKey, offlineMembersOf, peerDisplayNameMap } from "$lib/utils/peerDisplayNames";
   import type { CachedPeerRow } from "$lib/utils/cachedPeers";
   import { blockConfirmQuestion, blockedNotice, unblockedNotice, groupsWithMember, peerLabel } from "$lib/utils/blockedPeers";
   import { confirmAsync } from "$lib/utils/dialog";
@@ -1679,6 +1679,7 @@
   selfNodeId={$nodeStatus?.node_id || ''}
   connectedPeers={($nodeStatus?.peer_info || []).map((p: any) => ({ node_id: p.node_id, name: p.name || p.node_id }))}
   peerDisplayNames={peerDisplayNames}
+  offlineMembers={isGroupChat ? offlineMembersOf($groupChats.get(activeChatId)?.members, $nodeStatus) : []}
   nodeAgents={$agentsList.map((a: any) => ({ agent_id: a.agent_id, name: a.name, provider_alias: a.provider_alias }))}
   {autoTranscribeEnabled}
   {whisperModelLoading}

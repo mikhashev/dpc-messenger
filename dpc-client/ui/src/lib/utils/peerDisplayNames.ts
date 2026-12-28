@@ -46,6 +46,14 @@ export function cachedNamesKey(
   return JSON.stringify([status.cached_peers_count ?? 0, peers]);
 }
 
+/** The members of a group with no connection now. */
+export function offlineMembersOf(
+  members: string[] | null | undefined,
+  status: Parameters<typeof isOffline>[1],
+): string[] {
+  return (members ?? []).filter((id) => isOffline(id, status));
+}
+
 /** True for another node with no connection now. Without a status nothing is said to be offline. */
 export function isOffline(
   nodeId: string,
