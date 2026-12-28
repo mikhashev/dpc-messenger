@@ -3495,6 +3495,11 @@ PARTICIPANTS' CULTURAL CONTEXTS:
                 logger.error(f"Failed to delete history file {path}: {e}")
 
         self._archive_rejected_rows("reset")
+        if self.conversation_id.startswith("dpc-node-"):
+            # The peer drops its records too, so nothing can ask for these files again.
+            # A group keeps its notes: a member may still hold the records.
+            from . import sent_files
+            sent_files.forget_sent_files_of(self.conversation_id)
         return archive_count
 
     def _remap_attachment_paths(self, attachments: List[Dict[str, Any]],

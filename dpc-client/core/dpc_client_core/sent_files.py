@@ -33,7 +33,9 @@ Kept in `<dpc home>/state/sent_files.json`, beside `rejected_records.json` and
 for its reason: an agent sandbox can read the conversation folders and none can
 read `state/`. Mode 0600 on POSIX. Never on the wire. Bounded: at most
 `MAX_ENTRIES` entries, the oldest dropped first, and an entry whose file is
-gone is dropped at the next write.
+gone is dropped at the next write. A new session in a one-to-one chat drops the
+entries of that chat. The web client's bridge (`dpcd`) reads this list to tell
+which of the files a page brought to it are still needed.
 
 This module imports nothing from `dpc_client_core`: the conversation monitor,
 the file request holder and the FILE_COMPLETE handler all import it.
@@ -224,6 +226,23 @@ def forget_sent_file(transfer_id: str, store: Optional[Path] = None) -> None:
                 _write(store, kept)
     except OSError as exc:
         logger.warning("sent files: could not take back %s: %s", transfer_id, exc)
+
+
+def forget_sent_files_of(conversation_id: str, store: Optional[Path] = None) -> None:
+    """Drop the notes of a chat whose records are gone on both sides (a new session).
+
+    No record names those files any more, so none can come back and none can be asked
+    for. The files themselves are not touched: they lie where their owner keeps them.
+    """
+    store = store or default_path()
+    try:
+        with _LOCK:
+            entries = _read(store)
+            kept = [e for e in entries if e.get("conversation_id") != conversation_id]
+            if len(kept) != len(entries):
+                _write(store, kept)
+    except OSError as exc:
+        logger.warning("sent files: could not drop those of %s: %s", conversation_id, exc)
 
 
 def _matches(entry: Dict[str, Any], attachment: Dict[str, Any]) -> bool:

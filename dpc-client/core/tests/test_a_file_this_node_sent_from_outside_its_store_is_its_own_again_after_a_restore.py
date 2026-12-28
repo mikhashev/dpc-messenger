@@ -350,3 +350,36 @@ async def test_a_record_by_another_author_naming_the_sent_file_is_not_served(hom
 
     assert final["state"] == "not_held", final
     assert net.offers_to(c_id) == []
+
+
+# --- a new session: nothing names the files of that chat any more ---------------------
+
+@pytest.mark.parametrize("preserve", [True, False])
+def test_a_new_session_with_one_person_drops_what_was_sent_to_that_person_only(home, preserve):
+    me, bob, carol = _ids(3)
+    path = _outside_file(home.parent)
+    size = path.stat().st_size
+    for chat in (bob, carol, GROUP):
+        assert sent_files.remember_sent_file(chat, path, size_bytes=size, transfer_id=f"t-{chat}")
+
+    _monitor(bob, me, [bob]).reset_conversation(preserve=preserve)
+
+    left = [e["conversation_id"] for e in sent_files._read(sent_files.default_path())]
+    assert left == [carol, GROUP]
+    assert path.is_file(), "the person's own file is not this node's to remove"
+
+
+def test_a_new_session_in_a_group_keeps_its_notes(home):
+    me, bob = _ids(2)
+    path = _outside_file(home.parent)
+    assert sent_files.remember_sent_file(GROUP, path, size_bytes=path.stat().st_size, transfer_id="t")
+
+    _monitor(GROUP, me, [bob]).reset_conversation()
+
+    assert len(sent_files._read(sent_files.default_path())) == 1
+
+
+def test_a_new_session_with_nothing_sent_writes_no_list(home):
+    me, bob = _ids(2)
+    _monitor(bob, me, [bob]).reset_conversation()
+    assert not sent_files.default_path().exists()
