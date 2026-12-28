@@ -62,6 +62,14 @@ describe('mentionableMembers', () => {
     expect(names(mentionableMembers(group, SELF, peers, local))).toContain('Ark (renamed)');
   });
 
+  it('marks an offline node and its agents, keeps their names, and never marks this node', () => {
+    const everyone = { ...group, members: [SELF, STAYS, GONE] };
+    const list = mentionableMembers(everyone, SELF, peers, noLocal, (id) => id !== STAYS);
+    const offline = list.filter(m => m.offline).map(m => m.mention_name);
+    expect(offline).toEqual(['Win10 box', 'Ubu', 'CC_win10']);
+    expect(list.find(m => m.node_id === 'agent_001')).not.toHaveProperty('offline');
+  });
+
   it('answers an empty list for no group, and for a group with no members', () => {
     expect(mentionableMembers(null, SELF, peers, noLocal)).toEqual([]);
     expect(mentionableMembers({ agents: group.agents }, SELF, peers, noLocal)).toEqual([]);

@@ -6,6 +6,7 @@
   interface Member {
     node_id: string;
     name: string;
+    offline?: true;
   }
 
   interface Props {
@@ -75,7 +76,10 @@
       >
         <span class="mention-icon">@</span>
         <span class="mention-name">{member.name || member.node_id}</span>
-        {#if member.name}
+        {#if member.offline}
+          <span class="mention-offline">offline</span>
+        {/if}
+        {#if member.name && member.name !== member.node_id}
           <span class="mention-node-id">{member.node_id}</span>
         {/if}
       </button>
@@ -131,6 +135,11 @@
   .mention-name {
     flex: 1;
     font-weight: 500;
+  }
+
+  .mention-offline {
+    color: #a6adc8;
+    font-size: 0.75rem;
   }
 
   .mention-node-id {

@@ -24,6 +24,7 @@ from dpc_client_core.managers.chunk_window import (
     KiB, MiB, GiB, PeerLinkRates, choose_chunk_size, parse_chunk_size_setting,
 )
 from dpc_client_core.managers.file_transfer_manager import FileTransferManager
+from tests._stand_in_files import put_stand_in
 
 US = "dpc-node-" + "a" * 32
 PEER = "dpc-node-" + "b" * 32
@@ -248,8 +249,7 @@ async def test_the_offer_carries_the_chosen_size_and_a_crc_list_cut_by_it(tmp_pa
     manager.link_rates.remember(PEER, "direct_tls", 100e6)
     path = tmp_path / "big.bin"
     size = 100 * MiB + 12345  # just over the first boundary: 1 MiB chunks
-    with open(path, "wb") as f:
-        f.truncate(size)
+    put_stand_in(path, size)
 
     await manager.send_file(PEER, path)
 

@@ -33,6 +33,8 @@
   export let selfNodeId: string = '';
   export let connectedPeers: Array<{ node_id: string; name: string }> = [];
   export let peerDisplayNames: Map<string, string> = new Map();
+  /** Empty until a status arrived: then nobody is said to be offline. */
+  export let offlineMembers: string[] = [];
   export let nodeAgents: Array<{ agent_id: string; name: string; provider_alias: string }> = [];
   export let autoTranscribeEnabled: boolean = true;
   export let whisperModelLoading: boolean = false;
@@ -450,6 +452,9 @@
                   {getMemberName(memberId)}
                   {#if memberId === group.created_by}
                     <span class="creator-badge">creator</span>
+                  {/if}
+                  {#if offlineMembers.includes(memberId)}
+                    <span class="offline-note">offline</span>
                   {/if}
                 </span>
                 {#if isCreator && memberId !== selfNodeId}
@@ -899,6 +904,11 @@
     display: flex;
     align-items: center;
     gap: 6px;
+  }
+
+  .offline-note {
+    font-size: 0.75rem;
+    color: #a6adc8;
   }
 
   .creator-badge {

@@ -24,6 +24,7 @@ from dpc_client_core.managers import kv_snapshots as kv
 from dpc_client_core.managers import llama_server_supervisor as base_mod
 from dpc_client_core.managers.llama_server_supervisor import carrying_card_hold
 
+from tests._stand_in_files import put_stand_in
 from tests.test_a_kv_snapshot_is_restored_only_into_an_empty_engine_for_its_own_conversation import (
     RestoringSupervisor,
 )
@@ -72,8 +73,7 @@ def snapshot_with_hashes(p, folder, agent, conversation, messages=SAVED_CALL, si
     wire_messages = _wire(p, messages, system)
     sha, k = kv.prefix_digest(wire_messages, kv.base_end(wire_messages))
     staging, final = kv.new_snapshot_names(folder)
-    with open(folder / final, "wb") as f:
-        f.truncate(size)
+    put_stand_in(folder / final, size)
     kv.release_staging(folder, staging)
     record = {"agent_id": agent, "conversation_id": conversation, "caller_kind": "agent",
               "prefix_sha256": sha, "prefix_messages": k, "fingerprint": kv.message_fingerprints(wire_messages)}

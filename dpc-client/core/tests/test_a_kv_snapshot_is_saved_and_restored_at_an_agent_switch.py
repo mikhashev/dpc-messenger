@@ -24,6 +24,7 @@ from dpc_client_core.managers import kv_snapshots as kv
 from dpc_client_core.managers import llama_server_supervisor as base_mod
 from dpc_client_core.managers.llama_server_supervisor import carrying_card_hold, serving_a_peer
 
+from tests._stand_in_files import put_stand_in
 from tests.test_one_local_engine_holds_the_card import _llama, card  # noqa: F401
 from tests.test_the_last_engine_call_names_owner_peer_or_gateway_from_the_calls_own_context import (
     FakeCompletions, llama, owner_hold, wire,
@@ -129,8 +130,7 @@ def snapshot_of(p, folder, agent, conversation, messages=TURN_1, size=1024):
     wire_messages = p._anthropic_to_openai_messages(SYSTEM, messages, provider=p)
     sha, k = kv.prefix_digest(wire_messages, kv.base_end(wire_messages))
     staging, final = kv.new_snapshot_names(folder)
-    with open(folder / final, "wb") as f:
-        f.truncate(size)
+    put_stand_in(folder / final, size)
     kv.release_staging(folder, staging)
     record = {"agent_id": agent, "conversation_id": conversation, "caller_kind": "agent",
               "prefix_sha256": sha, "prefix_messages": k}

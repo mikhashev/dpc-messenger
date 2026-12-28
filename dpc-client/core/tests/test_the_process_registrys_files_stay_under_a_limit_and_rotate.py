@@ -18,6 +18,7 @@ import pytest
 
 from dpc_client_core import process_registry as pr
 from dpc_client_core.process_registry import ProcessEntry, ProcessRegistry, SpawnOrigin
+from tests._stand_in_files import put_stand_in
 
 LOGGER = "dpc_client_core.process_registry"
 NOON = datetime(2026, 11, 3, 12, 0, 0, tzinfo=timezone.utc).timestamp()
@@ -287,8 +288,7 @@ class TestALimitOverAllHistory:
         folder = tmp_path / "process_registry"
         folder.mkdir()
         today = datetime.now(timezone.utc).date().isoformat()
-        with (folder / f"{today}.1.jsonl").open("wb") as handle:
-            handle.truncate(pr.HISTORY_TOTAL_MAX_BYTES)  # sparse, not 50 MiB of writes
+        put_stand_in(folder / f"{today}.1.jsonl", pr.HISTORY_TOTAL_MAX_BYTES)
         (folder / "2020-01-01.jsonl").write_text("{}\n", encoding="utf-8")
         outcome = pr.start_persistent()
         said = [m for level, m in outcome.records if level == logging.INFO]
