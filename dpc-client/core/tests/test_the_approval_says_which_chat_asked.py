@@ -284,6 +284,7 @@ def _service_with(api):
         _conversation_display_name=lambda cid: cid or "",
         _get_agent_telegram_bridge=lambda agent_id: None,
     )
+    service._show_approval = types.MethodType(CoreService._show_approval, service)
     service.announce_schedule_approval_request = types.MethodType(
         CoreService.announce_schedule_approval_request, service
     )

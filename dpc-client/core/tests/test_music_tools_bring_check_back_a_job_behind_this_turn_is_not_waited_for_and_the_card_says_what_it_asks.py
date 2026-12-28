@@ -265,6 +265,7 @@ class FakeBot:
 class ServiceWithCard(MusicService):
     """The music command mixin with CoreService's own schedule-approval methods and a real bridge."""
 
+    _show_approval = CoreService._show_approval
     announce_schedule_approval_request = CoreService.announce_schedule_approval_request
     announce_schedule_approval_closed = CoreService.announce_schedule_approval_closed
     resolve_schedule_approval = CoreService.resolve_schedule_approval
