@@ -168,7 +168,8 @@ class FileCompleteHandler(MessageHandler):
                 "sender_name": "You",
                 "text": caption_text,  # User's caption (empty if not provided)
                 "message_id": message_id,
-                "attachments": [attachment]
+                "attachments": [attachment],
+                "reply_to_message_id": transfer.reply_to_message_id,
             }
 
             if transfer.group_id:
@@ -199,6 +200,7 @@ class FileCompleteHandler(MessageHandler):
                             timestamp=datetime.now(timezone.utc).isoformat(),
                             sender_node_id=self.service.p2p_manager.node_id,
                             message_id=message_id,
+                            reply_to_message_id=transfer.reply_to_message_id,
                         )
                         self.logger.debug(f"Added sent {file_type} to conversation history: {transfer.filename}")
                 else:
@@ -219,6 +221,7 @@ class FileCompleteHandler(MessageHandler):
                         timestamp=datetime.now(timezone.utc).isoformat(),
                         sender_node_id=self.service.p2p_manager.node_id,
                         message_id=message_id,
+                        reply_to_message_id=transfer.reply_to_message_id,
                     )
                     message_event["msg_index"] = conversation_monitor.get_last_msg_index()
                     self.logger.debug(f"Added sent {file_type} to conversation history: {transfer.filename}")

@@ -74,6 +74,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 
 from ..firewall import FILE_TRANSFER_PROVED_CONNECTION_DEFAULT, FILE_TRANSFER_PROVED_CONNECTION_KEY, is_blocked_by
+from ..message_events import clean_reply_to
 from ..p2p_manager import peer_proof
 from ..send_lanes import DataWindowResult
 from .chunk_window import (
@@ -625,6 +626,8 @@ class FileTransfer:
     # The words the sender wrote with a plain file, one message with it (the
     # offer's `text`). An image carries its caption in image_metadata["text"].
     text: Optional[str] = None
+    # The record the file's message answers, as on GROUP_TEXT: a pointer, unsigned
+    reply_to_message_id: Optional[str] = None
     group_id: Optional[str] = None  # Group ID for group file transfers (v0.19.0+)
     # A group file's identity, the GROUP_TEXT words: the member who wrote it and
     # its id there. Every relay carries both unchanged. On a download they are
@@ -1258,6 +1261,7 @@ class FileTransferManager:
         attachment_index: Optional[int] = None,
         attachment_count: Optional[int] = None,
         attachment_list: Optional[List[Dict[str, Any]]] = None,
+        reply_to_message_id: Optional[str] = None,
     ) -> str:
         """
         Initiate file transfer to peer.
@@ -1313,6 +1317,8 @@ class FileTransferManager:
             attachment_list: The files of the message being offered (DPTP 1.23), the same
                 list on each of their offers, so the receiver asks its user once. Sent
                 only with `bundle_message_id`.
+            reply_to_message_id: The record the file's message answers, if any; on each
+                file of the message, and passed on by a relay as it came.
 
         Returns:
             transfer_id: Unique transfer identifier
@@ -1433,6 +1439,7 @@ class FileTransferManager:
             group_id=group_id,             # Group ID for group file transfers (v0.19.0+)
             group_relay=group_relay,
             text=text or None,
+            reply_to_message_id=clean_reply_to(reply_to_message_id),
             request_id=request_id or None,
             file_description=description,
             bundle_message_id=bundle_message_id,
@@ -1477,6 +1484,10 @@ class FileTransferManager:
         # The words written with the file; a peer that predates the field ignores it
         if transfer.text:
             payload["text"] = transfer.text
+
+        # A peer that predates the field shows the message without what it answers
+        if transfer.reply_to_message_id:
+            payload["reply_to_message_id"] = transfer.reply_to_message_id
 
         # The request this offer answers; a receiver that predates it ignores it
         if transfer.request_id:
@@ -3371,6 +3382,8 @@ class FileTransferManager:
                 }
                 if attachment_index is not None:
                     message_event["attachment_index"] = attachment_index
+                if transfer.reply_to_message_id:
+                    message_event["reply_to_message_id"] = transfer.reply_to_message_id
                 if merged_live_bundle:
                     message_event["merge_attachment"] = True
 
@@ -3419,6 +3432,7 @@ class FileTransferManager:
                         sender_node_id=node_id,
                         sender_name=sender_name,
                         message_id=message_id,
+                        reply_to_message_id=transfer.reply_to_message_id,
                     )
                     if raw_bundle_id and not used_random_id and hasattr(conversation_monitor, "note_received_attachment_slot"):
                         conversation_monitor.note_received_attachment_slot(
@@ -3524,6 +3538,7 @@ class FileTransferManager:
                 sender_node_id=received.sender_node_id,
                 group_relay=True,
                 text=received.text,
+                reply_to_message_id=received.reply_to_message_id,
                 filename=received.filename,  # the copy here may be under `_N`
                 file_description=description,
                 bundle_message_id=received.bundle_message_id,

@@ -5779,7 +5779,8 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         node_id: str,
         audio_base64: str,
         duration_seconds: float,
-        mime_type: str = "audio/webm"
+        mime_type: str = "audio/webm",
+        reply_to_message_id: Optional[str] = None,
     ) -> dict:
         """
         Send voice message to peer via file transfer with voice metadata.
@@ -5789,6 +5790,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             audio_base64: Base64-encoded audio data (raw, not data URL)
             duration_seconds: Recording duration in seconds
             mime_type: Audio MIME type (default: audio/webm)
+            reply_to_message_id: The record this one answers, if any
 
         Returns:
             dict with transfer_id, file_path, size_bytes, voice_metadata
@@ -5884,7 +5886,8 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             transfer_id = await self.file_transfer_manager.send_file(
                 node_id=node_id,
                 file_path=file_path,
-                voice_metadata=voice_metadata
+                voice_metadata=voice_metadata,
+                reply_to_message_id=reply_to_message_id,
             )
         except Exception as e:
             # Clean up file if transfer fails to start
@@ -11484,11 +11487,17 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         attachments: List[Dict[str, Any]],
         text: str = "",
         describe_for_agents: bool = False,
+        reply_to_message_id: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Send an ordered batch of images and/or files into a group as ONE message."""
+        """Send an ordered batch of images and/or files into a group as ONE message.
+
+        `reply_to_message_id`: the record this message answers, if any.
+        """
         import base64 as b64
         from PIL import Image
+        from .message_events import clean_reply_to
 
+        reply_to_message_id = clean_reply_to(reply_to_message_id)
         if not isinstance(attachments, list) or not attachments:
             return {"status": "error", "message": "Provide at least one attachment"}
         if len(attachments) > MAX_MULTI_ATTACHMENTS:
@@ -11623,6 +11632,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                 sender_name=self.p2p_manager.get_display_name() or "User",
                 sender_type="human",
                 message_id=bundle_msg_id,
+                reply_to_message_id=reply_to_message_id,
             )
             created_paths.clear()  # recorded in history now
             note_recorded(self.file_transfer_manager, group_id, bundle_msg_id, built_attachments)
@@ -11642,6 +11652,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                 "msg_index": msg_index,
                 "attachments": built_attachments,
                 "group_id": group_id,
+                "reply_to_message_id": reply_to_message_id,
             })
 
             online_members = [m for m in group.members if m != self.p2p_manager.node_id and m in connected_peers]
@@ -11712,6 +11723,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                                 "chunk_size": fan_out_chunk,
                                 "message_id": bundle_msg_id,
                                 "text": None if is_img else caption,
+                                "reply_to_message_id": reply_to_message_id,
                                 "file_description": description,
                                 "bundle_message_id": bundle_msg_id,
                                 "attachment_index": idx,
@@ -11796,8 +11808,15 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         node_id: str,
         attachments: List[Dict[str, Any]],
         text: str = "",
+        reply_to_message_id: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Send an ordered batch of images and/or files to one peer as ONE local-first message."""
+        """Send an ordered batch of images and/or files to one peer as ONE local-first message.
+
+        `reply_to_message_id`: the record this message answers, if any.
+        """
+        from .message_events import clean_reply_to
+
+        reply_to_message_id = clean_reply_to(reply_to_message_id)
         if not isinstance(attachments, list) or not attachments:
             return {"status": "error", "message": "Provide at least one attachment"}
         if len(attachments) > MAX_MULTI_ATTACHMENTS:
@@ -11884,6 +11903,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                 sender_node_id=self.p2p_manager.node_id,
                 sender_name=self.p2p_manager.get_display_name() or "You",
                 message_id=bundle_msg_id,
+                reply_to_message_id=reply_to_message_id,
             )
             created_paths.clear()
             note_recorded(self.file_transfer_manager, node_id, bundle_msg_id, built_attachments)
@@ -11901,6 +11921,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                 "message_id": bundle_msg_id,
                 "msg_index": msg_index,
                 "attachments": built_attachments,
+                "reply_to_message_id": reply_to_message_id,
             })
 
             listed = attachment_offers.attachment_list_of(built_attachments)
@@ -11921,6 +11942,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                     "file_path": prep["file_path"],
                     "image_metadata": image_metadata,
                     "text": None if is_img else caption,
+                    "reply_to_message_id": reply_to_message_id,
                     "sign_description": True,
                     "bundle_message_id": bundle_msg_id,
                     "attachment_index": idx,
@@ -11998,7 +12020,8 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
     @slow_command
     @in_chat_order
     async def send_group_voice_message(
-        self, group_id: str, audio_base64: str, duration_seconds: float, mime_type: str = "audio/webm"
+        self, group_id: str, audio_base64: str, duration_seconds: float, mime_type: str = "audio/webm",
+        reply_to_message_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Send voice message to all group members via fan-out file transfer.
 
@@ -12009,10 +12032,13 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             audio_base64: Base64-encoded audio data
             duration_seconds: Recording duration
             mime_type: Audio MIME type
+            reply_to_message_id: The record this one answers, if any
         """
         from datetime import datetime, timezone
         import base64 as b64
+        from .message_events import clean_reply_to
 
+        reply_to_message_id = clean_reply_to(reply_to_message_id)
         try:
             group = self.group_manager.get_group(group_id)
             if not group:
@@ -12107,6 +12133,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                         sender_name=(self.p2p_manager.get_display_name() or "User"),
                         message_id=message_id,
                         sender_type="human",
+                        reply_to_message_id=reply_to_message_id,
                     )
                     note_recorded(self.file_transfer_manager, group_id, message_id, [attachment])
                     msg_index = _group_monitor.get_last_msg_index()
@@ -12118,6 +12145,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                     "msg_index": msg_index,
                     "attachments": [attachment],
                     "group_id": group_id,
+                    "reply_to_message_id": reply_to_message_id,
                 })
 
             # Fan-out to connected members
@@ -12139,6 +12167,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                         voice_metadata=voice_metadata,
                         group_id=group_id,
                         message_id=message_id,
+                        reply_to_message_id=reply_to_message_id,
                     )
                     transfer_ids.append(tid)
                 except Exception as e:

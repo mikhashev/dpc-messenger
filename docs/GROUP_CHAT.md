@@ -202,9 +202,9 @@ On connect, nodes reconcile group history so all members converge.
 | `create_group_chat` | name, topic, member_node_ids | Create new group |
 | `send_group_message` | group_id, text, reply_to_message_id | Send text to group, optionally as a reply to a record |
 | `send_group_image` | group_id, image_base64, filename, text | Send screenshot |
-| `send_group_voice_message` | group_id, audio_base64, duration_seconds, mime_type | Send voice |
+| `send_group_voice_message` | group_id, audio_base64, duration_seconds, mime_type, reply_to_message_id | Send voice, optionally as a reply to a record |
 | `send_group_file` | group_id, file_path | Send file |
-| `send_group_attachments` | group_id, attachments, text, describe_for_agents | Send 1 to 10 images and files as one message; each attachment has `kind` `image` (`image_base64`) or `file` (`file_path`) |
+| `send_group_attachments` | group_id, attachments, text, describe_for_agents, reply_to_message_id | Send 1 to 10 images and files as one message; each attachment has `kind` `image` (`image_base64`) or `file` (`file_path`) |
 | `send_attachments_again` | conversation_id, message_id, attachment_indexes | Offer again the files of this node's message that were not delivered; works in a group and one-to-one |
 | `send_group_agent_message` | group_id, agent_name, text | Post a message as a local agent (used by the CC bridge) |
 | `update_group_topic` | group_id, topic | Update topic (creator-only; broadcasts `GROUP_SYNC`) |

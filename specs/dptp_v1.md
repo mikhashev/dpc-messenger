@@ -1669,6 +1669,11 @@ Offers a file to the peer for transfer.
   for its own. A relay copies it unchanged. Anything but a non-empty string is read as
   absent; a peer that predates the field ignores it and records the file alone. An
   image's caption travels in `image_metadata.text` instead.
+- `reply_to_message_id` (string, optional, v1.27): the record this file's message answers, the
+  same pointer as on `GROUP_TEXT` and `SEND_TEXT` (§3.20). Every file of one message carries
+  it, and a relay copies it unchanged. Unsigned; at most 128 characters, anything else is read
+  as absent. A receiver keeps it on its record of the message; an older one shows the message
+  without what it answers.
 - `group_id` (string, optional): Group ID for group file transfers (v0.21.0)
   - If present, indicates this file was sent in a group chat context
   - Receiver stores file in group's conversation folder (`~/.dpc/conversations/{group_id}/files/`)
@@ -4816,7 +4821,7 @@ DPTP is designed to be extensible. New commands can be added by:
 - **§3.21 AGENT_STATUS** — the short status line an agent shows while it works in a group; unsigned
   and never kept. **Additive:** an older node ignores the command.
 - **§3.18 `reply_to_message_id`** of `GROUP_TEXT` — the record a post answers, outside the
-  signing preimage. **§3.1 `username`** of `HELLO` and `HELLO_ACK`. **Additive:** older nodes drop both.
+  signing preimage; **§3.11** carries the same field on `FILE_OFFER`. **§3.1 `username`** of `HELLO` and `HELLO_ACK`. **Additive:** older nodes drop both.
 
 ### v1.26 (December 2026)
 - **§3.1 HELLO, HELLO_ACK (direct TLS)** — optional `version`, `commit` and `modified`: the code the

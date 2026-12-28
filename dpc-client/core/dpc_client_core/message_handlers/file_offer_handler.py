@@ -5,6 +5,7 @@ from typing import Dict, Any, List, Optional
 from pathlib import Path
 from . import MessageHandler
 from ..action_ledger import RepeatCollapser, record_and_log
+from ..message_events import clean_reply_to
 
 
 class FileOfferHandler(MessageHandler):
@@ -110,6 +111,7 @@ class FileOfferHandler(MessageHandler):
         # recorded for it. Anything but a non-empty string is read as absent.
         text = payload.get("text")
         text = text if isinstance(text, str) and text.strip() else None
+        reply_to_message_id = clean_reply_to(payload.get("reply_to_message_id"))
         group_id = payload.get("group_id")  # v0.19.0+: Group file transfers
         # A group file's identity, kept by every relay. Unsigned: it decides
         # whether this node takes the copy, never who the file is credited to.
@@ -445,6 +447,7 @@ class FileOfferHandler(MessageHandler):
             image_metadata=image_metadata,  # Store image metadata for chat display (v0.12.0+)
             voice_metadata=voice_metadata,  # Store voice metadata for chat display (v0.13.0+)
             text=text,
+            reply_to_message_id=reply_to_message_id,
             group_id=group_id,            # Group ID for group file transfers (v0.19.0+)
             sender_node_id=author_node_id,
             message_id=message_id,

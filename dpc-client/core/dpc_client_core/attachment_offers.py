@@ -300,6 +300,7 @@ def send_again(service: Any, conversation_id: str, message_id: str,
                 "node_id": member, "file_path": Path(attachment["file_path"]),
                 "image_metadata": image_metadata, "voice_metadata": voice_metadata,
                 "text": None if image_metadata or voice_metadata else caption,
+                "reply_to_message_id": record.get("reply_to_message_id"),
             }
             if group_id:
                 offer.update(group_id=group_id, message_id=message_id,
