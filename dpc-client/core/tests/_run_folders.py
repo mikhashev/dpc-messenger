@@ -6,6 +6,7 @@ is removed at the start of the next run.
 """
 
 import re
+import uuid
 from pathlib import Path
 
 import psutil
@@ -33,15 +34,25 @@ def _is_abandoned(folder: Path) -> bool:
 
 def remove_abandoned_runs(own: Path) -> list[str]:
     """Remove the abandoned run folders beside `own`, this run's folder; the names removed. A folder
-    given by `--basetemp` has no such neighbours, and nothing beside it is touched."""
+    given by `--basetemp` has no such neighbours, and nothing beside it is touched. A folder that cannot
+    be removed now, a file of it is open or another run is at it, is left for the next run: the cleanup
+    never fails the tests."""
     if not (re.fullmatch(r"pytest-\d+", own.name) and own.parent.name.startswith("pytest-of-")):
         return []
     removed = []
     for folder in sorted(own.parent.iterdir()):
         if folder == own or folder.is_symlink() or not re.fullmatch(r"pytest-\d+", folder.name):
             continue
-        if _is_abandoned(folder):
-            rm_rf(folder)
-            if not folder.exists():
-                removed.append(folder.name)
+        if not _is_abandoned(folder):
+            continue
+        # Renamed first: of two runs starting together one gets it, and pytest itself sweeps a `garbage-`
+        # folder without a lock should the removal stop halfway.
+        garbage = folder.with_name(f"garbage-{uuid.uuid4()}")
+        try:
+            folder.rename(garbage)
+            removed.append(folder.name)
+            (garbage / ".lock").unlink()
+            rm_rf(garbage)
+        except OSError:
+            continue
     return removed

@@ -8,6 +8,7 @@ import time
 
 import pytest
 
+from tests import _run_folders
 from tests._run_folders import remove_abandoned_runs
 
 
@@ -42,6 +43,45 @@ def test_a_folder_whose_process_is_gone_is_removed(root, gone):
     dead = run_folder(root, "pytest-3", str(gone))
     assert remove_abandoned_runs(own) == ["pytest-3"]
     assert own.exists() and not dead.exists()
+
+
+def test_a_folder_that_cannot_be_removed_fails_nothing_and_the_others_go(root, gone, monkeypatch):
+    """Windows refuses while a file of the folder is open."""
+    own = run_folder(root, "pytest-9", str(os.getpid()))
+    held = run_folder(root, "pytest-3", str(gone))
+    run_folder(root, "pytest-4", str(gone))
+    rename = type(held).rename
+
+    def refuse(self, target):
+        if self == held:
+            raise PermissionError(13, "in use", str(self))
+        return rename(self, target)
+
+    monkeypatch.setattr(type(held), "rename", refuse)
+    assert remove_abandoned_runs(own) == ["pytest-4"]
+    assert (held / "test_x0" / "model.gguf").exists()
+
+
+def test_a_removal_that_stops_halfway_fails_nothing_and_leaves_pytest_a_folder_without_a_lock(root, gone, monkeypatch):
+    own = run_folder(root, "pytest-9", str(os.getpid()))
+    run_folder(root, "pytest-3", str(gone))
+
+    def stop(path):
+        raise PermissionError(13, "in use", str(path))
+
+    monkeypatch.setattr(_run_folders, "rm_rf", stop)
+    assert remove_abandoned_runs(own) == ["pytest-3"]
+    [left] = root.glob("garbage-*")
+    assert not (left / ".lock").exists()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="only Windows refuses to move a folder with an open file")
+def test_an_open_file_keeps_its_folder_until_a_later_run(root, gone):
+    own = run_folder(root, "pytest-9", str(os.getpid()))
+    dead = run_folder(root, "pytest-3", str(gone))
+    with open(dead / "test_x0" / "model.gguf", "rb"):
+        assert remove_abandoned_runs(own) == [] and dead.exists()
+    assert remove_abandoned_runs(own) == ["pytest-3"] and not list(root.glob("garbage-*"))
 
 
 def test_a_number_another_process_has_now_does_not_keep_the_folder(root):
