@@ -70,9 +70,19 @@ def test_a_removal_that_stops_halfway_fails_nothing_and_leaves_pytest_a_folder_w
         raise PermissionError(13, "in use", str(path))
 
     monkeypatch.setattr(_run_folders, "rm_rf", stop)
-    assert remove_abandoned_runs(own) == ["pytest-3"]
+    assert remove_abandoned_runs(own) == []
     [left] = root.glob("garbage-*")
     assert not (left / ".lock").exists()
+
+
+@pytest.mark.parametrize("lock,goes", [("gone", True), ("alive", False), (None, False)])
+def test_a_removal_that_stopped_before_the_lock_went_is_finished(root, gone, lock, goes):
+    """pytest itself keeps a locked `garbage-` folder for three days, and sweeps one without a lock."""
+    own = run_folder(root, "pytest-9", str(os.getpid()))
+    text = {"alive": str(os.getpid()), "gone": str(gone)}.get(lock)
+    left = run_folder(root, "garbage-1", text)
+    assert remove_abandoned_runs(own) == (["garbage-1"] if goes else [])
+    assert left.exists() is not goes
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="only Windows refuses to move a folder with an open file")

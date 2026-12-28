@@ -33,7 +33,7 @@ def _is_abandoned(folder: Path) -> bool:
 
 
 def remove_abandoned_runs(own: Path) -> list[str]:
-    """Remove the abandoned run folders beside `own`, this run's folder; the names removed. A folder
+    """Remove the abandoned run folders beside `own`, this run's folder; the names of those that are gone. A folder
     given by `--basetemp` has no such neighbours, and nothing beside it is touched. A folder that cannot
     be removed now, a file of it is open or another run is at it, is left for the next run: the cleanup
     never fails the tests."""
@@ -41,7 +41,8 @@ def remove_abandoned_runs(own: Path) -> list[str]:
         return []
     removed = []
     for folder in sorted(own.parent.iterdir()):
-        if folder == own or folder.is_symlink() or not re.fullmatch(r"pytest-\d+", folder.name):
+        # A `garbage-` folder that still has its lock is a removal that stopped at the start.
+        if folder == own or folder.is_symlink() or not re.fullmatch(r"pytest-\d+|garbage-.+", folder.name):
             continue
         if not _is_abandoned(folder):
             continue
@@ -50,9 +51,10 @@ def remove_abandoned_runs(own: Path) -> list[str]:
         garbage = folder.with_name(f"garbage-{uuid.uuid4()}")
         try:
             folder.rename(garbage)
-            removed.append(folder.name)
             (garbage / ".lock").unlink()
             rm_rf(garbage)
         except OSError:
             continue
+        if not garbage.exists():
+            removed.append(folder.name)
     return removed
