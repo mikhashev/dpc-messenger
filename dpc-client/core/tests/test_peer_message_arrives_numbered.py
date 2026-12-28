@@ -187,6 +187,25 @@ async def test_a_direct_message_that_could_not_be_stored_is_shown_all_the_same(m
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("is_stored", [True, False])
+async def test_knowledge_is_looked_for_only_after_a_message_that_was_stored(monkeypatch, is_stored):
+    service = _direct_service()
+    looked = []
+
+    def refuse(_message):
+        raise OSError("no room")
+
+    async def look():
+        looked.append(True)
+
+    if not is_stored:
+        monkeypatch.setattr(service.monitor, "buffer_message", refuse)
+    monkeypatch.setattr(service.monitor, "detect_knowledge", look)
+    await SendTextHandler(service).handle(PEER, {"text": "hi", "message_id": "m-1"})
+    assert bool(looked) is is_stored
+
+
+@pytest.mark.asyncio
 async def test_a_direct_message_does_not_wait_for_the_knowledge_detection(monkeypatch):
     service = _direct_service()
     looking, done = asyncio.Event(), asyncio.Event()

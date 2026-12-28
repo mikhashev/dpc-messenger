@@ -83,6 +83,7 @@ class SendTextHandler(MessageHandler):
             if history and history[-1].get("id") == message_id:
                 msg_index = history[-1].get("msg_index")
         except Exception as e:
+            monitor = None
             self.logger.error("Error in conversation monitoring: %s", e, exc_info=True)
 
         # Shown also when it could not be stored: the peer will not send it again
