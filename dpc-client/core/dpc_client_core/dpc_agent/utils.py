@@ -933,7 +933,8 @@ def delete_agent_storage(agent_id: str) -> bool:
         agent_id: Agent to delete
 
     Returns:
-        True if deleted, False if not found or in use
+        True if deleted, False if not found or in use. An agent whose folder is gone already
+        is unregistered: nothing else could take it off the list.
     """
     import shutil
     from dpc_protocol.paths import dpc_home
@@ -945,7 +946,7 @@ def delete_agent_storage(agent_id: str) -> bool:
 
     agent_path = dpc_home() / "agents" / agent_id
     if not agent_path.is_dir():
-        return False
+        return AgentRegistry().unregister_agent(agent_id)
 
     set_aside = dpc_home() / "temp" / f"deleted-{agent_id}-{time.time_ns()}"
     set_aside.parent.mkdir(parents=True, exist_ok=True)

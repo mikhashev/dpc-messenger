@@ -95,6 +95,24 @@ def queued_text(data: Optional[Dict[str, Any]]) -> str:
     return data.get("message") or data.get("text") or data.get("task") or data.get("prompt") or ""
 
 
+def cancel_in_file(agent_root: Path, task_id: str) -> bool:
+    """Take a task out of the queue of an agent that is not running; False when it is not there.
+
+    Not through a `TaskQueue`: loading one settles what a crash left "running", and the task
+    types that are safe to repeat are known only once their agent has started.
+    """
+    queue_file = agent_root / "state" / "task_queue.json"
+    if not queue_file.exists():
+        return False
+    data = json.loads(queue_file.read_text(encoding="utf-8"))
+    tasks = data.get("tasks", [])
+    left = [t for t in tasks if t.get("id") != task_id]
+    if len(left) == len(tasks):
+        return False
+    queue_file.write_text(json.dumps({**data, "tasks": left, "updated_at": utc_now_iso()}, indent=2), encoding="utf-8")
+    return True
+
+
 @dataclass
 class Task:
     """A scheduled task for the agent."""

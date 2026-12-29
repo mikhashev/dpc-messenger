@@ -5,8 +5,10 @@ agent and wrote its folder back; its chat, its rules and the cookies it was sign
 stayed on disk. On Windows a graph file held open made `rmtree` stop half way, after it had
 removed everything before that file.
 """
+import asyncio
 import json
 import sys
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -33,8 +35,11 @@ class Api:
 
 class Manager:
     def __init__(self):
-        self.stopped = False
+        self.stopped = self.starting = False
         self._agents = {"other": object()}
+
+    def is_starting(self):
+        return self.starting
 
     async def stop(self):
         self.stopped = True
@@ -214,6 +219,51 @@ async def test_what_could_not_be_cleaned_up_is_said(node):
     answer = await node.delete("agent_goner_1")
     assert answer["status"] == "success"
     assert answer["warnings"] == ["it is still listed in Room: disk"]
+
+
+async def test_a_second_delete_does_not_take_back_the_first_ones_mark(node, home, monkeypatch):
+    moving, go = threading.Event(), threading.Event()
+    real = utils.delete_agent_storage
+
+    def slow(agent_id):
+        moving.set()
+        assert go.wait(10)
+        return real(agent_id)
+    monkeypatch.setattr(utils, "delete_agent_storage", slow)
+
+    first = asyncio.create_task(node.delete("agent_goner_1"))
+    assert await asyncio.to_thread(moving.wait, 10)
+    second = await node.delete("agent_goner_1")
+    go.set()
+
+    assert second["status"] == "error" and "already" in second["message"]
+    assert (await first)["status"] == "success"
+    assert utils.is_agent_deleted("agent_goner_1")
+    with pytest.raises(ValueError, match="deleted"):
+        utils.get_agent_root("agent_goner_1")
+    # and one that comes after the first has ended
+    assert "not found" in (await node.delete("agent_goner_1"))["message"]
+    assert utils.is_agent_deleted("agent_goner_1")
+
+
+async def test_an_agent_that_is_starting_is_deleted_once_it_has_started(node, home):
+    manager = node.provider._managers["agent_goner_1"]
+    manager.starting = True
+    answer = await node.delete("agent_goner_1")
+    assert answer["status"] == "error" and "starting" in answer["message"]
+    assert not manager.stopped and not utils.is_agent_deleted("agent_goner_1")
+    assert (home / "agents" / "agent_goner_1" / "config.json").is_file()
+
+    manager.starting = False
+    assert (await node.delete("agent_goner_1"))["status"] == "success"
+
+
+async def test_an_agent_whose_folder_is_gone_already_can_be_taken_off_the_list(node, home):
+    (home / "agents" / "agent_goner_1").rename(home / "elsewhere")
+    assert (await node.delete("agent_goner_1"))["status"] == "success"
+    assert left_of(home, "agent_goner_1") == []
+    assert [a["agent_id"] for a in utils.AgentRegistry().list_agents()] == ["agent_keeper_1"]
+    assert utils.delete_agent_storage("agent_nobody_1") is False
 
 
 @pytest.mark.parametrize("agent_id", ["default", "../conversations", "", "agent_nobody"])

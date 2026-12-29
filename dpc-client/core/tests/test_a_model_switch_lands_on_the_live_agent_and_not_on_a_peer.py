@@ -337,11 +337,11 @@ async def test_a_named_host_takes_the_peers_model_of_a_shared_name(saver):
     saver.configure(local_aliases=["shared"], peer_aliases=["shared"])
 
     result = await saver.save(provider_alias="shared", compute_host=PEER)
-    assert result["status"] != "error"
+    assert result["status"] != "error" and result["compute_host"] == PEER
     assert saver.read()["compute_host"] == PEER and saver.read()["context_window"] == 40000
 
     # and back: '' is this node, and no host at all still means this node first
-    await saver.save(provider_alias="shared", compute_host="")
+    assert (await saver.save(provider_alias="shared", compute_host=""))["compute_host"] == ""
     assert saver.read()["compute_host"] == ""
     await saver.save(provider_alias="shared")
     assert saver.read()["compute_host"] == ""

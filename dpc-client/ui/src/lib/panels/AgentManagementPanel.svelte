@@ -150,7 +150,8 @@
         }
       }
 
-      onAgentToast('Agent deleted successfully', 'info');
+      if (result.warnings?.length) onAgentToast(result.message, 'warning');
+      else onAgentToast('Agent deleted successfully', 'info');
       console.log('Agent deleted successfully');
     } catch (error) {
       console.error('Error deleting agent:', error);

@@ -122,6 +122,7 @@ def _manager(does_start=True):
             manager._agent = SimpleNamespace(
                 schedule_task=lambda **kw: given.append(kw) or SimpleNamespace(id="t1", scheduled_at=None))
     manager.ensure_started = ensure_started
+    manager.is_starting = lambda: False
     manager.given = given
     return manager
 
@@ -152,6 +153,60 @@ async def test_an_agent_that_is_turned_off_says_so(monkeypatch):
     answer = await service.schedule_agent_task(AGENT, "chat", {"text": "look"})
 
     assert answer["status"] == "error" and "turned off" in answer["message"]
+
+
+def _queue_file(tmp_path, monkeypatch, *tasks):
+    path = tmp_path / "state" / "task_queue.json"
+    path.parent.mkdir()
+    path.write_text(json.dumps({"tasks": list(tasks), "updated_at": "x"}), encoding="utf-8")
+    monkeypatch.setattr("dpc_client_core.dpc_agent.utils.get_agent_root", lambda _id=None: tmp_path)
+    return lambda: json.loads(path.read_text(encoding="utf-8"))["tasks"]
+
+
+@pytest.mark.parametrize("loaded", [False, True], ids=["not loaded", "loaded and turned off"])
+async def test_a_task_of_an_agent_that_is_not_running_is_cancelled_without_starting_it(tmp_path, monkeypatch, loaded):
+    manager = _manager()
+    managers = {AGENT: manager} if loaded else {}
+    service = _service(monkeypatch, {AGENT}, managers, manager)
+    due = {"id": "t1", "task_type": "chat", "data": {"text": "look"}, "status": "pending"}
+    # a crash left it so; whether it may be repeated is known only to the started agent
+    cut = {"id": "t2", "task_type": "own_type", "data": {}, "status": "running"}
+    left = _queue_file(tmp_path, monkeypatch, due, cut)
+
+    assert (await service.cancel_agent_task(AGENT, "t1"))["status"] == "success"
+    assert left() == [cut]
+    again = await service.cancel_agent_task(AGENT, "t1")
+    assert again["status"] == "error" and "already completed" in again["message"]
+    assert (await service.cancel_agent_task(AGENT, "t2"))["status"] == "success"
+    assert left() == []
+    assert manager.starts == 0 and managers == ({AGENT: manager} if loaded else {})
+
+
+async def test_a_cancel_while_the_agent_starts_waits_for_its_queue(tmp_path, monkeypatch):
+    manager = _manager()
+    service = _service(monkeypatch, {AGENT}, {AGENT: manager}, manager)
+    due = {"id": "t1", "task_type": "chat", "data": {"text": "look"}, "status": "pending"}
+    left = _queue_file(tmp_path, monkeypatch, due)
+    cancelled = []
+
+    async def start_ends():
+        manager._agent = SimpleNamespace(queue=SimpleNamespace(cancel=lambda task_id: cancelled.append(task_id) or True))
+    manager.is_starting = lambda: manager._agent is None
+    manager.ensure_started = start_ends
+
+    assert (await service.cancel_agent_task(AGENT, "t1"))["status"] == "success"
+    # through the queue that will run it, and not behind its back
+    assert cancelled == ["t1"] and left() == [due]
+
+
+async def test_a_cancel_for_an_agent_with_no_queue_or_of_no_name_makes_nothing(tmp_path, monkeypatch):
+    service = _service(monkeypatch, {AGENT}, {}, _manager())
+    monkeypatch.setattr("dpc_client_core.dpc_agent.utils.get_agent_root", lambda _id=None: tmp_path)
+
+    assert (await service.cancel_agent_task(AGENT, "t1"))["message"] == "Task not found or already completed"
+    for name in ("agent_gone_1", ""):
+        assert "not found" in (await service.cancel_agent_task(name, "t1"))["message"]
+    assert list(tmp_path.iterdir()) == []
 
 
 # -- what the board shows ----------------------------------------------------
@@ -196,6 +251,13 @@ async def test_a_task_that_failed_is_shown_as_failed_with_its_reason(tmp_path, m
     assert [(row["id"], row["status"], row["result_preview"]) for row in board["failed"]] == [("t1", "failed", "Cancelled")]
     assert [row["id"] for row in board["completed"]] == ["t2"]
     assert board["total_completed"] == 1
+
+    # the whole record: its own status is not the command's
+    whole = await service.get_agent_task_result(AGENT, "t1")
+    assert (whole["status"], whole["error"], whole["response"]) == ("success", "Cancelled", "")
+    whole = await service.get_agent_task_result(AGENT, "t2")
+    assert (whole["status"], whole["response"], "error" in whole) == ("success", "seen", False)
+    assert (await service.get_agent_task_result(AGENT, "t9"))["status"] == "error"
 
 
 async def test_the_failure_the_event_log_tells_of_is_one_row_with_its_record(tmp_path, monkeypatch):

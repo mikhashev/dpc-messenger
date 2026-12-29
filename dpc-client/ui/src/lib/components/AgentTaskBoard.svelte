@@ -142,7 +142,7 @@
       }) as any;
       expandedTasks = {
         ...expandedTasks,
-        [task.id]: { loading: false, response: result?.response ?? result?.message ?? 'No content' },
+        [task.id]: { loading: false, response: result?.response || result?.error || result?.message || 'No content' },
       };
     } catch (e: any) {
       expandedTasks = {

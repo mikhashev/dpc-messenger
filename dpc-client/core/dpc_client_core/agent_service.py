@@ -425,7 +425,7 @@ class AgentService:
         Its groups and its chat are the caller's (`CoreService.delete_agent`).
         """
         from . import agent_profiles, web_auth
-        from .dpc_agent.utils import delete_agent_storage, mark_agent_deleted, AgentRegistry
+        from .dpc_agent.utils import delete_agent_storage, is_agent_deleted, mark_agent_deleted, AgentRegistry
 
         try:
             if agent_id == "default":
@@ -442,8 +442,16 @@ class AgentService:
                     "message": f"Agent not found: {agent_id}",
                 }
 
+            # A second delete would find the folder gone, fail, and take back the first one's mark
+            if is_agent_deleted(agent_id):
+                return {"status": "error", "message": "This agent is being deleted already"}
+
             others_profiles = {a.get("profile_name") for a in registry.list_agents() if a.get("agent_id") != agent_id}
             provider = self.llm_manager.providers.get("dpc_agent") if self.llm_manager else None
+            manager = getattr(provider, "_managers", {}).get(agent_id)
+            if manager is not None and manager.is_starting():
+                # a start builds the memory indexes in the folder, and no stop interrupts that
+                return {"status": "error", "message": "This agent is still starting: delete it after that ends"}
             mark_agent_deleted(agent_id)
             success = was_running = False
             try:
@@ -682,7 +690,8 @@ class AgentService:
             if not result_file.exists():
                 return {"status": "error", "message": f"No result file for task {task_id}"}
             data = json.loads(result_file.read_text(encoding="utf-8"))
-            return {"status": "success", **data}
+            # The record of a failed task has a `status` of its own; its reason is under `error`
+            return {**data, "status": "success"}
         except Exception as e:
             logger.error("Error in get_agent_task_result: %s", e, exc_info=True)
             return {"status": "error", "message": str(e)}
@@ -891,7 +900,7 @@ class AgentService:
             return {"status": "error", "message": str(e)}
 
     async def cancel_agent_task(self, agent_id: str = None, task_id: str = "") -> Dict[str, Any]:
-        """Cancel a pending or running agent task."""
+        """Cancel a pending or running agent task. An agent that is not running is not started for it."""
         if not task_id:
             return {"status": "error", "message": "task_id required"}
         try:
@@ -899,13 +908,22 @@ class AgentService:
             if not dpc_agent_provider or not hasattr(dpc_agent_provider, '_managers'):
                 return {"status": "error", "message": "Agent provider not available"}
 
-            agent_manager = await self._started_manager(dpc_agent_provider, agent_id)
-            if not agent_manager:
-                return {"status": "error", "message": f"Agent {agent_id} not found"}
+            manager = dpc_agent_provider._managers.get(agent_id)
+            if manager is not None and manager.is_starting():
+                # The start has read the queue file already: a task taken out of the file would still run
+                await manager.ensure_started()
+            agent = getattr(manager, '_agent', None)
+            if agent is None:
+                # Its queue is the file alone. Started, the agent could run this very task first.
+                from .dpc_agent.task_queue import cancel_in_file
+                from .dpc_agent.utils import AgentRegistry, get_agent_root
 
-            agent = getattr(agent_manager, '_agent', None)
-            if not agent or not hasattr(agent, 'queue'):
-                return {"status": "error", "message": "Agent queue not available"}
+                if not agent_id or not AgentRegistry().get_agent(agent_id):
+                    return {"status": "error", "message": f"Agent {agent_id} not found"}
+                if cancel_in_file(get_agent_root(agent_id), task_id):
+                    logger.info("Cancelled task %s of agent %s, which is not running", task_id, agent_id)
+                    return {"status": "success", "message": "Task cancelled"}
+                return {"status": "error", "message": "Task not found or already completed"}
 
             queue = agent.queue
 
@@ -1021,6 +1039,7 @@ class AgentService:
                 "status": "ok",
                 "agent_id": agent_id,
                 "provider_alias": config.get("provider_alias"),
+                "compute_host": config.get("compute_host") or "",
                 "sleep_provider_alias": config.get("sleep_provider_alias"),
                 "snapshot_summarize_provider": config.get("snapshot_summarize_provider"),
                 "snapshot_summarize_threshold": config.get("snapshot_summarize_threshold"),
@@ -1193,6 +1212,7 @@ class AgentService:
                 "status": "ok",
                 "agent_id": agent_id,
                 "provider_alias": config.get("provider_alias"),
+                "compute_host": config.get("compute_host") or "",
                 "sleep_provider_alias": config.get("sleep_provider_alias"),
                 "snapshot_summarize_provider": config.get("snapshot_summarize_provider"),
                 "snapshot_summarize_threshold": config.get("snapshot_summarize_threshold"),
