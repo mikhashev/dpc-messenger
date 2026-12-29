@@ -13,7 +13,9 @@ import pytest
 import pytest_asyncio
 
 from dpc_client_core import service as service_mod
+from dpc_client_core.managers import file_transfer_manager as ftm
 from tests._file_message_helpers import GROUP, FileNetwork, Node, hold_the_clocks, node_id
+from tests.test_a_file_description_is_signed_by_its_author_and_checked_on_arrival import identities  # noqa: F401
 
 A, B, C = node_id("a"), node_id("b"), node_id("c")
 TAKES = {"file_transfer": {"nodes": {n: {"file_transfer.allow": "allow"} for n in (A, B, C)}, "groups": {}}}
@@ -107,9 +109,25 @@ async def test_a_relay_passes_it_on(net, tmp_path, kind):
     Node(net, tmp_path, "b", "ac", rules=TAKES)
     c = Node(net, tmp_path, "c", "ba", rules=TAKES)
     await answer_with(a, kind, GROUP, reply_to_message_id="m-1")
-    theirs = await arrived(net, c, GROUP)
+    # Unsigned files of one message are kept apart when a relay brings them.
+    await arrived(net, c, GROUP, count=2 if kind == "files" else 1)
     assert {f for _to, f, name, _p in net.frames if _to == C and name == "FILE_OFFER"} == {B}
-    assert theirs["reply_to_message_id"] == "m-1"
+    assert {r["reply_to_message_id"] for r in c.monitor(GROUP).message_history} == {"m-1"}
+
+
+@pytest.mark.asyncio
+async def test_a_relay_passes_it_on_with_signed_files_kept_together(net, tmp_path, identities, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(ftm.FileTransferManager, "_peer_supports_bundles", lambda self, _node: True)
+    identities.know(A)
+    identities.signing_as = A
+    a = Node(net, tmp_path, "a", "bc", rules=TAKES)
+    a.connected = [B]
+    Node(net, tmp_path, "b", "ac", rules=TAKES)
+    c = Node(net, tmp_path, "c", "ba", rules=TAKES)
+    await answer_with(a, "files", GROUP, reply_to_message_id="m-1")
+    await net.until(lambda: len(c.received(GROUP)) == 2, "both files")
+    theirs = await arrived(net, c, GROUP)
+    assert (len(theirs["attachments"]), theirs["reply_to_message_id"]) == (2, "m-1")
 
 
 @pytest.mark.parametrize("to_group", [False, True], ids=["one to one", "group"])
