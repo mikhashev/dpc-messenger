@@ -11,6 +11,8 @@ import types
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
+import pytest
+
 from dpc_client_core.conversation_monitor import ConversationMonitor
 from dpc_client_core.coordinators.telegram_coordinator import TelegramBridge
 
@@ -104,6 +106,77 @@ def test_a_voice_message_without_a_transcription_stores_none(tmp_path, monkeypat
     asyncio.run(bridge.handle_voice_message(update, None))
 
     assert monitor.on_message.call_args.args[0].attachments[0]["transcription"] is None
+
+
+@pytest.mark.parametrize("folder", ["telegram-429727247-ann", "telegram-429727247"])
+@pytest.mark.parametrize("kind", ["voice", "photo", "document", "video"])
+def test_a_file_that_comes_is_kept_in_the_folder_the_chat_has(tmp_path, monkeypatch, folder, kind):
+    """Beside a folder named after the person, a bare one was made for the files, and outlived the chat."""
+    monkeypatch.setenv("DPC_HOME", str(tmp_path))
+    base = tmp_path / "conversations"
+    (base / folder).mkdir(parents=True)
+    bridge, service, monitor = _bridge(tmp_path, monkeypatch)
+    service.llm_manager.voice_provider = None
+
+    async def download(path):
+        Path(path).write_bytes(b"123")
+
+    async def fetch(bot, file_id, path, message):
+        await download(path)
+        return object()
+
+    bridge._fetch_voice_with_retry = fetch
+    bridge.telegram.application.bot.get_file = AsyncMock(return_value=types.SimpleNamespace(download_to_drive=download))
+    media = types.SimpleNamespace(duration=3, file_size=3, file_id="f", file_name="a.bin", mime_type="video/mp4")
+    update = _update(**{kind: [media] if kind == "photo" else media})
+    asyncio.run(getattr(bridge, f"handle_{kind}_message")(update, None))
+
+    kept = Path(monitor.on_message.call_args.args[0].attachments[0]["file_path"])
+    assert kept.parent == base / folder / "files"
+    assert kept.read_bytes() == b"123"
+    assert [d.name for d in base.iterdir()] == [folder]
+
+
+def _receives(bridge, monitor, kind, name, body):
+    async def download(path):
+        if body is None:
+            raise OSError("the line broke")
+        Path(path).write_bytes(body)
+
+    bridge.telegram.application.bot.get_file = AsyncMock(return_value=types.SimpleNamespace(download_to_drive=download))
+    media = types.SimpleNamespace(duration=3, file_size=3, file_id="f", file_name=name, mime_type="video/mp4")
+    monitor.on_message.reset_mock()
+    asyncio.run(getattr(bridge, f"handle_{kind}_message")(_update(**{kind: media}), None))
+    return [m.args[0].attachments[0] for m in monitor.on_message.call_args_list]
+
+
+@pytest.mark.parametrize("kind", ["document", "video"])
+def test_a_second_file_of_one_name_leaves_the_first_as_it_was(tmp_path, monkeypatch, kind):
+    monkeypatch.setenv("DPC_HOME", str(tmp_path))
+    bridge, _, monitor = _bridge(tmp_path, monkeypatch)
+    [first] = _receives(bridge, monitor, kind, "a.pdf", b"one")
+    [second] = _receives(bridge, monitor, kind, "a.pdf", b"two")
+    assert Path(first["file_path"]).read_bytes() == b"one"
+    assert Path(second["file_path"]).read_bytes() == b"two"
+    assert first["filename"] == second["filename"] == "a.pdf"
+
+
+@pytest.mark.parametrize("kind", ["document", "video"])
+@pytest.mark.parametrize("name", ["../../../node.key", "..\\..\\..\\node.key", "C:/x/node.key", "node.key:s", ".."])
+def test_the_senders_name_is_no_way_out_of_the_folder(tmp_path, monkeypatch, kind, name):
+    monkeypatch.setenv("DPC_HOME", str(tmp_path / "home"))
+    bridge, _, monitor = _bridge(tmp_path, monkeypatch)
+    [kept] = _receives(bridge, monitor, kind, name, b"x")
+    files = tmp_path / "home" / "conversations" / "telegram-429727247" / "files"
+    assert Path(kept["file_path"]).parent == files
+    assert [p for p in tmp_path.rglob("*") if p.is_file() and p.read_bytes() == b"x"] == [Path(kept["file_path"])]
+
+
+def test_a_download_that_broke_leaves_no_empty_file(tmp_path, monkeypatch):
+    monkeypatch.setenv("DPC_HOME", str(tmp_path / "home"))
+    bridge, _, monitor = _bridge(tmp_path, monkeypatch)
+    assert _receives(bridge, monitor, "document", "a.pdf", None) == []
+    assert not [p for p in (tmp_path / "home").rglob("a*.pdf")]
 
 
 def test_old_history_with_a_bare_string_transcription_still_reaches_the_model():

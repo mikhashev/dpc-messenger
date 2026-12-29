@@ -55,6 +55,14 @@ export function takeRecordId<T extends { id?: string | null }>(messages: T[], bu
     return messages.map((m) => (m.id === bubbleId ? { ...m, id: messageId } : m));
 }
 
+/**
+ * The attachment of a sent message as the backend keeps it: its own copy, at a path that can be
+ * opened. `shown` stands for what an older backend, which keeps no record, does not say.
+ */
+export function sentAttachments<T extends object>(result: { attachments?: any[] | null } | null | undefined, shown: T): T[] {
+    return [{ ...shown, ...result?.attachments?.[0] }];
+}
+
 /** Replace the entry with the same id in place, else append. */
 export function upsertById<T extends { id?: string | null }>(messages: T[], entry: T): T[] {
     const i = entry.id ? messages.findIndex((m) => m.id === entry.id) : -1;

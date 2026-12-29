@@ -49,6 +49,7 @@ from pathlib import Path
 from typing import Optional, Dict, Any, TYPE_CHECKING, List
 from datetime import datetime, timezone
 
+from .. import conversation_paths
 from ..action_ledger import RepeatCollapser, record_and_log
 from ..telegram_format import markdown_to_telegram_html
 
@@ -260,6 +261,28 @@ class TelegramBridge:
         self._save_conversation_links()
 
         return conversation_id
+
+    @staticmethod
+    def _files_dir(conversation_id: str) -> Path:
+        """Where the files of a chat are: in the folder its history is in, which may have a name after the id."""
+        from dpc_protocol.paths import dpc_home
+        files_dir = conversation_paths.resolve_store_dir(dpc_home() / "conversations", conversation_id) / "files"
+        files_dir.mkdir(parents=True, exist_ok=True)
+        return files_dir
+
+    async def _fetch_named(self, file_id: str, conversation_id: str, name: str) -> Path:
+        """Download a file that came with a name into a file of its own among the chat's files. The
+        name is the sender's: it may hold a way out of the folder, or be that of a file already there."""
+        from ..managers.file_transfer_manager import FileTransferManager, claim_free_name
+
+        file = await self.telegram.application.bot.get_file(file_id)
+        path = claim_free_name(self._files_dir(conversation_id), FileTransferManager._safe_incoming_name(name))
+        try:
+            await file.download_to_drive(path)
+        except BaseException:
+            path.unlink(missing_ok=True)
+            raise
+        return path
 
     def _get_linked_chat_id(self, conversation_id: str) -> Optional[str]:
         """
@@ -714,10 +737,7 @@ class TelegramBridge:
 
             # Download voice file
             voice_filename = f"telegram_voice_{message.message_id}.ogg"
-            from dpc_protocol.paths import dpc_home
-            voice_dir = dpc_home() / "conversations" / conversation_id / "files"
-            voice_dir.mkdir(parents=True, exist_ok=True)
-            voice_path = voice_dir / voice_filename
+            voice_path = self._files_dir(conversation_id) / voice_filename
 
             # Download from Telegram
             from telegram import Bot
@@ -952,10 +972,7 @@ class TelegramBridge:
 
             # Download photo
             photo_filename = f"telegram_photo_{message.message_id}.jpg"
-            from dpc_protocol.paths import dpc_home
-            photo_dir = dpc_home() / "conversations" / conversation_id / "files"
-            photo_dir.mkdir(parents=True, exist_ok=True)
-            photo_path = photo_dir / photo_filename
+            photo_path = self._files_dir(conversation_id) / photo_filename
 
             from telegram import Bot
             bot: Bot = self.telegram.application.bot
@@ -1088,15 +1105,7 @@ class TelegramBridge:
             mime_type = document.mime_type or mimetypes.guess_type(filename)[0] or "application/octet-stream"
 
             # Download document
-            from dpc_protocol.paths import dpc_home
-            file_dir = dpc_home() / "conversations" / conversation_id / "files"
-            file_dir.mkdir(parents=True, exist_ok=True)
-            file_path = file_dir / filename
-
-            from telegram import Bot
-            bot: Bot = self.telegram.application.bot
-            file = await bot.get_file(document.file_id)
-            await file.download_to_drive(file_path)
+            file_path = await self._fetch_named(document.file_id, conversation_id, filename)
 
             logger.info(f"Downloaded document to {file_path}")
 
@@ -1225,15 +1234,7 @@ class TelegramBridge:
             mime_type = video.mime_type or "video/mp4"
 
             # Download video
-            from dpc_protocol.paths import dpc_home
-            file_dir = dpc_home() / "conversations" / conversation_id / "files"
-            file_dir.mkdir(parents=True, exist_ok=True)
-            file_path = file_dir / filename
-
-            from telegram import Bot
-            bot: Bot = self.telegram.application.bot
-            file = await bot.get_file(video.file_id)
-            await file.download_to_drive(file_path)
+            file_path = await self._fetch_named(video.file_id, conversation_id, filename)
 
             logger.info(f"Downloaded video to {file_path}")
 

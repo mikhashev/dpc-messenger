@@ -31,6 +31,7 @@ Setup:
 
 import asyncio
 import logging
+import re
 from pathlib import Path
 from typing import Optional, Dict, Any, Set, List, TYPE_CHECKING
 from datetime import datetime, timezone
@@ -407,7 +408,7 @@ class TelegramBotManager:
             except Exception as e:
                 self._running = False
                 logger.error(f"Failed to start Telegram bot: {e}", exc_info=True)
-                error_msg = f"Telegram bot error: {type(e).__name__}: {e}"
+                error_msg = f"Telegram bot error: {type(e).__name__}: {self._without_token(str(e))}"
                 await self._broadcast_error_event("Telegram Bot Error", error_msg)
 
     async def stop(self):
@@ -467,11 +468,16 @@ class TelegramBotManager:
                 "timestamp": datetime.now(timezone.utc).isoformat()
             })
 
+    def _without_token(self, text: str) -> str:
+        """The text with the bot's token out of it, written as it is or as an address has it (`:` as `%3A`)."""
+        if not self.bot_token:
+            return text
+        token = re.escape(self.bot_token).replace(":", "(?::|%3A)")
+        return re.sub(token, "<token>", text, flags=re.IGNORECASE)
+
     async def _tell_unsent(self, what: str, error: Exception):
         """Tell the person that something taken to be sent was not. An error may name the request, and the token with it."""
-        reason = str(error) or type(error).__name__
-        if self.bot_token:
-            reason = reason.replace(self.bot_token, "<token>")
+        reason = self._without_token(str(error)) or type(error).__name__
         await self._broadcast_error_event("Not sent to Telegram", f"A {what} was not sent: {reason}")
 
     async def send_message(
@@ -572,7 +578,7 @@ class TelegramBotManager:
             )
             return False
 
-        if not file_path.exists():
+        if not file_path.is_file():
             logger.error(f"Voice file not found: {file_path}")
             return False
 
@@ -634,7 +640,7 @@ class TelegramBotManager:
             )
             return False
 
-        if not file_path.exists():
+        if not file_path.is_file():
             logger.error(f"Photo file not found: {file_path}")
             return False
 
@@ -664,7 +670,8 @@ class TelegramBotManager:
         self,
         chat_id: Any,
         file_path: Path,
-        caption: Optional[str] = None
+        caption: Optional[str] = None,
+        filename: Optional[str] = None
     ) -> bool:
         """
         Send a document/file to a Telegram chat.
@@ -673,6 +680,7 @@ class TelegramBotManager:
             chat_id: Target chat ID
             file_path: Path to document file
             caption: Optional caption
+            filename: The name it is shown under in Telegram, if not the file's own
 
         Returns:
             True if document sent successfully, False otherwise
@@ -694,7 +702,7 @@ class TelegramBotManager:
             )
             return False
 
-        if not file_path.exists():
+        if not file_path.is_file():
             logger.error(f"Document file not found: {file_path}")
             return False
 
@@ -703,7 +711,8 @@ class TelegramBotManager:
                 "type": "document",
                 "chat_id": chat_id,
                 "file_path": file_path,
-                "caption": caption
+                "caption": caption,
+                "filename": filename
             })
             return True
         except Exception as e:
@@ -980,7 +989,8 @@ class TelegramBotManager:
                 await bot.send_document(
                     chat_id=msg["chat_id"],
                     document=f,
-                    caption=caption
+                    caption=caption,
+                    filename=msg.get("filename")
                 )
             logger.debug(f"Sent document to chat {msg['chat_id']}")
         except Exception as e:

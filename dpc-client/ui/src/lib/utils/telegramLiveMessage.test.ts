@@ -1,8 +1,12 @@
 import { describe, it, expect } from 'vitest';
 import { mapBackendMessage } from './messageMapper';
 import { mergeBackfillWithLive } from './liveMessageIdentity';
+import chatPanelSrc from '../panels/ChatPanel.svelte?raw';
+import telegramPanelSrc from '../panels/TelegramPanel.svelte?raw';
+import { composerAfterRefusal } from './agentChatAttachment';
 import {
     normalizeTranscription,
+    sentAttachments,
     takeRecordId,
     telegramBubbleId,
     telegramBubbleTime,
@@ -92,5 +96,54 @@ describe('the bubble of a message sent to Telegram', () => {
     it('stays as it is with a backend that names no record, or where it is no more', () => {
         expect(takeRecordId(list, 'bubble', undefined)).toBe(list);
         expect(takeRecordId(list, 'gone', 'record')).toBe(list);
+    });
+});
+
+describe('the attachment of a message sent to Telegram', () => {
+    const shown = { type: 'voice', filename: 'voice_1.webm', file_path: '', size_bytes: 3 };
+
+    it('is the copy the backend keeps, so it can be opened at once', () => {
+        const kept = { type: 'voice', filename: 'voice_2.webm', file_path: '/x/files/voice_2.webm' };
+        expect(sentAttachments({ attachments: [kept] }, shown)).toEqual([{ ...kept, size_bytes: 3 }]);
+    });
+
+    it.each([[{}], [{ attachments: [] }], [{ attachments: null }], [undefined]])('is what was shown where the backend names none: %j', (result) => {
+        expect(sentAttachments(result, shown)).toEqual([shown]);
+    });
+
+    it('is taken from the answer for a voice, a picture and a file', () => {
+        expect(chatPanelSrc.match(/sentAttachments(<MessageAttachment>)?\(result, /g)).toHaveLength(3);
+    });
+});
+
+describe('a text Telegram refused', () => {
+    const start = chatPanelSrc.indexOf('async function _sendTelegramMessage');
+    const send = chatPanelSrc.slice(start, chatPanelSrc.indexOf('// ----', start));
+    const [answered, unanswered] = send.split('catch (error)');
+
+    it('takes its bubble away and gives the words back; with no answer the bubble stays', () => {
+        expect(answered).toMatch(/result\.status === 'error'\) \{\s*restoreRefusedAgentSend\(\{ chatId, text, bubbleId \}/);
+        expect(unanswered).not.toContain('restoreRefusedAgentSend');
+    });
+
+    it.each([['telegram-1', 'more', 'hello\nmore', undefined], ['telegram-2', 'more', 'more', 'hello']])(
+        'puts the words into the chat they were for, with %s open', (activeChatId, currentInput, input, draft) => {
+            const next = composerAfterRefusal(
+                { activeChatId, currentInput, drafts: new Map(), pendingFile: null, pendingImage: null, voicePreview: null },
+                { chatId: 'telegram-1', text: 'hello', bubbleId: 'b' },
+            );
+            expect(next.currentInput).toBe(input);
+            if (draft) expect(next.drafts.get('telegram-1')).toBe(draft);
+        });
+});
+
+describe('the time of what comes from Telegram', () => {
+    it.each([['not a date'], [''], [null]])('is the clock\'s where the event has none that can be read: %j', (timestamp) => {
+        expect(telegramBubbleTime({ timestamp }, 9)).toBe(9);
+    });
+
+    it('is read the same way for a text, a voice, a picture and a file', () => {
+        expect(telegramPanelSrc.match(/= telegramBubbleTime\(/g)).toHaveLength(4);
+        expect(telegramPanelSrc).not.toContain('new Date(timestamp)');
     });
 });

@@ -13,7 +13,7 @@
   import IntegrityWarningBanner from '$lib/components/IntegrityWarningBanner.svelte';
   import AgentTaskBoard from '$lib/components/AgentTaskBoard.svelte';
   import { fitChatPanelHeight } from '$lib/utils/chatPanelHeight';
-  import { takeRecordId, upsertById } from '$lib/utils/telegramLiveMessage';
+  import { sentAttachments, takeRecordId, upsertById } from '$lib/utils/telegramLiveMessage';
   import { votingConversationId, knowledgeVoteStatus } from '$lib/services/knowledge';
   import {
     connectionStatus,
@@ -970,15 +970,16 @@
               if (!result || result.status === 'error') {
                 throw new Error(result?.message || 'Failed to send screenshot to Telegram');
               }
-              // Keep `fullPath` on success: core's `send_to_telegram` only enqueues `file_path`
-              // onto `telegram_manager._outgoing_queue` for asynchronous upload by `_message_sender_loop`,
-              // and `chatHistories` references `file_path` directly in `ImageMessage`.
+              // `ImageMessage` opens `file_path`: core's own copy. An older core makes none and puts
+              // `fullPath` itself onto `telegram_manager._outgoing_queue`, to be read later: it stays then.
+              const [attachment] = sentAttachments<MessageAttachment>(result, { type: 'image', filename, file_path: fullPath, size_bytes: uint8Array.length });
+              if (attachment.file_path !== fullPath) void removeTempFile(fullPath);
               chatHistories.update(h => {
                 const m = new Map(h);
                 const hist = m.get(tgChatId) || [];
                 m.set(tgChatId, upsertById(hist, {
                   id: result.message_id || crypto.randomUUID(), sender: 'user', text: captionForItem, timestamp: Date.now(),
-                  attachments: [{ type: 'image', filename, file_path: fullPath, size_bytes: uint8Array.length }],
+                  attachments: [attachment],
                 }));
                 return m;
               });
@@ -1002,7 +1003,7 @@
               const hist = m.get(tgChatId) || [];
               m.set(tgChatId, upsertById(hist, {
                 id: result.message_id || crypto.randomUUID(), sender: 'user', text: captionForItem, timestamp: Date.now(),
-                attachments: [toOptimisticBubbleAttachment(item)],
+                attachments: sentAttachments(result, { ...toOptimisticBubbleAttachment(item), status: undefined }),
               }));
               return m;
             });
@@ -1478,11 +1479,16 @@
     const chatId = activeChatId;
     try {
       const result = await sendToTelegram(chatId, text);
-      if (!result || result.status === 'error') throw new Error(result?.message || 'no answer from the backend');
+      // Refused, or never left (`false`: no connection): the bubble goes and the words come back.
+      if (!result || result.status === 'error') {
+        restoreRefusedAgentSend({ chatId, text, bubbleId }, result?.message || 'not connected');
+        return;
+      }
       chatHistories.update(h => new Map(h).set(chatId, takeRecordId(h.get(chatId) || [], bubbleId, result.message_id)));
     } catch (error) {
+      // No answer came, and the bot may have sent it: the bubble stays, so that it is not sent twice.
       console.error('[Telegram] Failed to send message:', error);
-      showToastNotice(`Not sent to Telegram: ${error instanceof Error ? error.message : error}`, 5000);
+      showToastNotice(`It is not known whether this was sent to Telegram: ${error instanceof Error ? error.message : error}`, 5000);
     }
   }
 
@@ -1659,7 +1665,7 @@
           const hist = m.get(sendChatId) || [];
           m.set(sendChatId, upsertById(hist, {
             id: result.message_id || crypto.randomUUID(), sender: 'user', text: 'Voice message', timestamp: Date.now(),
-            attachments: [{ type: 'voice', filename: `voice_${Date.now()}.${(blob.type || 'audio/webm').split('/')[1]}`, file_path: '', size_bytes: blob.size, mime_type: blob.type || 'audio/webm', voice_metadata: { duration_seconds: duration, sample_rate: 48000, channels: 1, codec: 'opus', recorded_at: new Date().toISOString() } }],
+            attachments: sentAttachments(result, { type: 'voice', filename: `voice_${Date.now()}.${(blob.type || 'audio/webm').split('/')[1]}`, file_path: '', size_bytes: blob.size, mime_type: blob.type || 'audio/webm', voice_metadata: { duration_seconds: duration, sample_rate: 48000, channels: 1, codec: 'opus', recorded_at: new Date().toISOString() } }),
           }));
           return m;
         });

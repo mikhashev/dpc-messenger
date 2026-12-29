@@ -75,8 +75,9 @@
   // Handle Telegram text messages
   $effect(() => {
     if ($telegramMessageReceived) {
-      const { conversation_id, telegram_chat_id, sender_name, text, timestamp } = $telegramMessageReceived;
+      const { conversation_id, telegram_chat_id, sender_name, text } = $telegramMessageReceived;
       const bubbleId = telegramBubbleId($telegramMessageReceived, 'text');
+      const messageTime = telegramBubbleTime($telegramMessageReceived);
       console.log(`[Telegram] Adding message to chat ${conversation_id} (${text?.length ?? 0} chars)`);
 
       ensureTelegramChat(conversation_id, sender_name);
@@ -94,7 +95,7 @@
             sender: `telegram-${telegram_chat_id}`,
             senderName: sender_name,
             text: text,
-            timestamp: new Date(timestamp).getTime()
+            timestamp: messageTime
           }));
           return newMap;
         });

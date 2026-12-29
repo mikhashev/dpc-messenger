@@ -28,7 +28,9 @@ is out of scope for Phase 1c; they are left as-is.
 """
 
 import asyncio
+import json
 import logging
+import re
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -36,7 +38,7 @@ from typing import Any, Dict, List, Optional
 
 from dpc_protocol.paths import dpc_home, resolve_module_home
 
-from . import ai_chats
+from . import ai_chats, conversation_paths
 
 logger = logging.getLogger(__name__)
 
@@ -174,6 +176,7 @@ class TelegramService:
         file_path: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Send message from DPC to Telegram chat."""
+        voice_path, taken = None, False
         try:
             if not self.telegram_bridge:
                 return {"status": "error", "message": "Telegram integration not enabled"}
@@ -195,14 +198,18 @@ class TelegramService:
                     audio_data = base64.b64decode(voice_audio_base64)
                 except Exception as e:
                     return {"status": "error", "message": f"Failed to decode voice audio: {e}"}
+                if len(audio_data) > TELEGRAM_FILE_MAX_BYTES:
+                    return {"status": "error", "message": self._too_big("The voice message")}
 
                 timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
                 extension = (voice_mime_type or "audio/webm").split("/")[-1].split(";")[0].strip()
-                voice_path = self._free_path(conversation_id, f"voice_{timestamp}.{extension}")
+                # it becomes a part of a path, and what the caller names may hold a way out of the folder
+                if not re.fullmatch(r"[A-Za-z0-9-]{1,16}", extension):
+                    extension = "webm"
 
                 try:
-                    with open(voice_path, "wb") as f:
-                        f.write(audio_data)
+                    voice_path = self._free_path(conversation_id, f"voice_{timestamp}.{extension}")
+                    voice_path.write_bytes(audio_data)
                     logger.info(
                         "Saved Telegram voice message: %s (%d bytes, %ss)",
                         voice_path, len(audio_data), voice_duration_seconds,
@@ -240,22 +247,47 @@ class TelegramService:
                 attachments=attachments or [],
             ):
                 return {"status": "error", "message": "The Telegram bot did not take the message"}
+            taken = True
             kept = await self._keep_sent(conversation_id, text or "Voice message", attachments)
             return {"status": "success", "message": "Sent to Telegram", **kept}
 
         except Exception as e:
             logger.error("Failed to send to Telegram: %s", e, exc_info=True)
             return {"status": "error", "message": str(e)}
+        finally:
+            if not taken:
+                self._drop(voice_path)
 
     def _free_path(self, conversation_id: str, filename: str) -> Path:
-        """A place among the files of a chat that no file has yet."""
-        files_dir = self.dpc_home_dir / "conversations" / conversation_id / "files"
+        """An empty file of its own among the files of a chat, in the folder the chat's history is in.
+
+        It is made here, not only named: two sends at once would be given one name.
+        """
+        store = conversation_paths.resolve_store_dir(self.dpc_home_dir / "conversations", conversation_id)
+        files_dir = store / "files"
         files_dir.mkdir(parents=True, exist_ok=True)
         path, counter = files_dir / filename, 0
-        while path.exists():
-            counter += 1
-            path = files_dir / f"{Path(filename).stem}_{counter}{Path(filename).suffix}"
-        return path
+        while True:
+            try:
+                path.touch(exist_ok=False)
+                return path
+            except FileExistsError:
+                counter += 1
+                path = files_dir / f"{Path(filename).stem}_{counter}{Path(filename).suffix}"
+
+    @staticmethod
+    def _drop(path: Optional[Path]) -> None:
+        """Remove a chat's file of a message that was not sent."""
+        if path is None:
+            return
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as e:
+            logger.warning("Could not remove %s: %s", path, e)
+
+    @staticmethod
+    def _too_big(what: str) -> str:
+        return f"{what} is too big: a Telegram bot sends files of up to {TELEGRAM_FILE_MAX_BYTES // (1024 * 1024)} MB"
 
     def _own_name(self) -> str:
         return self.p2p_manager.get_display_name() or "You"
@@ -282,36 +314,37 @@ class TelegramService:
             return {"status": "error", "message": f"File not found: {path}"}
         size = path.stat().st_size
         if size > TELEGRAM_FILE_MAX_BYTES:
-            return {
-                "status": "error",
-                "message": f"{path.name} is too big: a Telegram bot sends files of up to "
-                           f"{TELEGRAM_FILE_MAX_BYTES // (1024 * 1024)} MB",
-            }
+            return {"status": "error", "message": self._too_big(path.name)}
 
-        caption = strip_markdown(text) if text else None
-        if caption and len(caption) > TELEGRAM_CAPTION_MAX_LENGTH:
-            if not await self.telegram_bridge.forward_dpc_to_telegram(conversation_id, self._own_name(), text):
-                return {"status": "error", "message": "The Telegram bot did not take the message"}
-            caption = None
-
-        # The bot reads it later, and the chat shows it for as long as it is there: what was
-        # chosen may be a temporary file, so a Telegram chat keeps a copy, as of what comes in.
-        name, copy = path.name, None
-        if ai_chats.is_telegram_chat_id(conversation_id):
-            copy = self._free_path(conversation_id, name)
-            await asyncio.to_thread(shutil.copyfile, path, copy)
-            path = copy
-
+        name, copy, taken = path.name, None, False
         mime_type, _ = mimetypes.guess_type(name)
         is_image = bool(mime_type and mime_type.startswith("image/"))
-        if mime_type in TELEGRAM_PHOTO_TYPES and size <= TELEGRAM_PHOTO_MAX_BYTES:
-            success = await self.telegram_manager.send_photo(telegram_chat_id, path, caption=caption)
-        else:
-            success = await self.telegram_manager.send_document(telegram_chat_id, path, caption=caption)
-        if not success:
-            if copy:
-                copy.unlink(missing_ok=True)
-            return {"status": "error", "message": "Failed to send file to Telegram"}
+        try:
+            # The bot reads it later, and the chat shows it for as long as it is there: what was
+            # chosen may be a temporary file, so a Telegram chat keeps a copy, as of what comes in.
+            # It is made before the words go: they cannot be taken back where it fails.
+            if ai_chats.is_telegram_chat_id(conversation_id):
+                copy = self._free_path(conversation_id, name)
+                await asyncio.to_thread(shutil.copyfile, path, copy)
+                path = copy
+
+            caption = strip_markdown(text) if text else None
+            if caption and len(caption) > TELEGRAM_CAPTION_MAX_LENGTH:
+                if not await self.telegram_bridge.forward_dpc_to_telegram(conversation_id, self._own_name(), text):
+                    return {"status": "error", "message": "The Telegram bot did not take the message"}
+                caption = None
+
+            if mime_type in TELEGRAM_PHOTO_TYPES and size <= TELEGRAM_PHOTO_MAX_BYTES:
+                taken = await self.telegram_manager.send_photo(telegram_chat_id, path, caption=caption)
+            else:
+                # the copy may have a number in its name, which is this node's own matter
+                taken = await self.telegram_manager.send_document(
+                    telegram_chat_id, path, caption=caption, filename=name)
+            if not taken:
+                return {"status": "error", "message": "Failed to send file to Telegram"}
+        finally:
+            if not taken:
+                self._drop(copy)
 
         kept = await self._keep_sent(conversation_id, text or name, [{
             "type": "image" if is_image else "file",
@@ -422,11 +455,12 @@ class TelegramService:
             return {"status": "error", "message": str(e)}
 
     async def delete_telegram_conversation_link(self, conversation_id: str) -> Dict[str, Any]:
-        """Delete a Telegram conversation link and all associated data from the backend."""
-        try:
-            if not self.telegram_bridge:
-                return {"status": "error", "message": "Telegram bridge not initialized"}
+        """Delete a Telegram conversation link and all associated data from the backend.
 
+        With the integration off the chat is still listed, by its link in config.ini, so it
+        is deleted then too. A chat with no link is as good as unlinked: that is no error.
+        """
+        try:
             if not ai_chats.is_telegram_chat_id(conversation_id):
                 return {
                     "status": "error",
@@ -434,7 +468,10 @@ class TelegramService:
                 }
 
             telegram_chat_id = conversation_id.replace("telegram-", "")
-            removed = self.telegram_bridge.remove_conversation_link(telegram_chat_id)
+            if self.telegram_bridge:
+                self.telegram_bridge.remove_conversation_link(telegram_chat_id)
+            else:
+                self._remove_saved_link(telegram_chat_id)
 
             # The folder, whatever it is named after, and the messages held in memory:
             # with those left, the next message would bring the old ones back.
@@ -448,17 +485,19 @@ class TelegramService:
                 history_file.unlink()
                 logger.info("Deleted conversation history file: %s", history_file)
 
-            if removed:
-                logger.info("Deleted Telegram conversation link: %s", conversation_id)
-                return {"status": "success", "message": f"Conversation {conversation_id} deleted"}
-            else:
-                return {
-                    "status": "error",
-                    "message": f"Conversation link not found: {conversation_id}",
-                }
+            logger.info("Deleted Telegram conversation: %s", conversation_id)
+            return {"status": "success", "message": f"Conversation {conversation_id} deleted"}
         except Exception as e:
             logger.error("Failed to delete Telegram conversation link: %s", e, exc_info=True)
             return {"status": "error", "message": str(e)}
+
+    def _remove_saved_link(self, telegram_chat_id: str) -> None:
+        """Take a chat's link out of config.ini, where no bridge holds the links."""
+        links = json.loads(self.settings.get("telegram", "conversation_links", "{}") or "{}")
+        if links.pop(telegram_chat_id, None) is None:
+            return
+        self.settings.remove_telegram_last_update_id(telegram_chat_id)
+        self.settings.set("telegram", "conversation_links", json.dumps(links))
 
     # ─────────────────────────────────────────────────────────────
     # Agent-Telegram bridge management
