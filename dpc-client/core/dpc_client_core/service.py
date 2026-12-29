@@ -115,7 +115,7 @@ from .conversation_monitor import live_history_boundary_in
 from .conversation_monitor import note_attachment_hash
 from .managers.chunk_window import description_chunk_size
 from .managers.file_transfer_manager import MAX_VL_DESCRIPTION_CHARS, MAX_VL_ERROR_CHARS, sanitize_peer_vl_error
-from .signing import sign_file_description, sign_vision_description
+from .signing import sign_file_author, sign_file_description, sign_vision_description
 from . import conversation_paths
 from . import ai_chats
 from .tool_detail import clip_tool_calls
@@ -10994,6 +10994,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             not_offered = NotOfferedReport(self.file_transfer_manager.peer_label)
             fingerprint = None  # (file hash, chunk hashes, chunks_hash), for the first member only
             description = None  # the author's signed description, made once for every member
+            named = {}  # the agent the file is from, signed beside it (DPTP 1.28)
             # One chunk size for the whole fan-out, decided before the one hash
             # (ADR-047 phase 0): the smallest any connected member would get.
             fan_out_chunk = self.file_transfer_manager.chunk_size_for(size_bytes, [
@@ -11025,6 +11026,10 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                             chunk_size=slice_size, hash=fingerprint[0],
                             chunks_hash=fingerprint[2], filename=final_filename,
                             mime_type=mime_type) or None
+                        if agent_name is not None and description:
+                            file_author = sign_file_author(
+                                description, conversation_id=group_id, agent_name=agent_name)
+                            named = {"file_author": file_author} if file_author else {}
                     attachment_offers.require_member(self, group_id, node_id)
                     tid = await self.file_transfer_manager.send_file(
                         node_id=node_id,
@@ -11036,6 +11041,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                         message_id=message_id,
                         text=caption,
                         file_description=description,
+                        **named,
                     )
                     transfer_ids.append(tid)
                 except Exception as e:

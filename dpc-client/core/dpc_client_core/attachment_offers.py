@@ -33,6 +33,7 @@ from .sent_file_status import (
     DELIVERED, NOT_A_MEMBER_REASON, NOT_DELIVERED, PEER_DISCONNECTED_REASON, SENDING, WAITING,
     note_status, own_record, settled_attachment,
 )
+from .signing import sign_file_author
 
 logger = logging.getLogger(__name__)
 
@@ -305,6 +306,10 @@ def send_again(service: Any, conversation_id: str, message_id: str,
             if group_id:
                 offer.update(group_id=group_id, message_id=message_id,
                              file_description=attachment.get("file_description"))
+                if record.get("sender_type") == "agent":
+                    offer["file_author"] = sign_file_author(
+                        attachment.get("file_description"), conversation_id=group_id,
+                        agent_name=record.get("sender_name")) or None
             else:
                 offer["sign_description"] = True
             if bundled:

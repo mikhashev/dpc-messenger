@@ -1,6 +1,6 @@
-# DPTP Specification: D-PC Transfer Protocol v1.27
+# DPTP Specification: D-PC Transfer Protocol v1.28
 
-**Version:** 1.27
+**Version:** 1.28
 **Status:** Draft / PoC
 **Date:** December 2026
 **License:** CC0 1.0 Universal (Public Domain)
@@ -1785,6 +1785,11 @@ Offers a file to the peer for transfer.
   still `unverified` is checked again when its author's certificate arrives: marked
   `verified`, or dropped when it does not hold. History sync exports a description only
   when it verifies on the exporting node. A receiver that predates the field ignores it.
+- `file_author` (object, optional, v1.28, group files, with `file_description`): the agent
+  the file is from, signed by the agent's node (§4.5). Absent on a person's file. The
+  receiver's record and screen name the agent when it verifies; when it does not, the file
+  is taken all the same and shown under the node it came from, as without the field. A
+  relay passes on only one that verifies on it.
 
 **Group file relay and its identity.** A member that receives a group file offers it on
 to every member it is connected to except itself, the hop it came from and the author
@@ -4593,6 +4598,42 @@ that is not the record's, or whose signature fails, is dropped.
 `managers/file_transfer_manager.py` (`offer_file_description`, the finalize checks),
 `message_handlers/file_offer_handler.py`, `managers/file_request.py`
 
+### 4.5 The agent a group file is from (v1.28)
+
+A group text says who wrote it by `sender_name`, `sender_type` and `agent_owner`. A file
+offer named only the node, so other members saw an agent's file, and the words sent with
+it, under the name of the node's owner. `file_author` on FILE_OFFER (§3.11) carries the
+same three fields, exactly these keys: `file_author_preimage_version`
+(`dptp-file-author-v1`), `message_id`, `sender_node_id`, `hash`, `sender_name`,
+`sender_type`, `agent_owner`, `file_author_signature`.
+
+**Covered fields, in this order, in the §4.1 encoding:** the tag `dptp-file-author-v1`,
+`conversation_id` (the `group_id`, not in the object), `message_id`, `sender_node_id`,
+`hash`, `sender_name`, `sender_type`, `agent_owner`. The signature is made as in §4.4, by
+the key of `sender_node_id`.
+
+**It verifies only when** the offer's `file_description` is `verified` and names the same
+`message_id`, `sender_node_id` and `hash`; `sender_type` is `agent`; `agent_owner` is
+`sender_node_id` (a node names only its own agents); `sender_name` is 1 to 200 characters
+and not blank; and the signature holds for the group. Anything else, an unknown version
+included, drops the name and keeps the file.
+
+**What it credits.** The receiver's own note of the file then carries the agent's name, and
+the agent's node even when a relay delivered the file: a signature stands behind it, unlike
+the bare `sender_node_id` of the offer. The note gives way to the author's signed record
+when that arrives (§3.18), as before.
+
+**Not covered:** the words in the offer's `text`, which are unsigned for a person's file
+too, until the author's signed record arrives.
+
+**Why not a new version of §4.4.** A node that knows only `dptp-file-v1` would read the
+file as `legacy`: it would neither check the bytes against the author's hash nor pass the
+description on.
+
+**Implementation:** `dpc-protocol/dpc_protocol/message_signing.py` (`file_author_preimage`),
+`dpc_client_core/signing.py` (`sign_file_author`, `file_author_verdict`),
+`managers/file_transfer_manager.py` (`verified_file_author`)
+
 ## 5. Connection Flow
 
 ### Direct TLS Connection
@@ -4813,6 +4854,12 @@ DPTP is designed to be extensible. New commands can be added by:
 - **Privacy Rules Format**: Firewall configuration - See `~/.dpc/privacy_rules.json`
 
 ## 9. Changelog
+
+### v1.28 (December 2026)
+- **§3.11 FILE_OFFER `file_author`, §4.5** — the agent a group file is from, signed by its node
+  and bound to that file, so that every member sees the agent and not the node's owner.
+  **Additive:** an older receiver ignores the field and shows the node; an older relay passes the
+  file on without it.
 
 ### v1.27 (December 2026)
 - **§3.20 MESSAGE_EVENT** — reactions and read marks of group records as signed events beside the

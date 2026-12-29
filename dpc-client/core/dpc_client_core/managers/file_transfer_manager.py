@@ -201,6 +201,34 @@ def verified_vision_result(transfer: Any) -> Optional[Dict[str, Any]]:
     return signed if verdict == FILE_VERIFIED else None
 
 
+def wire_file_author(value: Any) -> Optional[Dict[str, Any]]:
+    """A `file_author` as it travels: exactly `signing.FILE_AUTHOR_FIELDS`, or None."""
+    from ..signing import FILE_AUTHOR_FIELDS
+    if not isinstance(value, dict) or any(key not in value for key in FILE_AUTHOR_FIELDS):
+        return None
+    return {key: value[key] for key in FILE_AUTHOR_FIELDS}
+
+
+def verified_file_author(transfer: Any) -> Optional[Dict[str, Any]]:
+    """The signed `file_author` of a received group file, or None.
+
+    Only beside a verified description of the same file. Otherwise the file is
+    shown under the node it came from, as before the field, until the author's
+    own signed record arrives.
+    """
+    from ..signing import FILE_VERIFIED, file_author_verdict
+
+    signed = getattr(transfer, "file_author", None)
+    if not signed or not transfer.group_id or transfer.file_verdict != FILE_VERIFIED:
+        return None
+    verdict = file_author_verdict(signed, transfer.group_id, transfer.file_description)
+    if verdict == FILE_VERIFIED:
+        return signed
+    logger.warning("The agent named on %s is not taken (%s); it shows under its node",
+                   transfer.filename, verdict)
+    return None
+
+
 def apply_received_vision(attachment: Dict[str, Any], transfer: Any) -> None:
     """Put on a received attachment what may be shown of its description: a verified signed
     description, or a known failure category; nothing a peer wrote unsigned."""
@@ -667,6 +695,9 @@ class FileTransfer:
     # None when the offer carried none, a legacy offer).
     file_description: Optional[Dict[str, Any]] = None
     file_verdict: Optional[str] = None
+    # The agent a group file is from, signed by its node (`wire_file_author`, DPTP
+    # 1.28). On a download as the offer brought it: read it by `verified_file_author`.
+    file_author: Optional[Dict[str, Any]] = None
 
     # Whether the file stays on disk. A download decides it at the first chunk
     # (a screenshot with save_screenshots_to_disk off is verified chunk by chunk
@@ -1262,6 +1293,7 @@ class FileTransferManager:
         attachment_count: Optional[int] = None,
         attachment_list: Optional[List[Dict[str, Any]]] = None,
         reply_to_message_id: Optional[str] = None,
+        file_author: Optional[Dict[str, Any]] = None,
     ) -> str:
         """
         Initiate file transfer to peer.
@@ -1319,6 +1351,9 @@ class FileTransferManager:
                 only with `bundle_message_id`.
             reply_to_message_id: The record the file's message answers, if any; on each
                 file of the message, and passed on by a relay as it came.
+            file_author: The agent a group file is from (`signing.sign_file_author`);
+                a relay passes the one it received. It leaves only beside the
+                description it was made for.
 
         Returns:
             transfer_id: Unique transfer identifier
@@ -1442,6 +1477,7 @@ class FileTransferManager:
             reply_to_message_id=clean_reply_to(reply_to_message_id),
             request_id=request_id or None,
             file_description=description,
+            file_author=wire_file_author(file_author) if group_id and description else None,
             bundle_message_id=bundle_message_id,
             attachment_index=attachment_index,
             attachment_count=attachment_count,
@@ -1524,6 +1560,10 @@ class FileTransferManager:
         # receiver that predates it ignores it
         if description is not None and not omit_legacy_id:
             payload["file_description"] = description
+            # Whose file it is when an agent posted it; an older receiver ignores
+            # it and shows the file under the node
+            if transfer.file_author:
+                payload["file_author"] = transfer.file_author
 
         try:
             await self.p2p_manager.send_message_to_peer(node_id, {
@@ -3276,6 +3316,17 @@ class FileTransferManager:
                 sender_name = node_id
                 if self.service and hasattr(self.service, 'peer_metadata'):
                     sender_name = self.service.peer_metadata.get(node_id, {}).get("name") or node_id
+                # An agent's file is the agent's here too, by its node's signature. That
+                # signature, unlike the offer's bare `sender_node_id`, also credits the
+                # author's node when a relay handed the file over.
+                credited_node_id = node_id
+                agent_fields: Dict[str, Any] = {}
+                agent = verified_file_author(transfer)
+                if agent is not None:
+                    credited_node_id = agent["sender_node_id"]
+                    sender_name = agent["sender_name"]
+                    agent_fields = {"sender_type": agent["sender_type"],
+                                    "agent_owner": agent["agent_owner"]}
 
                 size_mb = round(transfer.size_bytes / (1024 * 1024), 2)
 
@@ -3374,8 +3425,9 @@ class FileTransferManager:
                         attachment_index = transfer.attachment_index
 
                 message_event = {
-                    "sender_node_id": node_id,
+                    "sender_node_id": credited_node_id,
                     "sender_name": sender_name,
+                    **agent_fields,
                     "text": caption_text,
                     "message_id": message_id,
                     "attachments": [attachment]
@@ -3426,13 +3478,21 @@ class FileTransferManager:
                     else:
                         message_content = f"Received file: {transfer.filename} ({size_mb} MB)"
 
+                    if agent is not None:
+                        # As a group text's: decided once, from the group as it is now.
+                        from ..author_kind import arrival_author_kind
+                        manager = getattr(self.service, "group_manager", None)
+                        agent_fields["author_kind"] = arrival_author_kind(
+                            manager.get_group(transfer.group_id) if manager else None,
+                            credited_node_id, sender_name, agent_fields["sender_type"])
                     conversation_monitor.add_message(
                         "assistant", message_content, [attachment],
                         timestamp=datetime.now(timezone.utc).isoformat(),
-                        sender_node_id=node_id,
+                        sender_node_id=credited_node_id,
                         sender_name=sender_name,
                         message_id=message_id,
                         reply_to_message_id=transfer.reply_to_message_id,
+                        **agent_fields,
                     )
                     if raw_bundle_id and not used_random_id and hasattr(conversation_monitor, "note_received_attachment_slot"):
                         conversation_monitor.note_received_attachment_slot(
@@ -3528,6 +3588,8 @@ class FileTransferManager:
                 or self.file_description_verdict_now(received.node_id, received) == FILE_VERIFIED):
             description = received.file_description
         try:
+            # Passed on only where it holds here, as the description is.
+            file_author = verified_file_author(received) if description else None
             await self.send_file(
                 node_id=member_id,
                 file_path=file_path,
@@ -3541,6 +3603,7 @@ class FileTransferManager:
                 reply_to_message_id=received.reply_to_message_id,
                 filename=received.filename,  # the copy here may be under `_N`
                 file_description=description,
+                **({"file_author": file_author} if file_author else {}),
                 bundle_message_id=received.bundle_message_id,
                 attachment_index=received.attachment_index,
                 attachment_count=received.attachment_count,

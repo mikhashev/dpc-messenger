@@ -301,6 +301,91 @@ def sign_file_description(
         return {}
     return {"file_preimage_version": FILE_PREIMAGE_VERSION, **fields, "file_signature": signature}
 
+
+# --- The agent a group file is from (DPTP 1.28, specs/dptp_v1.md §4.5) ---------
+
+# Every key of `file_author`, in the order the author's node writes them. It rides
+# the offer of a group file an agent posted, beside `file_description`.
+FILE_AUTHOR_FIELDS = (
+    "file_author_preimage_version", "message_id", "sender_node_id", "hash",
+    "sender_name", "sender_type", "agent_owner", "file_author_signature",
+)
+MAX_FILE_AUTHOR_NAME_CHARS = 200
+
+
+def _is_agent_name(value) -> bool:
+    return isinstance(value, str) and bool(value.strip()) and len(value) <= MAX_FILE_AUTHOR_NAME_CHARS
+
+
+def sign_file_author(description: Optional[dict], *, conversation_id: str, agent_name: str) -> dict:
+    """The signed `file_author` for a file this node's agent posts, or {}.
+
+    Made from the file's own signed description, whose message, author and hash
+    it names. {} without one, without a key, or with a name a receiver would
+    not take: the file then shows under the node, as one from an older node does.
+    """
+    from dpc_protocol.message_signing import FILE_AUTHOR_PREIMAGE_VERSION, file_author_content_hash
+
+    if not description or not _is_agent_name(agent_name):
+        return {}
+    signer = node_signer()
+    if signer is None or signer.node_id != description["sender_node_id"]:
+        return {}
+    fields = {
+        "message_id": description["message_id"],
+        "sender_node_id": description["sender_node_id"],
+        "hash": description["hash"],
+        "sender_name": agent_name,
+        "sender_type": "agent",
+        "agent_owner": description["sender_node_id"],
+    }
+    try:
+        signature = signer.sign_commit(
+            file_author_content_hash(conversation_id=conversation_id, **fields))
+    except Exception as e:  # noqa: BLE001
+        logger.warning("Could not sign the agent's name on %s: %s", description.get("filename"), e)
+        return {}
+    return {"file_author_preimage_version": FILE_AUTHOR_PREIMAGE_VERSION, **fields,
+            "file_author_signature": signature}
+
+
+def file_author_verdict(signed, conversation_id: Optional[str], description: Optional[dict]) -> str:
+    """FILE_VERIFIED / _UNVERIFIED / _LEGACY / _REJECTED for one `file_author`.
+
+    `description` is the file's own verified description: a `file_author` of
+    another file, message or author is rejected even when its signature is good.
+    An agent is its author's own: a node cannot name another node's agent.
+    """
+    from dpc_protocol.commit_integrity import CommitSigner
+    from dpc_protocol.message_signing import FILE_AUTHOR_PREIMAGE_VERSION, file_author_content_hash
+
+    if (not isinstance(signed, dict)
+            or signed.get("file_author_preimage_version") != FILE_AUTHOR_PREIMAGE_VERSION):
+        return FILE_LEGACY
+    signature = signed.get("file_author_signature")
+    if not (conversation_id and isinstance(description, dict)
+            and all(signed.get(key) and signed.get(key) == description.get(key)
+                    for key in ("message_id", "sender_node_id", "hash"))
+            and _is_agent_name(signed.get("sender_name"))
+            and signed.get("sender_type") == "agent"
+            and signed.get("agent_owner") == signed["sender_node_id"]
+            and isinstance(signature, str) and signature):
+        return FILE_REJECTED
+    author = signed["sender_node_id"]
+    content_hash = file_author_content_hash(conversation_id=conversation_id, **{
+        key: signed[key] for key in FILE_AUTHOR_FIELDS[1:-1]})
+    try:
+        result = CommitSigner.verify_signature(author, content_hash, signature)
+    except Exception as e:  # noqa: BLE001 - bad base64, unreadable certificate
+        logger.warning("File author check failed for %s: %s", author[:20], e)
+        return FILE_REJECTED
+    if result is True:
+        return FILE_VERIFIED
+    if result is None:
+        return FILE_UNVERIFIED
+    return FILE_REJECTED
+
+
 # --- The author-signed image description for agents (VL) ----------------------
 
 # Every key of a signed image description, in the order the author writes them.

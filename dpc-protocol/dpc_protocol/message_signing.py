@@ -64,8 +64,11 @@ __all__ = [
     "HELLO_PREIMAGE_VERSION",
     "hello_preimage",
     "hello_content_hash",
+    "FILE_AUTHOR_PREIMAGE_VERSION",
     "FILE_PREIMAGE_VERSION",
     "file_preimage",
+    "file_author_content_hash",
+    "file_author_preimage",
     "file_content_hash",
     "VISION_PREIMAGE_VERSION",
     "vision_preimage",
@@ -416,6 +419,47 @@ def file_preimage(
 def file_content_hash(**fields: Any) -> str:
     """SHA256 of the canonical file preimage, hex — the value that gets signed."""
     return hashlib.sha256(file_preimage(**fields)).hexdigest()
+
+# --- The agent a group file is from -------------------------------------------
+
+FILE_AUTHOR_PREIMAGE_VERSION = "dptp-file-author-v1"
+
+
+def file_author_preimage(
+    *,
+    conversation_id: Optional[str],
+    message_id: Optional[str],
+    sender_node_id: Optional[str],
+    hash: Optional[str],
+    sender_name: Optional[str],
+    sender_type: Optional[str],
+    agent_owner: Optional[str],
+) -> bytes:
+    """The exact bytes covered by the signature that names the agent a file is from.
+
+    The last three fields are the ones a group text carries. They are bound to
+    the one file and message, so a relay can neither rename the agent nor move
+    its name onto another file. A signature of its own beside the file
+    description, not a new version of that: a node that knows only
+    ``dptp-file-v1`` would take the whole file as unsigned.
+    """
+    fields = [
+        FILE_AUTHOR_PREIMAGE_VERSION,
+        conversation_id or "",
+        message_id or "",
+        sender_node_id or "",
+        hash or "",
+        sender_name or "",
+        sender_type or "",
+        agent_owner or "",
+    ]
+    return _length_prefixed(fields)
+
+
+def file_author_content_hash(**fields: Any) -> str:
+    """SHA256 of the canonical file-author preimage, hex — the value that gets signed."""
+    return hashlib.sha256(file_author_preimage(**fields)).hexdigest()
+
 
 # --- The author-signed image description for agents (VL) ----------------------
 
