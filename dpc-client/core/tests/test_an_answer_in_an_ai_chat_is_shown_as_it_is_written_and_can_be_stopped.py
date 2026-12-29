@@ -151,6 +151,111 @@ async def test_a_command_cancelled_by_the_node_is_no_stop():
     assert turns.conversations() == []
 
 
+async def test_a_part_that_comes_after_the_stop_opens_no_bubble():
+    """A peer's parts come by its messages, not by the call that was cancelled."""
+    turns, told = _turns()
+    kept = []
+
+    async def says(turn):
+        kept.append(turn)
+        await turn.on_chunk("a")
+        turns.stop(CHAT)
+        await turn.on_chunk("b")
+        await asyncio.Event().wait()
+
+    assert (await turns.run(CHAT, says))["response"] == "a"
+    await turns.is_over(CHAT)
+    await kept[0].on_chunk("c")
+    assert told.parts == ["a"] and told[-1][0] == "agent_progress_clear"
+
+
+async def test_a_part_that_comes_after_a_whole_answer_opens_no_bubble():
+    turns, told = _turns()
+    kept = []
+
+    async def says(turn):
+        kept.append(turn)
+        return {"response": "a"}
+
+    await turns.run(CHAT, says)
+    await kept[0].on_chunk("late")
+    assert told.parts == []
+
+
+@pytest.mark.parametrize("stops", [False, True])
+async def test_the_beginning_is_told_before_the_model_is_asked(stops):
+    order = []
+
+    async def slow(event, payload):
+        await asyncio.sleep(0)
+        if stops and event == "agent_progress":
+            turns.stop(CHAT)
+        await asyncio.sleep(0)
+        order.append(event)
+
+    async def says(turn):
+        await turn.on_chunk("a")
+        return {"response": "a"}
+
+    turns = AiChatTurns(slow)
+    left = await turns.run(CHAT, says)
+    assert order == (["agent_progress"] if stops else ["agent_progress", "agent_text_chunk"])
+    assert left.get("turn_end") == ("stopped" if stops else None)
+    assert turns.conversations() == []
+
+
+async def test_a_node_going_down_is_not_taken_for_the_stop_pressed_before_it():
+    turns, _ = _turns()
+    asked = asyncio.Event()
+
+    async def waits(turn):
+        asked.set()
+        await asyncio.Event().wait()
+
+    running = asyncio.ensure_future(turns.run(CHAT, waits))
+    await asked.wait()
+    turns.stop(CHAT)
+    running.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await running
+    assert turns.conversations() == []
+
+
+async def test_two_questions_at_once_do_not_mix_in_one_bubble():
+    turns, told = _turns()
+    both = asyncio.Barrier(2)
+
+    def says(word):
+        async def call(turn):
+            await both.wait()
+            await turn.on_chunk(word)
+            await both.wait()
+            await turn.on_chunk(word)
+            return {"response": word * 2}
+        return call
+
+    answers = await asyncio.gather(turns.run(CHAT, says("a")), turns.run(CHAT, says("b")))
+    assert [a["response"] for a in answers] == ["aa", "bb"]
+    assert told.parts == ["a", "a"]
+    await turns.run("ai_chat_other", says_once("c"))
+    assert told.parts == ["a", "a", "c"]
+
+
+def says_once(word):
+    async def call(turn):
+        await turn.on_chunk(word)
+        return {"response": word}
+    return call
+
+
+@pytest.mark.parametrize("chat", [CHAT, "agent_gone_1"])
+async def test_a_stop_after_the_answer_finds_nothing_on_a_node_without_agents(service, chat):  # noqa: F811
+    _asked(service, "a", ends=True)
+    service.llm_manager.providers = {}
+    await _ask(service)
+    assert await service.interrupt_agent(conversation_id=chat) == {"status": "no_active_loop"}
+
+
 async def test_a_window_that_cannot_be_told_does_not_end_the_answer():
     async def broken(event, payload):
         raise ConnectionError("gone")
@@ -165,6 +270,7 @@ async def test_a_window_that_cannot_be_told_does_not_end_the_answer():
 @pytest.mark.parametrize("written, text, thinking", [
     ("<think>why</think>because", "because", "why"),
     ("<think>why not", None, "why not"),
+    ("<think>why</think>because<think>or", "because", "why\nor"),
     ("plain < text", "plain < text", None),
 ])
 async def test_reasoning_written_in_tags_is_not_the_answer(written, text, thinking):

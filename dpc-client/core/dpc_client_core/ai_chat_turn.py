@@ -33,23 +33,25 @@ class AiChatTurns:
         """The result of `call(turn)`, or, where a person stopped it, a result of the same
         shape made of what was written. `about` (`model`, `provider`, `compute_host`) fills
         such a result: the call never came to say it."""
-        turn = _Turn(self, conversation_id)
-        turn.task = asyncio.ensure_future(call(turn))
+        turn = _Turn(self, conversation_id, is_shown=conversation_id not in self._turns)
         self._turns.setdefault(conversation_id, []).append(turn)
         try:
+            # Before the call: a window that gets a part first takes it for the middle of an answer.
             await self._say("agent_progress", conversation_id, agent_id="", agent_name="",
                             message="thinking", tool_name=None)
-            return await turn.task
+            if not turn.is_stopped:
+                turn.task = asyncio.ensure_future(call(turn))
+                return await turn.task
         except (asyncio.CancelledError, Exception):
-            if not turn.is_stopped or not turn.task.done():
+            if not turn.is_stopped or asyncio.current_task().cancelling():
                 raise  # a failure, or the command itself was cancelled: this node is shutting down
-            return {**about, **turn.what_is_left()}
         finally:
-            turn.task.cancel()
+            turn.is_over = True
             others = self._turns[conversation_id]
             others.remove(turn)
             if not others:
                 del self._turns[conversation_id]
+        return {**about, **turn.what_is_left()}
 
     async def is_over(self, conversation_id: str) -> None:
         """Said after the answer, so a window that shows the parts never shows neither."""
@@ -60,9 +62,10 @@ class AiChatTurns:
         """Whether there was a call to stop. A press after it, while it ends, is one too."""
         turns = self._turns.get(conversation_id, [])
         for turn in turns:
-            if not turn.task.done() and not turn.is_stopped:
+            if not turn.is_stopped and not (turn.task and turn.task.done()):
                 turn.is_stopped, turn.stopped_by = True, (who or "").strip()
-                turn.task.cancel()
+                if turn.task:
+                    turn.task.cancel()
         return bool(turns)
 
     async def _say(self, event: str, conversation_id: str, **payload: Any) -> None:
@@ -77,18 +80,24 @@ class AiChatTurns:
 
 
 class _Turn:
-    def __init__(self, turns: AiChatTurns, conversation_id: str):
+    def __init__(self, turns: AiChatTurns, conversation_id: str, is_shown: bool = True):
         self._turns = turns
+        # A chat has one bubble: of two questions at once the later one's answer comes whole.
+        self._is_shown = is_shown
         self._conversation_id = conversation_id
         self._text: List[str] = []
         self._thinking: List[str] = []
         self.task: Optional[asyncio.Future] = None
         self.is_stopped = False
+        self.is_over = False
         self.stopped_by = ""
 
     async def on_chunk(self, text: str, _conversation_id: Any = None) -> None:
-        if text:
-            self._text.append(text)
+        # A peer's part may arrive after the Stop, and would open a bubble nothing ends.
+        if not text or self.is_stopped or self.is_over:
+            return
+        self._text.append(text)
+        if self._is_shown:
             await self._turns._say("agent_text_chunk", self._conversation_id, chunk=text)
 
     async def on_reasoning(self, text: str, _conversation_id: Any = None) -> None:
@@ -99,7 +108,8 @@ class _Turn:
         from .dpc_agent.loop import _STOPPED_BY_USER_OPENING  # the words an agent stopped so leaves
         text, thinking = parse_thinking_tags("".join(self._text))
         if unfinished := _OPEN_THINK_TAG.search(text):
-            text, thinking = text[:unfinished.start()], unfinished.group(1)
+            text = text[:unfinished.start()]
+            thinking = "\n".join(part for part in (thinking, unfinished.group(1)) if part)
         return {
             "response": text.strip() or _STOPPED_BY_USER_OPENING,
             "thinking": "".join(self._thinking) or thinking or None,

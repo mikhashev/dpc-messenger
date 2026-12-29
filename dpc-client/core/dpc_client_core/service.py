@@ -13272,6 +13272,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
 
     async def _in_an_ai_chat_turn(
         self, conversation_id: str, provider: Optional[str], compute_host: Optional[str], has_images: bool, call,
+        model: Optional[str] = None,
     ) -> Dict[str, Any]:
         """The result of `call(turn)`, which a person may stop (`interrupt_agent`)."""
         alias = provider
@@ -13280,7 +13281,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                 alias = self.llm_manager._alias_for_query(provider, has_images)
             except (AttributeError, ValueError):
                 pass  # the call says it better
-        model = None if compute_host else getattr(
+        model = model if compute_host else getattr(
             (getattr(self.llm_manager, "providers", None) or {}).get(alias), "model", None)
         try:
             return await self.ai_chat_turns.run(
@@ -14313,7 +14314,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                             # CC writes Markdown; both doors render it for Telegram.
                             cc_markdown = f"**CC:** {text}"
                             if kept:  # the file itself stays in DPC
-                                cc_markdown += f"\n(the file {kept['filename']} is in the DPC chat)"
+                                cc_markdown += f"\n(the file `{kept['filename'].replace('`', "'")}` is in the DPC chat)"
                             if getattr(bridge, '_bot', None):
                                 await bridge.send_markdown(chat_id, cc_markdown)
                                 logger.info("CC response also sent to Telegram chat %s via agent bot", chat_id)
@@ -14873,6 +14874,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                     # stored nor carried. It travels with the query instead.
                     reasoning_effort=reasoning_effort,
                 ),
+                model=model,
             )
             # result is a dict with 'response', 'model', 'provider', 'compute_host'
             # and potentially 'tokens_used', 'model_max_tokens' for local inference
@@ -15589,8 +15591,9 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             return {"status": "stopped", "agent_id": "", "agent_ids": []}
         provider = self.llm_manager.providers.get("dpc_agent") if self.llm_manager else None
         if not provider or not hasattr(provider, "get_manager"):
-            logger.warning("interrupt_agent: DpcAgentProvider not found")
-            return {"status": "error", "message": "DpcAgentProvider not available"}
+            # No agent runs on this node: the answer of an AI chat ended before the press came.
+            logger.info("interrupt_agent: nothing runs in %s", conversation_id)
+            return {"status": "no_active_loop"}
         try:
             # Stop whoever runs in this conversation: the UI can name the wrong
             # agent in a group (first in its list), and a stop must still land.
