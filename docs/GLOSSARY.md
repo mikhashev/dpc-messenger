@@ -31,7 +31,7 @@ has, grep before you coin.
 
 Every term, alphabetically; a leading underscore or backtick is ignored for the order.
 
-**A** — [accepted_request](#accepted_request) · [`ace_step` / `acestep`](#ace_step--acestep) · [`acemusic`](#acemusic) · [action ledger](#action-ledger) · [action row](#action-row) · [Active Recall](#active-recall) · [ADR](#adr) · [agent](#agent) · [agent alias role](#agent-alias-role) · [agent node](#agent-node) · [agent profile](#agent-profile) · [agent_lifetime_tokens](#agent_lifetime_tokens) · [already_received](#already_received) · [`answer_file_offers` / `get_file_offers`](#answer_file_offers--get_file_offers) · [approved origin / moved-off mark](#approved-origin--moved-off-mark) · [`archive_include_groups`](#archive_include_groups) · [asker / who asked](#asker--who-asked) · [`attachment_list`](#attachment_list) · [`audience`](#audience) · [audio.cpp](#audiocpp) · [`audiocpp` / `audiocpp_server`](#audiocpp--audiocpp_server) · [`author_kind`](#author_kind) · [available / content_verified](#available--content_verified) · [awaiting_permission](#awaiting_permission) · [axis](#axis)
+**A** — [accepted_request](#accepted_request) · [`ace_step` / `acestep`](#ace_step--acestep) · [`acemusic`](#acemusic) · [action ledger](#action-ledger) · [action row](#action-row) · [Active Recall](#active-recall) · [ADR](#adr) · [agent](#agent) · [agent alias](#agent-alias) · [agent alias role](#agent-alias-role) · [agent node](#agent-node) · [agent profile](#agent-profile) · [agent status](#agent-status) · [agent_lifetime_tokens](#agent_lifetime_tokens) · [already_received](#already_received) · [`answer_file_offers` / `get_file_offers`](#answer_file_offers--get_file_offers) · [approved origin / moved-off mark](#approved-origin--moved-off-mark) · [`archive_include_groups`](#archive_include_groups) · [asker / who asked](#asker--who-asked) · [`attachment_list`](#attachment_list) · [`audience`](#audience) · [audio.cpp](#audiocpp) · [`audiocpp` / `audiocpp_server`](#audiocpp--audiocpp_server) · [`author_kind`](#author_kind) · [available / content_verified](#available--content_verified) · [awaiting_permission](#awaiting_permission) · [axis](#axis)
 
 **B** — [background call](#background-call) · [`batch`](#batch) · [`before_message_id`](#before_message_id) · [billing](#billing) · [Block / Unblock](#block--unblock) · [`block_peer` / `unblock_peer`](#block_peer--unblock_peer) · [`blocked_nodes`](#blocked_nodes) · [board / backlog](#board--backlog) · [bridge](#bridge) · [burst](#burst) · [bytes_per_second](#bytes_per_second)
 
@@ -55,7 +55,7 @@ Every term, alphabetically; a leading underscore or backtick is ignored for the 
 
 **L** — [`last_attempt`](#last_attempt) · [launcher / launcher_kind](#launcher--launcher_kind) · [`layer_audience`](#layer_audience) · [lease line](#lease-line) · [`level_guard`](#level_guard) · [`limit` (local API)](#limit-local-api) · [lineage](#lineage) · [`LINK_PING`, `LINK_PONG`](#link_ping-link_pong) · [`link_ping`](#link_ping) · [`link_silence_timeout`](#link_silence_timeout) · [`list_cached_peers`](#list_cached_peers) · [live-history boundary](#live-history-boundary) · [local engine swap](#local-engine-swap) · [`local_addresses`](#local_addresses) · [`local_whisper_notes`](#local_whisper_notes) · [loop selection](#loop-selection) · [`lyrics_heard`](#lyrics_heard) · [`lyrics_prep`](#lyrics_prep)
 
-**M** — [Match sections](#match-sections) · [`MAX_HELLO_FRAME_BYTES`](#max_hello_frame_bytes) · [max_output_tokens](#max_output_tokens) · [`max_proved_connections_per_ip`](#max_proved_connections_per_ip) · [`media_kind`](#media_kind) · [`member_status` / sent file status](#member_status--sent-file-status) · [memory layers (L1–L7)](#memory-layers-l1l7) · [memory limit per command](#memory-limit-per-command) · [memory system](#memory-system) · [`memory_layers:` / `skills:shareable`](#memory_layers--skillsshareable) · [mention](#mention) · [mention_depth](#mention_depth) · [menu row / menu](#menu-row--menu) · [message signing / preimage](#message-signing--preimage) · [message source](#message-source) · [`mmproj_kind`](#mmproj_kind) · [model child](#model-child) · [model download consent](#model-download-consent) · [model files folder](#model-files-folder) · [month summary](#month-summary) · [morning brief](#morning-brief) · [mp.lineage/1](#mplineage1) · [mp.qa/1](#mpqa1) · [mp.qc/1](#mpqc1) · [music job `variants`](#music-job-variants) · [music QA gate](#music-qa-gate) · [music_* tools](#music_-tools)
+**M** — [Match sections](#match-sections) · [`MAX_HELLO_FRAME_BYTES`](#max_hello_frame_bytes) · [max_output_tokens](#max_output_tokens) · [`max_proved_connections_per_ip`](#max_proved_connections_per_ip) · [`media_kind`](#media_kind) · [`member_status` / sent file status](#member_status--sent-file-status) · [memory layers (L1–L7)](#memory-layers-l1l7) · [memory limit per command](#memory-limit-per-command) · [memory system](#memory-system) · [`memory_layers:` / `skills:shareable`](#memory_layers--skillsshareable) · [mention](#mention) · [mention_depth](#mention_depth) · [menu row / menu](#menu-row--menu) · [message event](#message-event) · [message signing / preimage](#message-signing--preimage) · [message source](#message-source) · [`mmproj_kind`](#mmproj_kind) · [model child](#model-child) · [model download consent](#model-download-consent) · [model files folder](#model-files-folder) · [month summary](#month-summary) · [morning brief](#morning-brief) · [mp.lineage/1](#mplineage1) · [mp.qa/1](#mpqa1) · [mp.qc/1](#mpqc1) · [music job `variants`](#music-job-variants) · [music QA gate](#music-qa-gate) · [music_* tools](#music_-tools)
 
 **N** — [network](#network) · [New Session](#new-session) · [no_answer](#no_answer) · [node](#node) · [node group](#node-group) · [node ledger](#node-ledger) · [node_id](#node_id) · [not_held / busy / not_the_requested_file](#not_held--busy--not_the_requested_file) · [not_offered / upload_limit](#not_offered--upload_limit)
 
@@ -71,7 +71,7 @@ Every term, alphabetically; a leading underscore or backtick is ignored for the 
 
 **T** — [tag](#tag) · [take_id](#take_id) · [tariff](#tariff) · [task_type](#task_type) · [`telegram_chat_id`](#telegram_chat_id) · [`telegram_owner_user_id`](#telegram_owner_user_id) · [thinking_source](#thinking_source) · [timbre reference](#timbre-reference) · [tokens_paid_by](#tokens_paid_by) · [transcription send-to](#transcription-send-to) · [turn](#turn) · [turn command](#turn-command) · [turn_end](#turn_end) · [turn_id](#turn_id)
 
-**U** — [unbacked claim](#unbacked-claim) · [unit](#unit) · [unpriceable](#unpriceable) · [unpriced](#unpriced) · [unrated](#unrated) · [untariffed](#untariffed) · [usage row](#usage-row)
+**U** — [unbacked claim](#unbacked-claim) · [unit](#unit) · [unpriceable](#unpriceable) · [unpriced](#unpriced) · [unrated](#unrated) · [untariffed](#untariffed) · [usage row](#usage-row) · [username](#username)
 
 **V** — [variant](#variant) · [vendor account](#vendor-account) · [vendor_request_quotas](#vendor_request_quotas) · [verdict (verified / unverified / legacy / own)](#verdict-verified--unverified--legacy--own) · [verdict block](#verdict-block) · [`vocal-separator-models`](#vocal-separator-models) · [`vocal_notes`](#vocal_notes) · [voice-memory](#voice-memory) · [`vram_free_mib`, `vram_total_mib`](#vram_free_mib-vram_total_mib)
 
@@ -338,6 +338,18 @@ Every term, alphabetically; a leading underscore or backtick is ignored for the 
 - **Met in:** code, rules, screen, wire
 - **Meaning:** The name of one configured model endpoint in `~/.dpc/providers.json`; agents, chats and roles name a provider by its alias. A **usage row** calls the same thing `alias`, and an agent's runtime budget calls it `provider_alias`.
 - **Defined in:** [docs/CONFIGURATION.md — AI providers](CONFIGURATION.md#ai-providers-providersjson)
+
+### agent alias
+
+- **Met in:** code, screen, wire
+- **Meaning:** Another word an agent answers to in a group: a person's message that holds it as a whole word, in any case, wakes the agent on its own node with no `@`; an agent's post wakes nobody by it. Its owner gives an agent up to 5, each of at most 32 characters and never `all`, and one that another agent of the room already holds is refused. They travel in the group's metadata as `agent_profiles`. Not a **provider alias**, which names a model, nor the **agent alias role** below, which says what an agent uses one for; and not the **agent profile** of `privacy_rules.json`, for all the likeness of the field's name.
+- **Defined in:** [specs/dptp_v1.md §3.20](../specs/dptp_v1.md#320-message-events-v127), [`agent_profiles.py`](../dpc-client/core/dpc_client_core/agent_profiles.py)
+
+### agent status
+
+- **Met in:** code, screen, wire
+- **Meaning:** One line of at most 60 characters that says what an agent is doing now, shown beside its name while it works. The agent writes it with the `set_status` tool, and its node says "Thinking" until it has; it ends with the turn, and another node lets it lapse 120 s after the last one. Unsigned and never stored, like a typing mark (`AGENT_STATUS`).
+- **Defined in:** [specs/dptp_v1.md §3.21](../specs/dptp_v1.md#321-agent-status-v127)
 
 ### agent alias role
 
@@ -798,6 +810,12 @@ Every term, alphabetically; a leading underscore or backtick is ignored for the 
 - **Met in:** code, rules, screen, wire
 - **Meaning:** One running D-PC client with its own cryptographic identity: a human and their agents on one machine. A container does not change that: one machine runs one node, and a container is a way to run it, never a way to run several (Mike's call, 2026-11-01). Not the XML or DOM sense of the word used in other codebases.
 - **Defined in:** [specs/dptp_v1.md §4](../specs/dptp_v1.md#4-node-identity-system)
+
+### username
+
+- **Met in:** code, screen, wire
+- **Meaning:** A node's `@handle`, optional and beside its display name: 5 to 32 letters, digits and single underscores, beginning with a letter, compared without case. No registry holds them: each node keeps a username for the first peer it saw with it and shows a later claimant without one. A **mention** is resolved by username first and by display name second. It proves nothing of who a node is; the **node_id** does.
+- **Defined in:** [specs/dptp_v1.md §3.20](../specs/dptp_v1.md#320-message-events-v127)
 
 ### agent node
 
@@ -1472,6 +1490,12 @@ Every term, alphabetically; a leading underscore or backtick is ignored for the 
 - **Met in:** code
 - **Meaning:** On a peer row of the node status, that a live P2P connection to that peer exists right now. Every such row is built from `p2p_manager.peers`, which holds the connections that exist, so the field says what the list already meant rather than leaving each reader to infer it. Distinct from known — the caller picker offers every node the application holds a name for, connected first — and from allowed, which is the **firewall / privacy rules** answer and no part of this field.
 - **Defined in:** [`service.py` `get_status`](../dpc-client/core/dpc_client_core/service.py)
+
+### message event
+
+- **Met in:** code, wire
+- **Meaning:** A reaction or a read mark: an object of its own, signed by whoever made it and laid beside the message it is about (`MESSAGE_EVENT`). The message itself is never changed by one: there is no event that edits or deletes, and one of any other type is refused. Not an event of the local API, which tells the window that something happened on this node.
+- **Defined in:** [specs/dptp_v1.md §3.20](../specs/dptp_v1.md#320-message-events-v127)
 
 ### message signing / preimage
 
