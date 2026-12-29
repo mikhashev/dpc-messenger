@@ -181,6 +181,8 @@ def remember_sent_file(conversation_id: Optional[str], file_path: Any, *,
     file_hash = _real_hash(file_hash)
     not_offered = file_hash is None and not transfer_id
     store = store or default_path()
+    # Before the wait for the list: a new session may begin meanwhile, and this was sent before it.
+    sent_at = datetime.now(timezone.utc).isoformat()
     try:
         with _LOCK:
             kept: List[Dict[str, Any]] = []
@@ -203,7 +205,7 @@ def remember_sent_file(conversation_id: Optional[str], file_path: Any, *,
             if isinstance(transfer_id, str) and transfer_id and transfer_id not in ids:
                 ids.append(transfer_id)
             entry["transfer_ids"] = ids[-MAX_TRANSFER_IDS:]
-            entry["sent_at"] = datetime.now(timezone.utc).isoformat()
+            entry["sent_at"] = sent_at
             kept.append(entry)  # the newest last, so the cap drops the oldest
             _write(store, kept[-MAX_ENTRIES:])
         return True
@@ -249,13 +251,21 @@ def forget_sent_files_of(conversation_id: str, store: Optional[Path] = None,
     try:
         with _LOCK:
             entries = _read(store)
-            limit = until.isoformat() if until else None
             kept = [e for e in entries if e.get("conversation_id") != conversation_id
-                    or (limit and str(e.get("sent_at")) > limit)]
+                    or (until and _is_after(e.get("sent_at"), until))]
             if len(kept) != len(entries):
                 _write(store, kept)
     except OSError as exc:
         logger.warning("sent files: could not drop those of %s: %s", conversation_id, exc)
+
+
+def _is_after(sent_at: Any, moment: datetime) -> bool:
+    """False too for a time that is missing or cannot be read; one without a zone is UTC."""
+    try:
+        sent = datetime.fromisoformat(sent_at)
+    except (TypeError, ValueError):
+        return False
+    return (sent if sent.tzinfo else sent.replace(tzinfo=timezone.utc)) > moment
 
 
 def _matches(entry: Dict[str, Any], attachment: Dict[str, Any]) -> bool:

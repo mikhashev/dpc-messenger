@@ -909,10 +909,12 @@ class AgentService:
                 return {"status": "error", "message": "Agent provider not available"}
 
             manager = dpc_agent_provider._managers.get(agent_id)
-            if manager is not None and manager.is_starting():
-                # The start has read the queue file already: a task taken out of the file would still run
-                await manager.ensure_started()
             agent = getattr(manager, '_agent', None)
+            if agent is None and manager is not None and manager.is_starting():
+                # The start is about to read the queue file: a task taken out of the file could still run.
+                # Once the agent is there its queue answers, though the start goes on for the indexes.
+                await manager.ensure_started()
+                agent = manager._agent
             if agent is None:
                 # Its queue is the file alone. Started, the agent could run this very task first.
                 from .dpc_agent.task_queue import cancel_in_file
@@ -1054,7 +1056,6 @@ class AgentService:
                 "retrieval_text": config.get("retrieval_text", "native"),
                 "providers": providers_list,
                 "default_provider": providers_data.get("default_provider", ""),
-                "compute_host": config.get("compute_host", ""),
             }
         except Exception as e:
             logger.error("get_agent_model_config failed: %s", e, exc_info=True)

@@ -199,6 +199,29 @@ async def test_a_cancel_while_the_agent_starts_waits_for_its_queue(tmp_path, mon
     assert cancelled == ["t1"] and left() == [due]
 
 
+async def test_a_cancel_does_not_wait_for_the_rest_of_a_start_once_the_agent_is_there(monkeypatch):
+    manager = _manager()
+    service = _service(monkeypatch, {AGENT}, {AGENT: manager}, manager)
+    stopped = []
+    manager._agent = SimpleNamespace(queue=SimpleNamespace(
+        cancel=lambda task_id: False, cancel_running=lambda task_id: stopped.append(task_id) or True))
+    manager.is_starting = lambda: True  # its indexes are still being built
+
+    assert (await service.cancel_agent_task(AGENT, "t1"))["status"] == "success"
+    assert stopped == ["t1"] and manager.starts == 0
+
+
+async def test_a_cancel_after_a_start_that_made_no_agent_takes_the_task_from_the_file(tmp_path, monkeypatch):
+    manager = _manager(does_start=False)
+    service = _service(monkeypatch, {AGENT}, {AGENT: manager}, manager)
+    left = _queue_file(tmp_path, monkeypatch,
+                       {"id": "t1", "task_type": "chat", "data": {"text": "look"}, "status": "pending"})
+    manager.is_starting = lambda: manager.starts == 0
+
+    assert (await service.cancel_agent_task(AGENT, "t1"))["status"] == "success"
+    assert manager.starts == 1 and left() == []
+
+
 async def test_a_cancel_for_an_agent_with_no_queue_or_of_no_name_makes_nothing(tmp_path, monkeypatch):
     service = _service(monkeypatch, {AGENT}, {}, _manager())
     monkeypatch.setattr("dpc_client_core.dpc_agent.utils.get_agent_root", lambda _id=None: tmp_path)

@@ -421,6 +421,62 @@ async def test_a_new_session_does_not_wait_for_the_list_and_keeps_what_is_sent_a
     assert listed() == []
 
 
+@pytest.mark.parametrize("sent_at, stays", [
+    (None, False), ("", False), ("yesterday", False),
+    ("2026-12-29T09:59:59+00:00", False), ("2026-12-29T10:00:00.5+00:00", True), ("2026-12-29T10:00:01Z", True),
+    ("2026-12-29T10:00:01", True), ("2026-12-29T12:30:00+03:00", False), ("2026-12-29T08:30:00-03:00", True),
+])
+def test_a_new_session_keeps_only_what_is_known_to_be_sent_after_it(home, sent_at, stays):
+    _, bob = _ids(2)
+    path = _outside_file(home.parent, "a.zip")
+    assert sent_files.remember_sent_file(bob, path, size_bytes=path.stat().st_size, transfer_id="t-1")
+    store = sent_files.default_path()
+    (entry,) = sent_files._read(store)
+    entry["sent_at"] = sent_at
+    sent_files._write(store, [entry])
+
+    sent_files.forget_sent_files_of(bob, until=datetime(2026, 12, 29, 10, tzinfo=timezone.utc))
+    assert len(sent_files._read(store)) == int(stays)
+
+
+def test_a_file_that_waited_for_the_list_through_a_new_session_belongs_to_the_old_one(home):
+    _, bob = _ids(2)
+    path = _outside_file(home.parent, "a.zip")
+    size = path.stat().st_size
+    asked = threading.Event()
+    resolve = sent_files.default_path
+
+    def note():
+        sent_files.remember_sent_file(bob, path, size_bytes=size, transfer_id="t-1")
+
+    class Lock:
+        def __enter__(self):
+            asked.set()
+            lock.acquire()
+
+        def __exit__(self, *_):
+            lock.release()
+
+    lock, held = threading.Lock(), sent_files._LOCK
+    lock.acquire()
+    sent_files._LOCK = Lock()
+    try:
+        worker = threading.Thread(target=note)
+        worker.start()
+        assert asked.wait(3)
+        moment = datetime.now(timezone.utc) + timedelta(milliseconds=50)
+        while datetime.now(timezone.utc) <= moment:
+            asked.clear()
+            asked.wait(0.06)
+        lock.release()
+        worker.join(3)
+    finally:
+        sent_files._LOCK = held
+    assert len(sent_files._read(resolve())) == 1
+    sent_files.forget_sent_files_of(bob, until=moment)
+    assert sent_files._read(resolve()) == []
+
+
 def test_a_new_session_with_nothing_sent_writes_no_list(home):
     me, bob = _ids(2)
     _monitor(bob, me, [bob]).reset_conversation()
