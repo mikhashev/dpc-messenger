@@ -12636,6 +12636,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         compute_host: str = None,
         chat_provider: str = None,
         images: Optional[List[Dict[str, Any]]] = None,
+        reply_to_message_id: Optional[str] = None,
     ):
         """
         Send one or more images from clipboard paste / composer (Phase 2.3: Vision + Remote Vision).
@@ -12645,6 +12646,8 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         - AI Chat (local_ai or ai_chat_xxx): Save image(s), run vision analysis, broadcast result
         - P2P Chat: When `images` is provided, delegates to `send_p2p_attachments`; single legacy
           calls keep sending FILE_OFFER with image_metadata
+
+        `reply_to_message_id`: the record this message answers, if any.
         """
         import base64
         import shutil
@@ -12655,7 +12658,9 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         from .utils.image_utils import (
             byte_cap_refusal, exceeds_byte_cap, generate_thumbnail, get_image_dimensions, validate_image_format,
         )
+        from .message_events import clean_reply_to
 
+        reply_to_message_id = clean_reply_to(reply_to_message_id)
         if images is not None:
             if not isinstance(images, list) or not (1 <= len(images) <= MAX_MULTI_ATTACHMENTS):
                 raise ValueError(f"Expected 1 to {MAX_MULTI_ATTACHMENTS} images, got {len(images) if isinstance(images, list) else type(images).__name__}")
@@ -12667,7 +12672,8 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
 
             if not is_agent_chat and not is_ai_chat:
                 bundle_items = [{**item, "kind": "image"} for item in images]
-                return await self.send_p2p_attachments(conversation_id, bundle_items, text=caption)
+                return await self.send_p2p_attachments(conversation_id, bundle_items, text=caption,
+                                                       reply_to_message_id=reply_to_message_id)
 
             temp_dir = _dpc_home() / "temp" / f"send_imgs_{uuid.uuid4().hex[:12]}"
             temp_dir.mkdir(parents=True, exist_ok=True)
@@ -12720,6 +12726,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                                 sender_node_id=getattr(self.p2p_manager, "node_id", "local-user"),
                                 sender_name="User",
                                 sender_type="human",
+                                reply_to_message_id=reply_to_message_id,
                             )
                             monitor.save_history()
                             await self.local_api.broadcast_event("user_message_confirmed", {
@@ -12784,7 +12791,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                     compute_host=compute_host,
                 )
                 self._record_ai_chat_image_exchange_many(
-                    image_monitor, preps, query, response_metadata,
+                    image_monitor, preps, query, response_metadata, reply_to_message_id,
                 )
                 await self.local_api.broadcast_event("ai_response_with_image", {
                     "conversation_id": conversation_id,
@@ -12881,6 +12888,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                             sender_node_id=getattr(self.p2p_manager, "node_id", "local-user"),
                             sender_name="User",
                             sender_type="human",
+                            reply_to_message_id=reply_to_message_id,
                         )
                         monitor.save_history()
                         await self.local_api.broadcast_event("user_message_confirmed", {
@@ -12953,7 +12961,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                 # only copy of this exchange was the UI's localStorage.
                 self._record_ai_chat_image_exchange(
                     image_monitor, tmp_path, filename, mime_type, size_bytes, dimensions,
-                    query, response_metadata,
+                    query, response_metadata, reply_to_message_id,
                 )
 
                 # Broadcast AI response to UI
@@ -13007,7 +13015,8 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                         "thumbnail_base64": thumbnail_base64,
                         "source": "clipboard",
                         "captured_at": datetime.now(timezone.utc).isoformat()
-                    }
+                    },
+                    reply_to_message_id=reply_to_message_id,
                 )
 
                 return {
@@ -13057,7 +13066,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
 
     def _record_ai_chat_image_exchange(
         self, monitor, tmp_path, filename, mime_type, size_bytes, dimensions,
-        query, response_metadata,
+        query, response_metadata, reply_to_message_id: Optional[str] = None,
     ) -> None:
         """Keep an AI chat's image question and its answer like any other turn.
 
@@ -13087,6 +13096,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             monitor.add_message(
                 "user", query, attachments=[attachment],
                 sender_node_id=getattr(getattr(self, "p2p_manager", None), "node_id", None),
+                reply_to_message_id=reply_to_message_id,
             )
             model = response_metadata.get("model")
             monitor.add_message(
@@ -13099,6 +13109,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
 
     def _record_ai_chat_image_exchange_many(
         self, monitor, preps: List[Dict[str, Any]], query: str, response_metadata: Dict[str, Any],
+        reply_to_message_id: Optional[str] = None,
     ) -> None:
         """Keep a multi-image AI chat turn (user message with N attachments + assistant answer)."""
         import shutil
@@ -13127,6 +13138,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             monitor.add_message(
                 "user", query, attachments=attachments,
                 sender_node_id=getattr(getattr(self, "p2p_manager", None), "node_id", None),
+                reply_to_message_id=reply_to_message_id,
             )
             model = response_metadata.get("model")
             monitor.add_message(
@@ -13660,7 +13672,8 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                                    agent_llm_provider: str,
                                    reasoning_effort: str = None,
                                    attachment: Optional[Dict[str, Any]] = None,
-                                   attachments: Optional[List[Dict[str, Any]]] = None) -> None:
+                                   attachments: Optional[List[Dict[str, Any]]] = None,
+                                   reply_to_message_id: Optional[str] = None) -> None:
         """Execute an agent query (routes to DpcAgentManager) with optional attachment(s)."""
         kept_attachments: List[Dict[str, Any]] = []
         kept_rollbacks: List[tuple] = []
@@ -13785,6 +13798,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                     sender_node_id=node_id,
                     sender_name=self.p2p_manager.get_display_name() or "User",
                     sender_type="human",
+                    reply_to_message_id=reply_to_message_id,
                 )
                 recorded = True
                 monitor.save_history()
@@ -13838,6 +13852,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                 sender_node_id=_user_node_id,
                 sender_name=self.p2p_manager.get_display_name() or "User",
                 sender_type="human",
+                reply_to_message_id=reply_to_message_id,
             )
             recorded = True
             monitor.save_history()
@@ -14431,7 +14446,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         return "none"
 
     @sends_own_response
-    async def execute_ai_query(self, command_id: str, prompt: str, context_ids: list = None, compute_host: str = None, model: str = None, provider: str = None, include_context: bool = True, ai_scope: str = None, instruction_set_name: str = None, agent_llm_provider: str = None, reasoning_effort: str = None, **kwargs):
+    async def execute_ai_query(self, command_id: str, prompt: str, context_ids: list = None, compute_host: str = None, model: str = None, provider: str = None, include_context: bool = True, ai_scope: str = None, instruction_set_name: str = None, agent_llm_provider: str = None, reasoning_effort: str = None, reply_to_message_id: str = None, **kwargs):
         """
         Orchestrates an AI query and sends the response back to the UI.
 
@@ -14446,6 +14461,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             ai_scope: Optional AI scope name for filtering what the AI can access (None = no filtering)
             instruction_set_name: Optional instruction set key to use for this query (None = use conversation's default or global default)
             agent_llm_provider: Optional underlying LLM provider for DPC Agent (Phase 3: per-agent provider selection)
+            reply_to_message_id: The record this one answers, if any
             **kwargs: Additional arguments (including conversation_id)
         """
         logger.info("Orchestrating AI query for command_id %s (%d chars)", command_id, len(prompt or ""))
@@ -14454,6 +14470,8 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         logger.debug("Include context: %s", include_context)
         logger.debug("AI Scope: %s", ai_scope or 'None (full access)')
         logger.debug("Instruction Set: %s", instruction_set_name or 'default')
+        from .message_events import clean_reply_to
+        reply_to_message_id = clean_reply_to(reply_to_message_id)
 
         # Phase 7: Get or create conversation monitor early for history tracking
         conversation_id = kwargs.get("conversation_id", "local_ai")
@@ -14490,6 +14508,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                 reasoning_effort=reasoning_effort,
                 attachment=attachment or None,
                 attachments=attachments_arg or None,
+                reply_to_message_id=reply_to_message_id,
             )
 
         monitor = self._get_or_create_conversation_monitor(conversation_id, instruction_set_name)
@@ -14657,6 +14676,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         monitor.add_message(
             'user', prompt,
             sender_node_id=getattr(getattr(self, "p2p_manager", None), "node_id", None),
+            reply_to_message_id=reply_to_message_id,
         )
 
         # The record with this turn's message in it: the token estimate below counts it
