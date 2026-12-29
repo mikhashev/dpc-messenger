@@ -410,6 +410,12 @@ class KnowledgeService:
                     })
             return participants
 
+        if ai_chats.is_telegram_chat_id(conversation_id):
+            # As the Telegram bridge makes it: nobody there has a vote.
+            record = ai_chats.read_record(conversation_id) or {}
+            chat_id = conversation_id.removeprefix("telegram-")
+            return [{"node_id": f"telegram-bot-{chat_id}", "name": record.get("name") or conversation_id}]
+
         return [
             {"node_id": self.p2p_manager.node_id, "name": "User", "context": "local"},
             {

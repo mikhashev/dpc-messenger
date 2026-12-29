@@ -80,6 +80,17 @@ def test_the_stored_transcription_has_the_shape_the_player_reads(tmp_path, monke
     assert payload["transcription_provider"] == "whisper_local"
 
 
+def test_the_text_event_carries_the_id_and_time_of_the_stored_message(tmp_path, monkeypatch):
+    bridge, service, monitor = _bridge(tmp_path, monkeypatch)
+    asyncio.run(bridge.handle_text_message(_update(text="hello"), None))
+    stored = monitor.on_message.call_args.args[0]
+    name, payload = service.local_api.broadcast_event.call_args.args
+
+    assert name == "telegram_message_received"
+    assert payload["message_id"] == stored.message_id == "telegram-77"
+    assert payload["timestamp"] == stored.timestamp == SENT_AT_ISO
+
+
 def test_a_voice_message_without_a_transcription_stores_none(tmp_path, monkeypatch):
     bridge, service, monitor = _bridge(tmp_path, monkeypatch)
     service.llm_manager.voice_provider = None

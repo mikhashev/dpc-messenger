@@ -13,6 +13,7 @@
   import IntegrityWarningBanner from '$lib/components/IntegrityWarningBanner.svelte';
   import AgentTaskBoard from '$lib/components/AgentTaskBoard.svelte';
   import { fitChatPanelHeight } from '$lib/utils/chatPanelHeight';
+  import { takeRecordId, upsertById } from '$lib/utils/telegramLiveMessage';
   import { votingConversationId, knowledgeVoteStatus } from '$lib/services/knowledge';
   import {
     connectionStatus,
@@ -643,7 +644,7 @@
     if ($aiChats.has(activeChatId) && !activeChatId.startsWith('telegram-')) {
       await _sendAIQuery(text, bubbleId);
     } else if (activeChatId.startsWith('telegram-')) {
-      await _sendTelegramMessage(text);
+      await _sendTelegramMessage(text, bubbleId);
     } else if (activeChatId.startsWith('group-')) {
       const groupChatId = activeChatId;
       sendGroupMessage(groupChatId, text).then((resp: any) => {
@@ -975,10 +976,10 @@
               chatHistories.update(h => {
                 const m = new Map(h);
                 const hist = m.get(tgChatId) || [];
-                m.set(tgChatId, [...hist, {
-                  id: crypto.randomUUID(), sender: 'user', text: captionForItem, timestamp: Date.now(),
+                m.set(tgChatId, upsertById(hist, {
+                  id: result.message_id || crypto.randomUUID(), sender: 'user', text: captionForItem, timestamp: Date.now(),
                   attachments: [{ type: 'image', filename, file_path: fullPath, size_bytes: uint8Array.length }],
-                }]);
+                }));
                 return m;
               });
             } else {
@@ -999,10 +1000,10 @@
             chatHistories.update(h => {
               const m = new Map(h);
               const hist = m.get(tgChatId) || [];
-              m.set(tgChatId, [...hist, {
-                id: crypto.randomUUID(), sender: 'user', text: captionForItem, timestamp: Date.now(),
+              m.set(tgChatId, upsertById(hist, {
+                id: result.message_id || crypto.randomUUID(), sender: 'user', text: captionForItem, timestamp: Date.now(),
                 attachments: [toOptimisticBubbleAttachment(item)],
-              }]);
+              }));
               return m;
             });
           } catch (error) {
@@ -1473,12 +1474,15 @@
     });
   });
 
-  async function _sendTelegramMessage(text: string) {
+  async function _sendTelegramMessage(text: string, bubbleId: string) {
+    const chatId = activeChatId;
     try {
-      const linkedChatId = $telegramLinkedChats.get(activeChatId);
-      if (linkedChatId) await sendToTelegram(activeChatId, text);
+      const result = await sendToTelegram(chatId, text);
+      if (!result || result.status === 'error') throw new Error(result?.message || 'no answer from the backend');
+      chatHistories.update(h => new Map(h).set(chatId, takeRecordId(h.get(chatId) || [], bubbleId, result.message_id)));
     } catch (error) {
       console.error('[Telegram] Failed to send message:', error);
+      showToastNotice(`Not sent to Telegram: ${error instanceof Error ? error.message : error}`, 5000);
     }
   }
 
@@ -1648,14 +1652,15 @@
     try {
       if (sendChatId.startsWith('telegram-')) {
         const base64Audio = await _blobToBase64(blob);
-        await sendToTelegram(sendChatId, '', [], base64Audio, duration, blob.type || 'audio/webm');
+        const result = await sendToTelegram(sendChatId, '', [], base64Audio, duration, blob.type || 'audio/webm');
+        if (!result || result.status === 'error') throw new Error(result?.message || 'no answer from the backend');
         chatHistories.update(h => {
           const m = new Map(h);
           const hist = m.get(sendChatId) || [];
-          m.set(sendChatId, [...hist, {
-            id: crypto.randomUUID(), sender: 'user', text: 'Voice message', timestamp: Date.now(),
+          m.set(sendChatId, upsertById(hist, {
+            id: result.message_id || crypto.randomUUID(), sender: 'user', text: 'Voice message', timestamp: Date.now(),
             attachments: [{ type: 'voice', filename: `voice_${Date.now()}.${(blob.type || 'audio/webm').split('/')[1]}`, file_path: '', size_bytes: blob.size, mime_type: blob.type || 'audio/webm', voice_metadata: { duration_seconds: duration, sample_rate: 48000, channels: 1, codec: 'opus', recorded_at: new Date().toISOString() } }],
-          }]);
+          }));
           return m;
         });
       } else if (sendChatId.startsWith('group-')) {

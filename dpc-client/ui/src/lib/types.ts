@@ -784,8 +784,10 @@ export interface TelegramMessageEvent {
     conversation_id: string;
     telegram_chat_id: string;
     sender_name: string;
+    /** the stored copy's id and time, as on the other Telegram events */
+    message_id?: string;
     text: string;
-    timestamp: number;
+    timestamp: string;
 }
 
 export interface TelegramVoiceEvent {

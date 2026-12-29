@@ -467,6 +467,13 @@ class TelegramBotManager:
                 "timestamp": datetime.now(timezone.utc).isoformat()
             })
 
+    async def _tell_unsent(self, what: str, error: Exception):
+        """Tell the person that something taken to be sent was not. An error may name the request, and the token with it."""
+        reason = str(error) or type(error).__name__
+        if self.bot_token:
+            reason = reason.replace(self.bot_token, "<token>")
+        await self._broadcast_error_event("Not sent to Telegram", f"A {what} was not sent: {reason}")
+
     async def send_message(
         self,
         chat_id: Any,
@@ -896,6 +903,7 @@ class TelegramBotManager:
 
         except Exception as e:
             logger.error(f"Failed to send text message: {e}", exc_info=True)
+            await self._tell_unsent("message", e)
 
     async def _send_voice_message(self, msg: Dict[str, Any]):
         """Send a voice message via Telegram Bot API.
@@ -923,6 +931,7 @@ class TelegramBotManager:
             logger.debug(f"Sent voice message to chat {msg['chat_id']}")
         except Exception as e:
             logger.error(f"Failed to send voice message: {e}", exc_info=True)
+            await self._tell_unsent("voice message", e)
 
     async def _send_photo_message(self, msg: Dict[str, Any]):
         """Send a photo message via Telegram Bot API.
@@ -949,6 +958,7 @@ class TelegramBotManager:
             logger.debug(f"Sent photo to chat {msg['chat_id']}")
         except Exception as e:
             logger.error(f"Failed to send photo: {e}", exc_info=True)
+            await self._tell_unsent("photo", e)
 
     async def _send_document_message(self, msg: Dict[str, Any]):
         """Send a document message via Telegram Bot API.
@@ -975,6 +985,7 @@ class TelegramBotManager:
             logger.debug(f"Sent document to chat {msg['chat_id']}")
         except Exception as e:
             logger.error(f"Failed to send document: {e}", exc_info=True)
+            await self._tell_unsent("file", e)
 
     # Historical message fetching methods (v0.15.0+)
 

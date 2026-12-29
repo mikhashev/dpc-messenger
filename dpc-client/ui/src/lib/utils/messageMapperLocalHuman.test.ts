@@ -26,6 +26,12 @@ describe('isLocalHumanRecord', () => {
         expect(isLocalHumanRecord({ role: 'assistant', sender_node_id: SELF, agent_owner: SELF }, SELF, PEER)).toBe(false);
     });
 
+    it('takes what this node sent to a Telegram chat as its own, and not what came from there', () => {
+        const CHAT = 'telegram-429727247';
+        expect(isLocalHumanRecord({ role: 'user', sender_node_id: SELF }, SELF, CHAT)).toBe(true);
+        expect(isLocalHumanRecord({ role: 'user', sender_node_id: 'telegram-bot-429727247' }, SELF, CHAT)).toBe(false);
+    });
+
     it('does not guess without this node\'s id', () => {
         expect(isLocalHumanRecord({ role: 'assistant', sender_node_id: SELF }, '', PEER)).toBe(false);
     });

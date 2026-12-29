@@ -3,6 +3,7 @@ import { mapBackendMessage } from './messageMapper';
 import { mergeBackfillWithLive } from './liveMessageIdentity';
 import {
     normalizeTranscription,
+    takeRecordId,
     telegramBubbleId,
     telegramBubbleTime,
     upsertById,
@@ -72,5 +73,24 @@ describe('a history entry with a string transcription', () => {
 
     it('shows no box for an empty string', () => {
         expect(normalizeTranscription('')).toBeUndefined();
+    });
+});
+
+describe('the bubble of a message sent to Telegram', () => {
+    const list = [{ id: 'old', text: 'a' }, { id: 'bubble', text: 'b' }];
+
+    it('takes the id of its record, so a history read later finds it', () => {
+        const messages = takeRecordId(list, 'bubble', 'record');
+        expect(messages.map(({ id }) => id)).toEqual(['old', 'record']);
+        expect(mergeBackfillWithLive([{ id: 'old', text: 'a' }, { id: 'record', text: 'b' }], messages)).toHaveLength(2);
+    });
+
+    it('goes where the history was read meanwhile and the record is there', () => {
+        expect(takeRecordId([...list, { id: 'record', text: 'b' }], 'bubble', 'record').map(({ id }) => id)).toEqual(['old', 'record']);
+    });
+
+    it('stays as it is with a backend that names no record, or where it is no more', () => {
+        expect(takeRecordId(list, 'bubble', undefined)).toBe(list);
+        expect(takeRecordId(list, 'gone', 'record')).toBe(list);
     });
 });

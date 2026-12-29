@@ -45,6 +45,16 @@ export function telegramBubbleTime(payload: { timestamp?: string | null }, now: 
     return Number.isNaN(t) ? now : t;
 }
 
+/**
+ * The bubble of a sent message under the id the backend keeps it by. The history may
+ * have been loaded meanwhile, with the record in it: the bubble is then not needed.
+ */
+export function takeRecordId<T extends { id?: string | null }>(messages: T[], bubbleId: string, messageId?: string | null): T[] {
+    if (!messageId || !messages.some((m) => m.id === bubbleId)) return messages;
+    if (messages.some((m) => m.id === messageId)) return messages.filter((m) => m.id !== bubbleId);
+    return messages.map((m) => (m.id === bubbleId ? { ...m, id: messageId } : m));
+}
+
 /** Replace the entry with the same id in place, else append. */
 export function upsertById<T extends { id?: string | null }>(messages: T[], entry: T): T[] {
     const i = entry.id ? messages.findIndex((m) => m.id === entry.id) : -1;

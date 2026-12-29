@@ -43,6 +43,7 @@ Message Format Translation:
 """
 
 import asyncio
+import html
 import logging
 from pathlib import Path
 from typing import Optional, Dict, Any, TYPE_CHECKING, List
@@ -489,8 +490,9 @@ class TelegramBridge:
                 "conversation_id": conversation_id,
                 "telegram_chat_id": chat_id,
                 "sender_name": sender_name,
+                "message_id": conv_message.message_id,
                 "text": text,
-                "timestamp": dpc_message["timestamp"]
+                "timestamp": msg_timestamp
             })
 
             # Forward to P2P peers if enabled
@@ -1345,49 +1347,42 @@ class TelegramBridge:
         sender_name: str,
         text: str,
         attachments: Optional[List[Dict]] = None
-    ):
+    ) -> bool:
         """
         Forward DPC message to linked Telegram chat.
 
         Args:
             conversation_id: DPC conversation ID
             sender_name: Sender's display name
-            text: Message text
+            text: Message text, in Markdown
             attachments: Optional list of attachments (voice, images, etc.)
+
+        Returns:
+            Whether the bot took all of it to send.
         """
-        try:
-            # Get linked Telegram chat
-            telegram_chat_id = self._get_linked_chat_id(conversation_id)
-            if not telegram_chat_id:
-                logger.debug(f"No Telegram chat linked for conversation {conversation_id}")
-                return
+        telegram_chat_id = self._get_linked_chat_id(conversation_id)
+        if not telegram_chat_id:
+            logger.debug(f"No Telegram chat linked for conversation {conversation_id}")
+            return False
 
-            # Format message for Telegram
-            message = f"👤 <b>{sender_name}</b> (DPC):\n{text}"
+        voices = [attachment for attachment in attachments or [] if attachment.get("type") == "voice"]
+        # a voice message names its sender itself: a message with no words is not sent beside it
+        if text or not voices:
+            header = f"👤 <b>{html.escape(sender_name, quote=False)}</b> (DPC):"
+            if not await self.telegram.send_message(telegram_chat_id, f"{header}\n{markdown_to_telegram_html(text)}"):
+                return False
 
-            # Send text message
-            await self.telegram.send_message(telegram_chat_id, message)
+        for voice in voices:
+            if not await self.telegram.send_voice(
+                telegram_chat_id,
+                Path(voice.get("file_path", "")),
+                caption=f"🎤 Voice from {sender_name}",
+                duration=voice.get("voice_metadata", {}).get("duration_seconds")
+            ):
+                return False
 
-            # Handle attachments
-            if attachments:
-                for attachment in attachments:
-                    if attachment.get("type") == "voice":
-                        # Send voice file
-                        file_path = Path(attachment.get("file_path", ""))
-                        if file_path.exists():
-                            caption = f"🎤 Voice from {sender_name}"
-                            duration = attachment.get("voice_metadata", {}).get("duration_seconds")
-                            await self.telegram.send_voice(
-                                telegram_chat_id,
-                                file_path,
-                                caption=caption,
-                                duration=duration
-                            )
-
-            logger.info(f"Forwarded DPC message to Telegram chat {telegram_chat_id}")
-
-        except Exception as e:
-            logger.error(f"Error forwarding to Telegram: {e}", exc_info=True)
+        logger.info(f"Forwarded DPC message to Telegram chat {telegram_chat_id}")
+        return True
 
     async def _forward_to_p2p_peers(self, conversation_id: str, message: Dict[str, Any]):
         """

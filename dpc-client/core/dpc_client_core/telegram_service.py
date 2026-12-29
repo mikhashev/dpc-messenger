@@ -29,12 +29,21 @@ is out of scope for Phase 1c; they are left as-is.
 
 import asyncio
 import logging
+import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from dpc_protocol.paths import dpc_home, resolve_module_home
 
+from . import ai_chats
+
 logger = logging.getLogger(__name__)
+
+# What the Bot API takes from a bot (https://core.telegram.org/bots/api#sending-files)
+TELEGRAM_FILE_MAX_BYTES = 50 * 1024 * 1024
+TELEGRAM_PHOTO_MAX_BYTES = 10 * 1024 * 1024
+TELEGRAM_PHOTO_TYPES = ("image/jpeg", "image/png", "image/webp")
 
 _INITIAL_DPC_HOME = dpc_home()
 DPC_HOME_DIR = _INITIAL_DPC_HOME
@@ -68,6 +77,7 @@ class TelegramService:
         p2p_manager,
         dpc_home_dir: Path,
     ):
+        self._core = core_service_ref
         self.llm_manager = llm_manager
         self.p2p_manager = p2p_manager
         self.settings = settings
@@ -168,38 +178,18 @@ class TelegramService:
             if not self.telegram_bridge:
                 return {"status": "error", "message": "Telegram integration not enabled"}
 
+            telegram_chat_id = self.telegram_bridge._get_linked_chat_id(conversation_id)
+            refusal = self._send_refusal(telegram_chat_id)
+            if refusal:
+                return {"status": "error", "message": refusal}
+
             # Handle file path from UI (send file/image directly to Telegram)
             if file_path:
-                import mimetypes
-                path = Path(file_path)
-                if not path.exists():
-                    return {"status": "error", "message": f"File not found: {file_path}"}
-
-                telegram_chat_id = self.telegram_bridge._get_linked_chat_id(conversation_id)
-                if not telegram_chat_id:
-                    return {
-                        "status": "error",
-                        "message": "No linked Telegram chat for this conversation",
-                    }
-
-                mime_type, _ = mimetypes.guess_type(str(path))
-                if mime_type and mime_type.startswith("image/"):
-                    success = await self.telegram_manager.send_photo(
-                        telegram_chat_id, path, caption=text if text else None
-                    )
-                else:
-                    success = await self.telegram_manager.send_document(
-                        telegram_chat_id, path, caption=text if text else None
-                    )
-
-                if not success:
-                    return {"status": "error", "message": "Failed to send file to Telegram"}
-                return {"status": "success", "message": "File sent to Telegram"}
+                return await self._send_file(conversation_id, telegram_chat_id, Path(file_path), text)
 
             # Handle voice data from UI
             if voice_audio_base64:
                 import base64
-                from datetime import datetime, timezone
 
                 try:
                     audio_data = base64.b64decode(voice_audio_base64)
@@ -234,8 +224,9 @@ class TelegramService:
 
                 voice_attachment = {
                     "type": "voice",
-                    "filename": filename,
+                    "filename": voice_path.name,
                     "file_path": str(voice_path),
+                    "mime_type": voice_mime_type or "audio/webm",
                     "size_bytes": len(audio_data),
                     "voice_metadata": {
                         "duration_seconds": voice_duration_seconds,
@@ -248,28 +239,115 @@ class TelegramService:
                         "codec": self.settings.get(
                             "voice_messages", "default_codec", "opus"
                         ),
-                        "recorded_at": __import__('datetime').datetime.now(
-                            __import__('datetime').timezone.utc
-                        ).isoformat(),
+                        "recorded_at": datetime.now(timezone.utc).isoformat(),
                     },
                 }
 
-                if not attachments:
-                    attachments = []
-                attachments.append(voice_attachment)
+                attachments = [*(attachments or []), voice_attachment]
 
-            sender_name = self.p2p_manager.get_display_name() or "You"
-            await self.telegram_bridge.forward_dpc_to_telegram(
+            if not await self.telegram_bridge.forward_dpc_to_telegram(
                 conversation_id=conversation_id,
-                sender_name=sender_name,
+                sender_name=self._own_name(),
                 text=text,
                 attachments=attachments or [],
-            )
-            return {"status": "success", "message": "Sent to Telegram"}
+            ):
+                return {"status": "error", "message": "The Telegram bot did not take the message"}
+            kept = await self._keep_sent(conversation_id, text or "Voice message", attachments)
+            return {"status": "success", "message": "Sent to Telegram", **kept}
 
         except Exception as e:
             logger.error("Failed to send to Telegram: %s", e, exc_info=True)
             return {"status": "error", "message": str(e)}
+
+    def _own_name(self) -> str:
+        return self.p2p_manager.get_display_name() or "You"
+
+    def _send_refusal(self, telegram_chat_id: Optional[str]) -> Optional[str]:
+        """Why nothing can be sent to this Telegram chat now, if so."""
+        if not telegram_chat_id:
+            return "No linked Telegram chat for this conversation"
+        if not self.telegram_manager._running:
+            return "The Telegram bot is not running"
+        if not self.telegram_manager.is_allowed(telegram_chat_id):
+            return f"Telegram chat {telegram_chat_id} is not in the bot's list of allowed chats"
+        return None
+
+    async def _send_file(self, conversation_id: str, telegram_chat_id: str, path: Path, text: str) -> Dict[str, Any]:
+        """Send one file, `text` with it: as its caption, or as a message before it where a caption cannot hold it."""
+        import mimetypes
+
+        from .managers.telegram_manager import TELEGRAM_CAPTION_MAX_LENGTH
+        from .telegram_format import strip_markdown
+
+        if not path.is_file():
+            return {"status": "error", "message": f"File not found: {path}"}
+        size = path.stat().st_size
+        if size > TELEGRAM_FILE_MAX_BYTES:
+            return {
+                "status": "error",
+                "message": f"{path.name} is too big: a Telegram bot sends files of up to "
+                           f"{TELEGRAM_FILE_MAX_BYTES // (1024 * 1024)} MB",
+            }
+
+        caption = strip_markdown(text) if text else None
+        if caption and len(caption) > TELEGRAM_CAPTION_MAX_LENGTH:
+            if not await self.telegram_bridge.forward_dpc_to_telegram(conversation_id, self._own_name(), text):
+                return {"status": "error", "message": "The Telegram bot did not take the message"}
+            caption = None
+
+        mime_type, _ = mimetypes.guess_type(str(path))
+        is_image = bool(mime_type and mime_type.startswith("image/"))
+        if mime_type in TELEGRAM_PHOTO_TYPES and size <= TELEGRAM_PHOTO_MAX_BYTES:
+            success = await self.telegram_manager.send_photo(telegram_chat_id, path, caption=caption)
+        else:
+            success = await self.telegram_manager.send_document(telegram_chat_id, path, caption=caption)
+        if not success:
+            return {"status": "error", "message": "Failed to send file to Telegram"}
+
+        kept = await self._keep_sent(conversation_id, text or path.name, [{
+            "type": "image" if is_image else "file",
+            "filename": path.name,
+            "file_path": str(path),
+            "size_bytes": size,
+            "mime_type": mime_type or "application/octet-stream",
+        }])
+        return {"status": "success", "message": "File sent to Telegram", **kept}
+
+    async def _keep_sent(
+        self, conversation_id: str, text: str, attachments: Optional[List[Dict]] = None
+    ) -> Dict[str, Any]:
+        """Put what was sent into the history of its Telegram chat, as what comes from there is.
+
+        A person's chat that a Telegram chat is linked to keeps the person's messages, not these.
+        It is sent by now: a failure to keep it is logged, and does not make it unsent.
+        """
+        if not ai_chats.is_telegram_chat_id(conversation_id):
+            return {}
+        try:
+            from .conversation_monitor import Message as ConvMessage
+
+            monitor = self._core._get_or_create_conversation_monitor(conversation_id)
+            message = ConvMessage(
+                message_id=str(uuid.uuid4()),
+                conversation_id=conversation_id,
+                sender_node_id=self.p2p_manager.node_id,
+                sender_name=self._own_name(),
+                text=text,
+                timestamp=datetime.now(timezone.utc).isoformat(),
+            )
+            if attachments:
+                message.attachments = attachments
+            await monitor.on_message(message)
+            monitor.save_history()
+            return {
+                "message_id": message.message_id,
+                "msg_index": monitor.get_last_msg_index(),
+                "timestamp": message.timestamp,
+                "attachments": attachments or [],
+            }
+        except Exception as e:
+            logger.error("Failed to keep a message sent to Telegram: %s", e, exc_info=True)
+            return {}
 
     # ─────────────────────────────────────────────────────────────
     # Conversation linking
@@ -340,7 +418,7 @@ class TelegramService:
             if not self.telegram_bridge:
                 return {"status": "error", "message": "Telegram bridge not initialized"}
 
-            if not conversation_id.startswith("telegram-"):
+            if not ai_chats.is_telegram_chat_id(conversation_id):
                 return {
                     "status": "error",
                     "message": f"Invalid Telegram conversation ID format: {conversation_id}",
@@ -349,15 +427,13 @@ class TelegramService:
             telegram_chat_id = conversation_id.replace("telegram-", "")
             removed = self.telegram_bridge.remove_conversation_link(telegram_chat_id)
 
-            import shutil
-            home = _dpc_home()
-            conversation_folder = home / "conversations" / conversation_id
-            if conversation_folder.exists():
-                shutil.rmtree(conversation_folder)
-                logger.info("Deleted conversation folder: %s", conversation_folder)
-            else:
-                logger.debug("Conversation folder not found (already clean): %s", conversation_folder)
+            # The folder, whatever it is named after, and the messages held in memory:
+            # with those left, the next message would bring the old ones back.
+            deleted = await self._core.delete_conversation(conversation_id)
+            if deleted.get("status") == "error":
+                return deleted
 
+            home = _dpc_home()
             history_file = home / "groups" / f"{conversation_id}_history.json"
             if history_file.exists():
                 history_file.unlink()

@@ -76,6 +76,7 @@
   $effect(() => {
     if ($telegramMessageReceived) {
       const { conversation_id, telegram_chat_id, sender_name, text, timestamp } = $telegramMessageReceived;
+      const bubbleId = telegramBubbleId($telegramMessageReceived, 'text');
       console.log(`[Telegram] Adding message to chat ${conversation_id} (${text?.length ?? 0} chars)`);
 
       ensureTelegramChat(conversation_id, sender_name);
@@ -88,16 +89,13 @@
         chatHistories.update(map => {
           const newMap = new Map(map);
           const currentMessages = newMap.get(conversation_id) || [];
-          newMap.set(conversation_id, [
-            ...currentMessages,
-            {
-              id: `telegram-${Date.now()}`,
-              sender: `telegram-${telegram_chat_id}`,
-              senderName: sender_name,
-              text: text,
-              timestamp: new Date(timestamp).getTime()
-            }
-          ]);
+          newMap.set(conversation_id, upsertById(currentMessages, {
+            id: bubbleId,
+            sender: `telegram-${telegram_chat_id}`,
+            senderName: sender_name,
+            text: text,
+            timestamp: new Date(timestamp).getTime()
+          }));
           return newMap;
         });
       }
