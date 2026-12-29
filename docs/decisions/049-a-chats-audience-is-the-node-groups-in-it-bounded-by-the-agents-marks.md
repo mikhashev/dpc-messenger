@@ -346,3 +346,31 @@ window could then receive a knowledge proposal and never answer it: the vote end
 
 The limit of Amendment 1 stands: the bridge is known by the name it gives itself, so this guards
 against a mistake or an instruction read in a chat, not against code that holds the token.
+
+## Amendment 3 — An external agent also sends a file, through both bridges (2026-12-29)
+
+Mike's call, 2026-12-29. A bridge posted text only, so an external agent handed over a patch by
+pasting it into a message, where it met the length limit and could lose its line endings.
+
+1. **Into a group** the group bridge may also call `send_group_agent_file`; the server marks the
+   call `from_bridge`, as it marks a text post. **Into a 1:1 chat** the file is an `attachment` of
+   `send_cc_agent_response`. The bridge gives a path on this machine and the SHA-256 and size it
+   read there; no bytes cross the local API.
+2. **One check for both** (`external_agent_file.py`), because the backend opens the path with its
+   own rights. The file is a regular one, a link being judged by the file behind it; it is
+   within the file-transfer size cap; it is the bytes the bridge hashed; and the copy that is sent
+   is held to the same hash. A refused file leaves no record, no words and no copy.
+3. **Nothing of the DPC home goes out**, except from `.cc_outbox/`, where an external agent keeps
+   what it is about to post. The home holds the keys, the tokens, the settings and the other chats.
+4. **The types** are those an embedded agent may post (ADR-051 D41), by name and by first bytes, and
+   two more text types, `.patch` and `.diff`. Scripts stay out: the chat shows a file one click from
+   opening it, and a `.py` or a `.js` runs there. A script goes inside a patch.
+5. **Beside another person's node** a file follows the rule of a text post (Amendment 1, item 5): a
+   registered external-agent tag, and no question to the owner. A file tells such a room no more
+   than the same lines pasted into it did.
+6. **The words with a file wake nobody**, as with an embedded agent's file in a group. In a 1:1
+   chat they are the message, and a mention of the agent in them wakes it.
+
+The content is not searched for secrets, as a text post is not (the card of Amendment 1). An
+external agent reads the disk by itself and could copy a key into a text file: this guards against
+a mistake or an instruction read in a chat, not against an agent set on it.

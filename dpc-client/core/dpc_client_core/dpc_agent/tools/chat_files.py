@@ -63,7 +63,7 @@ import shutil
 import threading
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Collection, Dict, List, Optional, Tuple, Union
 
 from ...music import job_schemas as js
 from ..utils import AGENT_SCRATCH_DIRNAME
@@ -111,6 +111,7 @@ ALLOWED_SUFFIXES: Dict[str, str] = {
 }
 ALLOWED_TYPES_TEXT = ("audio (flac, wav, mp3, ogg, m4a), image (png, jpg, webp, gif), pdf, "
                       "plain text (txt, md, json, csv)")
+_TEXT_SUFFIXES = frozenset(s for s, kind in ALLOWED_SUFFIXES.items() if kind == KIND_TEXT)
 # How much of the file is read to tell what it is.
 _SNIFF_BYTES = 64 * 1024
 # How much of a file is read at a time when it is hashed.
@@ -130,7 +131,8 @@ def _suffix_of(name: str) -> str:
     return Path(name.rstrip(". ")).suffix.lower()
 
 
-def sniff_kind(head: bytes, suffix: str = "") -> Optional[str]:
+def sniff_kind(head: bytes, suffix: str = "",
+               text_suffixes: Collection[str] = _TEXT_SUFFIXES) -> Optional[str]:
     """What `head`, a file's first bytes, is: "audio", "image", "pdf" or "text" for the
     types on the allow-list, or None. `suffix` only settles m4a (an ISO media file) and text."""
     if head.startswith((b"fLaC", b"OggS", b"ID3")):
@@ -147,7 +149,7 @@ def sniff_kind(head: bytes, suffix: str = "") -> Optional[str]:
         return KIND_IMAGE
     if b"%PDF-" in head[:1024]:
         return KIND_PDF
-    if suffix in (".txt", ".md", ".markdown", ".json", ".csv") and _is_plain_text(head):
+    if suffix in text_suffixes and _is_plain_text(head):
         return KIND_TEXT
     return None
 
@@ -189,29 +191,32 @@ def content_refusal(path: Path) -> Optional[str]:
     return head_refusal(path.name, head)
 
 
-def _suffix_refusal(name: str) -> Optional[str]:
+def _suffix_refusal(name: str, allowed: Dict[str, str] = ALLOWED_SUFFIXES,
+                    types_text: str = ALLOWED_TYPES_TEXT) -> Optional[str]:
     suffix = _suffix_of(name)
-    if suffix in ALLOWED_SUFFIXES:
+    if suffix in allowed:
         return None
     what = f"the extension {suffix}" if suffix else "no extension"
-    return f"a file with {what} is not a type that may be posted; only {ALLOWED_TYPES_TEXT} are."
+    return f"a file with {what} is not a type that may be posted; only {types_text} are."
 
 
-def head_refusal(name: str, head: bytes) -> Optional[str]:
+def head_refusal(name: str, head: bytes, allowed: Dict[str, str] = ALLOWED_SUFFIXES,
+                 types_text: str = ALLOWED_TYPES_TEXT) -> Optional[str]:
     """`content_refusal` for a file named `name` whose first bytes (up to _SNIFF_BYTES) are
-    `head`, already read."""
-    suffix_refusal = _suffix_refusal(name)
+    `head`, already read. `allowed` is the list of types: an agent's own, or the one an
+    external agent sends by (external_agent_file.py)."""
+    suffix_refusal = _suffix_refusal(name, allowed, types_text)
     if suffix_refusal:
         return suffix_refusal
     suffix = _suffix_of(name)
-    expected = ALLOWED_SUFFIXES[suffix]
-    found = sniff_kind(head, suffix)
+    expected = allowed[suffix]
+    found = sniff_kind(head, suffix, [s for s, kind in allowed.items() if kind == KIND_TEXT])
     if found == expected:
         return None
     looks = ("a program" if head.startswith(_PROGRAM_MAGIC) else
              f"{found} data" if found else f"not {expected}")
     return (f"the file is named {name} but its content is {looks}, not {expected}; only "
-            f"{ALLOWED_TYPES_TEXT} are posted, and the content must match the name.")
+            f"{types_text} are posted, and the content must match the name.")
 
 
 def file_digest(path: Path) -> Tuple[str, int, bytes]:

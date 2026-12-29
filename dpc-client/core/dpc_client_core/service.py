@@ -17,7 +17,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 logger = logging.getLogger(__name__)
 
@@ -10764,19 +10764,45 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         the class, so a stand-in service that borrows only this method still sends."""
         return await CoreService._send_group_file(self, group_id, file_path, text)
 
+    @slow_command
+    @in_chat_order
     async def send_group_agent_file(
         self, group_id: str, agent_name: str, file_path: str, text: str = "",
         music: Optional[Dict[str, Any]] = None, expected_sha256: Optional[str] = None,
-        expected_size: Optional[int] = None,
+        expected_size: Optional[int] = None, from_bridge: bool = False,
     ) -> Dict[str, Any]:
-        """An agent of this node posts a file into a group (ADR-051 D50 G, `chat_post_file`).
+        """An agent of this node posts a file into a group (ADR-051 D50 G, `chat_post_file`),
+        or an external agent does through the group bridge (ADR-049 Amendment 3).
 
         The person's path, with the agent as the record's signed author: `sender_type`
         "agent", the name checked as `send_group_agent_message` checks it, `agent_owner`
-        this node. Not a local API command (ALLOWED_COMMANDS): the tool calls it.
+        this node.
         `expected_sha256` / `expected_size`: the tool's checked copy's (Zcode #176); the
         copy kept in the group's files must be those bytes, or nothing is recorded or
-        offered."""
+        offered. `from_bridge` is set by the local API, never by the client: the name is then
+        held to `_external_post_refusal`, as the bridge's text posts are, and the file to
+        `check_external_agent_file`, which the tool has done for its own call."""
+        if from_bridge:
+            group = self.group_manager.get_group(group_id)
+            if not group:
+                return {"status": "error", "message": f"Group {group_id} not found"}
+            agent_name, refusal = agent_post_name(self, group, group_id, agent_name,
+                                                  "send_group_agent_file")
+            refusal = refusal or self._external_post_refusal(group, group_id, agent_name)
+            if refusal:
+                return refusal
+            from .external_agent_file import check_external_agent_file
+            checked = await asyncio.to_thread(
+                check_external_agent_file, file_path,
+                file_transfer_cap_mb(self.file_transfer_manager.firewall.rules,
+                                     SENDER_FILE_DEFAULT_MAX_MB),
+                expected_sha256, expected_size)
+            if isinstance(checked, str):
+                logger.warning("send_group_agent_file: a bridge's file refused in group %s: %s",
+                               group_id, checked)
+                return {"status": "error", "message": f"refused: {checked}"}
+            file_path, expected_sha256, expected_size = str(checked.path), checked.sha256, checked.size
+            music = None  # a take is named by the tool, which looked it up
         return await CoreService._send_group_file(self, group_id, file_path, text,
                                                   agent_name=agent_name, music=music,
                                                   expected_sha256=expected_sha256,
@@ -14153,8 +14179,10 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         reset_agent_chain(self, conversation_id)
 
     @slow_command
-    async def send_cc_agent_response(self, conversation_id: str, text: str, _skip_broadcast: bool = False,
-                                     sender_name: Optional[str] = None, **kwargs) -> dict:
+    async def send_cc_agent_response(self, conversation_id: str, text: Optional[str] = None,
+                                     _skip_broadcast: bool = False,
+                                     sender_name: Optional[str] = None,
+                                     attachment: Optional[Dict[str, Any]] = None, **kwargs) -> dict:
         """Inject an external agent's response into an agent conversation.
 
         Called by the 1:1 bridge (Claude Code, ZCode or another harness) after
@@ -14168,12 +14196,22 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             conversation_id: Agent conversation ID (e.g. 'agent_001')
             text: The external agent's response text
             sender_name: The name to post under; None or blank means cc_display_name
+            attachment: A file the agent sends (ADR-049 Amendment 3): `{kind: "file",
+                file_path, caption, sha256, size_bytes}`, the last two as the bridge read
+                them. Its words are the caption and not `text`, so that a backend from
+                before this field refuses the call instead of posting the words alone.
+                Checked by `check_external_agent_file`, copied into the chat's `files/`.
             _skip_broadcast: If True, skip agent_chat_message broadcast
                 (used when caller already delivers content via execute_ai_query response)
         """
+        kept = None
+        recorded = False
         try:
             from dpc_client_core.dpc_agent.utils import utc_now_iso
             import uuid
+
+            if text is None and attachment is None:
+                return {"status": "error", "message": "nothing to post: no text and no attachment"}
 
             dpc_agent_provider = self.llm_manager.providers.get("dpc_agent")
             if not dpc_agent_provider:
@@ -14193,6 +14231,15 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             if not monitor:
                 monitor = manager._get_or_create_agent_monitor(conversation_id)
 
+            if attachment is not None:
+                kept = await self._keep_external_agent_file(manager, conversation_id, attachment)
+                if isinstance(kept, str):
+                    logger.warning("An external agent's file refused in %s: %s", conversation_id, kept)
+                    refused, kept = kept, None
+                    return {"status": "error", "message": f"refused: {refused}"}
+                text = (text or str(attachment.get("caption") or "")).strip() or (
+                    f"Sent file: {kept['filename']} ({kept['size_mb']} MB)")
+
             timestamp = utc_now_iso()
             message_id = str(uuid.uuid4())
 
@@ -14200,7 +14247,8 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
 
             # Guard against a duplicate from the same sender (e.g. concurrent paths).
             # Keyed on the name too: two harnesses giving the same short answer both land.
-            if monitor.message_history:
+            # A file is never a repeat of the words before it.
+            if monitor.message_history and not kept:
                 last = monitor.message_history[-1]
                 if (last.get("sender_node_id") == "cc" and last.get("sender_name") == cc_name
                         and last.get("content") == text):
@@ -14216,7 +14264,9 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                 sender_name=cc_name,
                 sender_type="agent",
                 message_id=message_id,
+                **({"attachments": [kept]} if kept else {}),
             )
+            recorded = True
             monitor.save_history()
 
             # tokens_after_last_response is updated after each LLM response — no additive
@@ -14240,6 +14290,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                     "history_tokens": token_stats.get("history_tokens", 0),
                     "tokens_limit": token_stats.get("tokens_limit", 128000),
                     "context_breakdown": token_stats.get("context_breakdown"),
+                    **({"attachments": [kept]} if kept else {}),
                 })
 
             logger.info("External agent response from %s injected into %s (%d chars)", cc_name, conversation_id, len(text))
@@ -14261,6 +14312,8 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                             # Use the agent's own bot (dpc_agent_bot), not telegram_manager's bot.
                             # CC writes Markdown; both doors render it for Telegram.
                             cc_markdown = f"**CC:** {text}"
+                            if kept:  # the file itself stays in DPC
+                                cc_markdown += f"\n(the file {kept['filename']} is in the DPC chat)"
                             if getattr(bridge, '_bot', None):
                                 await bridge.send_markdown(chat_id, cc_markdown)
                                 logger.info("CC response also sent to Telegram chat %s via agent bot", chat_id)
@@ -14293,11 +14346,39 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                     logger.info("CC mentioned @%s in %s but chain depth limit reached (%d), skipping",
                                 agent_name, conversation_id, AGENT_CHAIN_LIMIT)
 
-            return {"status": "success", "message_id": message_id}
+            return {"status": "success", "message_id": message_id,
+                    **({"attachment": kept} if kept else {})}
 
         except Exception as e:
             logger.error("Failed to inject CC response: %s", e, exc_info=True)
             return {"status": "error", "message": str(e)}
+        finally:
+            if kept and not recorded:
+                release_agent_chat_attachment(kept, {"kind": "file"}, _dpc_home() / "temp")
+
+    async def _keep_external_agent_file(self, manager, conversation_id: str,
+                                        attachment: Any) -> Union[Dict[str, Any], str]:
+        """The record's attachment of an external agent's file, copied into the 1:1 chat's
+        `files/`, or why it is refused (ADR-049 Amendment 3)."""
+        from .external_agent_file import check_external_agent_file
+
+        if not isinstance(attachment, dict) or attachment.get("kind") != "file":
+            return "an external agent attaches a file, nothing else"
+        checked = await asyncio.to_thread(
+            check_external_agent_file, attachment.get("file_path"),
+            file_transfer_cap_mb(self.firewall.rules),
+            attachment.get("sha256"), attachment.get("size_bytes"))
+        if isinstance(checked, str):
+            return checked
+        try:
+            kept = await self._keep_agent_chat_attachment(
+                manager, conversation_id, {"kind": "file", "file_path": str(checked.path)})
+        except ValueError as e:
+            return str(e)
+        if kept["sha256"] != checked.sha256:
+            release_agent_chat_attachment(kept, {"kind": "file"}, _dpc_home() / "temp")
+            return "the file changed after it was checked"
+        return kept
 
     async def _invoke_agent_in_agent_chat(
         self, conversation_id: str, cc_text: str, agent_manager

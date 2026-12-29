@@ -5,7 +5,8 @@ group chat and posts under the tag it registered. File name is historical.
 - READ: history.json from ~/.dpc/conversations/{group_id}/history.json; a history
   line names each attached file (a recording sent as audio, an mp3, a PDF) and the
   path it is kept at on this node (`attachment_lines`)
-- WRITE: WebSocket to localhost:9999 (send_group_agent_message command)
+- WRITE: WebSocket to localhost:9999 (send_group_agent_message command; a file goes by
+  send_group_agent_file)
 
 Usage:
     python cc_group_chat_bridge.py --list                    # list available groups
@@ -13,6 +14,7 @@ Usage:
     python cc_group_chat_bridge.py --group GROUP_ID --unread # what this tag has not read yet
     python cc_group_chat_bridge.py --group GROUP_ID --since 120  # every message after #120
     python cc_group_chat_bridge.py --group GROUP_ID --send "hello"  # post as this bridge's tag
+    python cc_group_chat_bridge.py --group GROUP_ID --send-attachment fix.patch --send "why"  # a file
     python cc_group_chat_bridge.py --group GROUP_ID --mentions      # mentions of that tag
     python cc_group_chat_bridge.py --group GROUP_ID --as TAG --send "hi"  # pick a tag
     python cc_group_chat_bridge.py --group GROUP_ID --listen [--once] [--json]  # push, no cron
@@ -798,13 +800,13 @@ async def send_group_message(group_id: str, text: str, name: str = None,
         return {"status": "error", "message": str(e)}
 
 
-async def _backend_commands(commands: list) -> list:
+async def _backend_commands(commands: list, client: str = "group_bridge", wait_s: float = 10) -> list:
     """Run local API commands over one authenticated connection; a reply or None per command."""
     import websockets
     auth_token = (_dpc_home() / ".ws_token").read_text(encoding="utf-8").strip()
     replies = []
     async with websockets.connect(_get_ws_url()) as ws:
-        await ws.send(json.dumps({"id": "group-bridge-auth", "command": "auth", "token": auth_token, "client": "group_bridge"}))
+        await ws.send(json.dumps({"id": "group-bridge-auth", "command": "auth", "token": auth_token, "client": client}))
         auth_result = json.loads(await asyncio.wait_for(ws.recv(), timeout=5))
         if auth_result.get("status") != "OK":
             raise RuntimeError(f"auth rejected: {auth_result}")
@@ -812,7 +814,7 @@ async def _backend_commands(commands: list) -> list:
         for command in commands:
             await ws.send(json.dumps(command))
             try:
-                replies.append(await _await_reply(ws, command["id"], loop.time() + 10))
+                replies.append(await _await_reply(ws, command["id"], loop.time() + wait_s))
             except asyncio.TimeoutError:
                 replies.append(None)
     return replies
@@ -949,6 +951,68 @@ def _send_exit_code(reply: dict) -> int:
     if isinstance(reply, dict) and reply.get("status") == "sent":
         return 0
     return 0 if _send_outcome(reply)[0] else 1
+
+
+# A file is copied and hashed before the answer comes; a large one takes a while.
+FILE_REPLY_WAIT_S = 180
+
+
+def _file_facts(path: Path) -> tuple:
+    """(SHA-256 hex, size in bytes) of the file, read whole."""
+    import hashlib
+    digest, size = hashlib.sha256(), 0
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            digest.update(chunk)
+            size += len(chunk)
+    return digest.hexdigest(), size
+
+
+def _build_file_command(group_id: str, name: str, path: Path, sha256: str, size: int,
+                        text: str = "") -> dict:
+    """The send_group_agent_file command. The bytes stay on disk: the backend reads the path,
+    and refuses the file when it is not the one with this hash and size."""
+    import uuid
+    return {"id": str(uuid.uuid4())[:8], "command": "send_group_agent_file",
+            "payload": {"group_id": group_id, "agent_name": name, "file_path": str(path),
+                        "text": text, "expected_sha256": sha256, "expected_size": size}}
+
+
+def send_group_attachment(group_id: str, file_path: str, text: str = "", name: str = None) -> int:
+    """--send-attachment: post a file, with `text` as its words. Exit code: 0 posted; 1 refused
+    or failed, nothing posted; 3 no answer in time, so it may still have been posted."""
+    if _has_all(text):
+        print("[ERROR] refused: the text contains @all outside code. A bridge never "
+              "broadcasts @all (anti-cascade); name the tags, or put `@all` in backticks.")
+        return 1
+    try:
+        path = Path(file_path).expanduser().resolve(strict=True)
+        sha256, size = _file_facts(path)
+    except OSError as e:
+        print(f"[ERROR] Cannot read --send-attachment: {e}", file=sys.stderr)
+        return 1
+    if name is None:
+        name = _resolve_identity(group_id)
+    if name != _configured_display_name():
+        print(f"[INFO] posting as {name}")
+    command = _build_file_command(_resolve_group_id(group_id), name, path, sha256, size, text)
+    try:
+        reply = asyncio.run(_backend_commands([command], f"group_bridge:{name}", FILE_REPLY_WAIT_S))[0]
+    except (OSError, RuntimeError, ImportError) as e:  # not reached, no token, not let in
+        print(f"[ERROR] backend not reached: {str(e) or type(e).__name__}. Nothing was sent.")
+        return 1
+    except Exception as e:
+        # The connection can break after the command went out: the file may be posted then.
+        print(f"[UNKNOWN] {path.name}: no answer from the backend ({str(e) or type(e).__name__}). "
+              f"Read the group before sending it again")
+        return 3
+    if reply is None:
+        print(f"[UNKNOWN] {path.name}: no answer in {FILE_REPLY_WAIT_S} s; it may still be posted. "
+              f"Read the group before sending it again")
+        return 3
+    ok, status = _send_outcome(reply)
+    print(f"[SENT] file {path.name} ({size} bytes, sha256 {sha256[:16]}) → group {group_id}: {status}")
+    return 0 if ok else 1
 
 
 def _mention_for_me(frame, canonical_group_id: str, names_lower, all_tags: bool = False):
@@ -1511,6 +1575,12 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--send", type=str, help="Send a response as this bridge's name")
     parser.add_argument("--send-file", type=str, dest="send_file",
                         help="Send a response from file as this bridge's name (backtick-safe)")
+    parser.add_argument("--send-attachment", type=str, dest="send_attachment", metavar="PATH",
+                        help="Post a file into the group as this bridge's name; --send or "
+                             "--send-file beside it gives the words that stand with the file, and "
+                             "they wake no agent. Audio, images, pdf, txt, md, json, csv, patch, "
+                             "diff; no file of the DPC home but those in .cc_outbox. Exit 0: "
+                             "posted; 1: refused; 3: no answer, so look before sending it again")
     parser.add_argument("--mention-depth", type=_mention_depth_arg, default=None,
                         dest="mention_depth", metavar="N",
                         help="With --send/--send-file: the mention_depth the post carries, "
@@ -1606,9 +1676,10 @@ def main(argv=None):
         print("Error: --comment goes with --vote", file=sys.stderr)
         sys.exit(2)
     if args.vote or args.proposals:
-        if (args.vote and args.proposals) or args.send or args.send_file or args.listen:
-            print("Error: --vote and --proposals each go alone, without --send, --send-file "
-                  "or --listen", file=sys.stderr)
+        if ((args.vote and args.proposals) or args.send or args.send_file or args.send_attachment
+                or args.listen):
+            print("Error: --vote and --proposals each go alone, without --send, --send-file, "
+                  "--send-attachment or --listen", file=sys.stderr)
             sys.exit(2)
         if args.proposals:
             sys.exit(show_open_proposals(args.group, args.as_json))
@@ -1622,12 +1693,27 @@ def main(argv=None):
         sys.exit(cast_group_vote(args.group, proposal_id, vote, args.comment))
 
     if args.listen:
-        if args.send or args.send_file or args.mentions:
-            print("Error: --listen cannot be combined with --send, --send-file or --mentions",
-                  file=sys.stderr)
+        if args.send or args.send_file or args.send_attachment or args.mentions:
+            print("Error: --listen cannot be combined with --send, --send-file, "
+                  "--send-attachment or --mentions", file=sys.stderr)
             sys.exit(2)
         sys.exit(listen_sync(args.group, _identity_names(args.group, args.as_name),
                              args.all_tags, args.as_json, args.once))
+
+    if args.send_attachment:
+        words = args.send or ""
+        if args.send_file:
+            if args.send:
+                print("Error: the words of a file come from --send or from --send-file, not both",
+                      file=sys.stderr)
+                sys.exit(2)
+            try:
+                words = Path(args.send_file).read_text(encoding="utf-8")
+            except OSError as e:
+                print(f"[ERROR] Cannot read --send-file: {e}", file=sys.stderr)
+                sys.exit(1)
+        sys.exit(send_group_attachment(args.group, args.send_attachment, words,
+                                       _resolve_identity(args.group, args.as_name)))
 
     if args.send:
         name = _resolve_identity(args.group, args.as_name)

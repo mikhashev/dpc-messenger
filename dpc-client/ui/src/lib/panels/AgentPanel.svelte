@@ -8,6 +8,7 @@
   import { type Writable, get } from 'svelte/store';
   import { untrack } from 'svelte';
   import { mapBackendMessage, resolveSenderIdentity, dedupeMessagesById, formatDedupeDrop, turnEndOf } from '$lib/utils/messageMapper';
+  import { normalizeAttachments } from '$lib/utils/telegramLiveMessage';
   import { nextStrip, clearedStrip } from '$lib/utils/speedStripOwner';
   import {
     historyUpdateApplies,
@@ -513,7 +514,7 @@
   $effect(() => {
     if ($agentChatMessage) {
       const { conversation_id, message_id, content, sender_name, sender_node_id, timestamp, role, thinking, streaming_raw, turn_end,
-              msg_index, tokens_after_last_response, tokens_after_last_response_at, history_tokens, tokens_limit, context_breakdown: cb } = $agentChatMessage;
+              msg_index, tokens_after_last_response, tokens_after_last_response_at, history_tokens, tokens_limit, context_breakdown: cb, attachments } = $agentChatMessage;
 
       untrack(() => {
         const { sender, senderName } = mapMessageSender({ role, sender_node_id, sender_name }, conversation_id, getAgentName(conversation_id));
@@ -529,7 +530,7 @@
             senderName,
             text: content,
             timestamp: timestamp ? new Date(timestamp).getTime() : Date.now(),
-            attachments: [],
+            attachments: normalizeAttachments(attachments),
             msg_index: msg_index || 0,
             thinking: thinking || undefined,
             streamingRaw: streaming_raw || undefined,

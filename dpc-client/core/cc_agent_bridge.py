@@ -14,6 +14,7 @@ Usage:
     python cc_agent_bridge.py --once --last 5       # show last 5 messages
     python cc_agent_bridge.py --mentions             # mentions of this bridge's name
     python cc_agent_bridge.py --send "hello"         # send a response
+    python cc_agent_bridge.py --send-attachment fix.patch --send "why"   # send a file
     python cc_agent_bridge.py --as TAG --send "hi"   # send/scan under another name
     python cc_agent_bridge.py --thinking             # show Ark thinking
     python cc_agent_bridge.py --analyze              # Ark behavioral analysis
@@ -310,11 +311,14 @@ def check_backend_status(conversation_id: str = None) -> dict:
 # WRITE — WebSocket send
 # ─────────────────────────────────────────────────────────────
 
-def _build_send_command(conversation_id: str, text: str, name: str = None) -> dict:
+def _build_send_command(conversation_id: str, text: str, name: str = None,
+                        attachment: dict = None) -> dict:
     """The send_cc_agent_response command; the backend copies sender_name into the
     record, and stamps cc_display_name when it is absent (no --as)."""
     import uuid
-    payload = {"conversation_id": conversation_id, "text": text}
+    payload = {"conversation_id": conversation_id}
+    # No `text` beside a file: a backend that knows no attachment then refuses the call.
+    payload.update({"attachment": attachment} if attachment else {"text": text})
     if name:
         payload["sender_name"] = name
     return {
@@ -324,9 +328,44 @@ def _build_send_command(conversation_id: str, text: str, name: str = None) -> di
     }
 
 
-async def send_response(text: str, conversation_id: str = None, name: str = None) -> dict:
+# A file is copied and hashed before the answer comes; a large one takes a while.
+FILE_REPLY_WAIT_S = 180
+
+
+def _attachment_of(file_path: str, caption: str = "") -> dict:
+    """The attachment of a send_cc_agent_response: the backend reads the path, and refuses the
+    file when it is not the one with this hash and size. Raises OSError when it cannot be read."""
+    from dpc_client_core.dpc_agent.tools.chat_files import file_digest
+    path = Path(file_path).expanduser().resolve(strict=True)
+    sha256, size, _head = file_digest(path)
+    return {"kind": "file", "file_path": str(path), "caption": caption or "",
+            "sha256": sha256, "size_bytes": size}
+
+
+async def _reply_to(ws, command_id: str) -> dict:
+    """The answer to `command_id`: the backend tells every client its events too, and the post's
+    own agent_chat_message comes before the answer to the post."""
+    while True:
+        frame = json.loads(await ws.recv())
+        if isinstance(frame, dict) and "event" not in frame and frame.get("id") == command_id:
+            return frame
+
+
+def _refusal_in(reply: dict) -> str:
+    """Why the backend did not post, or "" when it did: the handler's own error comes under an
+    OK envelope."""
+    inner = reply.get("payload")
+    inner = inner if isinstance(inner, dict) else {}
+    if reply.get("status") == "OK" and str(inner.get("status", "")).lower() != "error":
+        return ""
+    return str(inner.get("message") or reply.get("message") or "the backend gave no reason")
+
+
+async def send_response(text: str, conversation_id: str = None, name: str = None,
+                        attachment: dict = None) -> dict:
     """Send a response to the 1:1 agent chat via WebSocket, as `name` (--as);
-    without one the backend stamps the configured display name."""
+    without one the backend stamps the configured display name. With `attachment`
+    (`_attachment_of`) a file is sent, and its caption stands for the text."""
     if conversation_id is None:
         conversation_id = _get_default_conversation_id()
     try:
@@ -338,7 +377,10 @@ async def send_response(text: str, conversation_id: str = None, name: str = None
     effective_name = _identity_name(name)
     if name and name != _configured_display_name():
         print(f"[INFO] posting as {name}")
-    command = _build_send_command(conversation_id, text, name)
+    command = _build_send_command(conversation_id, text, name, attachment)
+    what = (f"file {Path(attachment['file_path']).name} ({attachment['size_bytes']} bytes, sha256 "
+            f"{attachment['sha256'][:16]})" if attachment else f"{len(text)} chars")
+    asked = False
 
     try:
         async with websockets.connect(_get_ws_url()) as ws:
@@ -349,26 +391,49 @@ async def send_response(text: str, conversation_id: str = None, name: str = None
                 return {"status": "error", "message": str(e)}
 
             await ws.send(json.dumps(command))
+            asked = True
             # Wait for response (with timeout)
             try:
-                response = await asyncio.wait_for(ws.recv(), timeout=10)
-                result = json.loads(response)
-                print(f"[SENT] {len(text)} chars → {conversation_id}: {result.get('status', '?')}")
-                return result
+                result = await asyncio.wait_for(_reply_to(ws, command["id"]),
+                                                timeout=FILE_REPLY_WAIT_S if attachment else 10)
+                refused = _refusal_in(result)
+                print(f"[SENT] {what} → {conversation_id}: " + (f"ERROR {refused}" if refused else "OK"))
+                return {**result, "status": "error", "message": refused} if refused else result
             except asyncio.TimeoutError:
-                print(f"[SENT] {len(text)} chars → {conversation_id} (no response, timeout)")
+                if attachment:
+                    print(f"[UNKNOWN] {what}: no answer in {FILE_REPLY_WAIT_S} s; it may still be "
+                          f"posted. Read the chat before sending it again")
+                else:
+                    print(f"[SENT] {what} → {conversation_id} (no response, timeout)")
                 return {"status": "sent", "message": "timeout waiting for response"}
     except ConnectionRefusedError:
         print("[ERROR] Cannot connect to backend (ws://127.0.0.1:9999). Is it running?")
         return {"status": "error", "message": "connection refused"}
     except Exception as e:
+        if asked and attachment:  # the connection broke after the command went out
+            print(f"[UNKNOWN] {what}: no answer from the backend ({e}). Read the chat before "
+                  f"sending it again")
+            return {"status": "sent", "message": str(e)}
         print(f"[ERROR] WebSocket send failed: {e}")
         return {"status": "error", "message": str(e)}
 
 
-def send_response_sync(text: str, conversation_id: str = None, name: str = None) -> dict:
+def send_response_sync(text: str, conversation_id: str = None, name: str = None,
+                       attachment: dict = None) -> dict:
     """Synchronous wrapper for send_response."""
-    return asyncio.run(send_response(text, conversation_id, name))
+    return asyncio.run(send_response(text, conversation_id, name, attachment))
+
+
+def send_attachment(file_path: str, caption: str, conversation_id: str, name: str = None) -> int:
+    """--send-attachment. Exit code: 0 posted; 1 refused or failed, nothing posted; 3 no answer
+    in time, so it may still have been posted."""
+    try:
+        attachment = _attachment_of(file_path, caption)
+    except OSError as e:
+        print(f"[ERROR] Cannot read --send-attachment: {e}", file=sys.stderr)
+        return 1
+    status = send_response_sync("", conversation_id, name, attachment).get("status")
+    return {"error": 1, "sent": 3}.get(status, 0)
 
 
 # ─────────────────────────────────────────────────────────────
@@ -527,6 +592,11 @@ def _build_parser() -> argparse.ArgumentParser:
                              "backticks, code blocks, or other shell-special "
                              "characters — file I/O avoids bash command "
                              "substitution (rule #44 class).")
+    parser.add_argument("--send-attachment", type=str, metavar="PATH", dest="send_attachment",
+                        help="Send a file; --send or --send-file beside it gives the words that "
+                             "stand with it. Audio, images, pdf, txt, md, json, csv, patch, diff; "
+                             "no file of the DPC home but those in .cc_outbox. Exit 0: posted; "
+                             "1: refused; 3: no answer, so look before sending it again")
     parser.add_argument("--status", action="store_true", help="Check backend/frontend status")
     parser.add_argument("--check", type=int, metavar="SINCE",
                         help="Scan full content for mentions of this bridge's name "
@@ -584,6 +654,20 @@ def main():
         return
 
     name = _identity_name(args.as_name)
+
+    if args.send_attachment:
+        words = args.send or ""
+        if args.send_file:
+            if args.send:
+                print("Error: the words of a file come from --send or from --send-file, not both",
+                      file=sys.stderr)
+                sys.exit(2)
+            try:
+                words = Path(args.send_file).read_text(encoding="utf-8")
+            except OSError as e:
+                print(f"[ERROR] Cannot read --send-file at {args.send_file}: {e}", file=sys.stderr)
+                sys.exit(1)
+        sys.exit(send_attachment(args.send_attachment, words, conv_id, args.as_name))
 
     if args.send:
         send_response_sync(args.send, conversation_id=conv_id, name=args.as_name)

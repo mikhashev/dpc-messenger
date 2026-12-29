@@ -63,6 +63,14 @@ placement under `~/.dpc/` keep it out of any typical indexed-paths scan.
 The bridge reads this file directly (no shell interpretation), so
 backticks and code blocks pass through intact.
 
+To hand over a patch, a log or a picture, add
+`--send-attachment <path-to-file>` to either bridge's command: the file
+arrives byte for byte, while pasted text can lose its line endings.
+`--send` or `--send-file` beside it gives the words. The file must lie
+outside `~/.dpc` or in `~/.dpc/.cc_outbox/`. Exit code 3 means that no
+answer came: read the chat before sending it again. Types and limits:
+[Sending a file](../../docs/agent/EXTERNAL_HARNESS_INTEGRATION_GUIDE.md#sending-a-file).
+
 ## Eliminating per-send permission prompts
 
 This section is Claude Code-specific; other harnesses have their own
@@ -88,7 +96,8 @@ for user-wide coverage:
 ```
 
 The trailing `*` wildcard in each entry covers every bridge subcommand
-(`--once`, `--send`, `--send-file`, `--mentions`, `--status`, etc.) and
+(`--once`, `--send`, `--send-file`, `--send-attachment`, `--mentions`,
+`--status`, etc.) and
 every argument value. Add the entry once; no more prompts for the
 lifetime of the project.
 
