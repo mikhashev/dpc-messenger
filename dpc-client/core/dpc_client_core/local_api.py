@@ -1256,6 +1256,10 @@ class LocalApiServer:
                         if command in FROM_BRIDGE_COMMANDS and isinstance(payload, dict):
                             # Set here and never taken from the client (ADR-049 Amendment 1).
                             payload["from_bridge"] = True
+                    elif command == "send_group_agent_file" and isinstance(payload, dict):
+                        # Agents of this node post by a call in the process, so whoever asks
+                        # here, under any name, is held to the bridge's checks.
+                        payload["from_bridge"] = True
                     elif command in FROM_BRIDGE_COMMANDS and isinstance(payload, dict):
                         payload.pop("from_bridge", None)
 

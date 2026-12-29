@@ -336,7 +336,12 @@ def _attachment_of(file_path: str, caption: str = "") -> dict:
     """The attachment of a send_cc_agent_response: the backend reads the path, and refuses the
     file when it is not the one with this hash and size. Raises OSError when it cannot be read."""
     from dpc_client_core.dpc_agent.tools.chat_files import file_digest
-    path = Path(file_path).expanduser().resolve(strict=True)
+    path = Path(os.path.abspath(Path(file_path).expanduser())) if file_path.strip() else Path()
+    # As it was typed: the backend judges what is behind a link or a mapped drive.
+    if str(path).replace("\\", "/").startswith("//"):
+        raise OSError(f"a network or device path: copy the file to a local folder: {file_path}")
+    if not path.is_file():
+        raise OSError(f"not a file: {file_path!r}")
     sha256, size, _head = file_digest(path)
     return {"kind": "file", "file_path": str(path), "caption": caption or "",
             "sha256": sha256, "size_bytes": size}
@@ -397,7 +402,7 @@ async def send_response(text: str, conversation_id: str = None, name: str = None
                 result = await asyncio.wait_for(_reply_to(ws, command["id"]),
                                                 timeout=FILE_REPLY_WAIT_S if attachment else 10)
                 refused = _refusal_in(result)
-                print(f"[SENT] {what} → {conversation_id}: " + (f"ERROR {refused}" if refused else "OK"))
+                print(f"[{'NOT SENT' if refused else 'SENT'}] {what} → {conversation_id}: " + (f"ERROR {refused}" if refused else "OK"))
                 return {**result, "status": "error", "message": refused} if refused else result
             except asyncio.TimeoutError:
                 if attachment:
@@ -655,7 +660,7 @@ def main():
 
     name = _identity_name(args.as_name)
 
-    if args.send_attachment:
+    if args.send_attachment is not None:
         words = args.send or ""
         if args.send_file:
             if args.send:

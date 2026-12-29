@@ -17,7 +17,7 @@ from typing import Any, Dict, NamedTuple, Optional, Union
 from dpc_protocol.paths import dpc_home
 
 from .dpc_agent.tools.chat_files import (
-    ALLOWED_SUFFIXES, ALLOWED_TYPES_TEXT, KIND_TEXT, file_digest, head_refusal,
+    ALLOWED_SUFFIXES, ALLOWED_TYPES_TEXT, KIND_TEXT, _suffix_refusal, file_digest, head_refusal,
 )
 
 # The one folder of the DPC home a bridge sends from: where an external agent keeps the texts
@@ -65,6 +65,9 @@ def check_external_agent_file(
 
     if not isinstance(file_path, str) or not file_path.strip():
         return "no file was named"
+    if file_path.replace("\\", "/").startswith("//"):
+        # Looking at such a path already signs in to the host it names.
+        return f"a network or device path is not sent from; copy the file to a local folder: {file_path}"
     if not Path(file_path).is_absolute():
         return f"the path must be absolute: {file_path}"
     try:
@@ -72,13 +75,17 @@ def check_external_agent_file(
         path = Path(file_path).resolve(strict=True)
         if not path.is_file():
             return f"not a file: {file_path}"
-        refusal = _home_refusal(path) or file_transfer_cap_refusal(path.stat().st_size, max_mb)
+        if os.name == "nt" and ":" in path.name:
+            return f"not a file but a stream inside one: {file_path}"
+        refusal = (_home_refusal(path) or _suffix_refusal(path.name, EXTERNAL_SUFFIXES, EXTERNAL_TYPES_TEXT)
+                   or file_transfer_cap_refusal(path.stat().st_size, max_mb))
         if refusal:
             return refusal
         found_sha256, found_size, head = file_digest(path)
     except (OSError, ValueError, RuntimeError) as e:
         return f"the file could not be read ({e.__class__.__name__}): {file_path}"
-    refusal = head_refusal(path.name, head, EXTERNAL_SUFFIXES, EXTERNAL_TYPES_TEXT)
+    refusal = (file_transfer_cap_refusal(found_size, max_mb)  # it may have grown while it was read
+               or head_refusal(path.name, head, EXTERNAL_SUFFIXES, EXTERNAL_TYPES_TEXT))
     if refusal:
         return refusal
     if (sha256 is not None and sha256 != found_sha256) or (size is not None and size != found_size):

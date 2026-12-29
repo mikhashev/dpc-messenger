@@ -800,8 +800,10 @@ async def send_group_message(group_id: str, text: str, name: str = None,
         return {"status": "error", "message": str(e)}
 
 
-async def _backend_commands(commands: list, client: str = "group_bridge", wait_s: float = 10) -> list:
-    """Run local API commands over one authenticated connection; a reply or None per command."""
+async def _backend_commands(commands: list, client: str = "group_bridge", wait_s: float = 10,
+                            asked: list = None) -> list:
+    """Run local API commands over one authenticated connection; a reply or None per command.
+    `asked` collects the commands that went out, for a caller to whom a broken line matters."""
     import websockets
     auth_token = (_dpc_home() / ".ws_token").read_text(encoding="utf-8").strip()
     replies = []
@@ -812,6 +814,8 @@ async def _backend_commands(commands: list, client: str = "group_bridge", wait_s
             raise RuntimeError(f"auth rejected: {auth_result}")
         loop = asyncio.get_running_loop()
         for command in commands:
+            if asked is not None:
+                asked.append(command["id"])
             await ws.send(json.dumps(command))
             try:
                 replies.append(await _await_reply(ws, command["id"], loop.time() + wait_s))
@@ -957,6 +961,17 @@ def _send_exit_code(reply: dict) -> int:
 FILE_REPLY_WAIT_S = 180
 
 
+def _local_file(file_path: str) -> Path:
+    """The absolute path of a file named on the command line; raises OSError for anything else.
+    A link and a mapped drive stay as they were typed: the backend judges what is behind them."""
+    path = Path(os.path.abspath(Path(file_path).expanduser())) if file_path.strip() else Path()
+    if str(path).replace("\\", "/").startswith("//"):
+        raise OSError(f"a network or device path: copy the file to a local folder: {file_path}")
+    if not path.is_file():
+        raise OSError(f"not a file: {file_path!r}")
+    return path
+
+
 def _file_facts(path: Path) -> tuple:
     """(SHA-256 hex, size in bytes) of the file, read whole."""
     import hashlib
@@ -985,8 +1000,12 @@ def send_group_attachment(group_id: str, file_path: str, text: str = "", name: s
         print("[ERROR] refused: the text contains @all outside code. A bridge never "
               "broadcasts @all (anti-cascade); name the tags, or put `@all` in backticks.")
         return 1
+    if _this_node_on_roster(group_id) is False:
+        print(f"[ERROR] refused: this node is not on the roster of group {group_id}: it was "
+              f"removed, so it cannot post there. Nothing was sent.")
+        return 1
     try:
-        path = Path(file_path).expanduser().resolve(strict=True)
+        path = _local_file(file_path)
         sha256, size = _file_facts(path)
     except OSError as e:
         print(f"[ERROR] Cannot read --send-attachment: {e}", file=sys.stderr)
@@ -996,12 +1015,14 @@ def send_group_attachment(group_id: str, file_path: str, text: str = "", name: s
     if name != _configured_display_name():
         print(f"[INFO] posting as {name}")
     command = _build_file_command(_resolve_group_id(group_id), name, path, sha256, size, text)
+    asked = []
     try:
-        reply = asyncio.run(_backend_commands([command], f"group_bridge:{name}", FILE_REPLY_WAIT_S))[0]
-    except (OSError, RuntimeError, ImportError) as e:  # not reached, no token, not let in
-        print(f"[ERROR] backend not reached: {str(e) or type(e).__name__}. Nothing was sent.")
-        return 1
+        reply = asyncio.run(_backend_commands([command], f"group_bridge:{name}", FILE_REPLY_WAIT_S,
+                                              asked))[0]
     except Exception as e:
+        if not asked:  # not reached, no token, not let in
+            print(f"[ERROR] backend not reached: {str(e) or type(e).__name__}. Nothing was sent.")
+            return 1
         # The connection can break after the command went out: the file may be posted then.
         print(f"[UNKNOWN] {path.name}: no answer from the backend ({str(e) or type(e).__name__}). "
               f"Read the group before sending it again")
@@ -1011,7 +1032,7 @@ def send_group_attachment(group_id: str, file_path: str, text: str = "", name: s
               f"Read the group before sending it again")
         return 3
     ok, status = _send_outcome(reply)
-    print(f"[SENT] file {path.name} ({size} bytes, sha256 {sha256[:16]}) → group {group_id}: {status}")
+    print(f"[{'SENT' if ok else 'NOT SENT'}] file {path.name} ({size} bytes, sha256 {sha256[:16]}) → group {group_id}: {status}")
     return 0 if ok else 1
 
 
@@ -1700,7 +1721,7 @@ def main(argv=None):
         sys.exit(listen_sync(args.group, _identity_names(args.group, args.as_name),
                              args.all_tags, args.as_json, args.once))
 
-    if args.send_attachment:
+    if args.send_attachment is not None:
         words = args.send or ""
         if args.send_file:
             if args.send:

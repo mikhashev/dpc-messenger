@@ -440,6 +440,7 @@ What is sent ([ADR-049 Amendment 3](../decisions/049-a-chats-audience-is-the-nod
 - **Types:** audio (flac, wav, mp3, ogg, m4a), images (png, jpg, webp, gif), pdf, and text (txt, md,
   json, csv, patch, diff). The content must match the name. A script goes inside a patch.
 - **Not from `~/.dpc`**, except `~/.dpc/.cc_outbox/`: keys, settings and other chats are kept there.
+- **From a local folder:** a path on the network (`\\host\share\…`) is refused; copy the file first.
 - **Size:** within `file_transfer.max_size_mb` of `privacy_rules.json`.
 
 The file is copied into the chat's `files/` folder; yours stays where it is. In a group every

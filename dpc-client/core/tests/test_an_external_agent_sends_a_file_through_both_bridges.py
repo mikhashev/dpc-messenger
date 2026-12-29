@@ -134,6 +134,39 @@ def test_the_home_in_another_case_is_the_home(home):
     assert "inside the DPC home" in eaf.check_external_agent_file(str(path).upper(), 100)
 
 
+@pytest.mark.parametrize("path", [
+    r"\\host.invalid\share\fix.patch", "//host.invalid/share/fix.patch", r"\/host.invalid/share/fix.patch",
+    r"\\?\C:\work\fix.patch", r"\\.\COM4",
+])
+def test_a_path_on_the_network_or_of_a_device_is_not_even_looked_at(home, monkeypatch, path):
+    def looked(*a, **k):
+        raise AssertionError("looking signs in to the host")
+
+    monkeypatch.setattr(Path, "resolve", looked)
+    assert "network or device" in eaf.check_external_agent_file(path, 100)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="a stream inside a file is an NTFS thing")
+def test_a_stream_inside_a_file_is_not_a_file(home, tmp_path):
+    tool = _file(tmp_path / "work", "tool.exe", b"MZ")
+    stream = f"{tool}:fix.patch"
+    Path(stream).write_bytes(PATCH)
+    assert "stream" in eaf.check_external_agent_file(stream, 100)
+
+
+def test_a_type_that_is_not_sent_is_not_read(home, tmp_path, monkeypatch):
+    monkeypatch.setattr(eaf, "file_digest", lambda path: pytest.fail("read whole for nothing"))
+    path = _file(tmp_path / "work", "disk.iso", b"x")
+    assert "not a type" in eaf.check_external_agent_file(str(path), 100)
+
+
+def test_a_file_that_grew_past_the_cap_while_it_was_read_is_refused(home, tmp_path, monkeypatch):
+    path = _file(tmp_path / "work", "log.txt", b"x")
+    monkeypatch.setattr(eaf, "file_digest", lambda path: ("0" * 64, 3 * 1024 * 1024, b"x"))
+    assert isinstance(eaf.check_external_agent_file(str(path), 1), str)
+    assert eaf.check_external_agent_file(str(path), 3).size == 3 * 1024 * 1024
+
+
 def test_the_cap_the_folder_the_missing_and_the_relative(home, tmp_path):
     big = _file(tmp_path / "work", "big.txt", b"x" * 2048)
     assert isinstance(eaf.check_external_agent_file(str(big), 0.001), str)
@@ -245,6 +278,24 @@ async def test_the_server_marks_the_bridges_file_whatever_the_client_said():
         await server._handler(_FakeWS(_frames(client, ("send_group_agent_file", {
             "group_id": GROUP, "agent_name": "Zcode", "file_path": "x",
             "from_bridge": client == "ui"}))))
+        await asyncio.sleep(0.05)
+    assert calls == [True, True], "no client of the API posts an agent's file past the checks"
+
+
+@pytest.mark.asyncio
+async def test_a_text_post_is_marked_for_the_bridge_only():
+    calls = []
+
+    class Core:
+        async def send_group_agent_message(self, group_id, agent_name, text, from_bridge=False):
+            calls.append(from_bridge)
+            return {"status": "success"}
+
+    for client in ("group_bridge:Zcode", "ui"):
+        server = LocalApiServer(Core(), port=0)
+        server._auth_token = "tok"
+        await server._handler(_FakeWS(_frames(client, ("send_group_agent_message", {
+            "group_id": GROUP, "agent_name": "Zcode", "text": "x", "from_bridge": client == "ui"}))))
         await asyncio.sleep(0.05)
     assert calls == [True, False]
 
@@ -442,6 +493,50 @@ def test_a_backend_that_is_not_there_got_nothing(backend, tmp_path, monkeypatch,
     monkeypatch.setattr(websockets, "connect", refuse)
     path = str(_file(tmp_path / "work", "fix.patch", PATCH))
     assert _run(bridge, monkeypatch, *args, "--send-attachment", path) == 1
+
+
+@pytest.mark.parametrize("bridge,args", [(group_bridge, GROUP_ARGS), (agent_bridge, CHAT_ARGS)])
+def test_a_line_broken_by_the_system_after_the_file_went_out_is_unknown(
+        backend, tmp_path, monkeypatch, capsys, bridge, args):
+    """The same error before the command went out and after it: only the first one means nothing was sent."""
+    monkeypatch.setattr(_WS, "recv", _reset_when_asked(_WS.recv))
+    path = str(_file(tmp_path / "work", "fix.patch", PATCH))
+    assert _run(bridge, monkeypatch, *args, "--send-attachment", path) == 3
+    assert "UNKNOWN" in capsys.readouterr().out
+
+
+def _reset_when_asked(recv):
+    async def broken(self):
+        if len(self.sent) > 1:
+            raise ConnectionResetError("reset")
+        return await recv(self)
+    return broken
+
+
+@pytest.mark.parametrize("bridge,args", [(group_bridge, GROUP_ARGS), (agent_bridge, CHAT_ARGS)])
+@pytest.mark.parametrize("name", ["", " ", ".", "//host.invalid/share/fix.patch"])
+def test_what_names_no_local_file_sends_nothing_not_even_the_words(
+        backend, tmp_path, monkeypatch, bridge, args, name):
+    monkeypatch.chdir(tmp_path)
+    assert _run(bridge, monkeypatch, *args, "--send-attachment", name, "--send", "why") == 1
+    assert backend.sent == []
+
+
+@pytest.mark.parametrize("bridge,args", [(group_bridge, GROUP_ARGS), (agent_bridge, CHAT_ARGS)])
+def test_a_refused_file_is_not_called_sent(backend, tmp_path, monkeypatch, capsys, bridge, args):
+    path = str(_file(tmp_path / "work", "fix.patch", PATCH))
+    backend.payload = {"status": "error", "message": "refused: because"}
+    _run(bridge, monkeypatch, *args, "--send-attachment", path)
+    out = capsys.readouterr().out
+    assert "[NOT SENT]" in out and "[SENT]" not in out
+
+
+@pytest.mark.parametrize("is_on, code", [(False, 1), (None, 0), (True, 0)])
+def test_a_node_off_the_roster_sends_no_file(backend, tmp_path, monkeypatch, is_on, code):
+    monkeypatch.setattr(group_bridge, "_this_node_on_roster", lambda group_id: is_on)
+    path = str(_file(tmp_path / "work", "fix.patch", PATCH))
+    assert _run(group_bridge, monkeypatch, *GROUP_ARGS, "--send-attachment", path) == code
+    assert bool(backend.sent) == (code == 0)
 
 
 def test_words_with_all_are_not_sent_into_a_group_and_code_is(backend, tmp_path, monkeypatch):

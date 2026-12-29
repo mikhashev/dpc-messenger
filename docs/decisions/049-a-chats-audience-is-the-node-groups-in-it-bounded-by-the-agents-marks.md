@@ -353,11 +353,14 @@ Mike's call, 2026-12-29. A bridge posted text only, so an external agent handed 
 pasting it into a message, where it met the length limit and could lose its line endings.
 
 1. **Into a group** the group bridge may also call `send_group_agent_file`; the server marks the
-   call `from_bridge`, as it marks a text post. **Into a 1:1 chat** the file is an `attachment` of
+   call `from_bridge`, as it marks a text post. It marks this one for every client of the local
+   API, whatever name the client gives: an agent of this node posts by a call in the process, so
+   nobody asks here who has checked the file already. **Into a 1:1 chat** the file is an `attachment` of
    `send_cc_agent_response`. The bridge gives a path on this machine and the SHA-256 and size it
    read there; no bytes cross the local API.
 2. **One check for both** (`external_agent_file.py`), because the backend opens the path with its
-   own rights. The file is a regular one, a link being judged by the file behind it; it is
+   own rights. The file is a regular one, a link being judged by the file behind it; it is not
+   named by a network path, since looking at one signs in to the host it names; it is
    within the file-transfer size cap; it is the bytes the bridge hashed; and the copy that is sent
    is held to the same hash. A refused file leaves no record, no words and no copy.
 3. **Nothing of the DPC home goes out**, except from `.cc_outbox/`, where an external agent keeps
