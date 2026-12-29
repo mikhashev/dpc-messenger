@@ -214,6 +214,8 @@ class ImageEntryPoint(NamedTuple):
 IMAGE_ENTRY_POINTS: Tuple[ImageEntryPoint, ...] = (
     ImageEntryPoint("IMG-QUERY", "provider_call", "llm_manager.py", "LLMManager.query",
                     "flat `images` to the provider's generate_with_vision"),
+    ImageEntryPoint("IMG-QUERY-STREAM", "chat_entry", "llm_manager.py", "LLMManager.query",
+                    "no image: a prompt without one, streamed by the entry point entry_point_for chose"),
     ImageEntryPoint("IMG-CHAT", "chat_entry", "llm_manager.py", "LLMManager.query_messages",
                     "image blocks in the turns to the entry point entry_point_for chose"),
     ImageEntryPoint("IMG-AGENT-TOOLS", "provider_call", "dpc_agent/llm_adapter.py",

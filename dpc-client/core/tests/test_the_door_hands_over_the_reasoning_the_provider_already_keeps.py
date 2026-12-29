@@ -887,13 +887,15 @@ async def test_a_door_call_streams_from_the_engine_only_when_the_client_asked(tm
     assert ("stream" not in sent) is whole
 
 
-def test_only_the_two_doors_can_turn_the_stream_on():
-    """Above the providers. `llm_manager` passes on what it is given; the agent package
+def test_only_the_two_doors_and_an_ai_chat_can_turn_the_stream_on():
+    """Above the providers. `llm_manager` passes on what it is given, and so do `service` and
+    `inference_orchestrator` for the question of an AI chat (`ai_chat_turn`); the agent package
     names the callback nowhere, so no agent's call reaches `_call_on_a_stream`."""
     root = Path(inspect.getfile(LLMManager)).parent
     naming = {path.relative_to(root).as_posix() for path in root.rglob("*.py")
               if "on_reasoning" in path.read_text(encoding="utf-8") and path.parent.name != "providers"}
-    assert naming == {"gateway.py", "llm_manager.py", "p2p_coordinator.py"}
+    assert naming == {"gateway.py", "llm_manager.py", "p2p_coordinator.py",
+                      "ai_chat_turn.py", "service.py", "inference_orchestrator.py"}
     assert "generate_with_tools" in (root / "dpc_agent" / "llm_adapter.py").read_text(encoding="utf-8")
 
 
