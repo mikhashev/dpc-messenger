@@ -59,6 +59,7 @@ from .hub_client import HubClient
 from .p2p_manager import P2PManager, peer_proof
 from .processed_message_ids import ProcessedMessageIds
 from . import attachment_offers
+from .sent_files import remember_sent_file
 from .sent_file_status import WAITING, group_member_status, note_recorded, own_record, settled_attachment
 from .own_addresses import lan_addresses
 from .llm_manager import LLMManager, PROVIDER_MAP, entry_point_for
@@ -11923,6 +11924,11 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                 "attachments": built_attachments,
                 "reply_to_message_id": reply_to_message_id,
             })
+            # Before any offer: a file held back, or one whose offer fails, may still be sent again.
+            for prep in prepared:
+                if prep["kind"] == "file":
+                    await asyncio.to_thread(remember_sent_file, node_id, prep["file_path"],
+                                            size_bytes=prep["size_bytes"])
 
             listed = attachment_offers.attachment_list_of(built_attachments)
             offers = []

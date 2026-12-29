@@ -33,7 +33,9 @@ Kept in `<dpc home>/state/sent_files.json`, beside `rejected_records.json` and
 for its reason: an agent sandbox can read the conversation folders and none can
 read `state/`. Mode 0600 on POSIX. Never on the wire. Bounded: at most
 `MAX_ENTRIES` entries, the oldest dropped first, and an entry whose file is
-gone is dropped at the next write. A new session in a one-to-one chat drops the
+gone is dropped at the next write. An entry with neither a hash nor an offer is of
+a file that was not offered yet, or whose offer was cancelled: it answers nothing,
+and says that the file may still be sent again. A new session in a one-to-one chat drops the
 entries of that chat. The web client's bridge (`dpcd`) reads this list to tell
 which of the files a page brought to it are still needed.
 
@@ -150,14 +152,20 @@ def _write(path: Path, entries: List[Dict[str, Any]]) -> None:
                 pass
 
 
+def _is_bare(entry: Dict[str, Any]) -> bool:
+    """Whether the entry has nothing an attachment could be matched by."""
+    return not entry.get("transfer_ids") and _real_hash(entry.get("hash")) is None
+
+
 def remember_sent_file(conversation_id: Optional[str], file_path: Any, *,
                        size_bytes: Optional[int], file_hash: Optional[str] = None,
                        transfer_id: Optional[str] = None,
                        store: Optional[Path] = None) -> bool:
     """Note that this node sent the file at `file_path` in `conversation_id`.
 
-    Called by the send path when a one-to-one file is offered
-    (`FileTransferManager.send_file`) and once the peer has a file
+    Called by the send path when a one-to-one message is recorded (its files wait for
+    an upload slot, or their offer may fail: no hash and no `transfer_id` then), when a
+    one-to-one file is offered (`FileTransferManager.send_file`) and once the peer has a file
     (FileCompleteHandler), from the transfer this node made: never from a
     record. Nothing is noted
     for a file that is not here or whose size is not `size_bytes`. Answers
@@ -171,6 +179,7 @@ def remember_sent_file(conversation_id: Optional[str], file_path: Any, *,
     if _current_size(where) != size_bytes:
         return False
     file_hash = _real_hash(file_hash)
+    not_offered = file_hash is None and not transfer_id
     store = store or default_path()
     try:
         with _LOCK:
@@ -182,13 +191,14 @@ def remember_sent_file(conversation_id: Optional[str], file_path: Any, *,
                     continue  # its file is gone: the entry can answer nothing
                 if (entry is None and e.get("conversation_id") == conversation_id
                         and _same_path(e_path, where) and _size(e.get("size_bytes")) == size_bytes
-                        and _real_hash(e.get("hash")) == file_hash):
+                        and (_real_hash(e.get("hash")) == file_hash or not_offered or _is_bare(e))):
                     entry = e
                     continue
                 kept.append(e)
             if entry is None:
                 entry = {"conversation_id": conversation_id, "file_path": str(where),
                          "size_bytes": size_bytes, "hash": file_hash, "transfer_ids": []}
+            entry["hash"] = file_hash or entry.get("hash")
             ids = [t for t in entry.get("transfer_ids") or [] if isinstance(t, str)]
             if isinstance(transfer_id, str) and transfer_id and transfer_id not in ids:
                 ids.append(transfer_id)
@@ -207,7 +217,8 @@ def forget_sent_file(transfer_id: str, store: Optional[Path] = None) -> None:
     """Take back the note of one offer, for a file its sender cancelled.
 
     A peer can ask for a file this node noted (FILE_REQUEST); what the sender took
-    back is not to be had that way. The entry stays while another offer made it.
+    back is not to be had that way. The entry stays, matching nothing once no offer is
+    left: the message still offers to send the file again.
     """
     store = store or default_path()
     try:
@@ -218,9 +229,7 @@ def forget_sent_file(transfer_id: str, store: Optional[Path] = None) -> None:
                 ids = [t for t in e.get("transfer_ids") or [] if isinstance(t, str)]
                 if transfer_id in ids:
                     ids.remove(transfer_id)
-                    if not ids:
-                        continue
-                    e = {**e, "transfer_ids": ids}
+                    e = {**e, "transfer_ids": ids, "hash": e.get("hash") if ids else None}
                 kept.append(e)
             if kept != entries:
                 _write(store, kept)
@@ -228,8 +237,10 @@ def forget_sent_file(transfer_id: str, store: Optional[Path] = None) -> None:
         logger.warning("sent files: could not take back %s: %s", transfer_id, exc)
 
 
-def forget_sent_files_of(conversation_id: str, store: Optional[Path] = None) -> None:
+def forget_sent_files_of(conversation_id: str, store: Optional[Path] = None,
+                         until: Optional[datetime] = None) -> None:
     """Drop the notes of a chat whose records are gone on both sides (a new session).
+    What was sent after `until` belongs to the new one and stays.
 
     No record names those files any more, so none can come back and none can be asked
     for. The files themselves are not touched: they lie where their owner keeps them.
@@ -238,7 +249,9 @@ def forget_sent_files_of(conversation_id: str, store: Optional[Path] = None) -> 
     try:
         with _LOCK:
             entries = _read(store)
-            kept = [e for e in entries if e.get("conversation_id") != conversation_id]
+            limit = until.isoformat() if until else None
+            kept = [e for e in entries if e.get("conversation_id") != conversation_id
+                    or (limit and str(e.get("sent_at")) > limit)]
             if len(kept) != len(entries):
                 _write(store, kept)
     except OSError as exc:

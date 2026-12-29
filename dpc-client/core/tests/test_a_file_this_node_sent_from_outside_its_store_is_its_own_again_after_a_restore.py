@@ -22,7 +22,10 @@ checked here:
   asking for it through its own chat with this node is `not_held`.
 """
 
+import asyncio
 import hashlib
+import threading
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -377,6 +380,45 @@ def test_a_new_session_in_a_group_keeps_its_notes(home):
     _monitor(GROUP, me, [bob]).reset_conversation()
 
     assert len(sent_files._read(sent_files.default_path())) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_new_session_does_not_wait_for_the_list_and_keeps_what_is_sent_after_it(home):
+    me, bob = _ids(2)
+    before, after = _outside_file(home.parent, "before.zip"), _outside_file(home.parent, "after.zip")
+    size = before.stat().st_size
+    assert sent_files.remember_sent_file(bob, before, size_bytes=size, transfer_id="t-1")
+    held, let_go = threading.Event(), threading.Event()
+
+    def listed():
+        return [Path(e["file_path"]).name for e in sent_files._read(sent_files.default_path())]
+
+    def hold():  # a worker at the list
+        with sent_files._LOCK:
+            held.set()
+            let_go.wait(3)
+
+    worker = threading.Thread(target=hold)
+    worker.start()
+    assert held.wait(3)
+    _monitor(bob, me, [bob]).reset_conversation(preserve=False)
+    was_held = sent_files._LOCK.locked()
+    let_go.set()
+    worker.join()
+    assert was_held, "the reset waited for the worker"
+    for _ in range(500):
+        if listed() == []:
+            break
+        await asyncio.sleep(0.01)
+    assert listed() == []
+
+    moment = datetime.now(timezone.utc)
+    await asyncio.sleep(0.05)
+    assert sent_files.remember_sent_file(bob, after, size_bytes=size, transfer_id="t-2")
+    sent_files.forget_sent_files_of(bob, until=moment)  # the reset's own work came late
+    assert listed() == ["after.zip"]
+    sent_files.forget_sent_files_of(bob, until=datetime.now(timezone.utc) + timedelta(seconds=1))
+    assert listed() == []
 
 
 def test_a_new_session_with_nothing_sent_writes_no_list(home):

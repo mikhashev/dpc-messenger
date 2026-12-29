@@ -7,6 +7,7 @@ detect consensus signals.
 """
 
 import asyncio
+import functools
 import logging
 import json
 import hashlib
@@ -3499,7 +3500,14 @@ PARTICIPANTS' CULTURAL CONTEXTS:
             # The peer drops its records too, so nothing can ask for these files again.
             # A group keeps its notes: a member may still hold the records.
             from . import sent_files
-            sent_files.forget_sent_files_of(self.conversation_id)
+            forget = functools.partial(
+                sent_files.forget_sent_files_of, self.conversation_id, sent_files.default_path(),
+                until=datetime.now(timezone.utc))
+            try:
+                # The list's lock may be held by a worker that stats every file on it
+                asyncio.get_running_loop().run_in_executor(None, forget)
+            except RuntimeError:  # no loop here
+                forget()
         return archive_count
 
     def _remap_attachment_paths(self, attachments: List[Dict[str, Any]],

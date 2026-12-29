@@ -12,6 +12,7 @@ took its size twice, 2026-12-27).
 import asyncio
 import json
 import os
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -357,7 +358,8 @@ async def test_a_peer_gets_by_asking_only_the_file_that_was_sent_to_it(net, tmp_
     await net.settle()
     if what == "cancelled":
         await a.manager.cancel_transfer(next(iter(a.manager.active_transfers)))
-        await net.until(lambda: not sent_files._read(sent_files.default_path()), "taken back")
+        await net.until(lambda: not any(e["transfer_ids"] or e["hash"] for e in sent_files._read(sent_files.default_path())),
+                        "taken back")
     else:
         await b.service.answer_file_offers(reject=[b.questions()[0]["transfer_id"]])
     await net.until(lambda: a.statuses(B) == ["not_delivered"], "not delivered")
@@ -365,6 +367,39 @@ async def test_a_peer_gets_by_asking_only_the_file_that_was_sent_to_it(net, tmp_
         (tmp_path / "a" / "outbox" / "clip0.mp4").write_bytes(bytes([90]) * 1000)
     said = await ask_for(net, b, a, message_id)
     assert said == ([("FILE_OFFER", None)] if what == "unchanged" else [("FILE_REQUEST_DECLINED", "not_held")])
+
+
+def noted(chat):
+    return [(Path(e["file_path"]).name, len(e["transfer_ids"]), bool(e["hash"]))
+            for e in sent_files._read(sent_files.default_path()) if e["conversation_id"] == chat]
+
+
+@pytest.mark.asyncio
+async def test_every_file_the_message_may_still_send_is_on_the_list_offered_or_not(net, tmp_path):
+    """The web client's bridge removes an uploaded file the list does not name."""
+    a = Node(net, tmp_path, "a", "b", max_uploads=1)
+    Node(net, tmp_path, "b", "a")
+    await send(a, B, 3)  # one slot: the others are held back
+    await net.settle()
+    assert sorted(noted(B)) == [("clip0.mp4", 1, True), ("clip1.mp4", 0, False), ("clip2.mp4", 0, False)]
+
+
+@pytest.mark.asyncio
+async def test_a_file_whose_offer_failed_is_on_the_list_once_and_so_after_it_is_sent_again(net, tmp_path):
+    a, _b = pair(net, tmp_path)
+    net.refuse_to_send.add((A, "FILE_OFFER"))
+    message_id = await send(a, B, 1)
+    await net.until(lambda: a.statuses(B) == ["not_delivered"], "not offered")
+    assert noted(B) == [("clip0.mp4", 0, False)]
+    net.refuse_to_send.clear()
+    await a.service.send_attachments_again(B, message_id)
+    await net.until(lambda: a.manager.active_transfers, "offered again")
+    await net.settle()
+    assert noted(B) == [("clip0.mp4", 1, True)]
+    await a.manager.cancel_transfer(next(iter(a.manager.active_transfers)))
+    await net.until(lambda: noted(B) == [("clip0.mp4", 0, False)], "taken back, and may be sent again")
+    await a.service.send_attachments_again(B, message_id)
+    await net.until(lambda: noted(B) == [("clip0.mp4", 1, True)], "offered once more")
 
 
 @pytest.mark.asyncio
