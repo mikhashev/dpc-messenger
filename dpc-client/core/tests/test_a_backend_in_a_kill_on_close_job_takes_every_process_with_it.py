@@ -132,10 +132,15 @@ CHILD = textwrap.dedent(
         )
         report["inner"] = inner.pid
         deadline = time.time() + 30
-        while time.time() < deadline and not os.path.exists(out + ".inner"):
-            time.sleep(0.05)
-        with open(out + ".inner") as fh:
-            report.update(json.load(fh))
+        while True:
+            try:
+                with open(out + ".inner") as fh:
+                    report.update(json.load(fh))
+                break
+            except OSError:  # not there yet, or Windows is still renaming it
+                if time.time() > deadline:
+                    raise
+                time.sleep(0.05)
 
     elif mode == "strata":
         root, mcp_config, port = sys.argv[3:6]
@@ -190,11 +195,32 @@ def _read_report(proc, out, timeout=60):
         if out.exists():
             try:
                 return json.loads(out.read_text())
-            except ValueError:
-                pass
+            except (ValueError, PermissionError):
+                pass  # Windows refuses a file that is still being renamed into place
         assert proc.poll() is None, "the child interpreter died before reporting"
         time.sleep(0.05)
     raise AssertionError("the child interpreter never reported")
+
+
+@pytest.mark.parametrize("refusals", [0, 1, 3])
+def test_a_report_still_being_put_in_place_is_read_again(refusals):
+    answers = [PermissionError(13, "Permission denied")] * refusals + ['{"parent": 1}']
+
+    class Out:
+        def exists(self):
+            return True
+
+        def read_text(self):
+            answer = answers.pop(0)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+
+    class Child:
+        def poll(self):
+            return None
+
+    assert _read_report(Child(), Out()) == {"parent": 1} and answers == []
 
 
 def _handles(pids):
