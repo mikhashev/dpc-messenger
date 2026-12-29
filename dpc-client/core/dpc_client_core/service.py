@@ -8715,7 +8715,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                 if "sender_name" in msg:
                     message_dict["sender_name"] = msg["sender_name"]
                 # The UI used to keep these in its own copy; it restores from here now.
-                for kept in ("thinking", "streaming_raw"):
+                for kept in ("thinking", "streaming_raw", "turn_end", "stop_notes"):
                     if msg.get(kept):
                         message_dict[kept] = msg[kept]
                 if "attachments" in msg:

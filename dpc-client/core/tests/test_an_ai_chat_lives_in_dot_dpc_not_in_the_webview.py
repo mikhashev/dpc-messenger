@@ -79,6 +79,22 @@ async def test_an_ai_chat_history_survives_a_restart(home):
     assert all(m["message_id"] for m in result["messages"])
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("restarts", [False, True])
+async def test_a_stopped_answer_says_so_in_the_history_and_another_does_not(home, restarts):
+    service = _service()
+    monitor = service._get_or_create_conversation_monitor(CID)
+    notes = [{"kind": "pressed", "who": "Alice", "ts": "2026-12-29T10:00:00+00:00", "text": "Stopped by Alice"}]
+    monitor.add_message("assistant", "Half an ans", turn_end="stopped", stop_notes=notes)
+    monitor.add_message("assistant", "A whole answer.")
+    assert monitor.save_history()
+
+    stopped, whole = (await (_service() if restarts else service).get_conversation_history(CID))["messages"]
+
+    assert (stopped["turn_end"], stopped["stop_notes"]) == ("stopped", notes)
+    assert "turn_end" not in whole and "stop_notes" not in whole
+
+
 def test_the_first_message_after_a_restart_does_not_overwrite_the_history(home):
     first = _service()
     m1 = first._get_or_create_conversation_monitor(CID)
