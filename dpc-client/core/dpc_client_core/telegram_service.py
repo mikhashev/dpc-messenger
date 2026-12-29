@@ -198,19 +198,7 @@ class TelegramService:
 
                 timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
                 extension = (voice_mime_type or "audio/webm").split("/")[-1].split(";")[0].strip()
-                filename = f"voice_{timestamp}.{extension}"
-
-                voice_dir = self.dpc_home_dir / "conversations" / conversation_id / "files"
-                voice_dir.mkdir(parents=True, exist_ok=True)
-                voice_path = voice_dir / filename
-
-                if voice_path.exists():
-                    stem = voice_path.stem
-                    suffix = voice_path.suffix
-                    counter = 1
-                    while voice_path.exists():
-                        voice_path = voice_dir / f"{stem}_{counter}{suffix}"
-                        counter += 1
+                voice_path = self._free_path(conversation_id, f"voice_{timestamp}.{extension}")
 
                 try:
                     with open(voice_path, "wb") as f:
@@ -259,6 +247,16 @@ class TelegramService:
             logger.error("Failed to send to Telegram: %s", e, exc_info=True)
             return {"status": "error", "message": str(e)}
 
+    def _free_path(self, conversation_id: str, filename: str) -> Path:
+        """A place among the files of a chat that no file has yet."""
+        files_dir = self.dpc_home_dir / "conversations" / conversation_id / "files"
+        files_dir.mkdir(parents=True, exist_ok=True)
+        path, counter = files_dir / filename, 0
+        while path.exists():
+            counter += 1
+            path = files_dir / f"{Path(filename).stem}_{counter}{Path(filename).suffix}"
+        return path
+
     def _own_name(self) -> str:
         return self.p2p_manager.get_display_name() or "You"
 
@@ -275,6 +273,7 @@ class TelegramService:
     async def _send_file(self, conversation_id: str, telegram_chat_id: str, path: Path, text: str) -> Dict[str, Any]:
         """Send one file, `text` with it: as its caption, or as a message before it where a caption cannot hold it."""
         import mimetypes
+        import shutil
 
         from .managers.telegram_manager import TELEGRAM_CAPTION_MAX_LENGTH
         from .telegram_format import strip_markdown
@@ -295,18 +294,28 @@ class TelegramService:
                 return {"status": "error", "message": "The Telegram bot did not take the message"}
             caption = None
 
-        mime_type, _ = mimetypes.guess_type(str(path))
+        # The bot reads it later, and the chat shows it for as long as it is there: what was
+        # chosen may be a temporary file, so a Telegram chat keeps a copy, as of what comes in.
+        name, copy = path.name, None
+        if ai_chats.is_telegram_chat_id(conversation_id):
+            copy = self._free_path(conversation_id, name)
+            await asyncio.to_thread(shutil.copyfile, path, copy)
+            path = copy
+
+        mime_type, _ = mimetypes.guess_type(name)
         is_image = bool(mime_type and mime_type.startswith("image/"))
         if mime_type in TELEGRAM_PHOTO_TYPES and size <= TELEGRAM_PHOTO_MAX_BYTES:
             success = await self.telegram_manager.send_photo(telegram_chat_id, path, caption=caption)
         else:
             success = await self.telegram_manager.send_document(telegram_chat_id, path, caption=caption)
         if not success:
+            if copy:
+                copy.unlink(missing_ok=True)
             return {"status": "error", "message": "Failed to send file to Telegram"}
 
-        kept = await self._keep_sent(conversation_id, text or path.name, [{
+        kept = await self._keep_sent(conversation_id, text or name, [{
             "type": "image" if is_image else "file",
-            "filename": path.name,
+            "filename": name,
             "file_path": str(path),
             "size_bytes": size,
             "mime_type": mime_type or "application/octet-stream",

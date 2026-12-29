@@ -4,6 +4,7 @@
 nothing of what it sent: after a reload the person's own half of the chat was gone.
 """
 import base64
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -126,9 +127,35 @@ async def test_a_file_is_sent_as_telegram_takes_it_and_kept_with_its_place(node,
     [record] = _history(node)
     [attachment] = record["attachments"]
     assert (attachment["type"], attachment["filename"], attachment["size_bytes"]) == (kind, name, 5)
-    assert attachment["file_path"] == str(path)
+    # what was chosen may be temporary: the chat has a file of its own, and the bot sends that one
+    path.unlink()
+    kept = Path(attachment["file_path"])
+    assert kept == sent["file_path"] == node.home / "conversations" / CHAT / "files" / name
+    assert kept.read_bytes() == b"12345"
     assert record["content"] == "see *this*"
     assert answer["attachments"] == [attachment]
+
+
+@pytest.mark.asyncio
+async def test_two_files_of_one_name_are_two_files(node):
+    path = node.home / "a.pdf"
+    for text in ("1", "2"):
+        path.write_text(text)
+        await node.service.send_to_telegram(CHAT, "", file_path=str(path))
+    attachments = [record["attachments"][0] for record in _history(node)]
+    assert [a["filename"] for a in attachments] == ["a.pdf", "a.pdf"]
+    assert [Path(a["file_path"]).read_text() for a in attachments] == ["1", "2"]
+
+
+@pytest.mark.asyncio
+async def test_a_file_the_bot_did_not_take_leaves_no_copy(node):
+    path = node.home / "a.pdf"
+    path.write_text("1")
+    node.manager.send_document = AsyncMock(return_value=False)
+    answer = await node.service.send_to_telegram(CHAT, "", file_path=str(path))
+    assert answer["status"] == "error"
+    assert list((node.home / "conversations" / CHAT / "files").iterdir()) == []
+    assert _history(node) == []
 
 
 @pytest.mark.asyncio
