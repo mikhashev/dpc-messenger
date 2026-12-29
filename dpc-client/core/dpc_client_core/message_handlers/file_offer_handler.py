@@ -97,7 +97,7 @@ class FileOfferHandler(MessageHandler):
                 - text: str (optional) - what the sender wrote with a plain file
                 - file_description: dict (optional, ADR-047 phase 1) - the author's
                     signed description; checked below after the firewall
-                - file_author: dict (optional, DPTP 1.28) - the agent a group file is
+                - file_sender: dict (optional, DPTP 1.28) - the agent a group file is
                     from, signed by its node; read when the file is complete
         """
         transfer_id = payload.get("transfer_id")
@@ -428,7 +428,7 @@ class FileOfferHandler(MessageHandler):
         waits_for_person = awaiting_permission or not taken_when_allowed
 
         from ..managers.file_transfer_manager import (
-            FileTransfer, OFFER_ANSWER_DEADLINE_S, TransferStatus, wire_file_author)
+            FileTransfer, OFFER_ANSWER_DEADLINE_S, TransferStatus, wire_file_sender)
         from ..managers.offer_answers import ACCEPTED, REJECTED, read_attachment_list
         total_chunks = (size_bytes + chunk_size - 1) // chunk_size
 
@@ -464,7 +464,7 @@ class FileOfferHandler(MessageHandler):
             taken_when_allowed=taken_when_allowed,
             file_description=description,
             file_verdict=file_verdict if description else None,
-            file_author=wire_file_author(payload.get("file_author")) if group_id else None,
+            file_sender=wire_file_sender(payload.get("file_sender")) if group_id else None,
         )
 
         # A file of a message the person has answered already: the sender holds back

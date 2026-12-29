@@ -201,27 +201,31 @@ def verified_vision_result(transfer: Any) -> Optional[Dict[str, Any]]:
     return signed if verdict == FILE_VERIFIED else None
 
 
-def wire_file_author(value: Any) -> Optional[Dict[str, Any]]:
-    """A `file_author` as it travels: exactly `signing.FILE_AUTHOR_FIELDS`, or None."""
-    from ..signing import FILE_AUTHOR_FIELDS
-    if not isinstance(value, dict) or any(key not in value for key in FILE_AUTHOR_FIELDS):
+def wire_file_sender(value: Any) -> Optional[Dict[str, Any]]:
+    """A `file_sender` as it travels: exactly `signing.FILE_SENDER_FIELDS`, or None."""
+    from ..signing import FILE_SENDER_FIELDS
+    if not isinstance(value, dict) or any(key not in value for key in FILE_SENDER_FIELDS):
         return None
-    return {key: value[key] for key in FILE_AUTHOR_FIELDS}
+    return {key: value[key] for key in FILE_SENDER_FIELDS}
 
 
-def verified_file_author(transfer: Any) -> Optional[Dict[str, Any]]:
-    """The signed `file_author` of a received group file, or None.
+def verified_file_sender(transfer: Any) -> Optional[Dict[str, Any]]:
+    """The signed `file_sender` of a received group file, or None.
 
-    Only beside a verified description of the same file. Otherwise the file is
+    Only beside a verified description of the same file, and with the words the
+    sender signed. An agent's file carries no image or voice metadata, whose own
+    words the signature would not cover. Otherwise the file is
     shown under the node it came from, as before the field, until the author's
     own signed record arrives.
     """
-    from ..signing import FILE_VERIFIED, file_author_verdict
+    from ..signing import FILE_VERIFIED, file_sender_verdict
 
-    signed = getattr(transfer, "file_author", None)
+    signed = getattr(transfer, "file_sender", None)
     if not signed or not transfer.group_id or transfer.file_verdict != FILE_VERIFIED:
         return None
-    verdict = file_author_verdict(signed, transfer.group_id, transfer.file_description)
+    if transfer.image_metadata or transfer.voice_metadata:
+        return None
+    verdict = file_sender_verdict(signed, transfer.group_id, transfer.file_description, transfer.text)
     if verdict == FILE_VERIFIED:
         return signed
     logger.warning("The agent named on %s is not taken (%s); it shows under its node",
@@ -695,9 +699,9 @@ class FileTransfer:
     # None when the offer carried none, a legacy offer).
     file_description: Optional[Dict[str, Any]] = None
     file_verdict: Optional[str] = None
-    # The agent a group file is from, signed by its node (`wire_file_author`, DPTP
-    # 1.28). On a download as the offer brought it: read it by `verified_file_author`.
-    file_author: Optional[Dict[str, Any]] = None
+    # The agent a group file is from, signed by its node (`wire_file_sender`, DPTP
+    # 1.28). On a download as the offer brought it: read it by `verified_file_sender`.
+    file_sender: Optional[Dict[str, Any]] = None
 
     # Whether the file stays on disk. A download decides it at the first chunk
     # (a screenshot with save_screenshots_to_disk off is verified chunk by chunk
@@ -1293,7 +1297,7 @@ class FileTransferManager:
         attachment_count: Optional[int] = None,
         attachment_list: Optional[List[Dict[str, Any]]] = None,
         reply_to_message_id: Optional[str] = None,
-        file_author: Optional[Dict[str, Any]] = None,
+        file_sender: Optional[Dict[str, Any]] = None,
     ) -> str:
         """
         Initiate file transfer to peer.
@@ -1351,7 +1355,7 @@ class FileTransferManager:
                 only with `bundle_message_id`.
             reply_to_message_id: The record the file's message answers, if any; on each
                 file of the message, and passed on by a relay as it came.
-            file_author: The agent a group file is from (`signing.sign_file_author`);
+            file_sender: The agent a group file is from (`signing.sign_file_sender`);
                 a relay passes the one it received. It leaves only beside the
                 description it was made for.
 
@@ -1477,7 +1481,7 @@ class FileTransferManager:
             reply_to_message_id=clean_reply_to(reply_to_message_id),
             request_id=request_id or None,
             file_description=description,
-            file_author=wire_file_author(file_author) if group_id and description else None,
+            file_sender=wire_file_sender(file_sender) if group_id and description else None,
             bundle_message_id=bundle_message_id,
             attachment_index=attachment_index,
             attachment_count=attachment_count,
@@ -1562,8 +1566,8 @@ class FileTransferManager:
             payload["file_description"] = description
             # Whose file it is when an agent posted it; an older receiver ignores
             # it and shows the file under the node
-            if transfer.file_author:
-                payload["file_author"] = transfer.file_author
+            if transfer.file_sender:
+                payload["file_sender"] = transfer.file_sender
 
         try:
             await self.p2p_manager.send_message_to_peer(node_id, {
@@ -3321,7 +3325,7 @@ class FileTransferManager:
                 # author's node when a relay handed the file over.
                 credited_node_id = node_id
                 agent_fields: Dict[str, Any] = {}
-                agent = verified_file_author(transfer)
+                agent = verified_file_sender(transfer)
                 if agent is not None:
                     credited_node_id = agent["sender_node_id"]
                     sender_name = agent["sender_name"]
@@ -3587,9 +3591,10 @@ class FileTransferManager:
                 received.file_verdict == FILE_VERIFIED
                 or self.file_description_verdict_now(received.node_id, received) == FILE_VERIFIED):
             description = received.file_description
+            received.file_verdict = FILE_VERIFIED
         try:
             # Passed on only where it holds here, as the description is.
-            file_author = verified_file_author(received) if description else None
+            file_sender = verified_file_sender(received) if description else None
             await self.send_file(
                 node_id=member_id,
                 file_path=file_path,
@@ -3603,7 +3608,7 @@ class FileTransferManager:
                 reply_to_message_id=received.reply_to_message_id,
                 filename=received.filename,  # the copy here may be under `_N`
                 file_description=description,
-                **({"file_author": file_author} if file_author else {}),
+                **({"file_sender": file_sender} if file_sender else {}),
                 bundle_message_id=received.bundle_message_id,
                 attachment_index=received.attachment_index,
                 attachment_count=received.attachment_count,

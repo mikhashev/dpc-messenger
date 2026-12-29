@@ -52,8 +52,9 @@ async def test_a_status_asked_before_the_check_ended_is_answered(home):
 
 def _card(folder, commit_id, parent=""):
     folder.mkdir(parents=True, exist_ok=True)
+    named = "" if commit_id == "commit-none" else f"commit_id: {commit_id}\n"
     (folder / f"trees_{commit_id}.md").write_text(
-        f"---\ncommit_id: {commit_id}\nparent_commit: {parent}\n---\n\nwords\n", encoding="utf-8")
+        f"---\n{named}parent_commit: {parent}\n---\n\nwords\n", encoding="utf-8")
 
 
 FIRST, SECOND, THIRD, GONE = (f"commit-{c * 16}" for c in "123a")
@@ -68,6 +69,7 @@ FIRST, SECOND, THIRD, GONE = (f"commit-{c * 16}" for c in "123a")
     ([(FIRST, ""), (THIRD, SECOND)], [FIRST, SECOND, THIRD], [THIRD]),
     # with no history there is nothing to call the beginning
     ([(FIRST, GONE)], [], [FIRST]),
+    ([("commit-none", GONE)], [], ["commit-none"]),  # a file that names no commit id
 ])
 async def test_only_what_stood_before_the_history_began_is_not_a_warning(home, caplog, cards, history, told):
     for commit_id, parent in cards:

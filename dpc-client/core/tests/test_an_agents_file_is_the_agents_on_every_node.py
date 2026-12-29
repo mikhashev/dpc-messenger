@@ -2,7 +2,7 @@
 
 The offer named only the node, so a member saw "Mike (ubuntu)" where the text beside the
 file said the agent's name (card A-FILE-AN-AGENT-SENDS-TO-A-GROUP-STANDS-UNDER-ITS-
-OWNERS-NAME-ON-OTHER-NODES). The offer carries `file_author` (DPTP 1.28), signed by the
+OWNERS-NAME-ON-OTHER-NODES). The offer carries `file_sender` (DPTP 1.28), signed by the
 agent's node and bound to that one file.
 
 Whole nodes over an in-process network (`_file_message_helpers.py`), real RSA keys.
@@ -90,7 +90,7 @@ async def test_a_persons_file_is_offered_and_shown_as_before(net, tmp_path):
     await post(a, "mine", agent=None)
     record, event = await arrived(net, b)
     assert who(record) == who(event) == (A, "Owner a", None, None)
-    assert all("file_author" not in p for p in net.sent(A, "FILE_OFFER"))
+    assert all("file_sender" not in p for p in net.sent(A, "FILE_OFFER"))
 
 
 @pytest.mark.asyncio
@@ -128,21 +128,51 @@ async def test_a_relay_passes_the_name_on_and_the_agents_node_is_credited(net, t
 @pytest.mark.asyncio
 async def test_a_relay_from_before_the_field_delivers_the_file_without_the_name(net, tmp_path):
     a, _b, c = chain(net, tmp_path)
-    net.change_offer[B] = lambda p: {k: v for k, v in p.items() if k != "file_author"}
+    net.change_offer[B] = lambda p: {k: v for k, v in p.items() if k != "file_sender"}
     await post(a)
     record, _ = await arrived(net, c)
     assert who(record) == (B, "Owner b", None, None)
     assert record["attachments"][0]["file_verdict"] == FILE_VERIFIED
 
 
+@pytest.mark.parametrize("words,change", [
+    ("mine", {"text": "other words"}), ("mine", {}), ("", {"text": "words from nowhere"}),
+    ("mine", {"text": "mine", "image_metadata": {"source": "clipboard", "text": "other words"}}),
+], ids=["changed", "removed", "added", "in image metadata"])
+@pytest.mark.asyncio
+async def test_words_a_relay_changed_do_not_stand_under_the_agent(net, tmp_path, words, change):
+    a, _b, c = chain(net, tmp_path)
+    net.change_offer[B] = lambda p: dict({k: v for k, v in p.items() if k != "text"}, **change)
+    await post(a, words)
+    record, event = await arrived(net, c)
+    assert who(record) == who(event) == (B, "Owner b", None, None)
+
+
+@pytest.mark.asyncio
+async def test_a_relay_that_gets_the_certificate_late_still_passes_the_name(
+        net, tmp_path, identities, monkeypatch):  # noqa: F811
+    identities.forget(A)
+    a, b, c = chain(net, tmp_path)
+    relay = b.manager._relay_group_file
+
+    async def certificate_comes_first(*args):
+        identities.know(A)
+        await relay(*args)
+
+    monkeypatch.setattr(b.manager, "_relay_group_file", certificate_comes_first)
+    await post(a, "words")
+    record, _ = await arrived(net, c)
+    assert who(record) == (A, AGENT, "agent", A)
+
+
 @pytest.mark.parametrize("change", [
-    {"sender_name": "Boss"}, {"sender_name": ""}, {"sender_name": 5}, {"agent_owner": B},
-    {"sender_node_id": B}, {"hash": "0" * 64}, {"file_author_signature": "bm90IGl0"},
-], ids=lambda c: "-".join(c) + "=" + str(list(c.values())[0])[:4])
+    {"sender_name": "Boss"}, {"sender_name": ""}, {"sender_name": 5}, {"sender_name": "\ud800"},
+    {"agent_owner": B}, {"sender_node_id": B}, {"hash": "0" * 64}, {"file_sender_signature": "bm90IGl0"},
+], ids=lambda c: "-".join(c) + "=" + ascii(list(c.values())[0])[:4])
 @pytest.mark.asyncio
 async def test_a_name_a_relay_changed_is_dropped_and_the_file_kept(net, tmp_path, change):
     a, _b, c = chain(net, tmp_path)
-    net.change_offer[B] = lambda p: dict(p, file_author=dict(p["file_author"], **change))
+    net.change_offer[B] = lambda p: dict(p, file_sender=dict(p["file_sender"], **change))
     await post(a)
     record, _ = await arrived(net, c)
     assert who(record) == (B, "Owner b", None, None)
@@ -153,7 +183,7 @@ async def test_a_name_a_relay_changed_is_dropped_and_the_file_kept(net, tmp_path
 @pytest.mark.asyncio
 async def test_a_field_of_another_shape_is_read_as_absent(net, tmp_path, value):
     a, b = member(net, tmp_path, "a", "b"), member(net, tmp_path, "b", "a")
-    net.change_offer[A] = lambda p: dict(p, file_author=value)
+    net.change_offer[A] = lambda p: dict(p, file_sender=value)
     await post(a)
     record, _ = await arrived(net, b)
     assert who(record) == (A, "Owner a", None, None)
@@ -175,29 +205,31 @@ def test_a_name_holds_only_for_its_own_file_message_and_group(identities):  # no
     identities.know(A)
     description, other = _signed(identities), _signed(identities, message_id="m-2")
     identities.signing_as = A
-    signed = signing.sign_file_author(description, conversation_id=GROUP, agent_name=AGENT)
+    signed = signing.sign_file_sender(description, conversation_id=GROUP, agent_name=AGENT, text="w")
 
-    assert tuple(signed) == signing.FILE_AUTHOR_FIELDS
-    assert signing.file_author_verdict(signed, GROUP, description) == FILE_VERIFIED
-    assert signing.file_author_verdict(signed, GROUP, other) == FILE_REJECTED
-    assert signing.file_author_verdict(signed, OTHER_GROUP, description) == FILE_REJECTED
-    assert signing.file_author_verdict(signed, GROUP, None) == FILE_REJECTED
-    newer = dict(signed, file_author_preimage_version="dptp-file-author-v2")
-    assert signing.file_author_verdict(newer, GROUP, description) == FILE_LEGACY
+    assert tuple(signed) == signing.FILE_SENDER_FIELDS
+    assert signing.file_sender_verdict(signed, GROUP, description, "w") == FILE_VERIFIED
+    assert signing.file_sender_verdict(signed, GROUP, other, "w") == FILE_REJECTED
+    assert signing.file_sender_verdict(signed, OTHER_GROUP, description, "w") == FILE_REJECTED
+    assert signing.file_sender_verdict(signed, GROUP, None, "w") == FILE_REJECTED
+    assert signing.file_sender_verdict(signed, GROUP, description, "other") == FILE_REJECTED
+    newer = dict(signed, file_sender_preimage_version="dptp-file-sender-v2")
+    assert signing.file_sender_verdict(newer, GROUP, description, "w") == FILE_LEGACY
 
 
 @pytest.mark.parametrize("name,named", [
-    ("", False), ("  ", False), (None, False), ("n" * 200, True), ("n" * 201, False), ("报告", True)])
+    ("", False), ("  ", False), (" Reviewer", False), ("Re\nviewer", False), ("Re\x00", False),
+    ("Re viewer", True), (None, False), ("n" * 200, True), ("n" * 201, False), ("报告", True)])
 def test_only_a_name_a_receiver_takes_is_signed(identities, name, named):  # noqa: F811
     description = _signed(identities)
     identities.signing_as = A
-    assert bool(signing.sign_file_author(description, conversation_id=GROUP, agent_name=name)) is named
+    assert bool(signing.sign_file_sender(description, conversation_id=GROUP, agent_name=name, text="")) is named
 
 
 def test_a_node_without_the_authors_key_names_nobody(identities):  # noqa: F811
     description = _signed(identities)
     for key in (None, B):
         identities.signing_as = key
-        assert signing.sign_file_author(description, conversation_id=GROUP, agent_name=AGENT) == {}
+        assert signing.sign_file_sender(description, conversation_id=GROUP, agent_name=AGENT, text="w") == {}
     identities.signing_as = A
-    assert signing.sign_file_author({}, conversation_id=GROUP, agent_name=AGENT) == {}
+    assert signing.sign_file_sender({}, conversation_id=GROUP, agent_name=AGENT, text="w") == {}

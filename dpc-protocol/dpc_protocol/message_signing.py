@@ -64,11 +64,11 @@ __all__ = [
     "HELLO_PREIMAGE_VERSION",
     "hello_preimage",
     "hello_content_hash",
-    "FILE_AUTHOR_PREIMAGE_VERSION",
+    "FILE_SENDER_PREIMAGE_VERSION",
     "FILE_PREIMAGE_VERSION",
     "file_preimage",
-    "file_author_content_hash",
-    "file_author_preimage",
+    "file_sender_content_hash",
+    "file_sender_preimage",
     "file_content_hash",
     "VISION_PREIMAGE_VERSION",
     "vision_preimage",
@@ -422,10 +422,10 @@ def file_content_hash(**fields: Any) -> str:
 
 # --- The agent a group file is from -------------------------------------------
 
-FILE_AUTHOR_PREIMAGE_VERSION = "dptp-file-author-v1"
+FILE_SENDER_PREIMAGE_VERSION = "dptp-file-sender-v1"
 
 
-def file_author_preimage(
+def file_sender_preimage(
     *,
     conversation_id: Optional[str],
     message_id: Optional[str],
@@ -434,17 +434,19 @@ def file_author_preimage(
     sender_name: Optional[str],
     sender_type: Optional[str],
     agent_owner: Optional[str],
+    text: Optional[str],
 ) -> bytes:
     """The exact bytes covered by the signature that names the agent a file is from.
 
-    The last three fields are the ones a group text carries. They are bound to
-    the one file and message, so a relay can neither rename the agent nor move
-    its name onto another file. A signature of its own beside the file
+    `sender_name`, `sender_type` and `agent_owner` are the fields a group text
+    carries; `text` is the words sent with the file. They are bound to the one
+    file and message, so a relay can neither rename the agent, nor move its name
+    onto another file, nor put other words under it. A signature of its own beside the file
     description, not a new version of that: a node that knows only
     ``dptp-file-v1`` would take the whole file as unsigned.
     """
     fields = [
-        FILE_AUTHOR_PREIMAGE_VERSION,
+        FILE_SENDER_PREIMAGE_VERSION,
         conversation_id or "",
         message_id or "",
         sender_node_id or "",
@@ -452,13 +454,14 @@ def file_author_preimage(
         sender_name or "",
         sender_type or "",
         agent_owner or "",
+        text or "",
     ]
     return _length_prefixed(fields)
 
 
-def file_author_content_hash(**fields: Any) -> str:
-    """SHA256 of the canonical file-author preimage, hex — the value that gets signed."""
-    return hashlib.sha256(file_author_preimage(**fields)).hexdigest()
+def file_sender_content_hash(**fields: Any) -> str:
+    """SHA256 of the canonical file-sender preimage, hex — the value that gets signed."""
+    return hashlib.sha256(file_sender_preimage(**fields)).hexdigest()
 
 
 # --- The author-signed image description for agents (VL) ----------------------

@@ -20,6 +20,7 @@ vote is signed rarely enough that reading the file costs nothing.
 """
 
 import logging
+import unicodedata
 from pathlib import Path
 from typing import Optional
 
@@ -304,27 +305,30 @@ def sign_file_description(
 
 # --- The agent a group file is from (DPTP 1.28, specs/dptp_v1.md §4.5) ---------
 
-# Every key of `file_author`, in the order the author's node writes them. It rides
+# Every key of `file_sender`, in the order the author's node writes them. It rides
 # the offer of a group file an agent posted, beside `file_description`.
-FILE_AUTHOR_FIELDS = (
-    "file_author_preimage_version", "message_id", "sender_node_id", "hash",
-    "sender_name", "sender_type", "agent_owner", "file_author_signature",
+FILE_SENDER_FIELDS = (
+    "file_sender_preimage_version", "message_id", "sender_node_id", "hash",
+    "sender_name", "sender_type", "agent_owner", "file_sender_signature",
 )
-MAX_FILE_AUTHOR_NAME_CHARS = 200
+MAX_FILE_SENDER_NAME_CHARS = 200
 
 
 def _is_agent_name(value) -> bool:
-    return isinstance(value, str) and bool(value.strip()) and len(value) <= MAX_FILE_AUTHOR_NAME_CHARS
+    return (isinstance(value, str) and 0 < len(value) <= MAX_FILE_SENDER_NAME_CHARS
+            and value == value.strip() and not any(unicodedata.category(c) == "Cc" for c in value))
 
 
-def sign_file_author(description: Optional[dict], *, conversation_id: str, agent_name: str) -> dict:
-    """The signed `file_author` for a file this node's agent posts, or {}.
+def sign_file_sender(description: Optional[dict], *, conversation_id: str, agent_name: str,
+                     text: Optional[str]) -> dict:
+    """The signed `file_sender` for a file this node's agent posts, or {}.
 
     Made from the file's own signed description, whose message, author and hash
-    it names. {} without one, without a key, or with a name a receiver would
-    not take: the file then shows under the node, as one from an older node does.
+    it names, and the words sent with it, `text`. {} without one, without a key,
+    or with a name a receiver would not take: the file then shows under the node,
+    as one from an older node does.
     """
-    from dpc_protocol.message_signing import FILE_AUTHOR_PREIMAGE_VERSION, file_author_content_hash
+    from dpc_protocol.message_signing import FILE_SENDER_PREIMAGE_VERSION, file_sender_content_hash
 
     if not description or not _is_agent_name(agent_name):
         return {}
@@ -341,28 +345,30 @@ def sign_file_author(description: Optional[dict], *, conversation_id: str, agent
     }
     try:
         signature = signer.sign_commit(
-            file_author_content_hash(conversation_id=conversation_id, **fields))
+            file_sender_content_hash(conversation_id=conversation_id, text=text, **fields))
     except Exception as e:  # noqa: BLE001
         logger.warning("Could not sign the agent's name on %s: %s", description.get("filename"), e)
         return {}
-    return {"file_author_preimage_version": FILE_AUTHOR_PREIMAGE_VERSION, **fields,
-            "file_author_signature": signature}
+    return {"file_sender_preimage_version": FILE_SENDER_PREIMAGE_VERSION, **fields,
+            "file_sender_signature": signature}
 
 
-def file_author_verdict(signed, conversation_id: Optional[str], description: Optional[dict]) -> str:
-    """FILE_VERIFIED / _UNVERIFIED / _LEGACY / _REJECTED for one `file_author`.
+def file_sender_verdict(signed, conversation_id: Optional[str], description: Optional[dict],
+                        text: Optional[str]) -> str:
+    """FILE_VERIFIED / _UNVERIFIED / _LEGACY / _REJECTED for one `file_sender`.
 
-    `description` is the file's own verified description: a `file_author` of
+    `description` is the file's own verified description: a `file_sender` of
     another file, message or author is rejected even when its signature is good.
-    An agent is its author's own: a node cannot name another node's agent.
+    `text` is the words the offer brought. An agent is its author's own: a node
+    cannot name another node's agent.
     """
     from dpc_protocol.commit_integrity import CommitSigner
-    from dpc_protocol.message_signing import FILE_AUTHOR_PREIMAGE_VERSION, file_author_content_hash
+    from dpc_protocol.message_signing import FILE_SENDER_PREIMAGE_VERSION, file_sender_content_hash
 
     if (not isinstance(signed, dict)
-            or signed.get("file_author_preimage_version") != FILE_AUTHOR_PREIMAGE_VERSION):
+            or signed.get("file_sender_preimage_version") != FILE_SENDER_PREIMAGE_VERSION):
         return FILE_LEGACY
-    signature = signed.get("file_author_signature")
+    signature = signed.get("file_sender_signature")
     if not (conversation_id and isinstance(description, dict)
             and all(signed.get(key) and signed.get(key) == description.get(key)
                     for key in ("message_id", "sender_node_id", "hash"))
@@ -372,12 +378,12 @@ def file_author_verdict(signed, conversation_id: Optional[str], description: Opt
             and isinstance(signature, str) and signature):
         return FILE_REJECTED
     author = signed["sender_node_id"]
-    content_hash = file_author_content_hash(conversation_id=conversation_id, **{
-        key: signed[key] for key in FILE_AUTHOR_FIELDS[1:-1]})
     try:
+        content_hash = file_sender_content_hash(conversation_id=conversation_id, text=text, **{
+            key: signed[key] for key in FILE_SENDER_FIELDS[1:-1]})
         result = CommitSigner.verify_signature(author, content_hash, signature)
-    except Exception as e:  # noqa: BLE001 - bad base64, unreadable certificate
-        logger.warning("File author check failed for %s: %s", author[:20], e)
+    except Exception as e:  # noqa: BLE001 - bad base64, unreadable certificate, half a surrogate pair
+        logger.warning("File sender check failed for %s: %s", author[:20], e)
         return FILE_REJECTED
     if result is True:
         return FILE_VERIFIED

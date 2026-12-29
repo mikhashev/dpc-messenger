@@ -115,7 +115,7 @@ from .conversation_monitor import live_history_boundary_in
 from .conversation_monitor import note_attachment_hash
 from .managers.chunk_window import description_chunk_size
 from .managers.file_transfer_manager import MAX_VL_DESCRIPTION_CHARS, MAX_VL_ERROR_CHARS, sanitize_peer_vl_error
-from .signing import sign_file_author, sign_file_description, sign_vision_description
+from .signing import sign_file_sender, sign_file_description, sign_vision_description
 from . import conversation_paths
 from . import ai_chats
 from .tool_detail import clip_tool_calls
@@ -2008,7 +2008,8 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                     reported = [w for w in result['warnings'] if w.get('type') == 'missing_parent']
                     # What stood before the first commit of the personal history is known to nothing here: no
                     # damage a person could act on. A file lost later is still named by the history.
-                    if reported and folder == knowledge_dir and result['commit_id'] == history_start:
+                    if (reported and history_start and folder == knowledge_dir
+                            and result['commit_id'] == history_start):
                         logger.info("Knowledge history begins with %s; the commit before it is not on this node",
                                     markdown_file.name)
                         reported = []
@@ -11027,9 +11028,9 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                             chunks_hash=fingerprint[2], filename=final_filename,
                             mime_type=mime_type) or None
                         if agent_name is not None and description:
-                            file_author = sign_file_author(
-                                description, conversation_id=group_id, agent_name=agent_name)
-                            named = {"file_author": file_author} if file_author else {}
+                            file_sender = sign_file_sender(
+                                description, conversation_id=group_id, agent_name=agent_name, text=caption)
+                            named = {"file_sender": file_sender} if file_sender else {}
                     attachment_offers.require_member(self, group_id, node_id)
                     tid = await self.file_transfer_manager.send_file(
                         node_id=node_id,

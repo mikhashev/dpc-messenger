@@ -41,7 +41,7 @@ Every term, alphabetically; a leading underscore or backtick is ignored for the 
 
 **E** — [edit zones](#edit-zones) · [effort channel](#effort-channel) · [endpoint_not_served](#endpoint_not_served) · [engine](#engine) · [engine backend](#engine-backend) · [engine_state](#engine_state) · [engine time / round trip](#engine-time--round-trip) · [engine_version](#engine_version) · [entry](#entry) · [Execute Agent](#execute-agent) · [exit reason](#exit-reason) · [explicit action (DDA)](#explicit-action-dda) · [extended sandbox path](#extended-sandbox-path) · [external agent](#external-agent) · [`extra_args`](#extra_args) · [extraction target](#extraction-target) · [extraction_not_running](#extraction_not_running)
 
-**F** — [feed](#feed) · [file_author](#file_author) · [FILE_OFFER `text`](#file_offer-text) · [FILE_REQUEST / FILE_REQUEST_DECLINED](#file_request--file_request_declined) · [firewall / privacy rules](#firewall--privacy-rules) · [free commit](#free-commit) · [free_nodes / free_groups](#free_nodes--free_groups)
+**F** — [feed](#feed) · [FILE_OFFER `text`](#file_offer-text) · [FILE_REQUEST / FILE_REQUEST_DECLINED](#file_request--file_request_declined) · [file_sender](#file_sender) · [firewall / privacy rules](#firewall--privacy-rules) · [free commit](#free-commit) · [free_nodes / free_groups](#free_nodes--free_groups)
 
 **G** — [gateway / IDE door](#gateway--ide-door) · [`generate_from_workflow`](#generate_from_workflow) · [generated block](#generated-block) · [group](#group) · [group `chat_context`](#group-chat_context) · [group knowledge](#group-knowledge) · [guest_conversation_cache](#guest_conversation_cache)
 
@@ -1213,10 +1213,10 @@ Every term, alphabetically; a leading underscore or backtick is ignored for the 
 - **Meaning:** Two keys in the answer of a group file send (`send_group_file`, `send_group_image`, `send_group_voice_message`), not wire. `not_offered` lists the connected members that were given no offer, each with a `reason` — `max_concurrent_transfers` for the cap, `send_error` with a `detail` for anything else; `upload_limit` is there when the cap was the cause: the `limit`, the `open_uploads` and the `sentence` a one-to-one send at the cap raises too. The screen shows a toast and a system line in the group chat. Mike's call, 2026-10-25.
 - **Defined in:** [GROUP_CHAT.md — File Transfer / Voice / Screenshots](GROUP_CHAT.md#file-transfer--voice--screenshots--voice-transcription), [`file_transfer_manager.py`](../dpc-client/core/dpc_client_core/managers/file_transfer_manager.py)
 
-### file_author
+### file_sender
 
 - **Met in:** wire, code
-- **Meaning:** The agent a group file is from: an optional object on FILE_OFFER (DPTP 1.28) with the `sender_name`, `sender_type` and `agent_owner` a group text carries, signed by the agent's node and bound to that one file. Without it, or when it does not verify, the file stands under the name of the node it came from. Never on a person's file. Proposed name, open to the owner of this vocabulary.
+- **Meaning:** The agent a group file is from: an optional object on FILE_OFFER (DPTP 1.28) with the `sender_name`, `sender_type` and `agent_owner` a group text carries, signed by the agent's node and bound to that one file and the words sent with it. The sender is who posted the file, not who made it. Without it, or when it does not verify, the file stands under the name of the node it came from. Never on a person's file. The name is Mike's proposal, 2026-12-29.
 - **Defined in:** [specs/dptp_v1.md §4.5](../specs/dptp_v1.md#45-the-agent-a-group-file-is-from-v128)
 
 ### saved_locally / offline_members

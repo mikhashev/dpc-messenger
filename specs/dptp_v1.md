@@ -1785,7 +1785,7 @@ Offers a file to the peer for transfer.
   still `unverified` is checked again when its author's certificate arrives: marked
   `verified`, or dropped when it does not hold. History sync exports a description only
   when it verifies on the exporting node. A receiver that predates the field ignores it.
-- `file_author` (object, optional, v1.28, group files, with `file_description`): the agent
+- `file_sender` (object, optional, v1.28, group files, with `file_description`): the agent
   the file is from, signed by the agent's node (§4.5). Absent on a person's file. The
   receiver's record and screen name the agent when it verifies; when it does not, the file
   is taken all the same and shown under the node it came from, as without the field. A
@@ -4602,37 +4602,40 @@ that is not the record's, or whose signature fails, is dropped.
 
 A group text says who wrote it by `sender_name`, `sender_type` and `agent_owner`. A file
 offer named only the node, so other members saw an agent's file, and the words sent with
-it, under the name of the node's owner. `file_author` on FILE_OFFER (§3.11) carries the
-same three fields, exactly these keys: `file_author_preimage_version`
-(`dptp-file-author-v1`), `message_id`, `sender_node_id`, `hash`, `sender_name`,
-`sender_type`, `agent_owner`, `file_author_signature`.
+it, under the name of the node's owner. `file_sender` on FILE_OFFER (§3.11) carries the
+same three fields, exactly these keys: `file_sender_preimage_version`
+(`dptp-file-sender-v1`), `message_id`, `sender_node_id`, `hash`, `sender_name`,
+`sender_type`, `agent_owner`, `file_sender_signature`.
 
-**Covered fields, in this order, in the §4.1 encoding:** the tag `dptp-file-author-v1`,
+**Covered fields, in this order, in the §4.1 encoding:** the tag `dptp-file-sender-v1`,
 `conversation_id` (the `group_id`, not in the object), `message_id`, `sender_node_id`,
-`hash`, `sender_name`, `sender_type`, `agent_owner`. The signature is made as in §4.4, by
-the key of `sender_node_id`.
+`hash`, `sender_name`, `sender_type`, `agent_owner`, and the words sent with the file (the
+offer's `text`, empty when there are none; not in the object). The signature is made as in
+§4.4, by the key of `sender_node_id`. `hash` is the file's, as described.
 
 **It verifies only when** the offer's `file_description` is `verified` and names the same
 `message_id`, `sender_node_id` and `hash`; `sender_type` is `agent`; `agent_owner` is
 `sender_node_id` (a node names only its own agents); `sender_name` is 1 to 200 characters
-and not blank; and the signature holds for the group. Anything else, an unknown version
-included, drops the name and keeps the file.
+with no space at either end and no control character; the offer carries no
+`image_metadata` or `voice_metadata`, whose words are not covered; and the signature holds
+for the group and the words. Anything else, an unknown version included, drops the name and
+keeps the file: words a relay changed never stand under the agent's name.
 
 **What it credits.** The receiver's own note of the file then carries the agent's name, and
 the agent's node even when a relay delivered the file: a signature stands behind it, unlike
 the bare `sender_node_id` of the offer. The note gives way to the author's signed record
 when that arrives (§3.18), as before.
 
-**Not covered:** the words in the offer's `text`, which are unsigned for a person's file
-too, until the author's signed record arrives.
+**A person's file** has no `file_sender`: the words sent with it stay unsigned until the
+author's signed record arrives, as before.
 
 **Why not a new version of §4.4.** A node that knows only `dptp-file-v1` would read the
 file as `legacy`: it would neither check the bytes against the author's hash nor pass the
 description on.
 
-**Implementation:** `dpc-protocol/dpc_protocol/message_signing.py` (`file_author_preimage`),
-`dpc_client_core/signing.py` (`sign_file_author`, `file_author_verdict`),
-`managers/file_transfer_manager.py` (`verified_file_author`)
+**Implementation:** `dpc-protocol/dpc_protocol/message_signing.py` (`file_sender_preimage`),
+`dpc_client_core/signing.py` (`sign_file_sender`, `file_sender_verdict`),
+`managers/file_transfer_manager.py` (`verified_file_sender`)
 
 ## 5. Connection Flow
 
@@ -4856,8 +4859,8 @@ DPTP is designed to be extensible. New commands can be added by:
 ## 9. Changelog
 
 ### v1.28 (December 2026)
-- **§3.11 FILE_OFFER `file_author`, §4.5** — the agent a group file is from, signed by its node
-  and bound to that file, so that every member sees the agent and not the node's owner.
+- **§3.11 FILE_OFFER `file_sender`, §4.5** — the agent a group file is from, signed by its node
+  and bound to that file and the words sent with it, so that every member sees the agent and not the node's owner.
   **Additive:** an older receiver ignores the field and shows the node; an older relay passes the
   file on without it.
 
