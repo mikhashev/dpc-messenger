@@ -54,6 +54,7 @@ def _owner_actor_for(service: Any) -> str:
     if isinstance(node_id, str) and node_id.strip():
         return node_id.strip()
     return "owner"
+from .ai_chat_turn import AiChatTurns
 from .author_kind import arrival_author_kind
 from .hub_client import HubClient
 from .p2p_manager import P2PManager, peer_proof
@@ -9156,10 +9157,11 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         The UI builds its chat list from this at start instead of from its own
         localStorage. A Telegram chat is listed because the bridge has a link
         for it — the state a reset of ~/.dpc clears — and its record adds only
-        the name.
+        the name. `answering` names the AI chats where a model is at work.
         """
         try:
             chats = ai_chats.list_ai_chats()
+            answering = self.ai_chat_turns.conversations()
             for telegram_chat_id, conversation_id in self._telegram_conversation_links().items():
                 if not ai_chats.is_telegram_chat_id(conversation_id):
                     continue  # `agent-…` links belong to an agent's own chat
@@ -9170,7 +9172,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                     "name": record.get("name"),
                     "telegram_chat_id": str(telegram_chat_id),
                 })
-            return {"status": "success", "chats": chats}
+            return {"status": "success", "chats": chats, "answering": answering}
         except Exception as e:
             logger.error("Error listing AI chats: %s", e, exc_info=True)
             return {"status": "error", "message": str(e), "chats": []}
@@ -12784,11 +12786,14 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                     for p in preps
                 ]
                 image_monitor = self._get_or_create_conversation_monitor(conversation_id)
-                response_metadata = await self.inference_orchestrator.execute_inference(
-                    prompt=query,
-                    images=infer_images,
-                    provider=provider_alias,
-                    compute_host=compute_host,
+                response_metadata = await self._in_an_ai_chat_turn(
+                    conversation_id, provider_alias, compute_host, True,
+                    lambda turn: self.inference_orchestrator.execute_inference(
+                        prompt=query,
+                        images=infer_images,
+                        provider=provider_alias,
+                        compute_host=compute_host,
+                    ),
                 )
                 self._record_ai_chat_image_exchange_many(
                     image_monitor, preps, query, response_metadata, reply_to_message_id,
@@ -12950,11 +12955,14 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                 image_monitor = self._get_or_create_conversation_monitor(conversation_id)
 
                 # Run vision query (Phase 2.3: Support remote vision via compute_host)
-                response_metadata = await self.inference_orchestrator.execute_inference(
-                    prompt=query,
-                    images=images,
-                    provider=provider_alias,  # Pass UI selection (or None for auto-selection)
-                    compute_host=compute_host  # Pass compute_host for remote vision
+                response_metadata = await self._in_an_ai_chat_turn(
+                    conversation_id, provider_alias, compute_host, True,
+                    lambda turn: self.inference_orchestrator.execute_inference(
+                        prompt=query,
+                        images=images,
+                        provider=provider_alias,  # Pass UI selection (or None for auto-selection)
+                        compute_host=compute_host,  # Pass compute_host for remote vision
+                    ),
                 )
 
                 # Into the chat's history, image included: until 2026-10-19 the
@@ -13102,6 +13110,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             monitor.add_message(
                 "assistant", response_metadata.get("response", ""),
                 sender_name=f"AI ({model})" if model else None,
+                turn_end=response_metadata.get("turn_end"), stop_notes=response_metadata.get("stop_notes"),
             )
             monitor.save_history()
         except Exception as e:  # noqa: BLE001 — the answer still reaches the UI
@@ -13144,6 +13153,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             monitor.add_message(
                 "assistant", response_metadata.get("response", ""),
                 sender_name=f"AI ({model})" if model else None,
+                turn_end=response_metadata.get("turn_end"), stop_notes=response_metadata.get("stop_notes"),
             )
             monitor.save_history()
         except Exception as e:  # noqa: BLE001 — the answer still reaches the UI
@@ -13189,7 +13199,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         """Delegated to P2PCoordinator."""
         return await self.p2p_coordinator.cancel_file_transfer(transfer_id, reason)
 
-    async def send_ai_query(self, prompt: str, compute_host: str = None, model: str = None, provider: str = None, conversation_id: str = None, agent_llm_provider: str = None, reasoning_effort: str = None):
+    async def send_ai_query(self, prompt: str, compute_host: str = None, model: str = None, provider: str = None, conversation_id: str = None, agent_llm_provider: str = None, reasoning_effort: str = None, on_chunk=None, on_reasoning=None):
         """
         Send an AI query, either to local LLM or to a remote peer for inference.
 
@@ -13204,6 +13214,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             agent_llm_provider: Optional underlying LLM provider for DPC Agent (Phase 3)
             reasoning_effort: Optional level from the shared scale (off/low/medium/high/max);
                 None leaves the provider alias's own configuration deciding
+            on_chunk, on_reasoning: Called with the parts of the answer and of the reasoning
 
         Returns:
             Dict with 'response', 'model', 'provider', and 'compute_host' keys
@@ -13220,7 +13231,40 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             conversation_id=conversation_id,
             agent_llm_provider=agent_llm_provider,  # Phase 3: per-agent provider selection
             reasoning_effort=reasoning_effort,
+            on_chunk=on_chunk,
+            on_reasoning=on_reasoning,
         )
+
+    @property
+    def ai_chat_turns(self) -> AiChatTurns:
+        """The model calls under way in this node's AI chats."""
+        turns = self.__dict__.get("_ai_chat_turns")
+        if turns is None:
+            turns = self._ai_chat_turns = AiChatTurns(
+                lambda event, payload: self.local_api.broadcast_event(event, payload))
+        return turns
+
+    async def _in_an_ai_chat_turn(
+        self, conversation_id: str, provider: Optional[str], compute_host: Optional[str], has_images: bool, call,
+    ) -> Dict[str, Any]:
+        """The result of `call(turn)`, which a person may stop (`interrupt_agent`)."""
+        alias = provider
+        if not compute_host:
+            try:
+                alias = self.llm_manager._alias_for_query(provider, has_images)
+            except (AttributeError, ValueError):
+                pass  # the call says it better
+        model = None if compute_host else getattr(
+            (getattr(self.llm_manager, "providers", None) or {}).get(alias), "model", None)
+        try:
+            return await self.ai_chat_turns.run(
+                conversation_id, call, model=model or alias or "unknown", provider=alias or "unknown",
+                compute_host=compute_host or "local",
+            )
+        finally:
+            # An answer in words says it is over itself, once it has reached the UI.
+            if has_images:
+                await self.ai_chat_turns.is_over(conversation_id)
 
     # --- Context Request Methods ---
 
@@ -14731,18 +14775,23 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
 
         try:
             # Use send_ai_query to support both local and remote inference
-            result = await self.send_ai_query(
-                prompt=final_prompt,
-                compute_host=compute_host,
-                model=model,
-                provider=provider,
-                conversation_id=conversation_id,
-                agent_llm_provider=agent_llm_provider,  # Phase 3: per-agent provider selection
-                # The header's Reasoning control on a chat that has no agent. It used
-                # to write to `updateAgentConfig("local_ai")`, which answers «Agent not
-                # found» inside an envelope that says OK — so the value was neither
-                # stored nor carried. It travels with the query instead.
-                reasoning_effort=reasoning_effort,
+            result = await self._in_an_ai_chat_turn(
+                conversation_id, provider, compute_host, False,
+                lambda turn: self.send_ai_query(
+                    prompt=final_prompt,
+                    compute_host=compute_host,
+                    model=model,
+                    provider=provider,
+                    conversation_id=conversation_id,
+                    agent_llm_provider=agent_llm_provider,  # Phase 3: per-agent provider selection
+                    on_chunk=turn.on_chunk,
+                    on_reasoning=turn.on_reasoning,
+                    # The header's Reasoning control on a chat that has no agent. It used
+                    # to write to `updateAgentConfig("local_ai")`, which answers «Agent not
+                    # found» inside an envelope that says OK — so the value was neither
+                    # stored nor carried. It travels with the query instead.
+                    reasoning_effort=reasoning_effort,
+                ),
             )
             # result is a dict with 'response', 'model', 'provider', 'compute_host'
             # and potentially 'tokens_used', 'model_max_tokens' for local inference
@@ -14756,6 +14805,8 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                 "thinking": result.get("thinking"),
                 "thinking_tokens": result.get("thinking_tokens"),
                 "thinking_source": result.get("thinking_source"),
+                # Of an answer a person stopped, as of an agent's
+                **{key: result[key] for key in ("turn_end", "stop_notes") if result.get(key)},
             }
 
             # Phase 7: Add AI response to conversation history. The thinking and
@@ -14765,6 +14816,8 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                 'assistant', result["response"],
                 thinking=result.get("thinking"),
                 sender_name=f"AI ({result['model']})" if result.get("model") else None,
+                turn_end=result.get("turn_end"),
+                stop_notes=result.get("stop_notes"),
             )
             try:
                 history = (
@@ -14864,6 +14917,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             status=status,
             payload=response_payload
         )
+        await self.ai_chat_turns.is_over(conversation_id)
 
     def _compute_context_hash(self) -> str:
         """Compute SHA256 hash of personal.json + device_context.json for change detection
@@ -15424,13 +15478,21 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             agent_id = self._get_default_agent_id()
         return await self.agent_service.cancel_agent_task(agent_id, task_id)
 
+    def _own_name(self) -> str:
+        """The name of this node's person, or '' where it is not known."""
+        try:
+            return (self.p2p_manager.get_display_name() if self.p2p_manager else "") or ""
+        except Exception:
+            return ""
+
     async def interrupt_agent(self, agent_id: str = "", conversation_id: str = "", force: bool = False) -> Dict[str, Any]:
         """Stop an active agent loop gracefully (L1 Interrupt API).
 
         Works for both 1:1 (conversation_id=agent_xxx) and group chats
         (conversation_id=group-xxx) by routing via explicit agent_id.
         `force` (the Kill button, a second press) also cancels the model call
-        in flight instead of waiting for it to return.
+        in flight instead of waiting for it to return. In an AI chat, which has no
+        agent, it ends the model's answer; what was written stays as the answer.
         """
         logger.info("interrupt_agent called: agent_id=%r, conversation_id=%r", agent_id, conversation_id)
         if not agent_id and conversation_id.startswith("agent_"):
@@ -15440,6 +15502,10 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         if not conversation_id:
             logger.warning("interrupt_agent: neither agent_id nor conversation_id provided")
             return {"status": "error", "message": "agent_id or conversation_id required"}
+        # An AI chat has no agent, only the model call of its question: a first press ends it.
+        if self.ai_chat_turns.stop(conversation_id, self._own_name()):
+            logger.info("interrupt_agent: the answer in %s is stopped", conversation_id)
+            return {"status": "stopped", "agent_id": "", "agent_ids": []}
         provider = self.llm_manager.providers.get("dpc_agent") if self.llm_manager else None
         if not provider or not hasattr(provider, "get_manager"):
             logger.warning("interrupt_agent: DpcAgentProvider not found")
@@ -15458,11 +15524,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                 targets = [aid for aid, m in managers.items()
                            if m.has_active_loop(conversation_id)]
             # The person who pressed it, as the panel's line names them ("Stop pressed by Mike").
-            who = ""
-            try:
-                who = (self.p2p_manager.get_display_name() if self.p2p_manager else "") or ""
-            except Exception:
-                who = ""
+            who = self._own_name()
             stopped = [aid for aid in targets
                        if managers[aid].interrupt(conversation_id, kill=bool(force), who=who)]
             if stopped and agent_id not in stopped:

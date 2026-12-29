@@ -881,7 +881,8 @@ class LLMManager:
             return None
 
     async def query(self, prompt: str, provider_alias: str | None = None, return_metadata: bool = False,
-                    images: Optional[List[Dict[str, Any]]] = None, **kwargs):
+                    images: Optional[List[Dict[str, Any]]] = None, on_chunk: Optional[Callable] = None,
+                    on_reasoning: Optional[Callable] = None, **kwargs):
         """
         Routes a query to the specified provider, or auto-selects based on query type.
 
@@ -898,6 +899,9 @@ class LLMManager:
                 - path: str (absolute path to image file)
                 - mime_type: str (e.g., "image/png")
                 - base64: str (optional, if already encoded)
+            on_chunk, on_reasoning: called with the parts of the answer and of the reasoning, as
+                `(text, conversation_id)`, where the provider streams a prompt. Any other
+                provider, and a query with images, answers whole and calls neither.
             **kwargs: Additional parameters passed to vision API (temperature, max_tokens, etc.)
 
         Returns:
@@ -919,7 +923,18 @@ class LLMManager:
             response = await provider.generate_with_vision(prompt, images, **kwargs)
         else:
             logger.info("Routing query to provider '%s' with model '%s'", alias_to_use, provider.model)
-            response = await provider.generate_response(prompt, **kwargs)
+            path, entry_point = entry_point_for(provider, tools=False, streaming=on_chunk is not None)
+            # An agent asked for a model of its own is not told of it on that road.
+            if path == "generate_response_stream" and not kwargs.get("agent_llm_provider") and (
+                kwargs.get("reasoning_effort") is None or accepts_reasoning_effort(entry_point)
+            ):
+                stream_kwargs = {
+                    **({"reasoning_effort": kwargs["reasoning_effort"]} if kwargs.get("reasoning_effort") else {}),
+                    **({"on_reasoning": on_reasoning} if on_reasoning and takes_on_reasoning(entry_point) else {}),
+                }
+                response = await entry_point(prompt, on_chunk, kwargs.get("conversation_id"), **stream_kwargs)
+            else:
+                response = await provider.generate_response(prompt, **kwargs)
 
         # Check if this is a thinking model and extract thinking content
         thinking_content = None

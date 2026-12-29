@@ -7,7 +7,7 @@ orchestration of contexts, conversation history, and token tracking.
 """
 
 import logging
-from typing import Dict, Any, Optional
+from typing import Any, Callable, Dict, Optional
 
 from .managers.llama_server_supervisor import card_held_for, runs_on_a_local_engine
 
@@ -38,6 +38,8 @@ class InferenceOrchestrator:
         conversation_id: Optional[str] = None,
         agent_llm_provider: Optional[str] = None,
         reasoning_effort: Optional[str] = None,
+        on_chunk: Optional[Callable] = None,
+        on_reasoning: Optional[Callable] = None,
     ) -> Dict[str, Any]:
         """
         Execute AI inference (local or remote).
@@ -50,6 +52,8 @@ class InferenceOrchestrator:
             images: Optional list of image dicts for vision queries (Phase 2: Remote Vision)
             conversation_id: Optional conversation ID for progress tracking (DPC Agent)
             agent_llm_provider: Optional underlying LLM provider for DPC Agent (Phase 3)
+            on_chunk, on_reasoning: Called with the parts of the answer and of the reasoning
+                as they are written, where the model that answers streams
 
         Returns:
             Dict with 'response', 'model', 'provider', 'compute_host' keys
@@ -68,7 +72,8 @@ class InferenceOrchestrator:
                 prompt=prompt,
                 model=model,
                 provider=provider,
-                images=images
+                images=images,
+                on_chunk=on_chunk,
             )
         else:
             return await self._execute_local_inference(
@@ -78,6 +83,8 @@ class InferenceOrchestrator:
                 conversation_id=conversation_id,
                 agent_llm_provider=agent_llm_provider,  # Phase 3: per-agent provider selection
                 reasoning_effort=reasoning_effort,
+                on_chunk=on_chunk,
+                on_reasoning=on_reasoning,
             )
 
     async def _execute_local_inference(
@@ -88,6 +95,8 @@ class InferenceOrchestrator:
         conversation_id: Optional[str] = None,
         agent_llm_provider: Optional[str] = None,
         reasoning_effort: Optional[str] = None,
+        on_chunk: Optional[Callable] = None,
+        on_reasoning: Optional[Callable] = None,
     ) -> Dict[str, Any]:
         """
         Execute local inference using llm_manager.
@@ -122,6 +131,7 @@ class InferenceOrchestrator:
                     # — so a chat without an agent can finally set a depth. Absent stays
                     # absent: None leaves the alias configuration deciding, as before.
                     reasoning_effort=reasoning_effort,
+                    **({"on_chunk": on_chunk, "on_reasoning": on_reasoning} if on_chunk else {}),
                 )
             result['compute_host'] = 'local'
             return result
@@ -147,7 +157,8 @@ class InferenceOrchestrator:
         prompt: str,
         model: Optional[str] = None,
         provider: Optional[str] = None,
-        images: Optional[list] = None
+        images: Optional[list] = None,
+        on_chunk: Optional[Callable] = None,
     ) -> Dict[str, Any]:
         """
         Execute remote inference on peer node.
@@ -167,12 +178,18 @@ class InferenceOrchestrator:
             RuntimeError: If remote inference fails
         """
         try:
+            # A host streams only a request that carries its turns; an older one reads the
+            # prompt and answers whole.
+            streaming = {
+                "messages": [{"role": "user", "content": prompt}], "on_chunk": on_chunk,
+            } if on_chunk and not images else {}
             result_data = await self.service._request_inference_from_peer(
                 peer_id=compute_host,
                 prompt=prompt,
                 model=model,
                 provider=provider,
-                images=images
+                images=images,
+                **streaming,
             )
 
             # result_data is a dict with response and token metadata

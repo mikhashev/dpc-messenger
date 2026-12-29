@@ -121,6 +121,8 @@ class _FakeService:
     execute_ai_query = CoreService.execute_ai_query
     send_ai_query = CoreService.send_ai_query
     _compute_peer_context_hash = CoreService._compute_peer_context_hash
+    ai_chat_turns = CoreService.ai_chat_turns
+    _in_an_ai_chat_turn = CoreService._in_an_ai_chat_turn
 
     def __init__(self, firewall, context, device_context):
         self.sent = []
