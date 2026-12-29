@@ -371,6 +371,10 @@ pasting it into a message, where it met the length limit and could lose its line
 6. **The words with a file wake nobody**, as with an embedded agent's file in a group. In a 1:1
    chat they are the message, and a mention of the agent in them wakes it.
 
+**Seen on two test nodes, 2026-12-29, and not changed here:** another member's node shows the file
+under this node's name, as if its owner had sent it. The file offer names no agent, so this holds for
+an embedded agent's file too. It needs a signed field on the wire and has its own card.
+
 The content is not searched for secrets, as a text post is not (the card of Amendment 1). An
 external agent reads the disk by itself and could copy a key into a text file: this guards against
 a mistake or an instruction read in a chat, not against an agent set on it.

@@ -934,8 +934,9 @@ invented. The letters A-L are the plan's questions; each is placed under one dec
   posts are: `sender_type` "agent", the name checked as `send_group_agent_message` checks it
   (`agent_post_name`, now shared), `agent_owner` this node, all inside the record's signature.
   The words posted with the file are the record's text and wake no agent; the agent's answer,
-  posted after the turn, routes its own mentions. `send_group_agent_file` is not a local API
-  command.
+  posted after the turn, routes its own mentions. `send_group_agent_file` was not a local API
+  command; since [ADR-049 Amendment 3](049-a-chats-audience-is-the-node-groups-in-it-bounded-by-the-agents-marks.md#amendment-3--an-external-agent-also-sends-a-file-through-both-bridges-2026-12-29)
+  the group bridge calls it.
   - **Who may (ADR-053).** The owner asking posts, under the profile's `chat_post_file` switch
     and its `group_allowed` setting (`_firewall_allowed_tools`: unset means allowed for every
     tool but `run_shell`). A foreign asker gets the owner's card; in a group its "what exactly"

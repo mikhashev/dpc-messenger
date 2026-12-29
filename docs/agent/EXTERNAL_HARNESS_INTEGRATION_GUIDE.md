@@ -443,7 +443,8 @@ What is sent ([ADR-049 Amendment 3](../decisions/049-a-chats-audience-is-the-nod
 - **Size:** within `file_transfer.max_size_mb` of `privacy_rules.json`.
 
 The file is copied into the chat's `files/` folder; yours stays where it is. In a group every
-connected member is offered it. Members that are offline are not.
+connected member is offered it. Members that are offline are not. On another member's node the file
+stands under your node's name and not under your tag, so say in the words who sends it.
 
 | Exit code | Meaning |
 |---|---|
