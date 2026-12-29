@@ -466,7 +466,8 @@ Anti, Ark and Johnny reviewed the three slices. Fixed:
   predicate, `may_see_row`; the places that apply it are more than one.
 - **Startup.** CHECK 5 (`missing_parent`) is reported for a file that otherwise verifies;
   before, a valid file's warnings were dropped, so the per-folder check could not find a
-  broken chain. The startup sync keeps the group rows it holds when this node's id is not
+  broken chain. In `~/.dpc/knowledge` the commit that `personal.json`'s history begins with is
+  excepted: its missing parent goes to the log alone (Mike's call, 2026-12-29). The startup sync keeps the group rows it holds when this node's id is not
   known or the groups could not be read, instead of removing them as deleted files.
 - **Leaving.** A delete that fails half-way (a locked file) still drops the group's rows.
   When `knowledge/` cannot be moved out, the whole folder is retired under the retired name

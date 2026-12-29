@@ -1966,6 +1966,8 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         knowledge_dir = crypto_home / "knowledge"
         warnings = []
         verified_count = 0
+        context = self.pcm_core.load_context()
+        history_start = context.commit_history[0].get('commit_id') if context.commit_history else None
 
         # CHECK 1: Verify existing markdown files: ~/.dpc/knowledge, then each group's
         # knowledge/ (ADR-056), each against its own folder so a parent is looked for
@@ -2004,6 +2006,12 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                     # A broken chain leaves the file valid (CHECK 5 is a warning), and
                     # the per-folder check exists to find exactly that (Anti's review).
                     reported = [w for w in result['warnings'] if w.get('type') == 'missing_parent']
+                    # What stood before the first commit of the personal history is known to nothing here: no
+                    # damage a person could act on. A file lost later is still named by the history.
+                    if reported and folder == knowledge_dir and result['commit_id'] == history_start:
+                        logger.info("Knowledge history begins with %s; the commit before it is not on this node",
+                                    markdown_file.name)
+                        reported = []
                 else:
                     reported = result['warnings']
                 folder_issues += len(reported)
@@ -2022,7 +2030,6 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                 sig_by_state[None], unsigned)
 
         # CHECK 2: Detect orphaned markdown references in personal.json
-        context = self.pcm_core.load_context()
         orphaned_count = 0
 
         for topic_name, topic in context.knowledge.items():

@@ -48,3 +48,43 @@ async def test_a_node_with_nothing_wrong_says_so_with_an_empty_list(home):
 @pytest.mark.asyncio
 async def test_a_status_asked_before_the_check_ended_is_answered(home):
     assert (await CoreService.get_status(_service({})))["integrity_warnings"] == []
+
+
+def _card(folder, commit_id, parent=""):
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / f"trees_{commit_id}.md").write_text(
+        f"---\ncommit_id: {commit_id}\nparent_commit: {parent}\n---\n\nwords\n", encoding="utf-8")
+
+
+FIRST, SECOND, THIRD, GONE = (f"commit-{c * 16}" for c in "123a")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cards, history, told", [
+    # nothing on this node knows of what stood before the first commit
+    ([(FIRST, GONE), (SECOND, FIRST)], [FIRST, SECOND], []),
+    # the file of the first commit was lost: the history still begins with it
+    ([(SECOND, FIRST), (THIRD, SECOND)], [FIRST, SECOND, THIRD], [SECOND]),
+    ([(FIRST, ""), (THIRD, SECOND)], [FIRST, SECOND, THIRD], [THIRD]),
+    # with no history there is nothing to call the beginning
+    ([(FIRST, GONE)], [], [FIRST]),
+])
+async def test_only_what_stood_before_the_history_began_is_not_a_warning(home, caplog, cards, history, told):
+    for commit_id, parent in cards:
+        _card(home / "knowledge", commit_id, parent)
+    service = _service({})
+    service.pcm_core.load_context().commit_history.extend({"commit_id": c} for c in history)
+    with caplog.at_level("INFO", logger="dpc_client_core.service"):
+        await CoreService._startup_integrity_check(service)
+    warnings = (await CoreService.get_status(service))["integrity_warnings"]
+    assert [(w["type"], w["file"]) for w in warnings] == [("missing_parent", f"trees_{c}.md") for c in told]
+    assert ("history begins with" in caplog.text) is (not told)
+
+
+@pytest.mark.asyncio
+async def test_a_group_that_never_got_the_commit_before_is_still_told_of(home):
+    _card(home / "conversations" / "group-0a52389f2bb6" / "knowledge", FIRST, GONE)
+    service = _service({})
+    service.pcm_core.load_context().commit_history.append({"commit_id": FIRST})
+    await CoreService._startup_integrity_check(service)
+    assert [w["type"] for w in (await CoreService.get_status(service))["integrity_warnings"]] == ["missing_parent"]
