@@ -263,17 +263,11 @@ class TelegramService:
 
         It is made here, not only named: two sends at once would be given one name.
         """
+        from .managers.file_transfer_manager import claim_free_name
         store = conversation_paths.resolve_store_dir(self.dpc_home_dir / "conversations", conversation_id)
         files_dir = store / "files"
         files_dir.mkdir(parents=True, exist_ok=True)
-        path, counter = files_dir / filename, 0
-        while True:
-            try:
-                path.touch(exist_ok=False)
-                return path
-            except FileExistsError:
-                counter += 1
-                path = files_dir / f"{Path(filename).stem}_{counter}{Path(filename).suffix}"
+        return claim_free_name(files_dir, filename)
 
     @staticmethod
     def _drop(path: Optional[Path]) -> None:
@@ -493,7 +487,15 @@ class TelegramService:
 
     def _remove_saved_link(self, telegram_chat_id: str) -> None:
         """Take a chat's link out of config.ini, where no bridge holds the links."""
-        links = json.loads(self.settings.get("telegram", "conversation_links", "{}") or "{}")
+        try:
+            links = json.loads(self.settings.get("telegram", "conversation_links", "{}") or "{}")
+        except ValueError:
+            links = None
+        if not isinstance(links, dict):
+            # The bridge reads no link out of it either; what a person wrote there is left for them.
+            logger.warning("[telegram] conversation_links in config.ini cannot be read: no link of %s taken out",
+                           telegram_chat_id)
+            return
         if links.pop(telegram_chat_id, None) is None:
             return
         self.settings.remove_telegram_last_update_id(telegram_chat_id)

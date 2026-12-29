@@ -61,8 +61,8 @@ SECRET_VALUE_RES: Tuple[re.Pattern[str], ...] = (
     re.compile(r"(?P<p>github_pat_)(?<![A-Za-z0-9]github_pat_)[A-Za-z0-9_]{30,}"),
     re.compile(r"(?P<p>gsk_)(?<![A-Za-z0-9]gsk_)[A-Za-z0-9]{30,}"),  # Groq
     # Telegram bot token: the bot's id stays, the part after the colon goes.
-    # No boundary before the id, an API URL has /bot<token>.
-    re.compile(r"(?P<p>:)(?<=\d{6}:)[A-Za-z0-9_\-]{30,}(?![A-Za-z0-9_\-])"),
+    # No boundary before the id, an API URL has /bot<token>, and may write the colon as %3A.
+    re.compile(r"(?P<p>:|%3[Aa])(?:(?<=\d{6}:)|(?<=\d{6}%3[Aa]))[A-Za-z0-9_\-]{30,}(?![A-Za-z0-9_\-])"),
     re.compile(r"(?P<p>)eyJ[A-Za-z0-9_\-]{8,}\.eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}"),  # JWT (Hub)
     # Discord bot token: base64(bot_id).timestamp.hmac
     re.compile(r"(?P<p>)(?<![A-Za-z0-9_\-])[MNO][A-Za-z0-9_\-]{23,28}\.[A-Za-z0-9_\-]{6}\.[A-Za-z0-9_\-]{27,}(?![A-Za-z0-9_\-])"),

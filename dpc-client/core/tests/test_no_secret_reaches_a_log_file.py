@@ -312,3 +312,14 @@ def test_every_shape_is_recognised_in_free_text():
     redacted = _redact_secrets_in_text(text)
     for secret in SHAPES:
         assert secret not in redacted
+
+
+@pytest.mark.parametrize("colon", [":", "%3A", "%3a"])
+def test_a_telegram_token_in_an_address_is_taken_out_however_the_colon_is_written(colon):
+    from dpc_client_core.secret_redaction import redact_secrets_in_text
+    secret = "AAE" + "x1Y_" * 8
+    line = f"POST https://api.telegram.org/bot123456789{colon}{secret}/sendMessage"
+    assert redact_secrets_in_text(line) == f"POST https://api.telegram.org/bot123456789{colon}<redacted>/sendMessage"
+    # neither a short id before it nor a short word after it makes a token
+    for other in (f"/x12345{colon}{secret}", f"/bot123456789{colon}getMe"):
+        assert redact_secrets_in_text(other) == other

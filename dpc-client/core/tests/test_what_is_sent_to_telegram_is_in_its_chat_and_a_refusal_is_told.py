@@ -374,6 +374,19 @@ async def test_a_chat_is_deleted_with_telegram_off_and_leaves_the_saved_links(no
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("raw", ["{broken", "[]", "null"])
+async def test_a_chat_is_deleted_where_the_saved_links_cannot_be_read(node, raw):
+    ai_chats.write_record(CHAT, {"name": "Telegram (Bob)", "provider": "telegram"})
+    saved = []
+    node.service.telegram_bridge = node.service.telegram_manager = None
+    node.service.settings = SimpleNamespace(
+        get=lambda _section, key, _fallback=None: raw if key == "conversation_links" else _fallback,
+        set=lambda *args: saved.append(args), remove_telegram_last_update_id=saved.append)
+    assert (await node.service.delete_telegram_conversation_link(CHAT))["status"] == "success"
+    assert ai_chats.read_record(CHAT) is None and saved == []
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("conversation_id", ["telegram-../../x", PEER, "telegram-"])
 async def test_only_a_telegram_chat_is_deleted_this_way(node, conversation_id):
     answer = await node.service.delete_telegram_conversation_link(conversation_id)

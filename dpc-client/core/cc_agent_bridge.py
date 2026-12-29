@@ -395,8 +395,8 @@ async def send_response(text: str, conversation_id: str = None, name: str = None
                 print(f"[ERROR] {e}")
                 return {"status": "error", "message": str(e)}
 
+            asked = True  # before the send: a line that breaks in it may have carried the command
             await ws.send(json.dumps(command))
-            asked = True
             # Wait for response (with timeout)
             try:
                 result = await asyncio.wait_for(_reply_to(ws, command["id"]),
@@ -415,7 +415,7 @@ async def send_response(text: str, conversation_id: str = None, name: str = None
         print("[ERROR] Cannot connect to backend (ws://127.0.0.1:9999). Is it running?")
         return {"status": "error", "message": "connection refused"}
     except Exception as e:
-        if asked and attachment:  # the connection broke after the command went out
+        if asked:  # the connection broke after the command went out
             print(f"[UNKNOWN] {what}: no answer from the backend ({e}). Read the chat before "
                   f"sending it again")
             return {"status": "sent", "message": str(e)}

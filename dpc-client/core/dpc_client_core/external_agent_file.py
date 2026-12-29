@@ -73,6 +73,8 @@ def check_external_agent_file(
     try:
         # A link is judged by the file behind it, and sent under that file's name.
         path = Path(file_path).resolve(strict=True)
+        if str(path).replace("\\", "/").startswith("//"):
+            return f"a link to a network or device path is not sent from; copy the file to a local folder: {file_path}"
         if not path.is_file():
             return f"not a file: {file_path}"
         if os.name == "nt" and ":" in path.name:

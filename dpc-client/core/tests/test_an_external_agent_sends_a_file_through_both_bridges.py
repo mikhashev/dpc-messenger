@@ -146,6 +146,21 @@ def test_a_path_on_the_network_or_of_a_device_is_not_even_looked_at(home, monkey
     assert "network or device" in eaf.check_external_agent_file(path, 100)
 
 
+@pytest.mark.parametrize("behind", ["//host.invalid/share/fix.patch", r"\\host.invalid\share\fix.patch"])
+def test_a_link_to_the_network_is_not_sent_from(home, tmp_path, monkeypatch, behind):
+    link = _file(tmp_path / "work", "fix.patch", PATCH)
+
+    class Behind(type(link)):
+        def __str__(self):
+            return behind
+
+        def is_file(self):
+            raise AssertionError("looked at the host again")
+
+    monkeypatch.setattr(Path, "resolve", lambda self, strict=False: Behind(link))
+    assert "network or device" in eaf.check_external_agent_file(str(link), 100)
+
+
 @pytest.mark.skipif(os.name != "nt", reason="a stream inside a file is an NTFS thing")
 def test_a_stream_inside_a_file_is_not_a_file(home, tmp_path):
     tool = _file(tmp_path / "work", "tool.exe", b"MZ")
@@ -503,6 +518,33 @@ def test_a_line_broken_by_the_system_after_the_file_went_out_is_unknown(
     path = str(_file(tmp_path / "work", "fix.patch", PATCH))
     assert _run(bridge, monkeypatch, *args, "--send-attachment", path) == 3
     assert "UNKNOWN" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("bridge,args", [(group_bridge, GROUP_ARGS), (agent_bridge, CHAT_ARGS)])
+def test_a_line_that_breaks_while_the_file_goes_out_is_unknown(backend, tmp_path, monkeypatch, capsys, bridge, args):
+    monkeypatch.setattr(_WS, "send", _break_after(_WS.send, 2))
+    path = str(_file(tmp_path / "work", "fix.patch", PATCH))
+    assert _run(bridge, monkeypatch, *args, "--send-attachment", path) == 3
+    assert "UNKNOWN" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("frames, status, told", [
+    (1, "error", "[ERROR]"),   # it broke at the sign-in: nothing was sent
+    (2, "sent", "[UNKNOWN]"),
+])
+def test_a_text_whose_line_broke_may_be_posted_only_once_it_went_out(
+        backend, monkeypatch, capsys, frames, status, told):
+    monkeypatch.setattr(_WS, "send", _break_after(_WS.send, frames))
+    assert agent_bridge.send_response_sync("hi", "agent_001")["status"] == status
+    assert told in capsys.readouterr().out
+
+
+def _break_after(send, frames):
+    async def broken(self, raw):
+        await send(self, raw)
+        if len(self.sent) == frames:
+            raise ConnectionResetError("reset")
+    return broken
 
 
 def _reset_when_asked(recv):
