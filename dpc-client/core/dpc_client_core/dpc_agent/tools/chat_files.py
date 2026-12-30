@@ -117,9 +117,9 @@ _SNIFF_BYTES = 64 * 1024
 # How much of a file is read at a time when it is hashed.
 _HASH_CHUNK = 1024 * 1024
 # What the owner's card for a foreign request to post into a group showed (Zcode #176): the
-# file's name, size and SHA-256. Set by the approval check and read by the call it approved,
-# in the same context (ToolRegistry.execute runs both); the call posts only that file.
-_CARD_BINDING: contextvars.ContextVar[Optional[Dict[str, Any]]] = contextvars.ContextVar(
+# name, size and SHA-256 of each file. Set by the approval check and read by the call it
+# approved, in the same context (ToolRegistry.execute runs both); the call posts only those.
+_CARD_BINDING: contextvars.ContextVar[Optional[List[Dict[str, Any]]]] = contextvars.ContextVar(
     "chat_post_file_card_binding", default=None)
 # First bytes of programs, for the message and the text check (the allow-list is what refuses).
 _PROGRAM_MAGIC = (b"MZ", b"\x7fELF", b"\xfe\xed\xfa\xce", b"\xfe\xed\xfa\xcf", b"\xce\xfa\xed\xfe",
@@ -567,19 +567,27 @@ class _GroupSendUnavailable(Exception):
     """No service loop to send the group file on (a test, a probe)."""
 
 
-def _send_into_group(ctx: ToolContext, file_path: Path, text: str,
-                     music: Optional[Dict[str, Any]], sha256: str, size: int) -> Dict[str, Any]:
-    """`send_group_agent_file` on the service loop, held to the checked copy's hash and size;
-    raises _GroupSendUnavailable or TimeoutError."""
+def _send_into_group(ctx: ToolContext, files: List[Tuple[Path, str, int]], text: str,
+                     music: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """`send_group_agent_file`, or `send_group_agent_attachments` for several files, on the
+    service loop, held to each checked copy's hash and size; raises _GroupSendUnavailable or
+    TimeoutError."""
     service = getattr(ctx, "dpc_service", None)
     loop = getattr(ctx, "agent_event_loop", None)
-    send = getattr(service, "send_group_agent_file", None) if service is not None else None
+    several = len(files) > 1
+    send = getattr(service, "send_group_agent_attachments" if several else "send_group_agent_file",
+                   None) if service is not None else None
     if send is None or loop is None or loop.is_closed():
         raise _GroupSendUnavailable("the group file send is not available in this context")
+    if several:
+        what = {"attachments": [{"kind": "file", "file_path": str(path), "sha256": sha256,
+                                 "size_bytes": size} for path, sha256, size in files]}
+    else:
+        [(path, sha256, size)] = files
+        what = {"file_path": str(path), "music": dict(music) if music else None,
+                "expected_sha256": sha256, "expected_size": size}
     future = asyncio.run_coroutine_threadsafe(send(
-        group_id=ctx.conversation_id, agent_name=ctx.agent_root.name, file_path=str(file_path),
-        text=text, music=dict(music) if music else None, expected_sha256=sha256,
-        expected_size=size), loop)
+        group_id=ctx.conversation_id, agent_name=ctx.agent_root.name, text=text, **what), loop)
     try:
         return future.result(timeout=GROUP_SEND_TIMEOUT_SEC)
     except BaseException:
@@ -587,117 +595,142 @@ def _send_into_group(ctx: ToolContext, file_path: Path, text: str,
         raise
 
 
-def _post_into_group(ctx: ToolContext, source: Path, caption: Optional[str],
+def _group_source_refusal(ctx: ToolContext, source: Path) -> Optional[str]:
+    """Why `source` is not a file the group may be sent, read before anything is copied."""
+    if not source.is_file():
+        return f"'{source}' is not a file."
+    return content_refusal(source) or _group_size_refusal(ctx, source.stat().st_size)
+
+
+def _post_into_group(ctx: ToolContext, source: Union[Path, List[Path]], caption: Optional[str],
                      music: Optional[Dict[str, Any]]) -> str:
     """Post `source`, already resolved and admitted, into the group this turn is in (D50 G):
     the allow-list, the group size cap and the per-turn count, then the checked temporary
-    copy goes through the person's group file path, authored by this agent."""
-    if not source.is_file():
-        return _refusal(f"'{source}' is not a file.")
-    bad = content_refusal(source)
-    if bad:
-        return _refusal(bad)
-    too_large = _group_size_refusal(ctx, source.stat().st_size)
-    if too_large:
-        return _refusal(too_large)
+    copy goes through the person's group file path, authored by this agent. A list of files
+    goes as one message, or not at all."""
+    sources = list(source) if isinstance(source, (list, tuple)) else [source]
+    several = len(sources) > 1
+
+    def about(one: Path, text: str) -> str:
+        return _refusal(f"{one.name}: {text}" if several else text)
+
+    for one in sources:
+        bad = _group_source_refusal(ctx, one)
+        if bad:
+            return about(one, bad)
     # The card this call was approved on, read once (a later call of the turn has its own).
     card = _CARD_BINDING.get()
     _CARD_BINDING.set(None)
-    # The slot is held from here while the file is checked and sent; it is named by the
+    # The slots are held from here while the files are checked and sent; each is named by the
     # content's hash once that is known (Zcode #176: not by the path).
-    slot = [f"pending:{uuid.uuid4().hex}"]
+    slots = [f"pending:{uuid.uuid4().hex}" for _ in sources]
     with _post_lock:
         posted = ctx.posted_group_files
-        if len(posted) >= MAX_FILES_PER_TURN:
+        if len(posted) + len(slots) > MAX_FILES_PER_TURN:
+            if several:
+                return _refusal(f"this turn already posted {len(posted)} files and this call names "
+                                f"{len(slots)}; one turn may post {MAX_FILES_PER_TURN} at most.")
             return _refusal(f"this turn already posted {MAX_FILES_PER_TURN} files, the most one "
                             f"turn may post.")
-        posted.append(slot[0])
+        posted.extend(slots)
 
     def release() -> None:
         with _post_lock:
-            if slot[0] in ctx.posted_group_files:
-                ctx.posted_group_files.remove(slot[0])
-            ctx.posted_group_bytes.pop(slot[0], None)
+            for slot in slots:
+                if slot in ctx.posted_group_files:
+                    ctx.posted_group_files.remove(slot)
+                ctx.posted_group_bytes.pop(slot, None)
 
-    copy = None
+    checked: List[Tuple[Path, str, int]] = []
     try:
-        copy, digest, refusal = _checked_temp_copy(source)
-        if refusal:
-            release()
-            return refusal
-        sha256, size = digest
-        too_large = _group_size_refusal(ctx, size)
-        if too_large:
-            release()
-            return _refusal(too_large)
-        unbound = _card_mismatch(ctx, card, source.name, size, sha256)
-        if unbound:
-            release()
-            return _refusal(unbound)
-        key = f"sha256:{sha256}"
-        with _post_lock:
-            posted = ctx.posted_group_files
-            if key in posted:
-                posted.remove(slot[0])
-                return (f"{source.name} was already posted into this group in this turn (the "
-                        f"same content); it is posted once. {len(posted)} of "
+        for i, one in enumerate(sources):
+            copy, digest, refusal = _checked_temp_copy(one)
+            if refusal:
+                release()
+                return refusal
+            sha256, size = digest
+            checked.append((copy, sha256, size))
+            bad = _group_size_refusal(ctx, size) or _card_mismatch(ctx, card, i, len(sources),
+                                                                  one.name, size, sha256)
+            if bad:
+                release()
+                return about(one, bad)
+            key = f"sha256:{sha256}"
+            with _post_lock:
+                posted = ctx.posted_group_files
+                again = key in posted
+                over = None if again else _turn_bytes_refusal(sum(ctx.posted_group_bytes.values()), size)
+                if not again and not over:
+                    posted[posted.index(slots[i])] = key
+                    slots[i] = key
+                    ctx.posted_group_bytes[key] = size
+            if again:
+                release()
+                if several:
+                    return about(one, "the same content is in this call twice, or was already "
+                                      "posted into this group in this turn; leave it out.")
+                return (f"{one.name} was already posted into this group in this turn (the "
+                        f"same content); it is posted once. {len(ctx.posted_group_files)} of "
                         f"{MAX_FILES_PER_TURN} files this turn.")
-            over = _turn_bytes_refusal(sum(ctx.posted_group_bytes.values()), size)
             if over:
-                posted.remove(slot[0])
-                return _refusal(over)
-            posted[posted.index(slot[0])] = key
-            slot[0] = key
-            ctx.posted_group_bytes[key] = size
+                release()
+                return about(one, over)
+        names = ", ".join(one.name for one in sources)
         try:
-            answer = _send_into_group(ctx, copy, _caption_text(caption), music, sha256, size)
+            answer = _send_into_group(ctx, checked, _caption_text(caption), music)
         except _GroupSendUnavailable as e:
             release()
             return _refusal(f"{e}.")
         except TimeoutError:
-            # The send may still finish: the slot stays taken, so a retry cannot post twice.
-            return (f"⚠️ chat_post_file: the group send of {source.name} did not answer within "
+            # The send may still finish: the slots stay taken, so a retry cannot post twice.
+            return (f"⚠️ chat_post_file: the group send of {names} did not answer within "
                     f"{GROUP_SEND_TIMEOUT_SEC} s; it may still appear in the group. Do not post it "
                     f"again in this turn.")
-        except BaseException:
-            release()
-            raise
+    except BaseException:
+        release()
+        raise
     finally:
-        if copy is not None:
+        for copy, _sha256, _size in checked:
             shutil.rmtree(copy.parent, ignore_errors=True)
     if not isinstance(answer, dict) or answer.get("status") != "success":
         release()
         message = answer.get("message", "error") if isinstance(answer, dict) else str(answer)
-        return f"⚠️ chat_post_file refused: the group send refused the file: {message}"
+        return (f"⚠️ chat_post_file refused: the group send refused the "
+                f"{'files' if several else 'file'}: {message}")
     with _post_lock:
         count = len(ctx.posted_group_files)
-    offered = len(answer.get("transfer_ids") or [])
+    sent = answer.get("attachments") if several else [
+        {**answer, "filename": Path(answer.get("file_path") or sources[0].name).name}]
+    described = ", ".join(
+        f"{a.get('filename')} ({a.get('mime_type')}, "
+        f"{round(int(a.get('size_bytes') or 0) / (1024 * 1024), 2)} MB)" for a in sent or ())
+    # Several files are offered one by one, and the rest may wait for an upload slot.
+    connected = len(answer.get("transfer_ids") or [])
     offline = len(answer.get("offline_members") or [])
-    size_mb = round(int(answer.get("size_bytes") or 0) / (1024 * 1024), 2)
     who = answer.get("sender_name") or ctx.agent_root.name
-    log.info("chat_post_file: %s posted %s into group %s (%s, %s bytes), offered to %d member(s)",
-             who, source.name, ctx.conversation_id, answer.get("mime_type"),
-             answer.get("size_bytes"), offered)
-    reach = f"offered to {offered} connected member(s)"
+    log.info("chat_post_file: %s posted %s into group %s", who, described, ctx.conversation_id)
+    reach = ("offered to the connected members" if several
+             else f"offered to {connected} connected member(s)")
     if offline:
         reach += f"; {offline} member(s) not connected were not offered it"
-    name = Path(answer.get("file_path") or source.name).name
-    return (f"Posted {name} ({answer.get('mime_type')}, {size_mb} MB) into the group "
-            f"{_group_name(ctx)} as {who}: kept in the group's files and {reach}. It is a group "
-            f"message of its own, already shown; it is not attached to your answer. "
+    return (f"Posted {described} into the group "
+            f"{_group_name(ctx)} as {who}: kept in the group's files and {reach}. It is "
+            f"{'one group message' if several else 'a group message of its own'}, already shown; "
+            f"it is not attached to your answer. "
             f"{count} of {MAX_FILES_PER_TURN} files this turn.")
 
 
-def _card_mismatch(ctx: ToolContext, card: Optional[Dict[str, Any]], name: str, size: int,
-                   sha256: str) -> Optional[str]:
+def _card_mismatch(ctx: ToolContext, shown: Optional[List[Dict[str, Any]]], index: int, count: int,
+                   name: str, size: int, sha256: str) -> Optional[str]:
     """Why this call may not post the file it checked, or None (Zcode #176): a call the owner
     approved for someone else posts only the file the card showed, by name, size and hash. The
     owner's own call carries no card. A foreign call with no card behind it is refused."""
     from ..owner_approval import asker_is_owner
     if asker_is_owner(ctx):
         return None
-    if not card:
+    if not shown or len(shown) != count:
         return "the owner's card for this call named no file, so nothing it did not show is sent."
+    card = shown[index]
     if card.get("name") == name and card.get("size") == size and card.get("sha256") == sha256:
         return None
     return (f"the file is not the one the owner's card showed ({card.get('name')}, "
@@ -770,11 +803,65 @@ def _post_take(ctx: ToolContext, take_id: str, caption: Optional[str]) -> str:
     return post_file(ctx, source, caption, music=music)
 
 
+_CARD_TOO_SMALL = "the owner's card has no room to show every one of these files; post them in smaller calls."
+
+
+def _paths_refusal(args: Dict[str, Any]) -> Optional[str]:
+    """Why `paths` of a call is not a list of files to post in one message, or None."""
+    from ..owner_approval import DETAILS_LIMIT
+    paths = args.get("paths")
+    if args.get("path") or args.get("take_id"):
+        return _refusal("give one of path, paths and take_id.")
+    if not isinstance(paths, list) or not all(isinstance(p, str) and p.strip() for p in paths):
+        return _refusal("paths is a list of files, each a path.")
+    if len(paths) > MAX_FILES_PER_TURN:
+        return _refusal(f"paths names {len(paths)} files; one turn may post {MAX_FILES_PER_TURN} at most.")
+    if len(", ".join(paths)) > DETAILS_LIMIT - 100:  # the words around them on the card
+        return _refusal(_CARD_TOO_SMALL)
+    return None
+
+
+def _post_paths(ctx: ToolContext, paths: List[str], caption: Optional[str]) -> str:
+    """Post several files: in a group as one message, in the agent's own chat on its answer.
+    Each is checked before the first is posted."""
+    sources = []
+    for path in paths:
+        resolved = _resolve_file_path(ctx, path.strip())
+        refusal = _dpc_home_refusal(ctx, resolved)
+        if refusal:
+            return refusal
+        sources.append(resolved)
+    if in_group(ctx):
+        return _post_into_group(ctx, sources, caption, None)
+    from dpc_client_core import service as service_mod
+    max_mb = service_mod.file_transfer_cap_mb(_rules(ctx))
+    posted = ctx.posted_attachments
+    total = sum(int(a.get("size_bytes") or 0) for a in posted)
+    if len(posted) + len(sources) > MAX_FILES_PER_TURN:
+        return _refusal(f"this answer already carries {len(posted)} files and this call names "
+                        f"{len(sources)}; one turn may post {MAX_FILES_PER_TURN} at most.")
+    for source in sources:
+        if not source.is_file():
+            return _refusal(f"'{source}' is not a file.")
+        size = source.stat().st_size
+        too_large = service_mod.file_transfer_cap_refusal(size, max_mb)
+        bad = (content_refusal(source) or (f"{too_large}." if too_large else None)
+               or _turn_bytes_refusal(total, size))
+        if bad:
+            return _refusal(f"{source.name}: {bad}")
+        total += size
+    return "\n".join(post_file(ctx, source, caption if i == 0 else None)
+                     for i, source in enumerate(sources))
+
+
 def _chat_post_file(ctx: ToolContext, path: Optional[str] = None, caption: Optional[str] = None,
-                    take_id: Optional[str] = None) -> str:
+                    take_id: Optional[str] = None, paths: Optional[List[str]] = None) -> str:
     refusal = turn_refusal(ctx)
     if refusal:
         return refusal
+    if paths:
+        return (_paths_refusal({"path": path, "take_id": take_id, "paths": paths})
+                or _post_paths(ctx, paths, caption))
     path = path.strip() if isinstance(path, str) else path
     take_id = take_id.strip() if isinstance(take_id, str) else take_id
     if path and take_id:
@@ -822,6 +909,14 @@ def get_tools() -> List[ToolEntry]:
                             "description": "The file: relative to your sandbox, or an absolute "
                                            "path within your extended read access. Not with take_id.",
                         },
+                        "paths": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "maxItems": MAX_FILES_PER_TURN,
+                            "description": "Several files instead of path, posted together: in a "
+                                           "group as one message with one caption, or none of them "
+                                           "when one is refused. Not with path or take_id.",
+                        },
                         "take_id": {
                             "type": "string",
                             "description": "A music take's id, instead of path: core finds the "
@@ -859,7 +954,12 @@ def _chat_post_file_approval(ctx: ToolContext, args: Dict[str, Any]):
             return Refuse(described)
         return Ask(clip(described + (f", with the caption: {caption}" if caption else "")))
     take_id = args.get("take_id").strip() if isinstance(args.get("take_id"), str) else args.get("take_id")
-    if take_id and not args.get("path"):
+    if args.get("paths"):
+        refusal = _paths_refusal(args)
+        if refusal:
+            return Refuse(refusal)
+        what = f"the files {', '.join(args['paths'])}"
+    elif take_id and not args.get("path"):
         found = _take_source(ctx, take_id)
         if isinstance(found, str):
             return Refuse(found)
@@ -874,6 +974,23 @@ def _group_post_card(ctx: ToolContext, args: Dict[str, Any]) -> str:
     """"What exactly" for a foreign request to post into a group, or the refusal the tool would
     give anyway (then no card is raised): a store closed to the group's audience, a type off
     the allow-list, a file over the group cap, a take that is not postable."""
+    if args.get("paths"):
+        from ..owner_approval import DETAILS_LIMIT
+        refusal = _paths_refusal(args)
+        if refusal:
+            return refusal
+        described = []
+        for one in args["paths"]:
+            line = _group_file_card(ctx, one.strip(), as_given=True)
+            if isinstance(line, str):
+                return line
+            described.append(line)
+        card = (f"post {len(described)} files in one message into the group {_group_name(ctx)}, where "
+                f"every member receives them: " + "; ".join(text for text, _facts in described))
+        if len(card) > DETAILS_LIMIT:
+            return _refusal(_CARD_TOO_SMALL)
+        _CARD_BINDING.set([facts for _text, facts in described])
+        return card
     path = args.get("path").strip() if isinstance(args.get("path"), str) else args.get("path")
     take_id = args.get("take_id").strip() if isinstance(args.get("take_id"), str) else args.get("take_id")
     if path and take_id:
@@ -883,26 +1000,37 @@ def _group_post_card(ctx: ToolContext, args: Dict[str, Any]) -> str:
         if isinstance(found, str):
             return found
         source, _music = found
-        what = f"take {take_id}, the file {source.name}"
+        card = _checked_source_card(ctx, source, f"take {take_id}, the file {source.name}")
     elif path:
-        try:
-            source = _resolve_file_path(ctx, path)
-        except PermissionError as e:
-            return _refusal(f"{e}.")
-        home_refusal = _dpc_home_refusal(ctx, source)
-        if home_refusal:
-            return home_refusal
-        what = f"the file {source.name} ({source})"
+        card = _group_file_card(ctx, path)
     else:
         return _refusal("give path (a file) or take_id (a music take).")
-    if not source.is_file():
-        return _refusal(f"'{source}' is not a file.")
-    bad = content_refusal(source)
+    if isinstance(card, str):
+        return card
+    text, facts = card
+    _CARD_BINDING.set([facts])
+    return f"post {text}, into the group {_group_name(ctx)}, where every member receives it"
+
+
+def _group_file_card(ctx: ToolContext, path: str,
+                     as_given: bool = False) -> Union[str, Tuple[str, Dict[str, Any]]]:
+    """`_checked_source_card` for a file named by its path; `as_given`: the path as the agent
+    wrote it, shorter on a card that lists several."""
+    try:
+        source = _resolve_file_path(ctx, path)
+    except PermissionError as e:
+        return _refusal(f"{e}.")
+    what = f"the file {source.name} ({source})"
+    if as_given:
+        what = path if Path(path).name == source.name else f"{path} (the file {source.name})"
+    return _dpc_home_refusal(ctx, source) or _checked_source_card(ctx, source, what)
+
+
+def _checked_source_card(ctx: ToolContext, source: Path, what: str) -> Union[str, Tuple[str, Dict[str, Any]]]:
+    """(what the card says of `source`, the facts the approved call is held to), or the refusal."""
+    bad = _group_source_refusal(ctx, source)
     if bad:
         return _refusal(bad)
-    too_large = _group_size_refusal(ctx, source.stat().st_size)
-    if too_large:
-        return _refusal(too_large)
     try:
         sha256, size, head = file_digest(source)
     except OSError as e:
@@ -913,11 +1041,10 @@ def _group_post_card(ctx: ToolContext, args: Dict[str, Any]) -> str:
     too_large = _group_size_refusal(ctx, size)
     if too_large:
         return _refusal(too_large)
-    # What the card shows is what the approved call may post (Zcode #176).
-    _CARD_BINDING.set({"name": source.name, "size": size, "sha256": sha256})
     mime = mimetypes.guess_type(str(source))[0] or "application/octet-stream"
-    return (f"post {what}, {round(size / (1024 * 1024), 2)} MB ({size} bytes), {mime}, sha256 "
-            f"{sha256[:16]}, into the group {_group_name(ctx)}, where every member receives it")
+    # What the card shows is what the approved call may post (Zcode #176).
+    return (f"{what}, {round(size / (1024 * 1024), 2)} MB ({size} bytes), {mime}, sha256 {sha256[:16]}",
+            {"name": source.name, "size": size, "sha256": sha256})
 
 
 _get_chat_file_tools_unflagged = get_tools

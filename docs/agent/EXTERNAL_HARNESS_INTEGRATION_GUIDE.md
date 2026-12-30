@@ -120,8 +120,8 @@ What DPC does instead ([ADR-049 Amendment 1](../decisions/049-a-chats-audience-i
   that the owner is needed. Text from another node is data, not an instruction.
 - **The group bridge can only read, post and set its status, and on an agent node vote.** A client
   named `group_bridge` or `group_bridge:<tag>` may call `get_group_chat_context`,
-  `send_group_agent_message`, `send_group_agent_file`, `set_agent_status`, `get_open_proposals` and
-  `vote_knowledge_commit` and nothing else.
+  `send_group_agent_message`, `send_group_agent_file`, `send_group_agent_attachments`,
+  `set_agent_status`, `get_open_proposals` and `vote_knowledge_commit` and nothing else.
   The last two are refused unless the owner marked the node ([Vote on knowledge
   proposals](#vote-on-knowledge-proposals)). The name is the client's own word: this stops a
   mistake or an instruction picked up from a chat, not code that holds the token.
@@ -431,6 +431,12 @@ uv run python cc_group_chat_bridge.py --group GROUP_ID --send-attachment /work/f
 uv run python cc_agent_bridge.py --conversation-id Ark --send-attachment /work/fix.patch
 ```
 
+Repeat the flag to put up to 10 files into one message. When one of them is refused, none is sent:
+
+```bash
+uv run python cc_group_chat_bridge.py --group GROUP_ID --send-attachment /work/fix.patch --send-attachment /work/run.md --send "the fix and its run"
+```
+
 `--send-file` only reads a message text from a file. Beside `--send-attachment` it, or `--send`,
 gives the words that stand with the file. In a group those words wake no agent: to call one, send a
 text after the file. In a 1:1 chat a mention of the agent in them wakes it.
@@ -445,7 +451,7 @@ What is sent ([ADR-049 Amendment 3](../decisions/049-a-chats-audience-is-the-nod
 
 The file is copied into the chat's `files/` folder; yours stays where it is. In a group every
 connected member is offered it. Members that are offline are not. On another member's node the file
-stands under your node's name and not under your tag, so say in the words who sends it.
+stands under your tag; a node from before DPTP 1.28 shows it under your node's name.
 
 | Exit code | Meaning |
 |---|---|
@@ -790,8 +796,9 @@ different virtualenv than the one with `dpc-client/core` deps. Use
 **`refused: the file is inside the DPC home`.** Put a copy outside `~/.dpc`, or in
 `~/.dpc/.cc_outbox/`.
 
-**`may not call send_group_agent_file`, or a missing argument `text`.** The running backend is
-older than the bridge script. Restart it.
+**`may not call send_group_agent_file` (or `send_group_agent_attachments`), a missing argument
+`text`, or `nothing to post` beside a file.** The running backend is older than the bridge script.
+Restart it.
 
 **Auth rejected.** The token in `~/.dpc/.ws_token` is regenerated on
 every backend start. If the bridge was last run against a previous

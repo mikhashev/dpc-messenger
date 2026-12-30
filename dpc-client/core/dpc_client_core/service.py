@@ -10816,6 +10816,44 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                                                   expected_sha256=expected_sha256,
                                                   expected_size=expected_size)
 
+    @slow_command
+    @in_chat_order
+    async def send_group_agent_attachments(
+        self, group_id: str, agent_name: str, attachments: List[Dict[str, Any]], text: str = "",
+        from_bridge: bool = False,
+    ) -> Dict[str, Any]:
+        """`send_group_agent_file` for several files in one message (ADR-049 Amendment 4).
+
+        Each attachment is `{kind: "file", file_path, sha256, size_bytes}`, the last two as the
+        caller read them. Every file meets the check one file meets, and one refused file
+        refuses the message: nothing is kept, recorded or offered."""
+        if not isinstance(attachments, list) or not attachments:
+            return {"status": "error", "message": "Provide at least one attachment"}
+        if len(attachments) > MAX_MULTI_ATTACHMENTS:
+            return {"status": "error", "message": f"At most {MAX_MULTI_ATTACHMENTS} attachments per message"}
+        if from_bridge:
+            group = self.group_manager.get_group(group_id)
+            if not group:
+                return {"status": "error", "message": f"Group {group_id} not found"}
+            agent_name, refusal = agent_post_name(self, group, group_id, agent_name,
+                                                  "send_group_agent_attachments")
+            refusal = refusal or self._external_post_refusal(group, group_id, agent_name)
+            if refusal:
+                return refusal
+            from .external_agent_file import check_external_agent_files
+            checked = await asyncio.to_thread(
+                check_external_agent_files, attachments,
+                file_transfer_cap_mb(self.file_transfer_manager.firewall.rules,
+                                     SENDER_FILE_DEFAULT_MAX_MB))
+            if isinstance(checked, str):
+                logger.warning("send_group_agent_attachments: a bridge's files refused in group %s: %s",
+                               group_id, checked)
+                return {"status": "error", "message": f"refused: {checked}"}
+            attachments = [{"kind": "file", "file_path": str(c.path), "sha256": c.sha256,
+                            "size_bytes": c.size} for c in checked]
+        return await CoreService._send_group_attachments(self, group_id, attachments, text,
+                                                         agent_name=agent_name)
+
     async def _send_group_file(
         self, group_id: str, file_path: str, text: str = "",
         agent_name: Optional[str] = None, music: Optional[Dict[str, Any]] = None,
@@ -11532,10 +11570,26 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         describe_for_agents: bool = False,
         reply_to_message_id: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Send an ordered batch of images and/or files into a group as ONE message.
+        """The person sends an ordered batch of images and/or files into a group as ONE message
+        (`_send_group_attachments`).
 
         `reply_to_message_id`: the record this message answers, if any.
         """
+        return await CoreService._send_group_attachments(
+            self, group_id, attachments, text, describe_for_agents, reply_to_message_id)
+
+    async def _send_group_attachments(
+        self,
+        group_id: str,
+        attachments: List[Dict[str, Any]],
+        text: str = "",
+        describe_for_agents: bool = False,
+        reply_to_message_id: Optional[str] = None,
+        agent_name: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """The body of `send_group_attachments`. `agent_name`: None for the person; an agent of
+        this node posting files (`send_group_agent_attachments`): the record is the agent's, its
+        words wake nobody, and each kept copy must be the bytes its item names."""
         import base64 as b64
         from PIL import Image
         from .message_events import clean_reply_to
@@ -11554,6 +11608,16 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             refusal = group_post_refusal(self, group, "send_group_attachments")
             if refusal:
                 return refusal
+            if agent_name is None:
+                author = {"sender_name": self.p2p_manager.get_display_name() or "User",
+                          "sender_type": "human"}
+            else:
+                agent_name, refusal = agent_post_name(self, group, group_id, agent_name,
+                                                      "send_group_agent_attachments")
+                if refusal:
+                    return refusal
+                author = {"sender_name": agent_name, "sender_type": "agent",
+                          "agent_owner": self.p2p_manager.node_id}
 
             _group_monitor = self._get_or_create_conversation_monitor(group_id)
             conv_dir = _group_monitor._get_conversation_dir()
@@ -11567,6 +11631,9 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                 if not isinstance(item, dict):
                     raise ValueError(f"Attachment #{idx + 1} must be an object")
                 kind = str(item.get("kind") or ("image" if item.get("image_base64") else "file")).lower()
+                if agent_name is not None and kind != "file":
+                    # The signature that names the agent covers no image metadata (`file_sender`).
+                    raise ValueError(f"Attachment #{idx + 1}: an agent attaches a file, nothing else")
                 if kind == "image":
                     prep = await self._prepare_composer_image_item(
                         item, conv_dir, keeps_file=keeps_screenshots, subdir_mode="screenshots",
@@ -11585,6 +11652,11 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                         raise ValueError(cap_err)
                     local_path = await asyncio.to_thread(keep_copy_under_a_free_name, src, group_files_dir, src.name)
                     created_paths.append(local_path)
+                    if agent_name is not None:
+                        mismatch = await asyncio.to_thread(
+                            kept_copy_mismatch, local_path, item.get("sha256"), item.get("size_bytes"))
+                        if mismatch:
+                            raise ValueError(f"{src.name} changed after it was checked: {mismatch}")
                     final_filename = local_path.name
                     size_bytes = local_path.stat().st_size
                     size_mb = round(size_bytes / (1024 * 1024), 2)
@@ -11672,10 +11744,9 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                 record_content,
                 built_attachments,
                 sender_node_id=self.p2p_manager.node_id,
-                sender_name=self.p2p_manager.get_display_name() or "User",
-                sender_type="human",
                 message_id=bundle_msg_id,
                 reply_to_message_id=reply_to_message_id,
+                **author,
             )
             created_paths.clear()  # recorded in history now
             note_recorded(self.file_transfer_manager, group_id, bundle_msg_id, built_attachments)
@@ -11687,9 +11758,10 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                 logger.warning("Group bundle %s recorded in %s but history save returned False", bundle_msg_id, group_id)
             msg_index = _group_monitor.get_last_msg_index()
 
+            shown_as = ({"sender_node_id": "user", "sender_name": "You"} if agent_name is None
+                        else {"sender_node_id": self.p2p_manager.node_id, **author})
             await self.local_api.broadcast_event("group_file_received", {
-                "sender_node_id": "user",
-                "sender_name": "You",
+                **shown_as,
                 "text": caption,
                 "message_id": bundle_msg_id,
                 "msg_index": msg_index,
@@ -11730,6 +11802,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                     slice_size = description_chunk_size(size_bytes)
                     fingerprint = None
                     description = None
+                    named: Dict[str, Any] = {}  # the agent the file is from (DPTP 1.28)
 
                     for node_id in online_members:
                         try:
@@ -11755,6 +11828,10 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                                         filename=fp.name, vision_result=prep["vision_result"])
                                     if signed_vl:
                                         image_metadata["vision_signed"] = signed_vl
+                                if agent_name is not None and description:
+                                    file_sender = sign_file_sender(
+                                        description, conversation_id=group_id, agent_name=agent_name, text=caption)
+                                    named = {"file_sender": file_sender} if file_sender else {}
                             attachment_offers.require_member(self, group_id, node_id)
                             offer = {
                                 "node_id": node_id,
@@ -11772,6 +11849,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                                 "attachment_index": idx,
                                 "attachment_count": count,
                                 "attachment_list": listed,
+                                **named,
                             }
                             if held_back:
                                 held_back.append(offer)  # in order: the first ones wait too
@@ -11805,7 +11883,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             if vl_blocks:
                 joined_vl = "\n\n".join(vl_blocks)
                 mention_text = f"{mention_text}\n\n{joined_vl}" if mention_text else joined_vl
-            if mention_text:
+            if mention_text and agent_name is None:
                 try:
                     sender_display = self.p2p_manager.get_display_name() or "User"
                     await self._handle_group_agent_mentions(
@@ -11827,6 +11905,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                 "status": "success",
                 "message_id": bundle_msg_id,
                 "msg_index": msg_index,
+                **({"sender_name": agent_name} if agent_name is not None else {}),
                 "attachments": built_attachments,
                 "transfer_ids": transfer_ids,
                 "offline_members": offline_members,
@@ -11843,6 +11922,10 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                 p.unlink(missing_ok=True)
             logger.error("Error sending group attachments: %s", e, exc_info=True)
             return {"status": "error", "message": str(e)}
+        except BaseException:  # cancelled (an agent's call that ran out of its time)
+            for p in created_paths:
+                p.unlink(missing_ok=True)
+            raise
 
     @slow_command
     @in_chat_order
@@ -14197,7 +14280,8 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
     async def send_cc_agent_response(self, conversation_id: str, text: Optional[str] = None,
                                      _skip_broadcast: bool = False,
                                      sender_name: Optional[str] = None,
-                                     attachment: Optional[Dict[str, Any]] = None, **kwargs) -> dict:
+                                     attachment: Optional[Dict[str, Any]] = None,
+                                     attachments: Optional[List[Dict[str, Any]]] = None, **kwargs) -> dict:
         """Inject an external agent's response into an agent conversation.
 
         Called by the 1:1 bridge (Claude Code, ZCode or another harness) after
@@ -14216,16 +14300,26 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                 them. Its words are the caption and not `text`, so that a backend from
                 before this field refuses the call instead of posting the words alone.
                 Checked by `check_external_agent_file`, copied into the chat's `files/`.
+            attachments: Several files in one message, each as `attachment` is, the caption on
+                the first (ADR-049 Amendment 4). One refused file refuses the message.
             _skip_broadcast: If True, skip agent_chat_message broadcast
                 (used when caller already delivers content via execute_ai_query response)
         """
-        kept = None
+        kept: List[Dict[str, Any]] = []
         recorded = False
         try:
             from dpc_client_core.dpc_agent.utils import utc_now_iso
             import uuid
 
-            if text is None and attachment is None:
+            if attachments is None:
+                attachments = [] if attachment is None else [attachment]
+            elif not isinstance(attachments, list) or not attachments:
+                return {"status": "error", "message": "refused: no file was named"}
+            elif attachment is not None:
+                return {"status": "error", "message": "refused: give attachment or attachments, not both"}
+            if len(attachments) > MAX_MULTI_ATTACHMENTS:
+                return {"status": "error", "message": f"refused: at most {MAX_MULTI_ATTACHMENTS} attachments per message"}
+            if text is None and not attachments:
                 return {"status": "error", "message": "nothing to post: no text and no attachment"}
 
             dpc_agent_provider = self.llm_manager.providers.get("dpc_agent")
@@ -14246,14 +14340,16 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             if not monitor:
                 monitor = manager._get_or_create_agent_monitor(conversation_id)
 
-            if attachment is not None:
-                kept = await self._keep_external_agent_file(manager, conversation_id, attachment)
-                if isinstance(kept, str):
-                    logger.warning("An external agent's file refused in %s: %s", conversation_id, kept)
-                    refused, kept = kept, None
-                    return {"status": "error", "message": f"refused: {refused}"}
-                text = (text or str(attachment.get("caption") or "")).strip() or (
-                    f"Sent file: {kept['filename']} ({kept['size_mb']} MB)")
+            for item in attachments:
+                one = await self._keep_external_agent_file(manager, conversation_id, item)
+                if isinstance(one, str):
+                    logger.warning("An external agent's file refused in %s: %s", conversation_id, one)
+                    where = f"attachment #{len(kept) + 1}: " if len(attachments) > 1 else ""
+                    return {"status": "error", "message": f"refused: {where}{one}"}
+                kept.append(one)
+            if kept:
+                text = attachment_offers.record_text(
+                    kept, (text or str(attachments[0].get("caption") or "")).strip())
 
             timestamp = utc_now_iso()
             message_id = str(uuid.uuid4())
@@ -14279,7 +14375,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                 sender_name=cc_name,
                 sender_type="agent",
                 message_id=message_id,
-                **({"attachments": [kept]} if kept else {}),
+                **({"attachments": kept} if kept else {}),
             )
             recorded = True
             monitor.save_history()
@@ -14305,7 +14401,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                     "history_tokens": token_stats.get("history_tokens", 0),
                     "tokens_limit": token_stats.get("tokens_limit", 128000),
                     "context_breakdown": token_stats.get("context_breakdown"),
-                    **({"attachments": [kept]} if kept else {}),
+                    **({"attachments": kept} if kept else {}),
                 })
 
             logger.info("External agent response from %s injected into %s (%d chars)", cc_name, conversation_id, len(text))
@@ -14327,8 +14423,8 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                             # Use the agent's own bot (dpc_agent_bot), not telegram_manager's bot.
                             # CC writes Markdown; both doors render it for Telegram.
                             cc_markdown = f"**CC:** {text}"
-                            if kept:  # the file itself stays in DPC
-                                cc_markdown += f"\n(the file `{kept['filename'].replace('`', "'")}` is in the DPC chat)"
+                            for one in kept:  # the file itself stays in DPC
+                                cc_markdown += f"\n(the file `{one['filename'].replace('`', "'")}` is in the DPC chat)"
                             if getattr(bridge, '_bot', None):
                                 await bridge.send_markdown(chat_id, cc_markdown)
                                 logger.info("CC response also sent to Telegram chat %s via agent bot", chat_id)
@@ -14362,14 +14458,15 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                                 agent_name, conversation_id, AGENT_CHAIN_LIMIT)
 
             return {"status": "success", "message_id": message_id,
-                    **({"attachment": kept} if kept else {})}
+                    **({"attachment": kept[0]} if len(kept) == 1 else {"attachments": kept} if kept else {})}
 
         except Exception as e:
             logger.error("Failed to inject CC response: %s", e, exc_info=True)
             return {"status": "error", "message": str(e)}
         finally:
-            if kept and not recorded:
-                release_agent_chat_attachment(kept, {"kind": "file"}, _dpc_home() / "temp")
+            if not recorded:
+                for one in kept:
+                    release_agent_chat_attachment(one, {"kind": "file"}, _dpc_home() / "temp")
 
     async def _keep_external_agent_file(self, manager, conversation_id: str,
                                         attachment: Any) -> Union[Dict[str, Any], str]:

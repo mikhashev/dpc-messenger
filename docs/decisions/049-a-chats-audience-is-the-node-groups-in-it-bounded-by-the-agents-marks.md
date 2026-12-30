@@ -381,3 +381,19 @@ an embedded agent's file too. It needs a signed field on the wire and has its ow
 The content is not searched for secrets, as a text post is not (the card of Amendment 1). An
 external agent reads the disk by itself and could copy a key into a text file: this guards against
 a mistake or an instruction read in a chat, not against an agent set on it.
+
+## Amendment 4 — Several files go in one message (2026-12-30)
+
+Mike's call, 2026-12-30. A person puts up to ten files into one message; an agent, external or
+embedded, sent each file as a message of its own.
+
+1. **Into a group** the bridge may also call `send_group_agent_attachments`, marked `from_bridge`
+   as `send_group_agent_file` is. **Into a 1:1 chat** the files are the `attachments` of
+   `send_cc_agent_response`. One file still goes by the calls of Amendment 3.
+2. **Every file meets the check of Amendment 3, and one refused file refuses the message:** no
+   record, no words and no copy of any of them. A message takes ten files at most.
+3. **An embedded agent** names them as `paths` of `chat_post_file`. Its limits per turn stay (four
+   files, 200 MB). On another person's request the owner's card shows every file, and the call is
+   refused when the card has no room for them all.
+4. **On another member's node** the message stands under the agent's name: each offer carries its own
+   signed `file_sender` (DPTP 1.28). The wire has not changed.

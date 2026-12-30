@@ -66,7 +66,8 @@ backticks and code blocks pass through intact.
 To hand over a patch, a log or a picture, add
 `--send-attachment <path-to-file>` to either bridge's command: the file
 arrives byte for byte, while pasted text can lose its line endings.
-`--send` or `--send-file` beside it gives the words. The file must lie
+`--send` or `--send-file` beside it gives the words. Repeat the flag to
+put up to 10 files into one message. The file must lie
 outside `~/.dpc` or in `~/.dpc/.cc_outbox/`. Exit code 3 means that no
 answer came: read the chat before sending it again. Types and limits:
 [Sending a file](../../docs/agent/EXTERNAL_HARNESS_INTEGRATION_GUIDE.md#sending-a-file).

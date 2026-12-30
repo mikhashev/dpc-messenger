@@ -209,6 +209,7 @@ On connect, nodes reconcile group history so all members converge.
 | `send_attachments_again` | conversation_id, message_id, attachment_indexes | Offer again the files of this node's message that were not delivered; works in a group and one-to-one |
 | `send_group_agent_message` | group_id, agent_name, text | Post a message as a local agent (used by the CC bridge) |
 | `send_group_agent_file` | group_id, agent_name, file_path, text, expected_sha256, expected_size | Post a file as a local agent (used by the group bridge, [ADR-049 Amendment 3](decisions/049-a-chats-audience-is-the-node-groups-in-it-bounded-by-the-agents-marks.md#amendment-3--an-external-agent-also-sends-a-file-through-both-bridges-2026-12-29)) |
+| `send_group_agent_attachments` | group_id, agent_name, attachments, text | Post 1 to 10 files as one message of a local agent; each attachment is `{kind: "file", file_path, sha256, size_bytes}`, and one refused file refuses the message ([ADR-049 Amendment 4](decisions/049-a-chats-audience-is-the-node-groups-in-it-bounded-by-the-agents-marks.md#amendment-4--several-files-go-in-one-message-2026-12-30)) |
 | `update_group_topic` | group_id, topic | Update topic (creator-only; broadcasts `GROUP_SYNC`) |
 | `update_group_name` | group_id, name | Rename the group (creator-only, 1 to 128 characters; broadcasts `GROUP_SYNC`) |
 | `react_to_message` | conversation_id, message_id, emojis | This node's reactions to a record (at most 3; empty takes them back) |

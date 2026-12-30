@@ -312,13 +312,14 @@ def check_backend_status(conversation_id: str = None) -> dict:
 # ─────────────────────────────────────────────────────────────
 
 def _build_send_command(conversation_id: str, text: str, name: str = None,
-                        attachment: dict = None) -> dict:
+                        attachments: list = None) -> dict:
     """The send_cc_agent_response command; the backend copies sender_name into the
     record, and stamps cc_display_name when it is absent (no --as)."""
     import uuid
     payload = {"conversation_id": conversation_id}
     # No `text` beside a file: a backend that knows no attachment then refuses the call.
-    payload.update({"attachment": attachment} if attachment else {"text": text})
+    payload.update({"text": text} if not attachments else {"attachment": attachments[0]}
+                   if len(attachments) == 1 else {"attachments": attachments})
     if name:
         payload["sender_name"] = name
     return {
@@ -367,10 +368,10 @@ def _refusal_in(reply: dict) -> str:
 
 
 async def send_response(text: str, conversation_id: str = None, name: str = None,
-                        attachment: dict = None) -> dict:
+                        attachments: list = None) -> dict:
     """Send a response to the 1:1 agent chat via WebSocket, as `name` (--as);
-    without one the backend stamps the configured display name. With `attachment`
-    (`_attachment_of`) a file is sent, and its caption stands for the text."""
+    without one the backend stamps the configured display name. With `attachments`
+    (`_attachment_of`) files are sent, and the first one's caption stands for the text."""
     if conversation_id is None:
         conversation_id = _get_default_conversation_id()
     try:
@@ -382,9 +383,9 @@ async def send_response(text: str, conversation_id: str = None, name: str = None
     effective_name = _identity_name(name)
     if name and name != _configured_display_name():
         print(f"[INFO] posting as {name}")
-    command = _build_send_command(conversation_id, text, name, attachment)
-    what = (f"file {Path(attachment['file_path']).name} ({attachment['size_bytes']} bytes, sha256 "
-            f"{attachment['sha256'][:16]})" if attachment else f"{len(text)} chars")
+    command = _build_send_command(conversation_id, text, name, attachments)
+    what = ", ".join(f"file {Path(a['file_path']).name} ({a['size_bytes']} bytes, sha256 "
+                     f"{a['sha256'][:16]})" for a in attachments or ()) or f"{len(text)} chars"
     asked = False
 
     try:
@@ -400,12 +401,12 @@ async def send_response(text: str, conversation_id: str = None, name: str = None
             # Wait for response (with timeout)
             try:
                 result = await asyncio.wait_for(_reply_to(ws, command["id"]),
-                                                timeout=FILE_REPLY_WAIT_S if attachment else 10)
+                                                timeout=FILE_REPLY_WAIT_S if attachments else 10)
                 refused = _refusal_in(result)
                 print(f"[{'NOT SENT' if refused else 'SENT'}] {what} → {conversation_id}: " + (f"ERROR {refused}" if refused else "OK"))
                 return {**result, "status": "error", "message": refused} if refused else result
             except asyncio.TimeoutError:
-                if attachment:
+                if attachments:
                     print(f"[UNKNOWN] {what}: no answer in {FILE_REPLY_WAIT_S} s; it may still be "
                           f"posted. Read the chat before sending it again")
                 else:
@@ -424,20 +425,21 @@ async def send_response(text: str, conversation_id: str = None, name: str = None
 
 
 def send_response_sync(text: str, conversation_id: str = None, name: str = None,
-                       attachment: dict = None) -> dict:
+                       attachments: list = None) -> dict:
     """Synchronous wrapper for send_response."""
-    return asyncio.run(send_response(text, conversation_id, name, attachment))
+    return asyncio.run(send_response(text, conversation_id, name, attachments))
 
 
-def send_attachment(file_path: str, caption: str, conversation_id: str, name: str = None) -> int:
-    """--send-attachment. Exit code: 0 posted; 1 refused or failed, nothing posted; 3 no answer
+def send_attachment(file_paths: list, caption: str, conversation_id: str, name: str = None) -> int:
+    """--send-attachment, one file or several in one message. Exit code: 0 posted; 1 refused or failed, nothing posted; 3 no answer
     in time, so it may still have been posted."""
     try:
-        attachment = _attachment_of(file_path, caption)
+        attachments = [_attachment_of(path, caption if i == 0 else "")
+                       for i, path in enumerate(file_paths)]
     except OSError as e:
         print(f"[ERROR] Cannot read --send-attachment: {e}", file=sys.stderr)
         return 1
-    status = send_response_sync("", conversation_id, name, attachment).get("status")
+    status = send_response_sync("", conversation_id, name, attachments).get("status")
     return {"error": 1, "sent": 3}.get(status, 0)
 
 
@@ -598,7 +600,8 @@ def _build_parser() -> argparse.ArgumentParser:
                              "characters — file I/O avoids bash command "
                              "substitution (rule #44 class).")
     parser.add_argument("--send-attachment", type=str, metavar="PATH", dest="send_attachment",
-                        help="Send a file; --send or --send-file beside it gives the words that "
+                        action="append",
+                        help="Send a file; repeat the flag to put up to 10 files into one message; --send or --send-file beside it gives the words that "
                              "stand with it. Audio, images, pdf, txt, md, json, csv, patch, diff; "
                              "no file of the DPC home but those in .cc_outbox. Exit 0: posted; "
                              "1: refused; 3: no answer, so look before sending it again")

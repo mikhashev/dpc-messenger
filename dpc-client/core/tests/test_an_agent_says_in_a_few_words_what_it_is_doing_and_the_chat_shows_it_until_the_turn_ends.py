@@ -271,5 +271,5 @@ def test_the_group_bridge_may_set_a_status_and_still_nothing_else_beyond_its_rea
     from dpc_client_core.local_api import GROUP_BRIDGE_COMMANDS
 
     assert GROUP_BRIDGE_COMMANDS == {"get_group_chat_context", "send_group_agent_message", "set_agent_status",
-                                     "send_group_agent_file",
+                                     "send_group_agent_file", "send_group_agent_attachments",
                                      "get_open_proposals", "vote_knowledge_commit"}

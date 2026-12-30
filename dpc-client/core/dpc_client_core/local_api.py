@@ -376,6 +376,7 @@ ALLOWED_COMMANDS: frozenset = frozenset({
     "send_group_message",
     "send_group_agent_message",
     "send_group_agent_file",
+    "send_group_agent_attachments",
     "send_cc_agent_response",
     "send_group_image",
     "send_group_voice_message",
@@ -695,12 +696,14 @@ def _log_error_under_ok(command: str, result, envelope: str = "OK") -> None:
 # the bridge picked up, not against code holding the token.
 GROUP_BRIDGE_COMMANDS: frozenset = frozenset({
     "get_group_chat_context", "send_group_agent_message", "send_group_agent_file",
+    "send_group_agent_attachments",
     "get_open_proposals", "vote_knowledge_commit", "set_agent_status",
 })
 
 # Handlers that ask whether the caller is the bridge. The server says so; the client cannot.
 FROM_BRIDGE_COMMANDS: frozenset = frozenset({
-    "send_group_agent_message", "send_group_agent_file", "get_open_proposals", "vote_knowledge_commit",
+    "send_group_agent_message", "send_group_agent_file", "send_group_agent_attachments",
+    "get_open_proposals", "vote_knowledge_commit",
 })
 
 
@@ -750,7 +753,7 @@ def _extract_command_metadata(
     meta = {"remote": remote, "payload_keys": payload_keys}
     if command in SECRET_READ_COMMANDS:
         meta["secret_read"] = True
-    if command in ("send_group_agent_message", "send_group_agent_file"):
+    if command in ("send_group_agent_message", "send_group_agent_file", "send_group_agent_attachments"):
         as_name = payload.get("agent_name")
         if isinstance(as_name, str) and as_name.strip():
             meta["as_name"] = _redact_secrets_in_text(" ".join(as_name.split())[:64])
@@ -1256,7 +1259,8 @@ class LocalApiServer:
                         if command in FROM_BRIDGE_COMMANDS and isinstance(payload, dict):
                             # Set here and never taken from the client (ADR-049 Amendment 1).
                             payload["from_bridge"] = True
-                    elif command == "send_group_agent_file" and isinstance(payload, dict):
+                    elif (command in ("send_group_agent_file", "send_group_agent_attachments")
+                          and isinstance(payload, dict)):
                         # Agents of this node post by a call in the process, so whoever asks
                         # here, under any name, is held to the bridge's checks.
                         payload["from_bridge"] = True

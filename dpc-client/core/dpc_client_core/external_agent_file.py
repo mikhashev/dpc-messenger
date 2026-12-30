@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Any, Dict, NamedTuple, Optional, Union
+from typing import Any, Dict, List, NamedTuple, Optional, Union
 
 from dpc_protocol.paths import dpc_home
 
@@ -93,3 +93,18 @@ def check_external_agent_file(
     if (sha256 is not None and sha256 != found_sha256) or (size is not None and size != found_size):
         return "the file changed after the bridge read it"
     return CheckedFile(path, found_sha256, found_size)
+
+
+def check_external_agent_files(attachments: List[Any], max_mb: float) -> Union[List[CheckedFile], str]:
+    """Every file of one message (`{kind: "file", file_path, sha256, size_bytes}`), or why the
+    message is not sent: the first refusal, with the file it is about."""
+    checked = []
+    for item in attachments:
+        if not isinstance(item, dict) or item.get("kind") != "file":
+            return "an external agent attaches a file, nothing else"
+        one = check_external_agent_file(item.get("file_path"), max_mb, item.get("sha256"), item.get("size_bytes"))
+        if isinstance(one, str):
+            name = Path(item["file_path"]).name if isinstance(item.get("file_path"), str) else ""
+            return f"{name}: {one}" if name else one
+        checked.append(one)
+    return checked

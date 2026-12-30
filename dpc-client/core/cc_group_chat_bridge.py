@@ -6,7 +6,7 @@ group chat and posts under the tag it registered. File name is historical.
   line names each attached file (a recording sent as audio, an mp3, a PDF) and the
   path it is kept at on this node (`attachment_lines`)
 - WRITE: WebSocket to localhost:9999 (send_group_agent_message command; a file goes by
-  send_group_agent_file)
+  send_group_agent_file, several in one message by send_group_agent_attachments)
 
 Usage:
     python cc_group_chat_bridge.py --list                    # list available groups
@@ -993,9 +993,20 @@ def _build_file_command(group_id: str, name: str, path: Path, sha256: str, size:
                         "text": text, "expected_sha256": sha256, "expected_size": size}}
 
 
-def send_group_attachment(group_id: str, file_path: str, text: str = "", name: str = None) -> int:
-    """--send-attachment: post a file, with `text` as its words. Exit code: 0 posted; 1 refused
-    or failed, nothing posted; 3 no answer in time, so it may still have been posted."""
+def _build_files_command(group_id: str, name: str, files: list, text: str = "") -> dict:
+    """The send_group_agent_attachments command: several files, each a (path, SHA-256, size), in
+    one message. A backend from before it refuses the call, and nothing is posted."""
+    import uuid
+    return {"id": str(uuid.uuid4())[:8], "command": "send_group_agent_attachments",
+            "payload": {"group_id": group_id, "agent_name": name, "text": text,
+                        "attachments": [{"kind": "file", "file_path": str(path), "sha256": sha256,
+                                         "size_bytes": size} for path, sha256, size in files]}}
+
+
+def send_group_attachment(group_id: str, file_paths: list, text: str = "", name: str = None) -> int:
+    """--send-attachment: post one file, or several in one message, with `text` as the words.
+    Exit code: 0 posted; 1 refused or failed, nothing posted; 3 no answer in time, so it may
+    still have been posted."""
     if _has_all(text):
         print("[ERROR] refused: the text contains @all outside code. A bridge never "
               "broadcasts @all (anti-cascade); name the tags, or put `@all` in backticks.")
@@ -1005,8 +1016,10 @@ def send_group_attachment(group_id: str, file_path: str, text: str = "", name: s
               f"removed, so it cannot post there. Nothing was sent.")
         return 1
     try:
-        path = _local_file(file_path)
-        sha256, size = _file_facts(path)
+        files = []
+        for file_path in file_paths:
+            path = _local_file(file_path)
+            files.append((path, *_file_facts(path)))
     except OSError as e:
         print(f"[ERROR] Cannot read --send-attachment: {e}", file=sys.stderr)
         return 1
@@ -1014,7 +1027,10 @@ def send_group_attachment(group_id: str, file_path: str, text: str = "", name: s
         name = _resolve_identity(group_id)
     if name != _configured_display_name():
         print(f"[INFO] posting as {name}")
-    command = _build_file_command(_resolve_group_id(group_id), name, path, sha256, size, text)
+    canonical = _resolve_group_id(group_id)
+    command = (_build_file_command(canonical, name, *files[0], text) if len(files) == 1
+               else _build_files_command(canonical, name, files, text))
+    names = ", ".join(path.name for path, _sha256, _size in files)
     asked = []
     try:
         reply = asyncio.run(_backend_commands([command], f"group_bridge:{name}", FILE_REPLY_WAIT_S,
@@ -1024,15 +1040,16 @@ def send_group_attachment(group_id: str, file_path: str, text: str = "", name: s
             print(f"[ERROR] backend not reached: {str(e) or type(e).__name__}. Nothing was sent.")
             return 1
         # The connection can break after the command went out: the file may be posted then.
-        print(f"[UNKNOWN] {path.name}: no answer from the backend ({str(e) or type(e).__name__}). "
+        print(f"[UNKNOWN] {names}: no answer from the backend ({str(e) or type(e).__name__}). "
               f"Read the group before sending it again")
         return 3
     if reply is None:
-        print(f"[UNKNOWN] {path.name}: no answer in {FILE_REPLY_WAIT_S} s; it may still be posted. "
+        print(f"[UNKNOWN] {names}: no answer in {FILE_REPLY_WAIT_S} s; it may still be posted. "
               f"Read the group before sending it again")
         return 3
     ok, status = _send_outcome(reply)
-    print(f"[{'SENT' if ok else 'NOT SENT'}] file {path.name} ({size} bytes, sha256 {sha256[:16]}) → group {group_id}: {status}")
+    for path, sha256, size in files:
+        print(f"[{'SENT' if ok else 'NOT SENT'}] file {path.name} ({size} bytes, sha256 {sha256[:16]}) → group {group_id}: {status}")
     return 0 if ok else 1
 
 
@@ -1597,7 +1614,9 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--send-file", type=str, dest="send_file",
                         help="Send a response from file as this bridge's name (backtick-safe)")
     parser.add_argument("--send-attachment", type=str, dest="send_attachment", metavar="PATH",
-                        help="Post a file into the group as this bridge's name; --send or "
+                        action="append",
+                        help="Post a file into the group as this bridge's name; repeat the flag "
+                             "to put up to 10 files into one message; --send or "
                              "--send-file beside it gives the words that stand with the file, and "
                              "they wake no agent. Audio, images, pdf, txt, md, json, csv, patch, "
                              "diff; no file of the DPC home but those in .cc_outbox. Exit 0: "
