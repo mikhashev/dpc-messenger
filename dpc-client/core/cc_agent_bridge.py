@@ -172,7 +172,8 @@ def _identity_name(override=None) -> str:
 
 def _is_mention(content: str, name: str) -> bool:
     """@<name> in content, case-insensitively; Cyrillic @сс only when the name is CC."""
-    low = (content or "").lower()
+    # A name in a line quoted from another message was called there, not here.
+    low = re.sub(r"^[ \t]*>.*$", "", content or "", flags=re.MULTILINE).lower()
     return f"@{name.lower()}" in low or (name.lower() == "cc" and "@сс" in low)
 
 
@@ -512,8 +513,10 @@ def analyze_ark(messages: list, last_n: int = 20) -> dict:
 # FORMAT — display helpers
 # ─────────────────────────────────────────────────────────────
 
-def format_message(i: int, msg: dict, show_thinking: bool = False, show_tools: bool = False, full: bool = False) -> str:
-    """Format a message for display."""
+def format_message(i: int, msg: dict, show_thinking: bool = False, show_tools: bool = False, full: bool = False,
+                   messages: list = None) -> str:
+    """Format a message for display; a reply names the one of `messages` it answers."""
+    from dpc_client_core.dpc_agent.context import answered_marker, records_by_id
     sender = msg.get("sender_name", "?")
     ts = msg.get("timestamp", "")[:19]
     content = msg.get("content", "")
@@ -524,7 +527,8 @@ def format_message(i: int, msg: dict, show_thinking: bool = False, show_tools: b
         if len(content) > 500:
             preview += "..."
 
-    line = f"  [{i + 1}] {ts} {sender}: {preview}"
+    answers = answered_marker(msg, records_by_id(messages))
+    line = f"  [{i + 1}] {ts} {sender}{' ' + answers if answers else ''}: {preview}"
 
     if show_thinking:
         thinking = extract_thinking(msg)
@@ -565,7 +569,7 @@ def poll(show_thinking: bool = False, show_tools: bool = False, conversation_id:
                     sender = msg.get("sender_name", "?")
                     is_mention = _is_mention(msg.get("content", ""), name) and sender != name
                     prefix = f">>> @{name} MENTION" if is_mention else "    NEW"
-                    print(f"{prefix} {format_message(i, msg, show_thinking, show_tools)}")
+                    print(f"{prefix} {format_message(i, msg, show_thinking, show_tools, messages=messages)}")
                 last_count = current_count
             elif current_count < last_count:
                 print(f"[Agent Bridge] History reset: {last_count} -> {current_count}")
@@ -727,13 +731,13 @@ def main():
         mentions = find_mentions(messages, name=name)
         print(_mentions_banner(name, len(mentions)))
         for i, msg in mentions:
-            print(format_message(i, msg, args.thinking, args.tools, args.full))
+            print(format_message(i, msg, args.thinking, args.tools, args.full, messages))
         return
 
     if args.once:
         print(f"=== Last {args.last} messages ===")
         for i, msg in enumerate(messages[-args.last:], max(0, len(messages) - args.last)):
-            print(format_message(i, msg, args.thinking, args.tools, args.full))
+            print(format_message(i, msg, args.thinking, args.tools, args.full, messages))
         return
 
     poll(show_thinking=args.thinking, show_tools=args.tools, conversation_id=conv_id, name=name)

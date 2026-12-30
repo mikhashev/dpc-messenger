@@ -304,6 +304,10 @@ shows above the group, from the `token_usage` the backend adds to its
   `[TOKENS] unknown (<reason>)` means the backend was not reached or sent no
   counter (an older backend); the history is read from `history.json` either way.
 
+**What a message answers.** A history line of either bridge names it after the sender:
+`[in answer to #12 Mike: "first words"]`, or says that the answered message is not in this
+history (it may be in an archived session).
+
 **The depth a reply carries.** A `[MENTION]` line, and a history line from
 `--last N` or `--mentions`, is marked `[--mention-depth N]` when a reply to it
 must carry `mention_depth` N ([DPTP §4.3](../../specs/dptp_v1.md#43-agent-mentions-across-nodes)).

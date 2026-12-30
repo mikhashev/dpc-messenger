@@ -4220,8 +4220,9 @@ A receiver reads the first 2 000 events of a frame.
 
 **A reply** is the optional `reply_to_message_id` of a `GROUP_TEXT` payload and of the stored
 record: a pointer to the record answered, kept outside the signing preimage like `verification`.
-A relay could rewrite it, so nothing rests on it but the reply arrow; it is accepted only as an
-id of at most 128 characters.
+A relay could rewrite it, so nothing rests on it but the reply arrow and the note of what a message
+answers that agents read beside it; it is accepted only as an id of at most 128 characters. It names
+the whole record: a part chosen to be answered travels in the text itself, as `> ` lines above the words.
 
 **A username** is the optional `username` of `HELLO` and `HELLO_ACK`, beside `name`: the node's
 `@handle`, 5 to 32 characters of letters, digits and single underscores, starting with a letter,

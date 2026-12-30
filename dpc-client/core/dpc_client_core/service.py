@@ -368,11 +368,19 @@ def reset_agent_chain(service: Any, conversation_id: str) -> None:
 
 # Fenced blocks first, then inline code: a name quoted as code is not a call.
 CODE_BLOCK_RE = re.compile(r'```[\s\S]*?```|`[^`\n]+`')
+# A line quoted from another message: the name in it was called there, not here.
+QUOTED_LINE_RE = re.compile(r'^[ \t]*>.*$', re.MULTILINE)
+
+
+def own_words(text) -> str:
+    """`text` without the lines it quotes and without code: what may call an agent.
+    Quotes go first, or a fence quoted by half would take the words after it along."""
+    return CODE_BLOCK_RE.sub('', QUOTED_LINE_RE.sub('', text or ""))
 
 
 def mentions_in_order(text) -> List[str]:
-    """The unique lower-cased @names in `text` in order of first appearance, code removed first."""
-    plain_text = CODE_BLOCK_RE.sub('', text or "")
+    """The unique lower-cased @names in `text` in order of first appearance, quotes and code removed first."""
+    plain_text = own_words(text)
     seen: Set[str] = set()
     ordered: List[str] = []
     for match in re.findall(r'@(\w+)\b', plain_text, re.IGNORECASE):
@@ -387,10 +395,10 @@ def alias_mentions(allowed_agents, text, aliases_of, name_of) -> List[str]:
     """The names, lower-cased as @names are, of this node's agents whose alias `text` says, in order of agents.
 
     An alias is a whole word anywhere in a person's words, with no @: whoever owns the agent chose it,
-    and an agent that has none wakes only by its name or its tag. Code is left out, as for an @name.
+    and an agent that has none wakes only by its name or its tag. Quotes and code are left out, as for an @name.
     The caller asks only for a person's message: agents name each other in their reports all the time.
     """
-    plain = CODE_BLOCK_RE.sub("", text or "")
+    plain = own_words(text)
     woken: List[str] = []
     for aid in allowed_agents:
         name = (aid[len(EXTERNAL_AGENT_PREFIX):] if aid.startswith(EXTERNAL_AGENT_PREFIX) else name_of(aid)).lower()
@@ -401,7 +409,7 @@ def alias_mentions(allowed_agents, text, aliases_of, name_of) -> List[str]:
 
 
 def mentions_in(text) -> Set[str]:
-    """The lower-cased @names in `text`, code removed first.
+    """The lower-cased @names in `text`, quotes and code removed first.
 
     Called from both mention paths. The peer path used to parse the raw text,
     so a name in backticks was safe while the message stayed local and woke
@@ -13948,8 +13956,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             self.reset_cc_agent_chain(conversation_id)
 
             # Check if message is @CC-only (no @agent) — route to real Claude Code
-            import re
-            _mentions = {m.lower() for m in re.findall(r'@(\w+)\b', prompt or '', re.IGNORECASE)}
+            _mentions = mentions_in(prompt)
             cc_name_lower = self.get_cc_display_name().lower()
             _agent_id = conversation_id
             agent_name_lower = self._get_agent_display_name(_agent_id).lower()
@@ -14223,10 +14230,9 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         agent_manager
     ) -> None:
         """Detect @CC mentions in agent chat and broadcast event for Claude Code."""
-        import re
         cc_name = self.get_cc_display_name().lower()
-        user_mentions = {m.lower() for m in re.findall(r'@(\w+)\b', user_prompt or '', re.IGNORECASE)}
-        agent_mentions = {m.lower() for m in re.findall(r'@(\w+)\b', agent_response or '', re.IGNORECASE)}
+        user_mentions = mentions_in(user_prompt)
+        agent_mentions = mentions_in(agent_response)
 
         if cc_name not in user_mentions and cc_name not in agent_mentions:
             return

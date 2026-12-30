@@ -1455,13 +1455,16 @@ def chat_history(ctx: ToolContext, limit: int = 0, offset: int = -1, include_int
         if capped:
             header += f"; {'; '.join(capped)}. Use limit and offset to read the rest"
         output_lines = [header + ":\n"]
+        from ..context import answered_marker, records_by_id
+        by_id = records_by_id(history)
         for index, msg in enumerate(selected):
             role = msg.get("role", "unknown")
             sender = msg.get("sender_name", role)
             ts = msg.get("timestamp", "")
             content = msg.get("content", "")
             ts_str = f" [{ts[:19]}]" if ts else ""
-            output_lines.append(f"{sender}{ts_str}: {content}")
+            answers = answered_marker(msg, by_id)
+            output_lines.append(f"{sender}{ts_str}{' ' + answers if answers else ''}: {content}")
             if include_internals:
                 thinking = msg.get("thinking")
                 streaming_raw = msg.get("streaming_raw")

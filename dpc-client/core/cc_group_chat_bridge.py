@@ -280,12 +280,20 @@ def _mention_patterns(names: list) -> list:
 # the whole backend in, and this CLI runs standalone under any tag. A test pins the
 # pattern to the backend's so the two cannot drift.
 _CODE_RE = re.compile(r"```[\s\S]*?```|`[^`\n]+`")
+# Mirrors service.QUOTED_LINE_RE, pinned by the same test: a name in a quoted line
+# was called in the message it is quoted from.
+_QUOTED_LINE_RE = re.compile(r"^[ \t]*>.*$", re.MULTILINE)
 _ALL_RE = re.compile(r"(?<!\w)@all(?!\w)", re.IGNORECASE)
 
 
 def _has_all(text) -> bool:
-    """True when `text` carries @all (any case, whole word) outside code."""
-    return bool(_ALL_RE.search(_CODE_RE.sub("", text or "")))
+    """True when `text` carries @all (any case, whole word) outside quotes and code."""
+    return bool(_ALL_RE.search(_CODE_RE.sub("", _unquoted(text))))
+
+
+def _unquoted(text) -> str:
+    """`text` without the lines it quotes from another message."""
+    return _QUOTED_LINE_RE.sub("", text or "")
 
 
 def _is_agent_post(msg: dict) -> bool:
@@ -314,7 +322,7 @@ def find_mentions(messages: list, since_index: int = 0, names: list = None) -> l
     for i, msg in enumerate(messages):
         if i < since_index:
             continue
-        content = msg.get("content", "") or msg.get("text", "")
+        content = _unquoted(msg.get("content", "") or msg.get("text", ""))
         sender = msg.get("sender_name", "")
         if sender in names:
             continue
@@ -502,7 +510,7 @@ def _tags_mentioned(msg: dict, names: list) -> list:
         return []
     if _all_mention(msg):
         return list(names)
-    content = msg.get("content", "") or msg.get("text", "")
+    content = _unquoted(msg.get("content", "") or msg.get("text", ""))
     return [n for n in names if any(p.search(content) for p in _mention_patterns([n]))]
 
 
@@ -1072,10 +1080,11 @@ def _depth_hint(depth) -> str:
 
 
 def _format_mention(payload: dict, ts: str = None) -> str:
-    """One human line per event: first line of the text, cut at 200 chars, and the
-    --mention-depth the reply must carry when the backend says it is above 0."""
+    """One human line per event: the first line of the text that is not a quote, cut at
+    200 chars, and the --mention-depth the reply must carry when it is above 0."""
     import time
-    first = (str(payload.get("text") or "").splitlines() or [""])[0]
+    text = str(payload.get("text") or "")
+    first = ((_unquoted(text).strip() or text).splitlines() or [""])[0]
     return (f"[MENTION] {ts or time.strftime('%H:%M:%S')} {payload.get('sender_name', '?')} "
             f"(@{payload.get('agent_tag', '?')}){_depth_hint(payload.get('mention_depth'))} "
             f"in {payload.get('group_id', '?')}: {first[:200]}")
@@ -1313,10 +1322,41 @@ def listen_sync(group_id: str, names: list, all_tags: bool = False,
         return 0
 
 
+# How much of the message a reply answers is said again beside the reply.
+ANSWERED_WORDS_CHARS = 120
+
+
+def answered_marker(msg: dict, records_by_id: dict) -> str:
+    """' [in answer to #12 Mike: "first words"]' for a record that answers another, else ''.
+    The words context.answered_marker gives an embedded agent; a test holds the two together."""
+    pointer = msg.get("reply_to_message_id")
+    if not isinstance(pointer, str) or not pointer or pointer == msg.get("id"):
+        return ""
+    answered = records_by_id.get(pointer)
+    if answered is None:
+        return " [in answer to a message that is not in this history]"
+    number = answered.get("msg_index")
+    who = " ".join(part for part in (f"#{number}" if number else "",
+                                     _answered_text(answered.get("sender_name"))[:80]) if part)
+    content = answered.get("content") or answered.get("text")
+    words = _answered_text(_unquoted(content)) or _answered_text(content)
+    if len(words) > ANSWERED_WORDS_CHARS:
+        words = words[:ANSWERED_WORDS_CHARS].rstrip() + "…"
+    said = f'"{words}"' if words else "no text"
+    return f" [in answer to {who or 'a message'}: {said}]"
+
+
+def _answered_text(value) -> str:
+    """Another node's words as one line that cannot close the bracket around them."""
+    return " ".join(re.sub(r"[\x00-\x1f\x7f\[\]]", " ", str(value or "")).split())
+
+
 def format_message(i: int, msg: dict, node_id: str = None,
-                   group_dir: Path = None, allowed_dir: Path = None) -> str:
+                   group_dir: Path = None, allowed_dir: Path = None,
+                   records_by_id: dict = None) -> str:
     """Format a message for display. Full content, no truncation. An agent post
-    shows the --mention-depth a reply to it must carry, when above 0."""
+    shows the --mention-depth a reply to it must carry, when above 0; a reply
+    names the message it answers."""
     sender = msg.get("sender_name", msg.get("sender", "?"))
     content = msg.get("content", "") or msg.get("text", "")
     ts = msg.get("timestamp", "")
@@ -1332,7 +1372,8 @@ def format_message(i: int, msg: dict, node_id: str = None,
         f"\n       {line}"
         for line in attachment_lines(msg, group_dir=group_dir, allowed_dir=allowed_dir)
     )
-    return f"  [{i + 1}] {num}{ts} {sender}{hint}: {preview}{files}"
+    answers = answered_marker(msg, records_by_id or {})
+    return f"  [{i + 1}] {num}{ts} {sender}{hint}{answers}: {preview}{files}"
 
 
 # The attachment types a history line names, and the word each is named with.
@@ -1829,8 +1870,9 @@ def main(argv=None):
     else:
         shown = list(enumerate(shown_msgs))
     group_dir = _find_group_dir(args.group)
+    records_by_id = {m["id"]: m for m in messages if m.get("id")}
     for i, msg in shown:
-        print(format_message(i, msg, node_id, group_dir=group_dir))
+        print(format_message(i, msg, node_id, group_dir=group_dir, records_by_id=records_by_id))
         _remember_history_line(canonical, msg, names, node_id)
     # Mentions-only reads print a selection, so they move no cursor.
     if tag and not args.mentions and window["advance"] and shown_msgs:

@@ -70,12 +70,14 @@ Agents are full group participants. This is the largest change since v0.19.0.
 Each node configures which of its **local** agents participate in a group (stored in `group.agents[node_id]`, names in `group.agent_names[node_id]`). Assignments propagate to peers via `GROUP_SYNC`. There is no cross-node agent sharing — an agent runs only on the node it belongs to.
 
 ### Mention routing
-A human message is parsed for mentions (fenced code blocks are stripped first, so technical text doesn't trigger agents):
+A human message is parsed for mentions (quoted lines, `> `, and code are stripped first: a name in a quote was called in the message it is quoted from, and technical text doesn't trigger agents; the same holds for an agent's aliases):
 - `@AgentName` — invokes that specific agent.
 - `@all` — fans out to **all** of this node's agents in the group when written on this node. Human-sender only; agents cannot `@all` (anti-cascade). A peer's `@all` wakes no embedded agent here, only this node's registered external agents (or, while none is registered for this node in that group and the room is not known to hold another person's node, the bridge carrying this node's display name, with a warning in the log), and only from a verified human post: one word from another node does not start every agent on this machine (Mike's call, DPC Project #410, 2026-12-14). A peer names an agent to wake it.
 - `@CC` — emits a `cc_group_mention` local event to the Claude Code bridge.
 
-A group bridge (`cc_group_chat_bridge.py`) follows the same rules on the history it reads: a human's `@all` outside code is a `[MENTION]` of its tag, an agent's is not, and `--send`/`--send-file` refuse any text carrying `@all` outside code (inline code and fenced blocks pass), so a bridge can never start a cascade.
+A group bridge (`cc_group_chat_bridge.py`) follows the same rules on the history it reads: a human's `@all` outside quotes and code is a `[MENTION]` of its tag, an agent's is not, and `--send`/`--send-file` refuse any text carrying `@all` outside them (quoted lines, inline code and fenced blocks pass), so a bridge can never start a cascade.
+
+A message that answers another is shown to agents with what it answers, `[in answer to #12 Mike: "first words"]`: in an embedded agent's prompt and in its `chat_history`, and on the bridges' history lines. A part of a message chosen to be answered travels as `> ` lines at the top of the text.
 
 An agent's own name is excluded when matching mentions in its own message, preventing self-trigger loops.
 

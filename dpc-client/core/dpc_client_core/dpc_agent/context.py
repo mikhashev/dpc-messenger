@@ -1037,6 +1037,45 @@ def history_prefix(record: Dict[str, Any]) -> str:
     return f"[{' | '.join(p for p in prefix_parts if p)}] "
 
 
+# How much of the message a reply answers is said again beside the reply.
+ANSWERED_WORDS_CHARS = 120
+
+
+def answered_marker(record: Dict[str, Any], by_id: Dict[str, Dict[str, Any]]) -> str:
+    """`[in answer to #12 Mike: "first words"]` for a record that answers another, else "".
+
+    The pointer (`reply_to_message_id`) was kept and shown to people only, so an agent
+    asked "take this one" could not tell which. The answered record's own words come
+    before the ones it quotes; they may be another node's, so they stay one short line
+    that cannot close its bracket. The same records render the same bytes every turn.
+    """
+    pointer = record.get("reply_to_message_id")
+    if not isinstance(pointer, str) or not pointer or pointer == record.get("id"):
+        return ""
+    answered = by_id.get(pointer)
+    if answered is None:
+        return "[in answer to a message that is not in this history]"
+    number = answered.get("msg_index")
+    who = " ".join(part for part in (f"#{number}" if number else "",
+                                     _marker_text(answered.get("sender_name") or "")) if part)
+    content = str(answered.get("content") or "")
+    own = "\n".join(line for line in content.splitlines() if not line.lstrip().startswith(">"))
+    words = _marker_text(own, None) or _marker_text(content, None)
+    if len(words) > ANSWERED_WORDS_CHARS:
+        words = words[:ANSWERED_WORDS_CHARS].rstrip() + "…"
+    said = f'"{words}"' if words else "no text"
+    return f"[in answer to {who or 'a message'}: {said}]"
+
+
+def _with_what_it_answers(record: Dict[str, Any], by_id: Dict[str, Dict[str, Any]], body: str) -> str:
+    marker = answered_marker(record, by_id)
+    return f"{marker}\n{body}" if marker else body
+
+
+def records_by_id(records: Optional[List[Dict[str, Any]]]) -> Dict[str, Dict[str, Any]]:
+    return {str(r["id"]): r for r in records or [] if isinstance(r, dict) and r.get("id")}
+
+
 # How much of a failed turn's notice goes back into the prompt.
 FAILED_TURN_REPLAY_CHARS = 200
 
@@ -1123,12 +1162,12 @@ _MARKER_NAME_CHARS = 80
 _CONVERSATION_FILE = re.compile(r"conversations[\\/]([^\\/]+)[\\/]files[\\/](.+)$")
 
 
-def _marker_text(value: Any) -> str:
+def _marker_text(value: Any, chars: Optional[int] = _MARKER_NAME_CHARS) -> str:
     """A name from a record as one short, bracket-free run of text. A peer picks
     the filename of a group image, and it is read by the model as part of the
     prompt, so a newline or a closing bracket must not end the marker early."""
     text = re.sub(r"[\x00-\x1f\x7f\[\]]", " ", str(value))
-    return " ".join(text.split())[:_MARKER_NAME_CHARS]
+    return " ".join(text.split())[:chars]
 
 
 def image_attachment_markers(record: Dict[str, Any], owner_node_id: Optional[str] = None) -> List[str]:
@@ -1564,6 +1603,7 @@ def build_llm_messages(
         _annotations = {k: strip_closed_layers(v, open_layers, open_groups)
                         for k, v in _annotations.items()}
     _replayed = 0
+    _by_id = records_by_id(conversation_history)
     owner_nid = reader_identity.get("node_id") if isinstance(reader_identity, dict) else None
     if conversation_history:
         is_group = str(task.get("id") or "").startswith("group-")
@@ -1585,7 +1625,10 @@ def build_llm_messages(
                 role = hist_msg.get("role", "")
                 if role not in ("user", "assistant"):
                     continue
-            content = history_prefix(hist_msg) + history_body(hist_msg, owner_node_id=owner_nid)
+            content = history_body(hist_msg, owner_node_id=owner_nid)
+            if role == "user":
+                content = _with_what_it_answers(hist_msg, _by_id, content)
+            content = history_prefix(hist_msg) + content
             if role == "user":
                 tail = _annotations.get(str(hist_msg.get("id") or ""))
                 if tail:
@@ -1613,7 +1656,8 @@ def build_llm_messages(
         body = trigger_record.get("content")
         body = history_body(trigger_record, owner_node_id=owner_nid) if isinstance(body, str) and body.strip() else None
         if isinstance(user_content, str):
-            user_content = history_prefix(trigger_record) + (body or user_content)
+            user_content = history_prefix(trigger_record) + _with_what_it_answers(
+                trigger_record, _by_id, body or user_content)
         elif isinstance(user_content, list):
             # An image message: the text part follows the record the same way. The
             # image itself is not in the history, so this turn still breaks the
@@ -1621,8 +1665,8 @@ def build_llm_messages(
             aligned = list(user_content)
             for i, block in enumerate(aligned):
                 if isinstance(block, dict) and block.get("type") == "text":
-                    aligned[i] = dict(block, text=history_prefix(trigger_record)
-                                      + (body or str(block.get("text", ""))))
+                    aligned[i] = dict(block, text=history_prefix(trigger_record) + _with_what_it_answers(
+                        trigger_record, _by_id, body or str(block.get("text", ""))))
                     break
             user_content = aligned
     elif isinstance(user_content, str):

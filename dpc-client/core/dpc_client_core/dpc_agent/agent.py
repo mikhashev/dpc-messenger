@@ -947,6 +947,8 @@ class DpcAgent:
                         "sender_type": _rec.get("sender_type"),
                         "verification": _rec.get("verification"),
                         "author_kind": _rec.get("author_kind"),
+                        # What it answers, for the same reason.
+                        "reply_to_message_id": _rec.get("reply_to_message_id"),
                     }
                     break
         annotation_store = SentAnnotationStore(self.agent_root)
