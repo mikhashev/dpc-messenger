@@ -143,6 +143,14 @@ async def test_a_persons_files_are_still_the_persons_and_still_wake_agents(home,
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("name", [None, "", "Stranger"])
+async def test_a_call_with_no_registered_name_is_not_the_persons_message(home, tmp_path, name):  # noqa: F811
+    node, svc = _group_node(tmp_path)
+    result = await CoreService.send_group_agent_attachments(svc, GROUP, name, _items(_three(tmp_path)))
+    assert result["status"] == "error" and records(node) == [] and _kept(node) == []
+
+
+@pytest.mark.asyncio
 async def test_the_server_marks_the_files_whatever_the_client_said():
     calls = []
 
@@ -200,11 +208,35 @@ async def test_a_member_gets_one_message_under_the_agents_name(net, tmp_path, te
 
 
 @pytest.mark.asyncio
-async def test_a_member_from_before_such_messages_still_gets_all_under_the_agent(net, tmp_path):  # noqa: F811
+async def test_a_member_from_before_such_messages_still_gets_all_in_one(net, tmp_path):  # noqa: F811
+    """It is from before agents' names as well, so whose name it shows is not promised."""
     a, b = member(net, tmp_path, "a", "b"), member(net, tmp_path, "b", "a")
     await _post_over_the_net(a, "three takes")
-    assert who(await _arrived(net, b)) == (A, AGENT, "agent", A)
+    assert (await _arrived(net, b))["sender_node_id"] == A
     assert ["file_sender" in p for p in net.sent(A, "FILE_OFFER")] == [True, False, False]
+
+
+@pytest.mark.asyncio
+async def test_the_name_does_not_wait_for_the_first_file(net, tmp_path):  # noqa: F811
+    a, b = _knowing(member(net, tmp_path, "a", "b"), member(net, tmp_path, "b", "a"))
+    deliver, first, go = net._deliver, [], asyncio.Event()
+
+    async def the_first_last(to, frm, command, payload):
+        if command == "FILE_OFFER" and not first:
+            first.append(payload["transfer_id"])
+        if command == "FILE_CHUNK" and payload["transfer_id"] == first[0]:
+            await go.wait()
+        await deliver(to, frm, command, payload)
+
+    net._deliver = the_first_last
+    await _post_over_the_net(a, "three takes")
+    history = b.monitor(NET_GROUP).message_history
+    await net.until(lambda: history and len(history[0]["attachments"]) == 2, "the other two")
+    assert who(history[0]) == (A, AGENT, "agent", A)
+    go.set()
+    record = await _arrived(net, b)
+    assert who(record) == (A, AGENT, "agent", A)
+    assert [x["filename"] for x in record["attachments"]] == ["clip0.mp4", "clip1.mp4", "clip2.mp4"]
 
 
 @pytest.mark.asyncio
@@ -388,3 +420,57 @@ async def test_in_its_own_chat_they_ride_on_the_answer_or_none_does(registry, st
     out = await tool._run(registry, {"paths": takes, "caption": "takes"}, ctx)
     assert [a["filename"] for a in ctx.posted_attachments] == [f"take{i}.flac" for i in range(3)], out
     assert [a.get("caption") for a in ctx.posted_attachments] == ["takes", None, None]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["twice", "attached before", "changed under way", "cancelled"])
+async def test_in_its_own_chat_a_late_refusal_takes_back_the_others(registry, studio, monkeypatch, case):  # noqa: F811
+    from dpc_client_core.dpc_agent.tools import chat_files
+    monkeypatch.setenv("DPC_HOME", str(studio / "dpc-home"))
+    ctx = _ctx(studio, _Service(), MIKE, turn_class=tool.OWNER_TURN, chat=tool.AGENT_ID, rules={})
+    first, second, third = _takes(ctx, 3)
+    await tool._run(registry, {"path": third}, ctx)
+    kept = Path(ctx.posted_attachments[0]["file_path"])
+    paths = {"twice": [first, second, first], "attached before": [first, third]}.get(case, [first, second])
+    real = chat_files.post_file
+
+    def then(ctx, source, *args, **kw):
+        if source.name == "take1.flac":
+            if case == "cancelled":
+                raise asyncio.CancelledError
+            if case == "changed under way":
+                source.write_bytes(b"MZ\x90\x00")
+        return real(ctx, source, *args, **kw)
+
+    monkeypatch.setattr(chat_files, "post_file", then)
+    if case == "cancelled":
+        with pytest.raises(asyncio.CancelledError):
+            chat_files._post_paths(ctx, paths, None)
+    else:
+        assert "⚠️" in await tool._run(registry, {"paths": paths}, ctx)
+    assert [a["filename"] for a in ctx.posted_attachments] == ["take2.flac"]
+    assert ctx.posted_new_copies == [str(kept)] and [p.name for p in kept.parent.iterdir()] == ["take2.flac"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asker,posted", [(MIKE, True), (FRIEND, False)])
+async def test_long_paths_are_too_much_for_a_card_and_not_for_the_owner(registry, studio, asker, posted):  # noqa: F811
+    service = _Service("approve")
+    ctx = _ctx(studio, service, asker)
+    names = [f"outputs/{'long' * 45}{i}.flac" for i in range(3)]
+    for i, name in enumerate(names):
+        _in_root(ctx, name, FLAC + bytes([i]))
+    out = await tool._run(registry, {"paths": [f"{TR}/{name}" for name in names]}, ctx)
+    assert bool(service.sent) is posted and ("no room" in out) is not posted, out
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("length,asks", [(10, True), (180, False)])
+async def test_the_card_of_the_agents_own_chat_shows_every_path_or_is_not_raised(studio, length, asks):
+    from dpc_client_core.dpc_agent.owner_approval import Ask
+    from dpc_client_core.dpc_agent.tools import chat_files
+    ctx = _ctx(studio, _Service(), FRIEND, chat=tool.AGENT_ID, rules={})
+    paths = [f"{'x' * length}{i}.flac" for i in range(3)]
+    answer = chat_files._chat_post_file_approval(ctx, {"paths": paths})
+    assert isinstance(answer, Ask) is asks
+    assert not asks or all(path in str(answer) for path in paths)

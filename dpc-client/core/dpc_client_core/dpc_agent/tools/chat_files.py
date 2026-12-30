@@ -92,7 +92,7 @@ _REFUSED_SOURCES = {
 }
 
 # One turn may run tools side by side: the count, the copy and the append are one step.
-_post_lock = threading.Lock()
+_post_lock = threading.RLock()  # held by `_post_paths` over the `post_file` of each file
 
 # A take is posted only when its job is finished (follow-up 12): not queued, running,
 # cancelled, failed or unsupported.
@@ -808,7 +808,6 @@ _CARD_TOO_SMALL = "the owner's card has no room to show every one of these files
 
 def _paths_refusal(args: Dict[str, Any]) -> Optional[str]:
     """Why `paths` of a call is not a list of files to post in one message, or None."""
-    from ..owner_approval import DETAILS_LIMIT
     paths = args.get("paths")
     if args.get("path") or args.get("take_id"):
         return _refusal("give one of path, paths and take_id.")
@@ -816,8 +815,6 @@ def _paths_refusal(args: Dict[str, Any]) -> Optional[str]:
         return _refusal("paths is a list of files, each a path.")
     if len(paths) > MAX_FILES_PER_TURN:
         return _refusal(f"paths names {len(paths)} files; one turn may post {MAX_FILES_PER_TURN} at most.")
-    if len(", ".join(paths)) > DETAILS_LIMIT - 100:  # the words around them on the card
-        return _refusal(_CARD_TOO_SMALL)
     return None
 
 
@@ -833,6 +830,12 @@ def _post_paths(ctx: ToolContext, paths: List[str], caption: Optional[str]) -> s
         sources.append(resolved)
     if in_group(ctx):
         return _post_into_group(ctx, sources, caption, None)
+    with _post_lock:
+        return _attach_all(ctx, sources, caption)
+
+
+def _attach_all(ctx: ToolContext, sources: List[Path], caption: Optional[str]) -> str:
+    """Attach every one of `sources` to the answer of this turn, or none. Called under `_post_lock`."""
     from dpc_client_core import service as service_mod
     max_mb = service_mod.file_transfer_cap_mb(_rules(ctx))
     posted = ctx.posted_attachments
@@ -850,8 +853,26 @@ def _post_paths(ctx: ToolContext, paths: List[str], caption: Optional[str]) -> s
         if bad:
             return _refusal(f"{source.name}: {bad}")
         total += size
-    return "\n".join(post_file(ctx, source, caption if i == 0 else None)
-                     for i, source in enumerate(sources))
+    copies = ctx.posted_new_copies
+    attached, copied = len(posted), len(copies)
+    said = []
+    try:
+        for i, source in enumerate(sources):
+            said.append(post_file(ctx, source, caption if i == 0 else None))
+            if len(posted) != attached + i + 1:
+                break
+    finally:
+        whole = len(posted) == attached + len(sources)
+        if not whole:
+            del posted[attached:]
+            remove_posted_copies(copies[copied:])
+            del copies[copied:]
+    if whole:
+        return "\n".join(said)
+    if said[-1].startswith("⚠️"):
+        return said[-1]
+    return _refusal(f"{sources[len(said) - 1].name}: the same content is in this call twice, or is "
+                    f"already attached to this answer; leave it out.")
 
 
 def _chat_post_file(ctx: ToolContext, path: Optional[str] = None, caption: Optional[str] = None,
@@ -942,7 +963,7 @@ def get_tools() -> List[ToolEntry]:
 # ADR-053: chat_post_file asks the owner when someone else asked for the turn (it was
 # owner_only, ADR-051 D43). The card names the file or the take.
 def _chat_post_file_approval(ctx: ToolContext, args: Dict[str, Any]):
-    from ..owner_approval import Ask, Exempt, Refuse, clip
+    from ..owner_approval import DETAILS_LIMIT, Ask, Exempt, Refuse, clip
     if place_refusal(ctx):
         return Exempt("a chat the tool never posts into; it refuses with its reason")
     caption = str(args.get("caption") or "")
@@ -959,6 +980,8 @@ def _chat_post_file_approval(ctx: ToolContext, args: Dict[str, Any]):
         if refusal:
             return Refuse(refusal)
         what = f"the files {', '.join(args['paths'])}"
+        if len(what) > DETAILS_LIMIT - 100:  # the words around them on the card
+            return Refuse(_refusal(_CARD_TOO_SMALL))
     elif take_id and not args.get("path"):
         found = _take_source(ctx, take_id)
         if isinstance(found, str):

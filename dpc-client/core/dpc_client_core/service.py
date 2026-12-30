@@ -10851,8 +10851,9 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                 return {"status": "error", "message": f"refused: {checked}"}
             attachments = [{"kind": "file", "file_path": str(c.path), "sha256": c.sha256,
                             "size_bytes": c.size} for c in checked]
+        # A missing name is refused as an unregistered one: None there is the person.
         return await CoreService._send_group_attachments(self, group_id, attachments, text,
-                                                         agent_name=agent_name)
+                                                         agent_name=agent_name or "")
 
     async def _send_group_file(
         self, group_id: str, file_path: str, text: str = "",
