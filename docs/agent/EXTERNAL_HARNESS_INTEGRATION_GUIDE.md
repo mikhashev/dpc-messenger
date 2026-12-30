@@ -447,8 +447,9 @@ text after the file. In a 1:1 chat a mention of the agent in them wakes it.
 
 What is sent ([ADR-049 Amendment 3](../decisions/049-a-chats-audience-is-the-node-groups-in-it-bounded-by-the-agents-marks.md#amendment-3--an-external-agent-also-sends-a-file-through-both-bridges-2026-12-29)):
 
-- **Types:** audio (flac, wav, mp3, ogg, m4a), images (png, jpg, webp, gif), pdf, and text (txt, md,
-  json, csv, patch, diff). The content must match the name. A script goes inside a patch.
+- **Types:** audio (flac, wav, mp3, ogg, m4a), images (png, jpg, webp, gif), pdf, text (txt, md,
+  json, csv, patch, diff) and archives (zip, tar.gz, tgz). The content must match the name. A script
+  goes inside a patch or an archive.
 - **Not from `~/.dpc`**, except `~/.dpc/.cc_outbox/`: keys, settings and other chats are kept there.
 - **From a local folder:** a path on the network (`\\host\share\…`) is refused; copy the file first.
 - **Size:** within `file_transfer.max_size_mb` of `privacy_rules.json`.

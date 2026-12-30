@@ -17,17 +17,21 @@ from typing import Any, Dict, List, NamedTuple, Optional, Union
 from dpc_protocol.paths import dpc_home
 
 from .dpc_agent.tools.chat_files import (
-    ALLOWED_SUFFIXES, ALLOWED_TYPES_TEXT, KIND_TEXT, _suffix_refusal, file_digest, head_refusal,
+    ALLOWED_SUFFIXES, ALLOWED_TYPES_TEXT, KIND_ARCHIVE, KIND_TEXT, _suffix_refusal, file_digest, head_refusal,
 )
 
 # The one folder of the DPC home a bridge sends from: where an external agent keeps the texts
 # it is about to post (cc_cron_prompt_public.md).
 OUTBOX_DIRNAME = ".cc_outbox"
 
-# An agent's own list, and the two text types a code change travels in. No script: the chat
-# shows a file one click from opening it, and `.py` or `.js` runs there.
-EXTERNAL_SUFFIXES: Dict[str, str] = {**ALLOWED_SUFFIXES, ".patch": KIND_TEXT, ".diff": KIND_TEXT}
-EXTERNAL_TYPES_TEXT = f"{ALLOWED_TYPES_TEXT}, a code change (patch, diff)"
+# An agent's own list, the two text types a code change travels in, and archives, which a click
+# opens and does not run; a `.gz` has to hold a tar. No script: the chat shows a file one click
+# from opening it, and `.py` or `.js` runs there.
+EXTERNAL_SUFFIXES: Dict[str, str] = {
+    **ALLOWED_SUFFIXES, ".patch": KIND_TEXT, ".diff": KIND_TEXT,
+    ".zip": KIND_ARCHIVE, ".gz": KIND_ARCHIVE, ".tgz": KIND_ARCHIVE,
+}
+EXTERNAL_TYPES_TEXT = f"{ALLOWED_TYPES_TEXT}, a code change (patch, diff), an archive (zip, tar.gz, tgz)"
 
 
 class CheckedFile(NamedTuple):

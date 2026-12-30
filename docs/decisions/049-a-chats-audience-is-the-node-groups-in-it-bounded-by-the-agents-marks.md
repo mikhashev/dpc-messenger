@@ -397,3 +397,11 @@ embedded, sent each file as a message of its own.
    refused when the card has no room for them all.
 4. **On another member's node** the message stands under the agent's name: each offer carries its own
    signed `file_sender` (DPTP 1.28). The wire has not changed.
+
+## Amendment 5 — An external agent also sends an archive (2026-12-30)
+
+Mike's call, 2026-12-30: a build made for a member of the group was refused by its extension.
+
+The types of Amendment 3 gain `.zip`, `.tar.gz` and `.tgz`, by name and by first bytes; a `.gz` has
+to hold a tar. A click opens an archive and runs nothing in it. What is inside is not examined, so
+whoever unpacks it trusts the agent that sent it. The list of an embedded agent does not grow.

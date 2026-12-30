@@ -62,6 +62,7 @@ import mimetypes
 import shutil
 import threading
 import uuid
+import zlib
 from pathlib import Path
 from typing import Any, Collection, Dict, List, Optional, Tuple, Union
 
@@ -103,6 +104,7 @@ POSTABLE_TAKE_JOB_STATES = frozenset({js.REVIEW, js.ACCEPTED})
 # only types the app itself plays or shows are allowed, and each is checked by its first bytes as
 # well as by its suffix: a program renamed `take.flac` or `notes.txt` is refused.
 KIND_AUDIO, KIND_IMAGE, KIND_PDF, KIND_TEXT = "audio", "image", "pdf", "text"
+KIND_ARCHIVE = "archive"  # on the list of external agents only (external_agent_file.py)
 ALLOWED_SUFFIXES: Dict[str, str] = {
     ".flac": KIND_AUDIO, ".wav": KIND_AUDIO, ".mp3": KIND_AUDIO, ".ogg": KIND_AUDIO, ".m4a": KIND_AUDIO,
     ".png": KIND_IMAGE, ".jpg": KIND_IMAGE, ".jpeg": KIND_IMAGE, ".webp": KIND_IMAGE, ".gif": KIND_IMAGE,
@@ -133,8 +135,8 @@ def _suffix_of(name: str) -> str:
 
 def sniff_kind(head: bytes, suffix: str = "",
                text_suffixes: Collection[str] = _TEXT_SUFFIXES) -> Optional[str]:
-    """What `head`, a file's first bytes, is: "audio", "image", "pdf" or "text" for the
-    types on the allow-list, or None. `suffix` only settles m4a (an ISO media file) and text."""
+    """What `head`, a file's first bytes, is: "audio", "image", "pdf", "archive" or "text" for
+    the types on the allow-lists, or None. `suffix` only settles m4a (an ISO media file) and text."""
     if head.startswith((b"fLaC", b"OggS", b"ID3")):
         return KIND_AUDIO
     if head[:4] == b"RIFF" and head[8:12] == b"WAVE":
@@ -147,11 +149,23 @@ def sniff_kind(head: bytes, suffix: str = "",
         return KIND_IMAGE
     if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
         return KIND_IMAGE
+    if head.startswith((b"PK\x03\x04", b"PK\x05\x06")) or _is_packed_tar(head):
+        return KIND_ARCHIVE
     if b"%PDF-" in head[:1024]:
         return KIND_PDF
     if suffix in text_suffixes and _is_plain_text(head):
         return KIND_TEXT
     return None
+
+
+def _is_packed_tar(head: bytes) -> bool:
+    """A gzip file that holds a tar. Only the tar's first header is unpacked."""
+    if not head.startswith(b"\x1f\x8b"):
+        return False
+    try:
+        return zlib.decompressobj(wbits=31).decompress(head, 512)[257:262] == b"ustar"
+    except zlib.error:
+        return False
 
 
 def _is_plain_text(head: bytes) -> bool:

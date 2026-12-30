@@ -11,10 +11,14 @@ hashed. A refusal leaves neither a record nor a copy.
 from __future__ import annotations
 
 import asyncio
+import gzip
 import hashlib
+import io
 import json
 import os
+import tarfile
 import types
+import zipfile
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -48,6 +52,26 @@ BODIES = {
 }
 
 
+def _tar(form=tarfile.DEFAULT_FORMAT) -> bytes:
+    out = io.BytesIO()
+    with tarfile.open(fileobj=out, mode="w", format=form) as t:
+        entry = tarfile.TarInfo("app/run.sh")
+        entry.size = 200_000  # more than the part of a file that is looked at
+        t.addfile(entry, io.BytesIO(os.urandom(entry.size)))
+    return out.getvalue()
+
+
+def _zip(*names) -> bytes:
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w") as z:
+        for name in names:
+            z.writestr(name, "x")
+    return out.getvalue()
+
+
+TAR_GZ, ZIP = gzip.compress(_tar()), _zip("run.sh")
+
+
 @pytest.fixture
 def home(tmp_path, monkeypatch):
     """The DPC home, apart from the folder the agent works in."""
@@ -74,7 +98,9 @@ def _sha(data: bytes) -> str:
 @pytest.mark.parametrize("name,data", [
     ("fix.patch", PATCH), ("fix.diff", PATCH), ("FIX.PATCH", PATCH), ("notes.md", b"# hi\n"),
     ("shot.png", b"\x89PNG\r\n\x1a\n" + b"\x00" * 20),
-])
+    ("build.tar.gz", TAR_GZ), ("Build.TGZ", gzip.compress(_tar(tarfile.GNU_FORMAT))),
+    ("build.zip", ZIP), ("empty.zip", _zip()),
+], ids=lambda v: v if isinstance(v, str) else "")  # the bytes of an archive make no name of a test
 def test_a_listed_type_outside_the_home_goes_out(home, tmp_path, name, data):
     checked = eaf.check_external_agent_file(str(_file(tmp_path / "work", name, data)), 100)
     assert checked == (tmp_path / "work" / name, _sha(data), len(data))
@@ -88,7 +114,14 @@ def test_a_listed_type_outside_the_home_goes_out(home, tmp_path, name, data):
     ("fix.patch", b"#!/bin/sh\nrm x\n", "a program"),
     ("fix.diff", b"\x89PNG\r\n\x1a\n", "image data"),
     ("fix.patch", b"a\x00b", "not text"),
-])
+    ("fix.patch", ZIP, "archive data"),
+    ("build.zip", b"MZ\x90\x00", "a program"),
+    ("build.zip", b"", "not archive"),
+    ("build.tar.gz", gzip.compress(b"#!/bin/sh\n"), "not archive"),
+    ("build.tar.gz", b"\x1f\x8bbroken", "not archive"),
+    ("build.tar.gz.exe", TAR_GZ, "not a type"),
+    ("build.tar", _tar(), "not a type"),
+], ids=lambda v: v if isinstance(v, str) else "")
 def test_another_type_or_a_name_its_content_belies_does_not(home, tmp_path, name, data, why):
     refusal = eaf.check_external_agent_file(str(_file(tmp_path / "work", name, data)), 100)
     assert isinstance(refusal, str) and why in refusal
@@ -97,6 +130,8 @@ def test_another_type_or_a_name_its_content_belies_does_not(home, tmp_path, name
 def test_an_agents_own_list_does_not_grow_with_it():
     assert chat_files.head_refusal("fix.patch", PATCH) is not None
     assert chat_files.head_refusal("notes.md", PATCH) is None
+    assert "not a type" in chat_files.head_refusal("build.zip", ZIP)
+    assert "not a type" in chat_files.head_refusal("build.tar.gz", TAR_GZ)
 
 
 @pytest.mark.parametrize("where", [
@@ -213,6 +248,19 @@ async def _send(svc, path, name="Zcode", **kw):
 def _kept(node):
     folder = node.root / GROUP / "files"
     return sorted(p.name for p in folder.iterdir()) if folder.is_dir() else []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name,data", [("build.tar.gz", TAR_GZ), ("build.zip", ZIP)], ids=["tar.gz", "zip"])
+async def test_the_group_and_the_chat_get_an_archive_whole(home, chat, tmp_path, name, data):
+    path = _file(tmp_path / "work", name, data)
+    node, svc = _group_node(tmp_path)
+    assert (await _send(svc, path))["status"] == "success"
+    sent = await chat.send_cc_agent_response("agent_001", sender_name="Zcode", attachment=_attachment(path))
+    assert sent["status"] == "success", sent
+    for (rec,) in (records(node), chat.monitor.message_history):
+        (att,) = rec["attachments"]
+        assert att["filename"] == name and Path(att["file_path"]).read_bytes() == data
 
 
 @pytest.mark.asyncio

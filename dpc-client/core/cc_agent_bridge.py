@@ -620,7 +620,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--send-attachment", type=str, metavar="PATH", dest="send_attachment",
                         action="append",
                         help="Send a file; repeat the flag to put up to 10 files into one message; --send or --send-file beside it gives the words that "
-                             "stand with it. Audio, images, pdf, txt, md, json, csv, patch, diff; "
+                             "stand with it. Audio, images, pdf, txt, md, json, csv, patch, diff, zip, tar.gz, tgz; "
                              "no file of the DPC home but those in .cc_outbox. Exit 0: posted; "
                              "1: refused; 3: no answer, so look before sending it again")
     parser.add_argument("--status", action="store_true", help="Check backend/frontend status")
