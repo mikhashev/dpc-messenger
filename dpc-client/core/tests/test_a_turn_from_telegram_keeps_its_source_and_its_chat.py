@@ -324,6 +324,18 @@ async def test_a_cc_only_message_records_its_source_and_chat(tmp_path, update, c
         assert _on_disk(tmp_path, AGENT) == []
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text, runs_the_agent", [
+    ("> @CC take it\n\nwhat do you think?", True), ("what does `@CC` do?", True),
+    ("> @Ark take it\n\n@CC look", False), ("@CC and @Ark look", True),
+])
+async def test_a_name_in_a_quote_or_in_code_does_not_take_the_message_from_the_agent(tmp_path, text, runs_the_agent):
+    bridge, runs, monitors, service = _bridge(tmp_path)
+    await bridge._handle_message(_update(OWNER_ID, OWNER_ID, "private", text=text), _ctx())
+    assert len(runs) == runs_the_agent
+    assert service._check_agent_cc_mention.await_count == (not runs_the_agent)
+
+
 # -- 2. the @CC door -------------------------------------------------------------------
 
 

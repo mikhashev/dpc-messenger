@@ -2134,7 +2134,10 @@ Send a voice message and it will be transcribed and processed\\.
 
             # Pattern D: Check if message is @CC-only (no @Ark) — skip Ark processing,
             # save to history and broadcast cc_agent_mention for real CC to pick up
-            _tg_mentions = {m.lower() for m in re.findall(r'@(\w+)\b', message_text or '', re.IGNORECASE)}
+            # By the rule _check_agent_cc_mention wakes CC by: a name in a quote or in code
+            # skipped Ark here and woke nobody there.
+            from dpc_client_core.service import mentions_in
+            _tg_mentions = mentions_in(message_text)
             if "cc" in _tg_mentions and "ark" not in _tg_mentions:
                 log.info(f"@CC-only Telegram message in {conversation_id} — skipping Ark, broadcasting for CC")
                 # Save to history so CC can see it

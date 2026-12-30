@@ -162,6 +162,19 @@ async def test_a_turn_woken_under_a_tag_is_still_an_external_agent_turn():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("name, text, woken", [
+    ("Ark", "> @Ark look\n\ndone", False), ("Ark", "the word `@Ark` in code", False),
+    ("Ark", "> done\n\n@Ark look", True), ("Ark Two", "@ark two, look", True), ("Ark Two", "> @Ark Two", False),
+])
+async def test_an_agent_named_in_a_quote_or_in_code_is_not_woken(name, text, woken):
+    service = _service()
+    service._get_agent_display_name = lambda agent_id=None: name
+    service._invoke_agent_in_agent_chat = AsyncMock()
+    await service.send_cc_agent_response("agent_001", text, sender_name="Zcode")
+    assert service._invoke_agent_in_agent_chat.call_count == woken
+
+
+@pytest.mark.asyncio
 async def test_the_event_names_the_record_by_its_own_id():
     service = _service()
     await service.send_cc_agent_response("agent_001", "@Ark look", sender_name="Zcode")

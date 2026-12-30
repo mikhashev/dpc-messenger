@@ -147,3 +147,16 @@ async def test_the_turn_after_a_queued_group_trigger_starts_with_this_turn_byte_
     assert _markers(turn_n1)[:len(turn_n) - 1] == _markers(turn_n)
     # The property the engine's cache needs.
     assert turn_n1[:len(turn_n)] == turn_n
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pointer", ["m8", "m7", "m-unknown"])
+async def test_a_trigger_that_answers_a_message_reads_the_same_next_turn(agent_root, built, pointer):
+    """Its own id included: a record that points at itself answers nothing on either turn."""
+    agent = _agent(agent_root)
+    asked = dict(R8, reply_to_message_id=pointer)
+    await _turn(agent, [R7, asked, R9], asked)
+    await _turn(agent, [R7, asked, R9, R10, R11], R11)
+    turn_n, turn_n1 = built
+    assert turn_n1[:len(turn_n)] == turn_n
+    assert ("in answer to" in str(turn_n)) == (pointer != "m8")

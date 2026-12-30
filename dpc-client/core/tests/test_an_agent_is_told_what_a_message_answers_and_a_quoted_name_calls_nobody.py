@@ -105,6 +105,26 @@ def test_an_agent_reads_what_it_is_asked_about_now_and_the_same_bytes_next_turn(
     assert "in answer to" not in _words(later[-1])
 
 
+@pytest.mark.parametrize("late", ["the answered message", "the one after it"])
+def test_an_answer_that_came_first_reads_the_same_once_its_message_is_here(tmp_path, late):
+    answer = _rec(1, "this one", reply_to_message_id="m-2")
+    answered, after = _rec(2, "the offer", "Ark"), _rec(3, "and?")
+    trigger = answered if late == "the answered message" else after
+    before = [answer] if trigger is answered else [answer, answered]
+    now = _prompt(tmp_path, before, trigger)
+    later = _prompt(tmp_path, [answer, answered, after], _rec(4, "more"))
+    said = [next(m["content"] for m in turn if "this one" in m["content"]) for turn in (now, later)]
+    assert said[0] == said[1] and NOT_HELD in said[0]
+
+
+def test_a_message_that_points_at_itself_answers_nothing_now_and_next_turn(tmp_path):
+    odd = _rec(2, "this one", reply_to_message_id="m-2")
+    now = _words(_prompt(tmp_path, [OFFER], odd)[-1])
+    later = _prompt(tmp_path, [OFFER, odd], _rec(3, "and?"))
+    assert "in answer to" not in now
+    assert now.startswith(next(m["content"] for m in later if "this one" in m["content"]))
+
+
 def test_a_picture_sent_as_an_answer_says_what_it_answers(tmp_path):
     reply = _rec(2, "this one", reply_to_message_id="m-1")
     message = _prompt(tmp_path, [OFFER], reply, image_base64="aGk=", image_mime="image/png")[-1]
@@ -126,8 +146,20 @@ def test_both_bridges_print_what_a_message_answers(group_bridge, agent_bridge):
     line = group_bridge.format_message(0, reply, "", records_by_id={"m-1": OFFER})
     assert line == f"  [1] #2 10:00:02 Mike {marker}: this one"
     assert group_bridge.format_message(0, OFFER, "") .startswith("  [1] #1 10:00:01 Ark: Two ways:")
-    assert agent_bridge.format_message(1, reply, messages=[OFFER, reply]).endswith(f"Mike {marker}: this one")
-    assert "in answer to" not in agent_bridge.format_message(0, OFFER, messages=[OFFER, reply])
+    assert agent_bridge.format_message(1, reply, by_id={"m-1": OFFER}).endswith(f"Mike {marker}: this one")
+    assert "in answer to" not in agent_bridge.format_message(0, OFFER, by_id={"m-1": OFFER})
+
+
+def test_a_check_shows_the_call_itself_and_what_it_answers(agent_bridge, monkeypatch, capsys):
+    call = _rec(2, "> @CC an old call\n\nsee `@CC` and " + "x" * 200 + " @CC take it", reply_to_message_id="m-1")
+    quoted = _rec(3, "> @CC an old call\n\nno")
+    monkeypatch.setattr(agent_bridge, "read_history", lambda conversation_id=None: [OFFER, call, quoted])
+    monkeypatch.setattr(agent_bridge.sys, "argv",
+                        ["bridge", "--check", "0", "--as", "CC", "--conversation-id", "agent_001"])
+    agent_bridge.main()
+    (line,) = [one for one in capsys.readouterr().out.splitlines() if one.startswith("MENTION")]
+    assert line.startswith('MENTION [1] Mike [in answer to #1 Ark: "Two ways: (a) now (b) later"]: xxx')
+    assert line.endswith(" @CC take it")
 
 
 # text -> the names it calls
@@ -140,6 +172,9 @@ CALLS = [
     ("5 > 3, @CC", {"cc"}),
     ("@CC > @Ark", {"cc", "ark"}),
     ("> quoted\n@CC right under it", {"cc"}),
+    ("run `@CC` now", set()),
+    ("```\n@CC\n```\n@Ark", {"ark"}),
+    ("a lone ` and @CC", {"cc"}),
 ]
 
 

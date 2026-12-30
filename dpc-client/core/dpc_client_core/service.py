@@ -14450,7 +14450,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             # If CC's response mentions @agent (by name or ID), trigger agent to respond (subject to chain depth)
             _chain_agent_id = getattr(manager, "agent_id", None) or conversation_id
             agent_name = self._get_agent_display_name(_chain_agent_id)
-            text_lower = (text or '').lower()
+            text_lower = own_words(text).lower()
             agent_mentioned = (f"@{agent_name.lower()}" in text_lower) or (f"@{_chain_agent_id}" in text_lower)
             if agent_mentioned:
                 # Per conversation, reset only by a human message in

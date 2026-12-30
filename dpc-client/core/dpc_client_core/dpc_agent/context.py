@@ -1603,11 +1603,14 @@ def build_llm_messages(
         _annotations = {k: strip_closed_layers(v, open_layers, open_groups)
                         for k, v in _annotations.items()}
     _replayed = 0
-    _by_id = records_by_id(conversation_history)
+    # Filled as the records are rendered: an answer that came before the message it answers
+    # (two nodes, one group) must read next turn as it read when that message was not here yet.
+    _by_id: Dict[str, Dict[str, Any]] = {}
     owner_nid = reader_identity.get("node_id") if isinstance(reader_identity, dict) else None
     if conversation_history:
         is_group = str(task.get("id") or "").startswith("group-")
         for hist_msg in conversation_history:
+            _by_id.update(records_by_id([hist_msg]))
             content = hist_msg.get("content", "")
             # An answer that is only a posted file (chat_post_file) has no text and is
             # replayed as its marker; any other record with no text stays out, as before.

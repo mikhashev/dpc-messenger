@@ -288,12 +288,17 @@ _ALL_RE = re.compile(r"(?<!\w)@all(?!\w)", re.IGNORECASE)
 
 def _has_all(text) -> bool:
     """True when `text` carries @all (any case, whole word) outside quotes and code."""
-    return bool(_ALL_RE.search(_CODE_RE.sub("", _unquoted(text))))
+    return bool(_ALL_RE.search(_own_words(text)))
 
 
 def _unquoted(text) -> str:
     """`text` without the lines it quotes from another message."""
     return _QUOTED_LINE_RE.sub("", text or "")
+
+
+def _own_words(text) -> str:
+    """`text` without quoted lines and code: what may call a name (service.own_words)."""
+    return _CODE_RE.sub("", _unquoted(text))
 
 
 def _is_agent_post(msg: dict) -> bool:
@@ -322,7 +327,7 @@ def find_mentions(messages: list, since_index: int = 0, names: list = None) -> l
     for i, msg in enumerate(messages):
         if i < since_index:
             continue
-        content = _unquoted(msg.get("content", "") or msg.get("text", ""))
+        content = _own_words(msg.get("content", "") or msg.get("text", ""))
         sender = msg.get("sender_name", "")
         if sender in names:
             continue
@@ -510,7 +515,7 @@ def _tags_mentioned(msg: dict, names: list) -> list:
         return []
     if _all_mention(msg):
         return list(names)
-    content = _unquoted(msg.get("content", "") or msg.get("text", ""))
+    content = _own_words(msg.get("content", "") or msg.get("text", ""))
     return [n for n in names if any(p.search(content) for p in _mention_patterns([n]))]
 
 

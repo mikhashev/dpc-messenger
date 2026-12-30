@@ -170,10 +170,18 @@ def _identity_name(override=None) -> str:
     return override or _configured_display_name()
 
 
+def _own_words(content: str) -> str:
+    """`content` with its quoted lines and its code blanked, every place kept: a name in
+    a quote or in code calls nobody (service.own_words)."""
+    def blank(found):
+        return " " * len(found.group())
+    unquoted = re.sub(r"^[ \t]*>.*$", blank, content or "", flags=re.MULTILINE)
+    return re.sub(r"```[\s\S]*?```|`[^`\n]+`", blank, unquoted)
+
+
 def _is_mention(content: str, name: str) -> bool:
     """@<name> in content, case-insensitively; Cyrillic @сс only when the name is CC."""
-    # A name in a line quoted from another message was called there, not here.
-    low = re.sub(r"^[ \t]*>.*$", "", content or "", flags=re.MULTILINE).lower()
+    low = _own_words(content).lower()
     return f"@{name.lower()}" in low or (name.lower() == "cc" and "@сс" in low)
 
 
@@ -513,10 +521,15 @@ def analyze_ark(messages: list, last_n: int = 20) -> dict:
 # FORMAT — display helpers
 # ─────────────────────────────────────────────────────────────
 
+def _records_by_id(messages: list) -> dict:
+    from dpc_client_core.dpc_agent.context import records_by_id
+    return records_by_id(messages)
+
+
 def format_message(i: int, msg: dict, show_thinking: bool = False, show_tools: bool = False, full: bool = False,
-                   messages: list = None) -> str:
-    """Format a message for display; a reply names the one of `messages` it answers."""
-    from dpc_client_core.dpc_agent.context import answered_marker, records_by_id
+                   by_id: dict = None) -> str:
+    """Format a message for display; a reply names the one of `by_id` it answers."""
+    from dpc_client_core.dpc_agent.context import answered_marker
     sender = msg.get("sender_name", "?")
     ts = msg.get("timestamp", "")[:19]
     content = msg.get("content", "")
@@ -527,7 +540,7 @@ def format_message(i: int, msg: dict, show_thinking: bool = False, show_tools: b
         if len(content) > 500:
             preview += "..."
 
-    answers = answered_marker(msg, records_by_id(messages))
+    answers = answered_marker(msg, by_id or {})
     line = f"  [{i + 1}] {ts} {sender}{' ' + answers if answers else ''}: {preview}"
 
     if show_thinking:
@@ -565,11 +578,12 @@ def poll(show_thinking: bool = False, show_tools: bool = False, conversation_id:
 
             if current_count > last_count:
                 new_msgs = messages[last_count:]
+                by_id = _records_by_id(messages)
                 for i, msg in enumerate(new_msgs, last_count):
                     sender = msg.get("sender_name", "?")
                     is_mention = _is_mention(msg.get("content", ""), name) and sender != name
                     prefix = f">>> @{name} MENTION" if is_mention else "    NEW"
-                    print(f"{prefix} {format_message(i, msg, show_thinking, show_tools, messages=messages)}")
+                    print(f"{prefix} {format_message(i, msg, show_thinking, show_tools, by_id=by_id)}")
                 last_count = current_count
             elif current_count < last_count:
                 print(f"[Agent Bridge] History reset: {last_count} -> {current_count}")
@@ -696,6 +710,7 @@ def main():
         return
 
     if args.check is not None:
+        from dpc_client_core.dpc_agent.context import answered_marker
         # Force fresh read — bypass any mtime cache
         global _last_mtime
         _last_mtime = 0.0
@@ -704,15 +719,17 @@ def main():
         print(f"TOTAL: {count}")
         mentions = find_mentions(messages, since_index=args.check, name=name)
         needle = "@" + name.lower()
+        by_id = _records_by_id(messages) if mentions else {}
         for i, msg in mentions:
             sender = msg.get("sender_name", "?")
             content = msg.get("content", "")
-            idx = content.lower().find(needle)
+            idx = _own_words(content).lower().find(needle)
             if idx >= 0:
                 ctx = content[max(0, idx - 20):idx + 100]
             else:
                 ctx = content[:100]
-            print(f"MENTION [{i}] {sender}: {ctx}")
+            answers = answered_marker(msg, by_id)
+            print(f"MENTION [{i}] {sender}{' ' + answers if answers else ''}: {ctx}")
         if not mentions:
             print("NO_MENTIONS")
         return
@@ -730,14 +747,16 @@ def main():
     if args.mentions:
         mentions = find_mentions(messages, name=name)
         print(_mentions_banner(name, len(mentions)))
+        by_id = _records_by_id(messages)
         for i, msg in mentions:
-            print(format_message(i, msg, args.thinking, args.tools, args.full, messages))
+            print(format_message(i, msg, args.thinking, args.tools, args.full, by_id))
         return
 
     if args.once:
         print(f"=== Last {args.last} messages ===")
+        by_id = _records_by_id(messages)
         for i, msg in enumerate(messages[-args.last:], max(0, len(messages) - args.last)):
-            print(format_message(i, msg, args.thinking, args.tools, args.full, messages))
+            print(format_message(i, msg, args.thinking, args.tools, args.full, by_id))
         return
 
     poll(show_thinking=args.thinking, show_tools=args.tools, conversation_id=conv_id, name=name)

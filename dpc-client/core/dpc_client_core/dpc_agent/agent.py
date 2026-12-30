@@ -934,6 +934,7 @@ class DpcAgent:
             for _rec in reversed(full_history):
                 if str(_rec.get("id") or "") == current_message_id:
                     task["trigger_record"] = {
+                        "id": _rec.get("id"),
                         "msg_index": _rec.get("msg_index"),
                         "timestamp": _rec.get("timestamp"),
                         "sender_name": _rec.get("sender_name"),
