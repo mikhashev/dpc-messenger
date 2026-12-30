@@ -1665,8 +1665,8 @@ def _build_parser() -> argparse.ArgumentParser:
                              "to put up to 10 files into one message; --send or "
                              "--send-file beside it gives the words that stand with the file, and "
                              "they wake no agent. Audio, images, pdf, txt, md, json, csv, patch, "
-                             "diff; no file of the DPC home but those in .cc_outbox. Exit 0: "
-                             "posted; 1: refused; 3: no answer, so look before sending it again")
+                             "diff, zip, tar.gz, tgz; no file of the DPC home but those in "
+                             ".cc_outbox. Exit 0: posted; 1: refused; 3: no answer, so look before sending it again")
     parser.add_argument("--mention-depth", type=_mention_depth_arg, default=None,
                         dest="mention_depth", metavar="N",
                         help="With --send/--send-file: the mention_depth the post carries, "
