@@ -293,6 +293,9 @@
         audioElement.removeEventListener('pause', handlePause);
         audioElement.removeEventListener('ended', handleEnded);
         audioElement.pause();
+        // An element with a source keeps its decoder until it is collected; without one, not.
+        audioElement.removeAttribute('src');
+        audioElement.load();
         audioElement = null as any;
       }
     };

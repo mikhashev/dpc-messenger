@@ -1143,7 +1143,7 @@
           {@render heartButton(true)}
           <!-- A long title runs like a ticker, only when it overflows (MarqueeText). -->
           <span id="music-player-title" class="mini-title" title={cur?.title ?? 'Music Player'}>
-            <MarqueeText text={$musicReview.active ? 'Reviewing takes' : (cur?.title ?? 'Music Player')} title={cur?.title ?? 'Music Player'} />
+            <MarqueeText text={$musicReview.active ? 'Reviewing takes' : (cur?.title ?? 'Music Player')} title={cur?.title ?? 'Music Player'} moving={p.playing} />
           </span>
           {#if $musicPosition && miniShows.position}<span class="mini-pos" title="Track k of n in Up next">{$musicPosition}</span>{/if}
           {#if miniShows.modes}{@render modeButtons(true)}{/if}

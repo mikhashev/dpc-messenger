@@ -343,12 +343,6 @@
     color: #ff9800;
     font-weight: 600;
     font-size: 0.8rem;
-    animation: pulse 2s ease-in-out infinite;
-  }
-
-  @keyframes pulse {
-    0%, 100% { opacity: 1; }
-    50% { opacity: 0.6; }
   }
 
   .chat-actions {

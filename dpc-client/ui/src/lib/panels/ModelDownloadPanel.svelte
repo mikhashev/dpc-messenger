@@ -636,9 +636,11 @@
     animation: notice-slide 1.4s ease-in-out infinite;
   }
 
+  /* The bar is 30% wide: moved by its own width, from just left of the box to just right of it.
+     A transform needs no new layout on every frame, a margin does. */
   @keyframes notice-slide {
-    0% { margin-left: -30%; }
-    100% { margin-left: 100%; }
+    0% { transform: translateX(-100%); }
+    100% { transform: translateX(334%); }
   }
 
   .model-download-notice.running.warn {

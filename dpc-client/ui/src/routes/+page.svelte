@@ -2264,12 +2264,6 @@
   /* Whisper model loading indicator (v0.13.3+) */
   .whisper-loading-indicator {
     font-size: 14px;
-    animation: pulse 1.5s ease-in-out infinite;
-  }
-
-  @keyframes pulse {
-    0%, 100% { opacity: 1; }
-    50% { opacity: 0.5; }
   }
 
   .whisper-error-indicator {

@@ -21,7 +21,7 @@
   import { BURST_QUIET_DEFAULT_SECONDS, BURST_QUIET_MAX_SECONDS, burstQuietFromAgent, burstQuietToSend } from '$lib/utils/burstQuiet';
   import { ownerUserIdFromAgent, ownerUserIdToSend } from '$lib/utils/telegramOwner';
   import { agentStatusLine, buttonSummary, chatNamer } from '$lib/utils/agentMap';
-  import { musicButtonSummary } from '$lib/services/music';
+  import { musicButtonSummary, musicPlayback } from '$lib/services/music';
   import MarqueeText from './MarqueeText.svelte';
   import { logAction } from '$lib/utils/actionLog';
 
@@ -1070,7 +1070,7 @@
         <button type="button" class="btn-agent-map btn-music-player" onclick={onOpenMusicPlayer} title="Listen to your music library; minimised, it keeps playing across chats">
           <svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V5l12-2v13"></path><circle cx="6" cy="18" r="3"></circle><circle cx="18" cy="16" r="3"></circle></svg>
           <span class="agent-map-label">MUSIC PLAYER</span>
-          {#if $musicButtonSummary}<span class="agent-map-summary music-player-summary" title={$musicButtonSummary}><MarqueeText text={$musicButtonSummary} /></span>{/if}
+          {#if $musicButtonSummary}<span class="agent-map-summary music-player-summary" title={$musicButtonSummary}><MarqueeText text={$musicButtonSummary} moving={$musicPlayback.playing} /></span>{/if}
         </button>
       {/if}
       {#if onOpenVideoPlayer}

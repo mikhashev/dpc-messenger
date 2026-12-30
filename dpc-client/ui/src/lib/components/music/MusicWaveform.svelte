@@ -603,17 +603,26 @@
     layerPlayed = makeLayer(colors.played, bars, step, cssWidth);
   }
 
+  /** The canvas's context, cleared, in CSS pixels. Setting a canvas's size makes a new surface even
+   *  when the size is the same, so it is set only when it changes. */
+  function clearedContext(c: HTMLCanvasElement, cssHeight: number): CanvasRenderingContext2D | null {
+    dpr = Math.max(1, window.devicePixelRatio || 1);
+    const w = Math.round(width * dpr);
+    const h = Math.round(cssHeight * dpr);
+    if (c.width !== w) c.width = w;
+    if (c.height !== h) c.height = h;
+    const g = c.getContext('2d');
+    if (!g) return null;
+    g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    g.clearRect(0, 0, width + 1, cssHeight + 1);
+    return g;
+  }
+
   function drawRuler() {
     const c = rulerCanvas;
     if (!c || width <= 0) return;
-    dpr = Math.max(1, window.devicePixelRatio || 1);
-    c.width = Math.round(width * dpr); // resizing also clears a stale ruler
-    c.height = Math.round(RULER_HEIGHT * dpr);
-    if (!(total > 0) || !(view.span > 0)) return;
-    const g = c.getContext('2d');
-    if (!g) return;
-    g.scale(dpr, dpr);
-    g.clearRect(0, 0, width, RULER_HEIGHT);
+    const g = clearedContext(c, RULER_HEIGHT); // a stale ruler goes even when nothing replaces it
+    if (!g || !(total > 0) || !(view.span > 0)) return;
     const plan = chooseTicks(view.span, width, 64, zoomed);
     g.strokeStyle = colors.tick;
     g.fillStyle = colors.text;
@@ -640,12 +649,8 @@
   function drawOverview() {
     const c = overviewCanvas;
     if (!c || width <= 0 || !zoomed || !data) return;
-    dpr = Math.max(1, window.devicePixelRatio || 1);
-    c.width = Math.round(width * dpr);
-    c.height = Math.round(OVERVIEW_HEIGHT * dpr);
-    const g = c.getContext('2d');
+    const g = clearedContext(c, OVERVIEW_HEIGHT);
     if (!g) return;
-    g.scale(dpr, dpr);
     const n = Math.max(1, Math.floor(width / 2));
     if (overviewBars.length !== n) overviewBars = resamplePeaks(data.peaks, n);
     g.fillStyle = colors.unplayed;

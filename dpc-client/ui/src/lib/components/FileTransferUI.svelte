@@ -219,6 +219,19 @@
     }
   }
 
+  // The recording's address for the player: one per recording, and let go with it.
+  let voiceUrl = $state('');
+  $effect(() => {
+    const blob = voicePreview?.blob;
+    if (!blob) return;
+    const url = URL.createObjectURL(blob);
+    voiceUrl = url;
+    return () => {
+      voiceUrl = '';
+      URL.revokeObjectURL(url);
+    };
+  });
+
   $effect(() => {
     loadPanelState();
     const onResize = () => {
@@ -405,7 +418,7 @@
 {/if}
 
 <!-- Voice Preview Chip (v0.13.0+) -->
-{#if voicePreview}
+{#if voicePreview && voiceUrl}
   <div class="voice-preview-chip">
     <div class="voice-icon">🎤</div>
     <div class="preview-info">
@@ -413,7 +426,7 @@
       <span class="preview-size">{voicePreview.duration.toFixed(1)}s</span>
     </div>
     <VoicePlayer
-      audioUrl={URL.createObjectURL(voicePreview.blob)}
+      audioUrl={voiceUrl}
       duration={voicePreview.duration}
       compact={true}
     />

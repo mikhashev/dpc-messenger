@@ -13,6 +13,7 @@
   import { convertFileSrc } from '@tauri-apps/api/core';
   import { pickImageSrc } from '$lib/utils/attachmentSrc';
   import { imageVlBadge, showsVisionResult } from '$lib/utils/imageVlStatus';
+  import { chatImageSize, holdsImage, watchNearness, type ImageSize } from '$lib/utils/chatImageBox';
 
   interface ImageAttachment {
     type: 'image' | 'file' | 'voice';  // Accept union type from parent (v0.13.0: added voice)
@@ -76,6 +77,20 @@
   function onImageError() {
     assetFailed = true;
   }
+
+  // Far from the reader the box stays and the picture goes (utils/chatImageBox.ts). The size the
+  // picture itself told wins over the record's, which does not know a photo's rotation; the
+  // record's is the original's, so it says nothing about a thumbnail.
+  let box = $state<HTMLElement | null>(null);
+  let near = $state(false);
+  let told = $state<ImageSize | null>(null);
+  const size = $derived(chatImageSize(told ?? (imageSrc === attachment.thumbnail ? null : attachment.dimensions)));
+  $effect(() => (box ? watchNearness(box, (n) => (near = n)) : undefined));
+
+  function onImageLoad(e: Event) {
+    const img = e.currentTarget as HTMLImageElement;
+    if (img.naturalWidth > 0) told = { width: img.naturalWidth, height: img.naturalHeight };
+  }
   const vlBadge = $derived(imageVlBadge(attachment, { conversationId, messageText, describing, isForeign }));
 </script>
 
@@ -85,15 +100,24 @@
     <div class="image-thumbnail-container">
       <button
         class="thumbnail-button"
+        bind:this={box}
         onclick={openFullImage}
         aria-label="Open full image: {attachment.filename}"
       >
-        <img
-          src={imageSrc}
-          alt={attachment.filename}
-          class="image-thumbnail"
-          onerror={onImageError}
-        />
+        {#if holdsImage(near, size)}
+          <img
+            src={imageSrc}
+            alt={attachment.filename}
+            class="image-thumbnail"
+            decoding="async"
+            style:width={size ? `${size.width}px` : undefined}
+            style:height={size ? `${size.height}px` : undefined}
+            onload={onImageLoad}
+            onerror={onImageError}
+          />
+        {:else if size}
+          <span class="image-thumbnail" style:width="{size.width}px" style:height="{size.height}px"></span>
+        {/if}
 
         <!-- Dimensions badge (if available) -->
         {#if attachment.dimensions}

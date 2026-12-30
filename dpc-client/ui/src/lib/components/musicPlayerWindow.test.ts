@@ -19,8 +19,8 @@ describe('the Music Player button sits next to AGENTS MAP', () => {
     });
 
     it('says what is playing, from the page-level store', () => {
-        expect(sidebar).toContain("import { musicButtonSummary } from '$lib/services/music';");
-        expect(sidebar).toContain('<MarqueeText text={$musicButtonSummary} />');
+        expect(sidebar).toContain("import { musicButtonSummary, musicPlayback } from '$lib/services/music';");
+        expect(sidebar).toContain('<MarqueeText text={$musicButtonSummary} moving={$musicPlayback.playing} />');
     });
 
     it('shows a long title as a ticker on the button and in the mini bar, not cut off', () => {
