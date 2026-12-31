@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { archiveBefore, archiveTitle, messagesWord, newestFirst, withOlderPage, type SessionArchive } from './sessionArchives';
 import chatList from '../components/ChatMessageList.svelte?raw';
+import dialog from '../components/SessionArchiveDialog.svelte?raw';
 import historyPanel from '../panels/ChatHistorySyncPanel.svelte?raw';
 import page from '../../routes/+page.svelte?raw';
 
@@ -85,6 +86,17 @@ describe('an archived session is for viewing only', () => {
         for (const call of body.match(/.*\{@render sentFileRow\(.*/g) ?? []) expect(call).toContain('{#if !archived}');
         for (const call of body.match(/missingFileRow\([^)]*\)/g) ?? []) expect(call).toContain('archived');
         expect(body).toContain('{#if !archived && againIndexes(msg).length > 1}');
+    });
+
+    it('asks for the next page again after one failed', () => {
+        const start = chatList.indexOf('function loadOlderArchived()');
+        expect(start).toBeGreaterThan(0);
+        expect(chatList.slice(start, chatList.indexOf('void readArchive', start))).not.toContain('archiveError');
+    });
+
+    it('leaves Escape to a vote opened over the list', () => {
+        expect(dialog).toContain('<svelte:window onkeydowncapture={onKey} />');
+        expect(dialog).toContain('if (open[open.length - 1] === dialog) onClose();');
     });
 
     it('is offered again after a reset under the open window', () => {

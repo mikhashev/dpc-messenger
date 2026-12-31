@@ -8554,16 +8554,14 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         self, conversation_id: str, filename: str, cursor: Optional[str], limit: int
     ) -> Dict[str, Any]:
         """`get_conversation_history` for one session archive."""
-        def look():
-            data = session_archives.read(conversation_id, filename)
-            page = history_page.page_of(
+        try:
+            # The file in a thread, the records here: drawing one reads this service's
+            # own state (the voice transcriptions), which the loop may be changing.
+            data = await asyncio.to_thread(session_archives.read, conversation_id, filename)
+            messages, has_older = history_page.page_of(
                 data["messages"], cursor, limit,
                 lambda msg: _disk_record_for_ui(self, conversation_id, msg),
                 where=f"session archive {filename!r}")
-            return page, len(data["messages"])
-
-        try:
-            (messages, has_older), count = await asyncio.to_thread(look)
         except ValueError as e:  # HistoryPageError included
             return self._history_page_refused(conversation_id, e)
         return {
@@ -8571,7 +8569,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             "conversation_id": conversation_id,
             "session_archive": filename,
             "messages": messages,
-            "message_count": count,
+            "message_count": len(data["messages"]),
             "has_older": has_older,
         }
 

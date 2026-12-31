@@ -7,12 +7,13 @@ one of them. Neither touches the live history or a monitor.
 
 import asyncio
 import json
+import threading
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
 
-from dpc_client_core import history_page, session_archive
+from dpc_client_core import history_page, service, session_archive
 from dpc_client_core.agent_service import AgentService
 from dpc_client_core.service import CoreService
 
@@ -147,6 +148,20 @@ def test_the_live_history_is_not_read_or_changed(home):
     svc.conversation_monitors = {GROUP: live}
     asyncio.run(svc.get_conversation_history(GROUP, session_archive=OLD))
     assert live.mock_calls == []
+
+
+def test_the_file_is_read_off_the_loop_and_its_records_are_drawn_on_it(home, monkeypatch):
+    # Drawing a voice record walks the service's transcriptions, which the loop changes.
+    archive(home, OLD, records(2))
+    seen = {}
+    read, draw = session_archive.read, service._disk_record_for_ui
+    monkeypatch.setattr(session_archive, "read", lambda *a: (
+        seen.update(read=threading.current_thread()), read(*a))[1])
+    monkeypatch.setattr(service, "_disk_record_for_ui", lambda *a: (
+        seen.update(draw=threading.current_thread()), draw(*a))[1])
+    assert page(session_archive=OLD)["status"] == "success"
+    assert seen["draw"] is threading.main_thread()
+    assert seen["read"] is not threading.main_thread()
 
 
 @pytest.mark.parametrize("name", [

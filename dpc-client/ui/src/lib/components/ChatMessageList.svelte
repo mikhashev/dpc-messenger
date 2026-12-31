@@ -452,15 +452,20 @@
   function hideArchive(filename: string) {
     // With everything above it, or the sessions left would stand beside ones they did not follow.
     const at = shownArchives.findIndex((s) => s.archive.filename === filename);
+    // What stood under it keeps its place, or the view would land further down the chat.
+    const el = chatWindowElement;
+    const under = el?.querySelectorAll(':scope > .archived-session')[at]?.nextElementSibling;
+    const anchor = el && under ? { node: under, offset: under.getBoundingClientRect().top - el.getBoundingClientRect().top } : null;
     shownArchives = shownArchives.slice(at + 1);
     archiveError = '';
+    if (el && anchor) void tick().then(() => keepAnchor(el, anchor));
   }
 
   function loadOlderArchived() {
     const el = chatWindowElement;
     const top = shownArchives[0];
     const cursor = top?.messages[0]?.id;
-    if (!el || !top?.hasOlder || !cursor || !onLoadArchivePage || archiveError) return;
+    if (!el || !top?.hasOlder || !cursor || !onLoadArchivePage) return;
     const load = onLoadArchivePage;
     void readArchive(async (chatId, isCurrent) => {
       const page = await load(chatId, top.archive.filename, cursor);

@@ -11,12 +11,21 @@
 
   let closeButton = $state<HTMLButtonElement>();
   $effect(() => { closeButton?.focus(); });
+
+  // A vote may open over this list: Escape then belongs to the vote. Asked in the capture
+  // phase, before the vote's own handler takes it off the page.
+  let dialog = $state<HTMLElement>();
+  function onKey(e: KeyboardEvent) {
+    if (e.key !== 'Escape') return;
+    const open = document.querySelectorAll('[role="dialog"]');
+    if (open[open.length - 1] === dialog) onClose();
+  }
 </script>
 
-<svelte:window onkeydown={(e) => { if (e.key === 'Escape') onClose(); }} />
+<svelte:window onkeydowncapture={onKey} />
 
 <div class="modal-overlay" role="presentation" onclick={(e) => { if (e.target === e.currentTarget) onClose(); }}>
-  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="session-archive-title" tabindex="-1">
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="session-archive-title" tabindex="-1" bind:this={dialog}>
     <div class="modal-header">
       <h2 id="session-archive-title">Archived sessions</h2>
       <button type="button" class="close-btn" aria-label="Close" bind:this={closeButton} onclick={onClose}>&times;</button>
