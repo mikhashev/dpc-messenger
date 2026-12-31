@@ -33,6 +33,7 @@ from .firewall import (
     ServingLists,
     onward_sharing_refusal,
 )
+from .own_addresses import own_address_toward
 from .node_ledger import (
     ENGINE_FIELDS, NodeLedger, default_ledger, response_counts, stated_cached_tokens,
     stated_speed, tariff_amount_for, usage_row,
@@ -290,7 +291,7 @@ class P2PCoordinator:
 
         # Test port connectivity
         # As a dial does it: over the interface in the peer's subnet first
-        if await self.p2p_manager.own_address_toward(host, port, 10.0) is not None:
+        if await own_address_toward(host, port, 10.0) is not None:
             success, message = True, f"Port {port} is accessible on {host}"
         else:
             success, message = await self.p2p_manager.test_port_connectivity(host, port)

@@ -41,7 +41,10 @@ from .peer_cache import (
     PeerCache, addresses_to_try, dial_in_order,
     checked_local_addresses, local_addresses_to_advertise, normalise_ip,
 )
-from .own_addresses import OwnAddresses, interface_toward, lan_addresses, lan_interfaces
+from .own_addresses import (
+    OwnAddresses, answering_first, answers_over, interface_toward, lan_addresses, lan_interfaces,
+    own_address_toward,
+)
 from .running_code import code_line, running_code, stated_code
 from .send_lanes import (
     LOOP_TURNS_PER_WAIT, READING_WAIT_MAX_S, DataWindowResult, LoopLagProbe, TransportReader,
@@ -126,13 +129,12 @@ async def _within(awaitable, deadline: Optional[float]) -> bool:
         return False
 
 
-# A host in this node's own subnet answers a connect in milliseconds; 2 s covers one
-# lost SYN, after which a plain dial has the rest of the caller's budget.
-LAN_ANSWER_TIMEOUT_S = 2.0
 # TLS and HELLO with a peer that has just answered on that interface.
 MOVE_DIAL_TIMEOUT_S = 10.0
 # After a better interface did not answer, files go over the connection there is for this long.
 MOVE_RETRY_AFTER_S = 60.0
+# Two nodes that dial each other within this long made one connection each way for one purpose.
+CROSSED_DIALS_S = 5.0
 
 # The write marks of a direct connection's transport (send_lanes.py): above
 # HIGH its `drain` waits until the buffer is down to LOW. asyncio's TCP
@@ -170,6 +172,7 @@ class PeerConnection:
         # time.monotonic() of the last bytes read from the peer: the clock
         # `_watch_peer_silence` holds against link_silence_timeout.
         self.last_received = time.monotonic()
+        self.opened_at = self.last_received
         # The last LINK_PING round trip, seconds; None until one came back.
         # Kept apart from any throughput figure (managers/chunk_window.py).
         self.link_rtt_s: Optional[float] = None
@@ -768,7 +771,7 @@ class P2PManager:
         # Try 0: Peer cache (fastest - no DHT lookup needed)
         cached_peer = self.peer_cache.get_peer(target_node_id)
         candidates = (
-            addresses_to_try(cached_peer, getattr(self, "own_addresses", None), lan_interfaces())
+            await answering_first(addresses_to_try(cached_peer, getattr(self, "own_addresses", None)))
             if cached_peer and cached_peer.is_recently_seen(hours=168)  # 7 days
             else []
         )
@@ -1009,6 +1012,11 @@ class P2PManager:
             else:
                 peer.strategy_used = "ipv4_direct"  # Default fallback
 
+            if self._crossed_dial_loses(peer):
+                logger.info("Crossed dials with %s: the other connection is kept", peer_node_id)
+                await peer.close()
+                return
+
             # A reconnect of a node we still hold a session with: the new,
             # identity-verified connection replaces the old one, which is closed
             # here rather than left open with no entry pointing at it.
@@ -1122,38 +1130,29 @@ class P2PManager:
         except Exception as e:
             return (False, f"Port test failed: {e}")
 
-    async def own_address_toward(self, host: str, port: int, timeout: float) -> Optional[str]:
-        """This node's address in the subnet `host` is in, when `host` answers a connect from it.
+    def _crossed_dial_loses(self, new: PeerConnection) -> bool:
+        """Whether a just opened connection gives way to the one the peer opened at the same moment.
 
-        A VPN can hold a route to the same subnet with a lower metric, and a plain
-        connect then leaves through the VPN and reaches nobody (seen on Windows,
-        2026-12-31, team chat 593). Bound to the address of the interface that is in
-        the subnet, it leaves by that interface. None: no such interface, or no
-        answer, and the caller dials plainly.
+        Each end used to keep the one that came last and close the other. When both
+        dialled at once the ends kept different ones, and both were closed. Of two
+        connections in opposite directions made within CROSSED_DIALS_S, both ends keep
+        the one dialled by the lower node id. An older one, one in the same direction
+        and one that is closing are replaced.
         """
-        interface = interface_toward(host, lan_interfaces())
-        if interface is None:
-            return None
-        try:
-            _, writer = await asyncio.wait_for(
-                asyncio.open_connection(host, port, local_addr=(interface.ip, 0)),
-                timeout=min(timeout, LAN_ANSWER_TIMEOUT_S),
-            )
-        except (OSError, asyncio.TimeoutError) as e:
-            logger.debug("No answer over the interface in the peer's subnet: %s", e or "timeout")
-            return None
-        writer.close()
-        try:
-            await writer.wait_closed()
-        except OSError:
-            pass
-        return interface.ip
+        old = self.peers.get(new.node_id)
+        if (getattr(old, "connection_type", None) != "direct_tls"
+                or {getattr(old, "direction", None), new.direction} != {"in", "out"}
+                or old.writer.is_closing()
+                or new.opened_at - old.opened_at > CROSSED_DIALS_S):
+            return False
+        dialled_by = self.node_id if new.direction == "out" else new.node_id
+        return dialled_by != min(self.node_id, new.node_id)
 
     async def move_to_better_interface(self, node_id: str) -> bool:
         """Before a large file: replace a direct connection by one over a better interface.
 
-        Better is an address of the peer in the subnet of one of this node's
-        interfaces, when the connection now runs through none of them or through a
+        Better is an address of the peer that answers in the subnet of one of this
+        node's interfaces, when the connection now leaves by none of them or by a
         worse one (Wi-Fi beside a cable). The new connection replaces the old one as
         any reconnect does. False, and the old one stays, when there is nothing
         better or it does not answer; that is not asked again for a minute.
@@ -1161,32 +1160,34 @@ class P2PManager:
         lock = self._interface_moves.setdefault(node_id, asyncio.Lock())
         async with lock:  # of two files at once the second finds the work done
             peer = self.peers.get(node_id)
-            if getattr(peer, "connection_type", None) != "direct_tls":
+            if (getattr(peer, "connection_type", None) != "direct_tls"
+                    or time.monotonic() < self._no_move_before.get(node_id, 0.0)):
                 return False
             cached = self.peer_cache.get_peer(node_id)
-            peername = peer.writer.get_extra_info("peername")
-            if cached is None or not peername:
+            sockname = peer.writer.get_extra_info("sockname")
+            if cached is None or not sockname:
                 return False
-            interfaces = lan_interfaces()
-            current = interface_toward(normalise_ip(peername[0]), interfaces)
-            better = []
-            for entry in addresses_to_try(cached, getattr(self, "own_addresses", None), interfaces):
-                interface = interface_toward(entry["ip"], interfaces)
-                if interface is not None and (current is None or interface.rank < current.rank):
-                    better.append(entry)
-            if not better or time.monotonic() < self._no_move_before.get(node_id, 0.0):
+            own_ip = normalise_ip(sockname[0])
+            entries = addresses_to_try(cached, getattr(self, "own_addresses", None))
+            interfaces = await asyncio.to_thread(lan_interfaces)
+            # The interface the connection leaves by, whatever address the peer shows
+            current = next((i for i in interfaces if i.ip == own_ip), None)
+            better = [(i, e) for i, e in ((interface_toward(e["ip"], interfaces), e) for e in entries)
+                      if i is not None and (current is None or i.rank < current.rank)]
+            if not better:
                 return False
-            for entry in better:
-                if await self.own_address_toward(entry["ip"], entry["port"], LAN_ANSWER_TIMEOUT_S) is None:
-                    continue
+            answers = await asyncio.gather(*(answers_over(i, e["ip"], e["port"]) for i, e in better))
+            answering = sorted((p for p, ok in zip(better, answers) if ok), key=lambda p: p[0].rank)
+            for _, entry in answering:
                 if self.peers.get(node_id) is not peer:
-                    return False  # gone or replaced meanwhile: not ours to dial again
+                    break  # gone or replaced meanwhile: not ours to dial again
                 try:
                     await self.connect_directly(
                         entry["ip"], entry["port"], node_id, timeout=MOVE_DIAL_TIMEOUT_S)
                 except Exception as e:  # noqa: BLE001 - the old connection still stands
                     logger.info("Could not move the connection with %s to a better interface: %s", node_id[:20], e)
-                    continue
+            now = self.peers.get(node_id)
+            if now is not None and now is not peer:
                 logger.info("Connection with %s moved to a better interface of this node", node_id[:20])
                 return True
             self._no_move_before[node_id] = time.monotonic() + MOVE_RETRY_AFTER_S
@@ -1228,7 +1229,7 @@ class P2PManager:
         # This provides clearer error messages than cryptic SSL errors (e.g., WinError 121)
         logger.debug("Running pre-flight port connectivity check for %s:%d", host, port)
         # Respect caller's timeout (e.g., 5s for quick cache probes) up to 60s max for slow networks
-        own_address = await self.own_address_toward(host, port, max(0.0, _budget_left()))
+        own_address = await own_address_toward(host, port, max(0.0, _budget_left()))
         if own_address is not None:
             port_accessible, port_message = True, ""
         else:
@@ -1469,6 +1470,11 @@ class P2PManager:
                     peer.strategy_used = "ipv4_direct"
             else:
                 peer.strategy_used = "ipv4_direct"  # Default fallback
+
+            if self._crossed_dial_loses(peer):
+                logger.info("Crossed dials with %s: the other connection is kept", target_node_id)
+                await peer.close()
+                return self.peers.get(target_node_id)
 
             # A dial to a node we still hold a session with: the new, identity-verified
             # connection replaces the old one, which is closed below rather than left

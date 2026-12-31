@@ -683,3 +683,7 @@ class PeerLinkRates:
     def remember(self, node_id: str, connection_type: Optional[str], rate: Optional[float]) -> None:
         if rate and rate > 0:
             self._rates[node_id] = (float(rate), connection_type, self._clock())
+
+    def forget(self, node_id: str) -> None:
+        """The connection to this peer now runs over another interface: its old rate says nothing."""
+        self._rates.pop(node_id, None)

@@ -10,8 +10,6 @@ from typing import Optional, List, Dict, Any, Awaitable, Callable, Tuple
 from datetime import datetime, timezone, timedelta
 from dataclasses import dataclass, asdict
 
-from .own_addresses import interface_toward
-
 logger = logging.getLogger(__name__)
 
 # The port a node listens on when nobody has said otherwise — settings.py's
@@ -147,12 +145,8 @@ def _seen_at(entry: Dict[str, Any]) -> float:
         return float("-inf")
 
 
-def addresses_to_try(cached: Any, own_addresses: Any = None, interfaces: Any = ()) -> List[Dict[str, Any]]:
+def addresses_to_try(cached: Any, own_addresses: Any = None) -> List[Dict[str, Any]]:
     """The cached addresses of a peer in the order to dial them.
-
-    With this node's `interfaces` (own_addresses.lan_interfaces), an address in the
-    subnet of one of them goes before every other, a cable's before Wi-Fi's,
-    whichever was used last. The rest keep the order below.
 
     First the peer's advertised `local_addresses` (new entries with the short
     `dial_timeout_s`), minus any already answered or our own; then the
@@ -161,6 +155,9 @@ def addresses_to_try(cached: Any, own_addresses: Any = None, interfaces: Any = (
     link-local. IPv6 link-local is left out: without its zone it cannot be
     dialled. An address that is also this node's own goes last, not nowhere:
     behind a shared exit it reaches the peer too (connection_orchestrator.py).
+
+    A dial then puts what answers on this node's own subnets first
+    (`own_addresses.answering_first`).
     """
     entries = list(getattr(cached, "addresses", None) or [])
     if not entries and getattr(cached, "last_direct_ip", None):
@@ -191,10 +188,7 @@ def addresses_to_try(cached: Any, own_addresses: Any = None, interfaces: Any = (
         ordered.append(((own, r, -_seen_at(entry)), entry))
     ordered.sort(key=lambda pair: pair[0])
     answered = [entry for _, entry in ordered]
-    entries = _advertised_candidates(cached, answered, own_addresses) + answered
-    toward = [interface_toward(entry.get("ip"), interfaces) for entry in entries]
-    near = sorted((pair for pair in zip(toward, entries) if pair[0] is not None), key=lambda p: p[0].rank)
-    return [entry for _, entry in near] + [entry for i, entry in zip(toward, entries) if i is None]
+    return _advertised_candidates(cached, answered, own_addresses) + answered
 
 
 def _advertised_candidates(cached: Any, answered: List[Dict[str, Any]], own_addresses: Any) -> List[Dict[str, Any]]:

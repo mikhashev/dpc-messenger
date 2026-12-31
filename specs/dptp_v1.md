@@ -261,10 +261,10 @@ left out for any other node.
   A dial from the cache tries the advertised addresses first, each with a budget of 2 s
   (`ADVERTISED_ADDRESS_DIAL_TIMEOUT_S`, `peer_cache.py`: a host on the same LAN answers
   in milliseconds or refuses at once), skipping one whose `ip:port` is already in
-  `addresses`, then the answered addresses as before; an address of either kind in the
-  subnet of one of the dialler's own interfaces goes before all of them, a cable's before
-  Wi-Fi's, and is dialled from that interface's own address (`own_addresses.lan_interfaces`,
-  so a VPN route to the same subnet does not take it). A candidate that answers is recorded
+  `addresses`, then the answered addresses as before; an address of either kind that answers
+  a connect in the subnet of one of the dialler's own interfaces goes before all of them, a
+  cable's before Wi-Fi's, and is dialled from that interface's own address
+  (`own_addresses.answering_first`). A candidate that answers is recorded
   into `addresses` by the dial's own success path, with direction `out`.
 - **The field is unsigned.** It is a hint about where to dial, not a claim of identity:
   every dial over it is a full direct-TLS handshake that proves the peer by its

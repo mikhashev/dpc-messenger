@@ -8,9 +8,11 @@ question one round trip later. See A-SEED-THAT-ANSWERED-IS-REPORTED-UNRESPONSIVE
 and A-PEERS-CACHED-ENDPOINT on the board.
 """
 
+import asyncio
 import ipaddress
 import logging
 import sys
+from pathlib import Path
 from typing import Any, Dict, Iterable, Iterator, List, NamedTuple, Optional, Set, Tuple
 
 logger = logging.getLogger(__name__)
@@ -135,15 +137,40 @@ def _note_full_tunnel(route_ip: Optional[str], candidates: List[str]) -> None:
     )
 
 
-# A wireless adapter, by the lower-cased interface name: psutil gives no adapter
-# type. A name that is not here counts as a cable, and then the speed decides.
-_WIRELESS_NAME_PREFIXES = (
-    "wl",           # Linux wlan0, wlp3s0; the German and Chinese Windows "WLAN"
-    "wi-fi",        # Windows
-    "wifi",
-    "wireless",     # "Wireless Network Connection"
-    "\u0431\u0435\u0441\u043f\u0440\u043e\u0432\u043e\u0434\u043d\u0430\u044f",  # "wireless" on a Russian Windows
-)
+# A host in this node's own subnet answers a connect in milliseconds; this covers one
+# lost SYN, sent again after 1 s.
+LAN_ANSWER_TIMEOUT_S = 1.5
+
+_SYS_CLASS_NET = Path("/sys/class/net")  # Linux
+_WINDOWS_WIFI_IFTYPE = 71  # IF_TYPE_IEEE80211
+_DARWIN_SIOCGIFMEDIA = 0xC02C6938
+_DARWIN_IFM_TYPE_MASK, _DARWIN_IFM_IEEE80211 = 0xE0, 0x80
+
+
+def _is_wireless(name: str, platform: Optional[str] = None) -> bool:
+    """Whether the OS says this interface is Wi-Fi. Never read from its name, which has a
+    language and can be changed. False when the OS does not say: then the speed decides.
+    """
+    platform = platform or sys.platform
+    try:
+        if platform == "win32":
+            import ctypes
+            luid = ctypes.c_uint64()  # NET_LUID: the interface type is its top 16 bits
+            if ctypes.windll.iphlpapi.ConvertInterfaceAliasToLuid(ctypes.c_wchar_p(name), ctypes.byref(luid)):
+                return False
+            return luid.value >> 48 == _WINDOWS_WIFI_IFTYPE
+        if platform == "darwin":
+            import fcntl
+            import socket
+            import struct
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:  # struct ifmediareq, 44 bytes
+                reply = fcntl.ioctl(s, _DARWIN_SIOCGIFMEDIA, struct.pack("16s28x", name.encode()))
+            return struct.unpack_from("i", reply, 16)[0] & _DARWIN_IFM_TYPE_MASK == _DARWIN_IFM_IEEE80211
+        device = _SYS_CLASS_NET / name
+        return (device / "wireless").exists() or (device / "phy80211").exists()
+    except Exception as e:  # noqa: BLE001 — an unknown type is not a failed dial
+        logger.debug("No adapter type for an interface: %s", e)
+        return False
 
 
 class LanInterface(NamedTuple):
@@ -171,9 +198,10 @@ def lan_interfaces() -> List[LanInterface]:
                 network = ipaddress.IPv4Network(f"{ip}/{addr.netmask}", strict=False)
             except (AttributeError, ValueError):
                 continue
+            if not 1 <= network.prefixlen <= 31:
+                continue  # /0 holds every address and /32 only our own
             found.append(LanInterface(
-                str(ip), network, name.lower().startswith(_WIRELESS_NAME_PREFIXES),
-                int(getattr(stats, "speed", 0) or 0)))
+                str(ip), network, _is_wireless(name), int(getattr(stats, "speed", 0) or 0)))
         return sorted(found, key=lambda i: i.rank)
     except Exception as e:  # noqa: BLE001 — a dial goes out without this knowledge too
         logger.debug("Could not list LAN interfaces: %s", e)
@@ -181,7 +209,10 @@ def lan_interfaces() -> List[LanInterface]:
 
 
 def interface_toward(host: Any, interfaces: Iterable[LanInterface]) -> Optional[LanInterface]:
-    """The best of `interfaces` whose subnet `host` is in; None for our own address or no such subnet."""
+    """The one of `interfaces` whose subnet `host` is in: the smallest subnet, then the best rank.
+
+    None for our own address or no such subnet.
+    """
     try:
         ip = ipaddress.IPv4Address(host)
     except ValueError:
@@ -189,7 +220,72 @@ def interface_toward(host: Any, interfaces: Iterable[LanInterface]) -> Optional[
     inside = [i for i in interfaces if ip in i.network]
     if not inside or any(i.ip == str(ip) for i in inside):
         return None
-    return min(inside, key=lambda i: i.rank)
+    return min(inside, key=lambda i: (-i.network.prefixlen, i.rank))
+
+
+async def interfaces_toward(hosts: Iterable[Any]) -> List[Optional[LanInterface]]:
+    """`interface_toward` for each host; the interfaces are read off the loop, and only for a private host."""
+    hosts = list(hosts)
+
+    def private(host: Any) -> bool:
+        try:
+            ip = ipaddress.IPv4Address(host)
+        except ValueError:
+            return False
+        return ip.is_loopback or any(ip in net for net in _PRIVATE_RANGES)
+
+    if not any(private(h) for h in hosts):
+        return [None] * len(hosts)
+    interfaces = await asyncio.to_thread(lan_interfaces)
+    return [interface_toward(h, interfaces) for h in hosts]
+
+
+async def answers_over(interface: LanInterface, host: str, port: int,
+                       timeout: float = LAN_ANSWER_TIMEOUT_S) -> bool:
+    """Whether `host` answers a connect that leaves from this interface's address."""
+    try:
+        _, writer = await asyncio.wait_for(
+            asyncio.open_connection(host, port, local_addr=(interface.ip, 0)), timeout=timeout)
+    except (OSError, asyncio.TimeoutError) as e:
+        logger.debug("No answer over the interface in the peer's subnet: %s", e or "timeout")
+        return False
+    writer.close()
+    try:
+        await writer.wait_closed()
+    except OSError:
+        pass
+    return True
+
+
+async def own_address_toward(host: str, port: int, timeout: float) -> Optional[str]:
+    """This node's address in the subnet `host` is in, when `host` answers a connect from it.
+
+    A VPN can hold a route to the same subnet with a lower metric, and a plain
+    connect then leaves through the VPN and reaches nobody (seen on Windows,
+    2026-12-31, team chat 593). Bound to the address of the interface that is in
+    the subnet, it leaves by that interface; on Linux the route table still picks the
+    interface. At most half of `timeout` is spent: with None (no such interface, or no
+    answer) the caller dials plainly in the rest.
+    """
+    (interface,) = await interfaces_toward([host])
+    if interface is None:
+        return None
+    answered = await answers_over(interface, host, port, min(timeout / 2, LAN_ANSWER_TIMEOUT_S))
+    return interface.ip if answered else None
+
+
+async def answering_first(entries: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """The dial entries with those that answer in a subnet of ours first, a cable's before Wi-Fi's.
+
+    All are asked at once, so a cable address nobody is at (another home's network, a
+    virtual adapter) costs one short wait and keeps the place it had.
+    """
+    toward = await interfaces_toward(e.get("ip") for e in entries)
+    near = [(i, e) for i, e in zip(toward, entries) if i is not None]
+    answers = await asyncio.gather(*(answers_over(i, e["ip"], e["port"]) for i, e in near))
+    first = sorted((pair for pair, ok in zip(near, answers) if ok), key=lambda p: p[0].rank)
+    ahead = [e for _, e in first]
+    return ahead + [e for e in entries if not any(e is a for a in ahead)]
 
 
 def _real_lan_addresses() -> Iterator[Tuple[str, Any, ipaddress.IPv4Address, Any]]:

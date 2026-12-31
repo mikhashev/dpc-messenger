@@ -11045,9 +11045,9 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             named = {}  # the agent the file is from, signed beside it (DPTP 1.28)
             # One chunk size for the whole fan-out, decided before the one hash
             # (ADR-047 phase 0): the smallest any connected member would get.
-            fan_out_chunk = self.file_transfer_manager.chunk_size_for(size_bytes, [
-                m for m in group.members if m != self.p2p_manager.node_id and m in connected_peers
-            ])
+            online = [m for m in group.members if m != self.p2p_manager.node_id and m in connected_peers]
+            await self.file_transfer_manager.take_better_interfaces(size_bytes, online)
+            fan_out_chunk = self.file_transfer_manager.chunk_size_for(size_bytes, online)
             # The description's own chunk size, by the file's size alone (ADR-047 phase 1)
             slice_size = description_chunk_size(size_bytes)
 
@@ -11367,10 +11367,12 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                     try:
                         if fingerprint is None:
                             # One chunk size for the fan-out, before its one hash
+                            online = [m for m in group.members
+                                      if m != self.p2p_manager.node_id and m in connected_peers]
+                            await self.file_transfer_manager.take_better_interfaces(
+                                file_path.stat().st_size, online)
                             fan_out_chunk = self.file_transfer_manager.chunk_size_for(
-                                file_path.stat().st_size,
-                                [m for m in group.members
-                                 if m != self.p2p_manager.node_id and m in connected_peers])
+                                file_path.stat().st_size, online)
                             # With the SHA-256: the signed file description and the
                             # signed image description both name it.
                             image_size = file_path.stat().st_size
@@ -11807,6 +11809,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                             **({"vision_analyzed": False, "vision_error": prep["vision_error_code"]} if prep.get("vision_error_code") and not prep.get("vision_result") else {}),
                         }
                     size_bytes = prep["size_bytes"]
+                    await self.file_transfer_manager.take_better_interfaces(size_bytes, online_members)
                     fan_out_chunk = self.file_transfer_manager.chunk_size_for(size_bytes, online_members)
                     slice_size = description_chunk_size(size_bytes)
                     fingerprint = None

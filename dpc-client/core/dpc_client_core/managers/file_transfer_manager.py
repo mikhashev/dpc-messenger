@@ -990,8 +990,6 @@ class FileTransferManager:
         # FILE_COMPLETEs this node sent, transfer_id -> (when, node, connection,
         # payload): one that went into a dying connection is sent again on the next.
         self._completes_sent: Dict[str, tuple] = {}
-        # Uploads accepted and now choosing the connection they go over.
-        self._accepts_moving: set = set()
         # What this run still owes a word on: (conversation, message, attachment
         # index, node). See sent_file_status.py.
         self.open_sent_files: set = set()
@@ -1041,6 +1039,24 @@ class FileTransferManager:
     def _connection_type(self, node_id: str) -> Optional[str]:
         _proved, connection_type = peer_proof(getattr(self.p2p_manager, "peers", None), node_id)
         return connection_type
+
+    async def take_better_interfaces(self, file_size: int, node_ids) -> None:
+        """Before a large file is offered to these peers: move each connection to a better interface.
+
+        Before `chunk_size_for`, so that the size and the window start from what the new
+        link is, and before the offer, so that no frame of this file is on the old one.
+        """
+        if file_size < BETTER_INTERFACE_MIN_BYTES or not self._has_data_lane():
+            return
+
+        async def take(node_id: str) -> None:
+            try:
+                if await self.p2p_manager.move_to_better_interface(node_id):
+                    self.link_rates.forget(node_id)
+            except Exception as e:  # noqa: BLE001 - the file goes over the connection there is
+                logger.warning("Could not look for a better interface to %s: %s", node_id[:20], e)
+
+        await asyncio.gather(*(take(node_id) for node_id in node_ids))
 
     def chunk_size_for(self, file_size: int, node_ids) -> int:
         """The chunk size of one file sent to these peers (chunk_window.choose_chunk_size).
@@ -1402,6 +1418,8 @@ class FileTransferManager:
             signs_here = signer is not None and signer.node_id == self.p2p_manager.node_id
         # One size for the CRCs, the offer and the send loop (ADR-047 phase 0).
         if chunk_size is None:
+            if not precomputed:
+                await self.take_better_interfaces(file_size, [node_id])
             chunk_size = self.chunk_size if precomputed else self.chunk_size_for(file_size, [node_id])
         chunk_size = max(1, int(chunk_size))
         expected_chunks = (file_size + chunk_size - 1) // chunk_size
@@ -1895,21 +1913,7 @@ class FileTransferManager:
             logger.info(f"FILE_ACCEPT again for {transfer.filename}, already accepted")
             return
 
-        if transfer_id in self._accepts_moving:
-            return  # a second accept while the first one is choosing the connection
         self._stop_answer_timer(transfer)
-        if transfer.size_bytes >= BETTER_INTERFACE_MIN_BYTES and self._has_data_lane():
-            # Still PENDING: the new connection finds no stream of this file to go on with
-            self._accepts_moving.add(transfer_id)
-            try:
-                await self.p2p_manager.move_to_better_interface(node_id)
-            except Exception as e:  # noqa: BLE001 - the file goes over the connection there is
-                logger.warning("Could not look for a better interface to %s: %s", node_id[:20], e)
-            finally:
-                self._accepts_moving.discard(transfer_id)
-            if self.active_transfers.get(transfer_id) is not transfer or transfer.status != TransferStatus.PENDING:
-                return  # cancelled meanwhile
-
         transfer.status = TransferStatus.TRANSFERRING
         note_transfer(self, transfer, SENDING)
         logger.info(f"FILE_ACCEPT received, starting chunk transfer: {transfer.filename}")
@@ -3755,6 +3759,12 @@ class FileTransferManager:
         if (not isinstance(chunk_index, int) or isinstance(chunk_index, bool)
                 or not 0 <= chunk_index < transfer.total_chunks):
             logger.warning(f"FILE_CHUNK_RETRY index {chunk_index!r} out of range for {transfer_id}")
+            return
+
+        if transfer.status == TransferStatus.PENDING:
+            # Only a receiver that accepted asks for chunks: its FILE_ACCEPT went into a
+            # connection that was being replaced.
+            await self.handle_file_accept(node_id, transfer_id)
             return
 
         waiting = transfer.reconnect_wait is not None and transfer.stream is None
