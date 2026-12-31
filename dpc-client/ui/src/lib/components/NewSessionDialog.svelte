@@ -1,56 +1,62 @@
 <script lang="ts">
   import { createEventDispatcher } from 'svelte';
   import { logAction } from '$lib/utils/actionLog';
+  import { notAnswered, type OpenSessionVote } from '$lib/services/openSessionVotes';
 
   // Props
-  let { proposal = null, open = $bindable(false) }: { proposal: any | null; open: boolean } = $props();
+  let { vote = null, chat = '', selfNodeId = '', nameOf = (id: string) => id, error = '' }: {
+    vote: OpenSessionVote | null;
+    chat?: string;
+    selfNodeId?: string;
+    nameOf?: (nodeId: string) => string;
+    error?: string;
+  } = $props();
 
   const dispatch = createEventDispatcher();
 
-  let voteComment = $state('');
+  const proposal = $derived(vote?.proposal ?? null);
+  const isAuthor = $derived(!!proposal && proposal.initiator_node_id === selfNodeId);
+  const myVote = $derived(vote?.votes[selfNodeId]);
+  const waitingFor = $derived(notAnswered(proposal?.participants, vote?.votes));
 
-  // v0.20.0: Compute participant count for dynamic text
-  let participantCount = $derived(proposal?.participants?.length || 2);
-
-  function handleVote(vote: boolean, event?: Event) {
-    logAction('vote', `${proposal?.proposal_id ?? 'new_session'}:${vote ? 'approve' : 'reject'}`, event);
-    dispatch('vote', {
-      proposal_id: proposal?.proposal_id,
-      vote,
-      comment: voteComment
-    });
-    voteComment = '';
+  function handleVote(answer: boolean, event?: Event) {
+    logAction('vote', `${proposal?.proposal_id ?? 'new_session'}:${answer ? 'approve' : 'reject'}`, event);
+    dispatch('vote', { proposal_id: proposal?.proposal_id, vote: answer });
   }
 
+  function withdraw(event?: Event) {
+    logAction('withdraw', proposal?.proposal_id ?? 'new_session', event);
+    dispatch('withdraw', { proposal_id: proposal?.proposal_id });
+  }
+
+  const close = () => dispatch('close');
+
   function formatTimestamp(isoString: string): string {
-    try {
-      const date = new Date(isoString);
-      return date.toLocaleString();
-    } catch {
-      return isoString;
-    }
+    const date = new Date(isoString);
+    return Number.isNaN(date.getTime()) ? isoString : date.toLocaleString();
   }
 </script>
 
-{#if open && proposal}
+<svelte:window onkeydown={(e) => { if (proposal && e.key === 'Escape') close(); }} />
+
+{#if vote && proposal}
   <div class="modal-overlay" role="presentation">
     <div class="modal" role="dialog" aria-labelledby="dialog-title" tabindex="-1">
       <div class="modal-header">
         <h2 id="dialog-title">🔄 New Session Request</h2>
+        <button class="btn-close" onclick={close} aria-label="Close" title="Close: the vote stays open">×</button>
       </div>
 
       <div class="modal-body">
         <!-- Proposal Info -->
         <div class="section">
           <p class="proposal-message">
-            <strong>{proposal.initiator_node_id}</strong> wants to start a new session.
+            <strong>{isAuthor ? 'You' : nameOf(proposal.initiator_node_id)}</strong>
+            {isAuthor ? 'want' : 'wants'} to start a new session in <strong>{chat}</strong>.
           </p>
           <p class="proposal-details">
-            {#if participantCount === 2}
-              This will clear the conversation history for both participants if approved.
-            {:else}
-              This will clear the conversation history for all {participantCount} participants if approved.
-            {/if}
+            If everyone approves, the history of this chat is cleared for all {proposal.participants.length} participants.
+            Messages written before that are cleared with it.
           </p>
         </div>
 
@@ -59,31 +65,33 @@
           <small>Requested: {formatTimestamp(proposal.timestamp)}</small>
         </div>
 
-        <!-- Optional Comment -->
-        <div class="section">
-          <label for="vote-comment">Comment (optional):</label>
-          <textarea
-            id="vote-comment"
-            bind:value={voteComment}
-            placeholder="Add a comment for your vote..."
-            rows="2"
-          ></textarea>
+        <div class="section instructions">
+          {#if myVote !== undefined && !isAuthor}
+            <p>You {myVote ? 'approved' : 'rejected'} this request.</p>
+          {/if}
+          <p>Still to answer: {waitingFor.map((id) => (id === selfNodeId ? 'you' : nameOf(id))).join(', ')}</p>
+          <p>There is no time limit: you can close this and open it again from the chat. {isAuthor
+            ? 'The vote ends when everyone has answered or you withdraw it.'
+            : 'The vote ends when everyone has answered or its author withdraws it.'}</p>
         </div>
 
-        <!-- Voting Instructions -->
-        <div class="section instructions">
-          <p><strong>Important:</strong> You must explicitly approve or reject this request.</p>
-          <p>All participants must vote before the session can be reset (60 second timeout).</p>
-        </div>
+        {#if error}
+          <p class="vote-error" role="alert">{error}</p>
+        {/if}
       </div>
 
       <div class="modal-footer">
-        <button class="btn-reject" onclick={(e) => handleVote(false, e)}>
-          ❌ Reject
-        </button>
-        <button class="btn-approve" onclick={(e) => handleVote(true, e)}>
-          ✅ Approve
-        </button>
+        {#if isAuthor}
+          <button class="btn-reject" onclick={withdraw}>Withdraw</button>
+        {/if}
+        {#if myVote === undefined}
+          <button class="btn-reject" onclick={(e) => handleVote(false, e)}>
+            ❌ Reject
+          </button>
+          <button class="btn-approve" onclick={(e) => handleVote(true, e)}>
+            ✅ Approve
+          </button>
+        {/if}
       </div>
     </div>
   </div>
@@ -178,28 +186,18 @@
     margin-bottom: 0;
   }
 
-  label {
-    display: block;
-    margin-bottom: 6px;
+  .btn-close {
+    background: none;
+    border: none;
     color: #b0b0b0;
-    font-size: 0.9rem;
+    cursor: pointer;
+    font-size: 1.5rem;
+    line-height: 1;
   }
 
-  textarea {
-    width: 100%;
-    padding: 8px;
-    background: #2a2a2a;
-    border: 1px solid #3c3c3c;
-    border-radius: 4px;
-    color: #e0e0e0;
-    font-family: inherit;
-    font-size: 0.9rem;
-    resize: vertical;
-  }
-
-  textarea:focus {
-    outline: none;
-    border-color: #4a9eff;
+  .vote-error {
+    color: #ff8a80;
+    margin: 0;
   }
 
   .modal-footer {

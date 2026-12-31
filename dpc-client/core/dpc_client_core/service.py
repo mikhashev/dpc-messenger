@@ -3264,6 +3264,9 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                     await self.knowledge_service.resend_open_proposals(peer_id)
                 except Exception as e:
                     logger.debug("Could not re-offer open proposals to %s: %s", peer_id[:20], e)
+        if self.session_manager:
+            for peer_id in list(self.p2p_manager.peers):
+                await self.session_manager.offer_open_votes(peer_id)
 
         # v0.20.0: Exchange deleted group IDs for offline deletion notification
         deleted_groups = self.group_manager.get_deleted_group_ids()
@@ -7608,8 +7611,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         me = self.p2p_manager.node_id
         for session in list(self.session_manager.active_sessions.values()):
             proposal = session.proposal
-            left = proposal.deadline - time.time()
-            if me in proposal.votes or left <= 0:
+            if me in proposal.votes:
                 continue
             found.append({"event": "new_session_proposed", "payload": {
                 "proposal_id": proposal.proposal_id,
@@ -7617,7 +7619,6 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                 "conversation_id": proposal.conversation_id,
                 "timestamp": proposal.timestamp,
                 "participants": list(proposal.participants),
-                "timeout_seconds": math.ceil(left),
             }})
         found.extend({"event": "knowledge_commit_proposed", "payload": proposal}
                      for proposal in self.knowledge_service.proposals_to_vote_on())
@@ -8404,15 +8405,19 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
     async def get_open_proposals(self, group_id: str, from_bridge: bool = False) -> Dict[str, Any]:
         """The knowledge proposals of a chat still being voted on, with their text, the votes
         so far and the seconds left (null without a deadline). `group_id` may name a chat that
-        is no group. The group bridge gets them only on an agent node."""
+        is no group. The group bridge gets them only on an agent node, and without
+        `new_session`, the open New Session votes: it has no command to answer one."""
         if from_bridge:
             refused = self._bridge_vote_refusal(group_id)
             if refused is not None:
                 return refused
         if str(group_id).startswith("group-") and self.group_manager.get_group(group_id) is None:
             return {"status": "error", "message": f"This node has no group {group_id}"}
-        return {"status": "success", "group_id": group_id,
-                "proposals": self.knowledge_service.open_proposals(group_id)}
+        answer = {"status": "success", "group_id": group_id,
+                  "proposals": self.knowledge_service.open_proposals(group_id)}
+        if not from_bridge:
+            answer["new_session"] = self.session_manager.open_votes(group_id)
+        return answer
 
     async def withdraw_knowledge_proposal(self, proposal_id: str) -> Dict[str, Any]:
         """Delegated to KnowledgeService: the author ends the vote on its own proposal."""
@@ -8994,9 +8999,8 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                 participants = set(group.members)
                 # Everyone has to be reachable, not just somebody. A reset needs
                 # every member's yes, and a member who cannot answer cannot give
-                # one — so refuse here with the names rather than let the vote
-                # run its full minute and come back "rejected" for no stated
-                # reason. An absent member is also the one that hands its
+                # one — so refuse here with the names rather than open a vote that
+                # waits for it. An absent member is also the one that hands its
                 # history back at the next sync and undoes the reset.
                 connected = self.p2p_coordinator.get_connected_peers()
                 offline_members = [m for m in other_members if m not in connected]
@@ -12482,7 +12486,7 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             if not session:
                 return {
                     "status": "error",
-                    "message": "Proposal not found"
+                    "message": "This New Session vote has already ended"
                 }
 
             proposal = session.proposal
@@ -12554,6 +12558,17 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                 "status": "error",
                 "message": str(e)
             }
+
+    async def withdraw_new_session(self, proposal_id: str) -> Dict[str, Any]:
+        """The author ends its New Session vote before everyone answered; nothing is cleared."""
+        session = self.session_manager.get_session(proposal_id)
+        if session is None:
+            return {"status": "error", "reason": "already_decided",
+                    "message": "This New Session vote has already ended"}
+        if not await self.session_manager.withdraw_proposal(proposal_id):
+            return {"status": "error", "reason": "not_the_author",
+                    "message": "Only the node that proposed a New Session can withdraw it"}
+        return {"status": "success", "proposal_id": proposal_id}
 
     # --- P2P Connection Methods ---
 

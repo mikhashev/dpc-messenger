@@ -3,7 +3,7 @@
 `is_approved` divided by the number of votes *cast* rather than by the people in
 the conversation. The initiator's own vote is recorded as approve the moment it
 proposes, and the 60-second timeout finalises with whatever arrived instead of
-cancelling. One approve out of one cast is a majority of one, so a proposal
+cancelling (the timeout is gone since 2027-01-01: the vote waits for everyone). One approve out of one cast is a majority of one, so a proposal
 nobody answered was approved, and every node that later received the result
 archived its history and deleted the file.
 
@@ -120,11 +120,11 @@ def test_two_participants_with_a_reject_fail():
     assert not _session([ME, BOB], {ME: True, BOB: False}).is_approved()
 
 
-# --- the timeout, which is where the defect actually fired ------------------
+# --- a vote ended early, which is where the defect actually fired -----------
 
 
 @pytest.mark.asyncio
-async def test_an_unanswered_proposal_times_out_without_clearing_anything():
+async def test_an_unanswered_proposal_ends_without_clearing_anything():
     """The whole point: no answer, no reset, and the file survives."""
     cleared = []
     manager, results = _manager(cleared)
@@ -170,7 +170,7 @@ async def test_a_partly_answered_proposal_clears_nothing():
 
 @pytest.mark.asyncio
 async def test_proposing_is_refused_while_a_member_is_unreachable():
-    """A member who cannot answer cannot approve, so do not start the minute.
+    """A member who cannot answer cannot approve, so do not open the vote.
 
     The old check asked only whether *somebody* was online, which let the vote
     run to its timeout and come back "rejected" with no reason on screen.
@@ -249,7 +249,8 @@ async def test_a_receiving_node_applies_its_own_archive_settings():
         firewall=SimpleNamespace(get_history_settings=lambda cid: (False, 7)),
         _group_agent_context={},
         session_manager=SimpleNamespace(
-            get_session=lambda pid: session, active_sessions={}
+            get_session=lambda pid: session, active_sessions={},
+            ui_result=lambda proposal, payload: payload, close=lambda pid, payload: None,
         ),
         local_api=SimpleNamespace(broadcast_event=_noop),
         _processed_message_ids=set(),

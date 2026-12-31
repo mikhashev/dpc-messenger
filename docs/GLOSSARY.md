@@ -75,7 +75,7 @@ Every term, alphabetically; a leading underscore or backtick is ignored for the 
 
 **V** — [variant](#variant) · [vendor account](#vendor-account) · [vendor_request_quotas](#vendor_request_quotas) · [verdict (verified / unverified / legacy / own)](#verdict-verified--unverified--legacy--own) · [verdict block](#verdict-block) · [`vocal-separator-models`](#vocal-separator-models) · [`vocal_notes`](#vocal_notes) · [voice-memory](#voice-memory) · [`vram_free_mib`, `vram_total_mib`](#vram_free_mib-vram_total_mib)
 
-**W** — [wait_reason](#wait_reason) · [waiting](#waiting) · [web_source_pending_integration](#web_source_pending_integration) · [where](#where) · [withdraw_knowledge_proposal](#withdraw_knowledge_proposal) · [`whisper` / `qwen3_asr` / `gigaam_asr`](#whisper--qwen3_asr--gigaam_asr) · [written call](#written-call)
+**W** — [wait_reason](#wait_reason) · [waiting](#waiting) · [web_source_pending_integration](#web_source_pending_integration) · [where](#where) · [withdraw_knowledge_proposal](#withdraw_knowledge_proposal) · [withdraw_new_session](#withdraw_new_session) · [`whisper` / `qwen3_asr` / `gigaam_asr`](#whisper--qwen3_asr--gigaam_asr) · [written call](#written-call)
 
 ## Direction, decisions, and the board
 
@@ -1073,6 +1073,12 @@ Every term, alphabetically; a leading underscore or backtick is ignored for the 
 - **Met in:** code, screen, wire
 - **Meaning:** The local API command (payload `proposal_id`) behind the button "Withdraw the proposal" in the author's vote dialog: the node that made a knowledge proposal ends its vote before every participant has answered, and nothing is saved. The other nodes learn it from KNOWLEDGE_COMMIT_RESULT with status `timeout` and `withdrawn: true` (DPTP 1.29). Refused with `not_the_author` on any other node and with `already_decided` once the vote has ended. Beside **cancel_knowledge_extraction**, which stops the extraction before a proposal exists. The group bridge does not have it. That a vote has no deadline and its author may withdraw it: Mike's call, 2026-12-31; the command's name is proposed, in review.
 - **Defined in:** [`knowledge_service.py`](../dpc-client/core/dpc_client_core/knowledge_service.py), [GROUP_CHAT.md](GROUP_CHAT.md#knowledge-commits)
+
+### withdraw_new_session
+
+- **Met in:** code, screen
+- **Meaning:** The local API command (payload `proposal_id`) behind the button "Withdraw" in the author's **New Session** dialog: the vote ends before every participant has answered, and no history is cleared. The other nodes learn it from NEW_SESSION_RESULT with `result: "rejected"` and `withdrawn: true` (DPTP 1.30). Refused with `not_the_author` on any other node and with `already_decided` once the vote has ended. The group bridge does not have it. The command's name is proposed, in review.
+- **Defined in:** [`session_manager.py`](../dpc-client/core/dpc_client_core/session_manager.py), [GROUP_CHAT.md](GROUP_CHAT.md#session-reset)
 
 ### knowledge_extraction_cancelled
 
@@ -2140,5 +2146,5 @@ line under each agent in the sidebar; the open chat shows no line of its own (Mi
 ### New Session
 
 - **Met in:** code, rules, screen, wire
-- **Meaning:** A vote to archive a conversation's live history and start it empty; in a group every member must be online and vote yes, silence times out as rejection, and a member gone for good blocks the reset until removed.
+- **Meaning:** A vote to archive a conversation's live history and start it empty; in a group every member must be online when it is proposed and vote yes. It has no deadline (Mike's call, 2027-01-01): it ends when everyone has answered or its author withdraws it (**withdraw_new_session**), and a member gone for good blocks the reset until removed.
 - **Defined in:** [GROUP_CHAT.md — Session Reset](GROUP_CHAT.md#session-reset)

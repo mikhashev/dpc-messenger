@@ -2,6 +2,7 @@
 
 from typing import Dict, Any, Optional
 from . import MessageHandler
+from ..session_manager import clear_for_new_session
 
 
 class ProposeNewSessionHandler(MessageHandler):
@@ -217,27 +218,12 @@ class NewSessionResultHandler(MessageHandler):
         # If approved and clear_history flag set: clear local conversation
         if result == "approved" and clear_history:
             self.logger.info("Clearing local conversation history for %s", conversation_id[:20])
-            monitor = self.service._get_or_create_conversation_monitor(conversation_id)
-            # This node's own archive settings, the same ones the initiator
-            # applies to itself. Called bare, it used the defaults instead, so a
-            # node configured not to archive archived anyway and a node with a
-            # retention limit ignored it.
-            firewall = getattr(self.service, "firewall", None)
-            preserve, max_sessions = (
-                firewall.get_history_settings(conversation_id) if firewall else (True, 0)
-            )
-            monitor.reset_conversation(preserve=preserve, max_sessions=max_sessions)
-            self.service._group_agent_context.pop(conversation_id, None)
-
-        # Update session manager (if session exists)
-        if session:
-            # Remove from active sessions (finalized)
-            if proposal_id in self.service.session_manager.active_sessions:
-                del self.service.session_manager.active_sessions[proposal_id]
-            self.logger.debug("Removed finalized session %s from active sessions", proposal_id[:8])
+            clear_for_new_session(self.service, conversation_id, payload.get("timestamp"))
 
         # Broadcast event to UI (add sender_node_id for frontend conversation lookup)
-        ui_payload = {**payload, "sender_node_id": sender_node_id}
+        ui_payload = {**self.service.session_manager.ui_result(session.proposal, payload),
+                      "sender_node_id": sender_node_id}
+        self.service.session_manager.close(proposal_id, payload)
         await self.service.local_api.broadcast_event("new_session_result", ui_payload)
 
         await self._relay_result_once(payload, sender_node_id, conversation_id, proposal_id)

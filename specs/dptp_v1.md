@@ -1,6 +1,6 @@
-# DPTP Specification: D-PC Transfer Protocol v1.29
+# DPTP Specification: D-PC Transfer Protocol v1.30
 
-**Version:** 1.29
+**Version:** 1.30
 **Status:** Draft / PoC
 **Date:** December 2026
 **License:** CC0 1.0 Universal (Public Domain)
@@ -2687,7 +2687,19 @@ Proposes ending current conversation and starting fresh session.
 
 **Response:** VOTE_NEW_SESSION from each participant
 
-**UI Behavior:** Opens voting dialog showing proposal details and vote status from all participants
+**No deadline (v1.30):** the vote stays open until every participant has answered or its author
+withdraws it. A node before v1.30 ends it 60 seconds after it received the proposal, with a
+NEW_SESSION_RESULT `"rejected"` that ends the vote for everyone.
+
+**The initiator's own vote (v1.30)** follows its proposal as a signed VOTE_NEW_SESSION.
+
+**Sent again (v1.30):** on a new connection a node sends the peer every open proposal that names
+it as a participant, followed by the signed VOTE_NEW_SESSION payloads it holds, other nodes'
+included. A receiver that holds the proposal ignores the copy. A receiver that saw the vote end
+answers with the signed votes it kept and the NEW_SESSION_RESULT. A later proposal of the same
+initiator for the same conversation (by `timestamp`) replaces its earlier one.
+
+**UI Behavior:** Opens voting dialog showing proposal details and who has not answered yet
 
 ---
 
@@ -2772,9 +2784,12 @@ Notifies all participants of voting outcome.
   **and** `clear_history` is true (`session_handler.py:218`) — a spec-conformant frame
   built to the field names above is refused or is a no-op, since the code neither sends
   nor reads `status`/`votes`
-- `timestamp` (string, required): ISO 8601 timestamp of finalization
+- `timestamp` (string, required): ISO 8601; of an approved vote the moment the new session began,
+  which is the time of its last signed vote (v1.30; before it, the time of finalization)
 - `vote_tally` (object, required): `approve`, `reject`, `total` vote counts
   (`session_manager.py`, `_finalize_proposal`)
+- `withdrawn` (boolean, optional, v1.30): `true` beside `result: "rejected"` when the author ended
+  the vote. It is not a result of its own, because an older receiver knows only the two
 
 **Behavior:**
 - **Unanimous approval required**: All participants must vote "approve"
@@ -4874,6 +4889,13 @@ DPTP is designed to be extensible. New commands can be added by:
 - **Privacy Rules Format**: Firewall configuration - See `~/.dpc/privacy_rules.json`
 
 ## 9. Changelog
+
+### v1.30 (January 2027)
+- **§3.15 PROPOSE_NEW_SESSION** — a vote has no deadline: it ends when every participant has answered
+  or its author withdraws it (Mike's call, 2027-01-01). An open proposal and the votes held for it
+  are sent again on a new connection.
+- **§3.15 NEW_SESSION_RESULT `withdrawn`** — the author ended the vote. **Additive:** an older node
+  reads it as a rejection, and still ends a vote itself after 60 seconds.
 
 ### v1.29 (December 2026)
 - **§3.7 PROPOSE_KNOWLEDGE_COMMIT** — a vote has no deadline: `vote_deadline` is null, and the vote

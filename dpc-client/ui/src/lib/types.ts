@@ -841,16 +841,22 @@ export interface HistoryRestoredEvent {
 
 export interface NewSessionProposalEvent {
     proposal_id: string;
-    proposed_by: string;
-    initiator_node_id: string;   // Alias for proposed_by (always present)
+    initiator_node_id: string;
     conversation_id: string;
+    timestamp: string;
+    participants: string[];
 }
 
 export interface NewSessionResultEvent {
     proposal_id: string;
-    result: 'approved' | 'rejected' | 'timeout';
+    result: 'approved' | 'rejected';
     conversation_id: string;
-    sender_node_id: string;      // Legacy fallback for P2P chats (may be empty string)
+    sender_node_id?: string;     // Only when another node said how the vote ended
+    withdrawn?: boolean;         // Beside "rejected": the author ended the vote
+    initiator_node_id?: string;
+    participants?: string[];
+    votes?: Record<string, boolean>;   // The answers this node counted
+    vote_tally?: { approve: number; reject: number; total: number };
 }
 
 export interface ConversationEvent {

@@ -60,17 +60,14 @@ async def test_a_duplicate_proposal_does_not_reset_the_count():
 
 
 @pytest.mark.asyncio
-async def test_a_duplicate_does_not_start_a_second_timeout():
-    """Two timers on one proposal finalise it twice — the second on an empty
-    session, which is how a finalised vote gets re-announced."""
+async def test_a_duplicate_leaves_the_same_session_open():
     manager = _manager()
     await manager.handle_proposal_message(BOB, _payload())
-    first_task = manager.active_sessions["p1"].timeout_task
+    first = manager.active_sessions["p1"]
 
     await manager.handle_proposal_message(CAROL, _payload())
 
-    assert manager.active_sessions["p1"].timeout_task is first_task
-    first_task.cancel()
+    assert manager.active_sessions["p1"] is first
 
 
 @pytest.mark.asyncio
@@ -83,7 +80,6 @@ async def test_the_first_copy_still_creates_the_session():
     session = manager.active_sessions["p1"]
     assert session.proposal.votes == {BOB: True}
     assert session.proposal.participants == {ME, BOB, CAROL}
-    session.timeout_task.cancel()
 
 
 @pytest.mark.asyncio
@@ -93,11 +89,10 @@ async def test_a_different_proposal_is_not_mistaken_for_a_duplicate():
 
     second = _payload()
     second["proposal_id"] = "p2"
+    second["initiator_node_id"] = CAROL
     await manager.handle_proposal_message(CAROL, second)
 
     assert set(manager.active_sessions) == {"p1", "p2"}
-    for session in manager.active_sessions.values():
-        session.timeout_task.cancel()
 
 
 async def _noop(*args, **kwargs):

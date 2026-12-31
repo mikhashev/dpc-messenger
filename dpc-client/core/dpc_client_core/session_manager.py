@@ -8,10 +8,11 @@ Requires mutual consent before clearing conversation history.
 import asyncio
 import logging
 import uuid
-import time
-from typing import Dict, Optional, Set, Callable, Any
+from typing import Dict, List, Optional, Set, Callable, Any
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+
+from .conversation_monitor import parse_moment
 
 logger = logging.getLogger(__name__)
 
@@ -25,7 +26,6 @@ class NewSessionProposal:
     timestamp: str             # ISO 8601
     participants: Set[str]     # All node_ids in conversation
     votes: Dict[str, bool] = field(default_factory=dict)  # node_id → approve(True)/reject(False)
-    deadline: float = 0.0      # time.time() + 60 seconds
     # The signed payloads behind `votes`, kept so an approved reset can carry
     # its own proof (ADR-038 Q3). Without them the marker would be a claim, and
     # the votes that justify it live in the history the reset destroys.
@@ -37,11 +37,14 @@ class VotingSession:
     """Tracks voting state for a new session proposal."""
     proposal: NewSessionProposal
     is_initiator: bool
-    timeout_task: Optional[asyncio.Task] = None
 
     def is_complete(self) -> bool:
         """Check if all participants have voted."""
-        return len(self.proposal.votes) == len(self.proposal.participants)
+        return not self.not_answered()
+
+    def not_answered(self) -> List[str]:
+        """The participants whose vote is not counted here yet."""
+        return sorted(p for p in self.proposal.participants if p not in self.proposal.votes)
 
     def is_approved(self) -> bool:
         """Every participant has to say yes. One rule, whatever the size.
@@ -56,8 +59,8 @@ class VotingSession:
         makes a reset impossible, and there is no override. That is deliberate
         (Mike, 2026-08-06) — the alternative is a reset that silently comes back.
 
-        Counting over participants also gives the timeout its ending for free:
-        an unanswered proposal never reaches everyone, so silence is not consent.
+        Counting over participants also covers a vote ended early, by its author or
+        by an older node's timer: silence is not consent.
         """
         participants = self.proposal.participants
         if not participants:
@@ -66,6 +69,35 @@ class VotingSession:
 
 
 _FINALIZED_KEPT = 64
+# A node that learns of an approval later than this keeps what the new session already holds.
+_LATE_SECONDS = 60
+
+
+def session_start(proposal: NewSessionProposal) -> str:
+    """When an approved session began: the moment of its last vote, the same on every node.
+
+    A node that was away counts the votes later, and its own clock then would put into the
+    archive, on every member, what they wrote in the new session meanwhile.
+    """
+    now = datetime.now(timezone.utc)
+    moments = [parse_moment(v.get("timestamp")) for v in proposal.signed_votes.values()]
+    if len(moments) < len(proposal.participants) or None in moments:
+        return now.isoformat()
+    return min(now, max(moments)).isoformat()
+
+
+def clear_for_new_session(service: Any, chat_id: str, started_at: Any) -> None:
+    """Archive and clear the session that ended, by this node's own archive settings."""
+    monitor = service._get_or_create_conversation_monitor(chat_id)
+    started = parse_moment(started_at)
+    late = (datetime.now(timezone.utc) - started).total_seconds() > _LATE_SECONDS if started else False
+    if late and str(chat_id).startswith("group-"):
+        monitor.clear_before(started_at)
+    else:
+        firewall = getattr(service, "firewall", None)
+        preserve, max_sessions = firewall.get_history_settings(chat_id) if firewall else (True, 0)
+        monitor.reset_conversation(preserve=preserve, max_sessions=max_sessions)
+    service._group_agent_context.pop(chat_id, None)
 
 
 class NewSessionProposalManager:
@@ -73,8 +105,8 @@ class NewSessionProposalManager:
     Manages new session proposals and voting lifecycle.
 
     Features:
-    - Democratic voting (wait for all votes or timeout)
-    - 60-second timeout per proposal
+    - No deadline: a vote ends when every participant answered or its author
+      withdraws it (Mike's call, 2027-01-01)
     - Duplicate proposal prevention
     - Automatic initiator vote as "approve"
     """
@@ -92,7 +124,11 @@ class NewSessionProposalManager:
         # NEW_SESSION_RESULT for a proposal we finalized ourselves is a
         # confirmation, not an instruction, and without this record it is
         # indistinguishable from a stranger naming a conversation to erase.
+        # It also answers a participant that offers the vote again, not knowing it ended.
         self.finalized_proposals: Dict[str, Dict[str, Any]] = {}
+        # (peer, proposal_id) -> the connection the open vote was sent over. The connection
+        # and not the peer's id: a node that crashed and dials again never leaves `peers`.
+        self._offered: Dict[tuple, Any] = {}
         self.logger = logging.getLogger(__name__)
 
         # Callbacks for notifications
@@ -120,12 +156,14 @@ class NewSessionProposalManager:
         # Check for existing proposal
         existing = self.get_pending_proposal(conversation_id)
         if existing:
-            raise ValueError(f"Proposal already pending for conversation {conversation_id}")
+            raise ValueError(
+                "A New Session vote is already open in this chat: it ends when everyone "
+                "has answered or its author withdraws it"
+            )
 
         # Generate proposal
         proposal_id = str(uuid.uuid4())
         timestamp = datetime.now(timezone.utc).isoformat()
-        deadline = time.time() + 60  # 60 seconds from now
 
         proposal = NewSessionProposal(
             proposal_id=proposal_id,
@@ -134,7 +172,6 @@ class NewSessionProposalManager:
             timestamp=timestamp,
             participants=participants,
             votes={},
-            deadline=deadline
         )
 
         # Auto-vote approve for initiator — signed like any other, so the
@@ -165,16 +202,10 @@ class NewSessionProposalManager:
         session = VotingSession(
             proposal=proposal,
             is_initiator=True,
-            timeout_task=None
         )
 
         # Store session
         self.active_sessions[proposal_id] = session
-
-        # Start timeout task
-        session.timeout_task = asyncio.create_task(
-            self._handle_timeout(proposal_id)
-        )
 
         self.logger.info(
             "Created new session proposal %s for conversation %s with %d participants",
@@ -212,7 +243,14 @@ class NewSessionProposalManager:
         """
         session = self.active_sessions.get(proposal_id)
         if not session:
-            self.logger.warning("Vote received for unknown proposal %s", proposal_id[:8])
+            if proposal_id in self.finalized_proposals:
+                self.logger.debug("Vote received for the ended proposal %s", proposal_id[:8])
+            else:
+                self.logger.warning("Vote received for unknown proposal %s", proposal_id[:8])
+            return
+        if voter_node_id not in session.proposal.participants:
+            self.logger.warning("Vote from %s, no participant of proposal %s: not counted",
+                                voter_node_id[:20], proposal_id[:8])
             return
 
         # Record vote
@@ -228,18 +266,100 @@ class NewSessionProposalManager:
             len(session.proposal.votes),
             len(session.proposal.participants)
         )
-
-        # Check if voting complete (all votes received)
+        # Check if voting complete (all votes received). No await before it: the peer's result
+        # follows its vote at once, and applied first it would end the vote with no session marker.
         if session.is_complete():
             self.logger.info("All votes received for proposal %s, finalizing...", proposal_id[:8])
             await self._finalize_proposal(proposal_id)
+        else:
+            await self.core_service.local_api.broadcast_event("new_session_vote_received", {
+                "proposal_id": proposal_id, "voter_node_id": voter_node_id, "vote": approve,
+            })
 
-    async def _finalize_proposal(self, proposal_id: str) -> None:
+    async def withdraw_proposal(self, proposal_id: str) -> bool:
+        """The author ends its vote; nothing is cleared. False when it already ended."""
+        session = self.active_sessions.get(proposal_id)
+        if session is None or not session.is_initiator:
+            return False
+        await self._finalize_proposal(proposal_id, withdrawn=True)
+        return True
+
+    def local_chat(self, proposal: NewSessionProposal) -> str:
+        """The chat of a proposal on this node.
+
+        `conversation_id` is the peer's node_id from the INITIATOR's perspective; the
+        approver keeps the same chat under the initiator's node_id. A group id is the
+        same on all sides.
+        """
+        conversation_id = proposal.conversation_id
+        if (str(conversation_id).startswith("dpc-node-")
+                and proposal.initiator_node_id != self.core_service.p2p_manager.node_id):
+            return proposal.initiator_node_id
+        return conversation_id
+
+    def open_votes(self, chat_id: str) -> List[Dict[str, Any]]:
+        """The New Session votes still open in one chat of this node."""
+        return [
+            {"proposal": self._proposal_payload(s.proposal), "votes": dict(s.proposal.votes)}
+            for s in self.active_sessions.values() if self.local_chat(s.proposal) == chat_id
+        ]
+
+    def ui_result(self, proposal: NewSessionProposal, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """The result as this node's window needs it: its own chat id, and who said what."""
+        return {
+            **payload,
+            "conversation_id": self.local_chat(proposal),
+            "initiator_node_id": proposal.initiator_node_id,
+            "participants": sorted(proposal.participants),
+            "votes": dict(proposal.votes),
+        }
+
+    def close(self, proposal_id: str, result_payload: Dict[str, Any]) -> None:
+        """End a vote on this node and remember how it ended: see finalized_proposals."""
+        session = self.active_sessions.pop(proposal_id, None)
+        if session is None:
+            return
+        proposal = session.proposal
+        self.finalized_proposals[proposal_id] = {
+            "conversation_id": proposal.conversation_id,
+            "participants": set(proposal.participants),
+            "result": result_payload.get("result"),
+            "result_payload": dict(result_payload),
+            "signed_votes": dict(proposal.signed_votes),
+        }
+        for stale in list(self.finalized_proposals)[:-_FINALIZED_KEPT]:
+            del self.finalized_proposals[stale]
+        for pair in [pair for pair in self._offered if pair[1] == proposal_id]:
+            del self._offered[pair]
+        if result_payload.get("result") == "approved":
+            # Another vote on the session that has just ended has nothing left to decide.
+            for other_id, other in list(self.active_sessions.items()):
+                if self.local_chat(other.proposal) == self.local_chat(proposal):
+                    self._close_unanswered(other_id)
+
+    def _close_unanswered(self, proposal_id: str) -> None:
+        """End a vote that another proposal made pointless; the window replaces it by itself."""
+        proposal = self.active_sessions[proposal_id].proposal
+        self.close(proposal_id, {
+            "proposal_id": proposal_id,
+            "conversation_id": proposal.conversation_id,
+            "result": "rejected",
+            "clear_history": False,
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "vote_tally": {
+                "approve": sum(1 for v in proposal.votes.values() if v),
+                "reject": sum(1 for v in proposal.votes.values() if not v),
+                "total": len(proposal.votes),
+            },
+        })
+
+    async def _finalize_proposal(self, proposal_id: str, withdrawn: bool = False) -> None:
         """
         Tally votes and broadcast result.
 
         Args:
             proposal_id: UUID of the proposal to finalize
+            withdrawn: the author ended the vote before everyone answered
         """
         session = self.active_sessions.get(proposal_id)
         if not session:
@@ -248,27 +368,20 @@ class NewSessionProposalManager:
 
         proposal = session.proposal
 
-        # Cancel timeout task
-        if session.timeout_task and not session.timeout_task.done():
-            session.timeout_task.cancel()
-            try:
-                await session.timeout_task
-            except asyncio.CancelledError:
-                pass
-
         # Tally votes
         total_votes = len(proposal.votes)
         approve_votes = sum(1 for v in proposal.votes.values() if v)
         reject_votes = total_votes - approve_votes
 
         # Determine result
-        is_approved = session.is_approved()
+        is_approved = session.is_approved() and not withdrawn
         result = "approved" if is_approved else "rejected"
+        started_at = session_start(proposal) if is_approved else None
 
         self.logger.info(
             "Finalized proposal %s: %s (approve: %d, reject: %d, total: %d)",
             proposal_id[:8],
-            result,
+            "withdrawn by its author" if withdrawn else result,
             approve_votes,
             reject_votes,
             total_votes
@@ -280,31 +393,21 @@ class NewSessionProposalManager:
             "conversation_id": proposal.conversation_id,
             "result": result,
             "clear_history": is_approved,
-            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "timestamp": started_at or datetime.now(timezone.utc).isoformat(),
             "vote_tally": {
                 "approve": approve_votes,
                 "reject": reject_votes,
                 "total": total_votes
-            }
+            },
+            # Beside "rejected" and not a result of its own: an older node knows no other.
+            **({"withdrawn": True} if withdrawn else {}),
         }
 
-        # The proposal.conversation_id is the peer's node_id from the INITIATOR's perspective.
-        # For the approver, the local chat is stored under the INITIATOR's node_id, not their own.
-        # Example: Ubuntu proposes with conversation_id = Windows's node_id.
-        #   - Ubuntu (initiator): clears chatHistories["windows-id"] ✅
-        #   - Windows (approver): must clear chatHistories["ubuntu-id"], NOT chatHistories["windows-id"]
-        # Group chats: conversation_id is a group_id — same on all sides, no translation needed.
-        conversation_id = proposal.conversation_id
+        is_group = not proposal.conversation_id.startswith("dpc-node-")
+        local_conversation_id = self.local_chat(proposal)
 
-        is_group = not conversation_id.startswith("dpc-node-")
-        if is_group:
-            local_conversation_id = conversation_id
-        else:
-            # P2P chat: approver's local key = initiator's node_id
-            if session.is_initiator:
-                local_conversation_id = conversation_id
-            else:
-                local_conversation_id = proposal.initiator_node_id
+        # Before the first await: a vote or a result arriving meanwhile finds it ended.
+        self.close(proposal_id, result_payload)
 
         # A reset is a fact about the group, not a message about it (ADR-038
         # Q3). Written by whoever can show the quorum — here, by everyone who
@@ -317,7 +420,7 @@ class NewSessionProposalManager:
                 if group_manager:
                     group_manager.set_session_marker(
                         local_conversation_id,
-                        datetime.now(timezone.utc).isoformat(),
+                        started_at,
                         evidence={
                             "proposal_id": proposal_id,
                             "conversation_id": proposal.conversation_id,
@@ -332,24 +435,16 @@ class NewSessionProposalManager:
         # If approved: clear local history
         if is_approved:
             self.logger.info("Proposal approved, clearing local conversation history for %s", local_conversation_id[:20] if local_conversation_id else "unknown")
-            monitor = self.core_service._get_or_create_conversation_monitor(local_conversation_id)
-            _firewall = getattr(self.core_service, "firewall", None)
-            if _firewall:
-                _preserve, _max = _firewall.get_history_settings(local_conversation_id)
-            else:
-                _preserve, _max = True, 0
-            monitor.reset_conversation(preserve=_preserve, max_sessions=_max)
-            self.core_service._group_agent_context.pop(local_conversation_id, None)
+            clear_for_new_session(self.core_service, local_conversation_id, started_at)
 
         # Broadcast result to all participants (use original conversation_id so initiator can look it up)
         if self.on_result_broadcast:
             await self.on_result_broadcast(result_payload, list(proposal.participants))
 
         # Emit event to UI with the LOCAL conversation_id so frontend clears the right chat
-        ui_payload = {**result_payload, "conversation_id": local_conversation_id}
         await self.core_service.local_api.broadcast_event(
             "new_session_result",
-            ui_payload
+            self.ui_result(proposal, result_payload)
         )
 
         # GROUP-SLEEP-1: auto-trigger sleep for all agents after group New Session.
@@ -374,41 +469,64 @@ class NewSessionProposalManager:
                 local_conversation_id[:20],
             )
 
-        # Remember the decision before the session goes: see finalized_proposals.
-        self.finalized_proposals[proposal_id] = {
+    @staticmethod
+    def _proposal_payload(proposal: NewSessionProposal) -> Dict[str, Any]:
+        return {
+            "proposal_id": proposal.proposal_id,
+            "initiator_node_id": proposal.initiator_node_id,
             "conversation_id": proposal.conversation_id,
-            "participants": set(proposal.participants),
-            "result": result,
+            "timestamp": proposal.timestamp,
+            "participants": sorted(proposal.participants),
         }
-        for stale in list(self.finalized_proposals)[:-_FINALIZED_KEPT]:
-            del self.finalized_proposals[stale]
 
-        # Remove from active sessions
-        del self.active_sessions[proposal_id]
+    async def offer_open_votes(self, peer_id: str) -> int:
+        """Give a participant on a new connection the open votes with every vote held here.
 
-    async def _handle_timeout(self, proposal_id: str) -> None:
+        Votes live in memory and are sent once: a node that restarted has lost both, and
+        without a deadline the others would wait for it for good. A node that still holds
+        the vote ignores the copy.
         """
-        Handle timeout expiration (60 seconds).
+        link = self.core_service.p2p_manager.peers.get(peer_id)
+        sent = 0
+        for proposal_id, session in list(self.active_sessions.items()):
+            proposal = session.proposal
+            pair = (peer_id, proposal_id)
+            if peer_id not in proposal.participants or (
+                    pair in self._offered and self._offered[pair] is link):
+                continue
+            # Before the send: the peer list may change again while it waits.
+            self._offered[pair] = link
+            try:
+                await self.core_service.p2p_manager.send_message_to_peer(peer_id, {
+                    "command": "PROPOSE_NEW_SESSION", "payload": self._proposal_payload(proposal),
+                })
+                await self._send_votes(peer_id, proposal.signed_votes)
+            except Exception as e:  # noqa: BLE001 — tried again on the next connection event
+                self.logger.debug("Could not offer %s to %s: %s", proposal_id[:8], peer_id[:20], e)
+                self._offered.pop(pair, None)
+                continue
+            sent += 1
+            self.logger.info("Offered the open New Session vote %s to %s again",
+                             proposal_id[:8], peer_id[:20])
+        return sent
 
-        Args:
-            proposal_id: UUID of the proposal that timed out
-        """
-        await asyncio.sleep(60)  # Wait 60 seconds
+    async def _send_votes(self, peer_id: str, signed_votes: Dict[str, Dict[str, Any]]) -> None:
+        for payload in list(signed_votes.values()):
+            await self.core_service.p2p_manager.send_message_to_peer(
+                peer_id, {"command": "VOTE_NEW_SESSION", "payload": payload})
 
-        session = self.active_sessions.get(proposal_id)
-        if not session:
-            # Already finalized
+    async def _tell_how_it_ended(self, peer_id: str, proposal_id: str) -> None:
+        """A participant still holding a vote this node saw the end of missed a message."""
+        ended = self.finalized_proposals[proposal_id]
+        if peer_id not in ended["participants"]:
             return
-
-        self.logger.info(
-            "Proposal %s timed out with %d/%d votes",
-            proposal_id[:8],
-            len(session.proposal.votes),
-            len(session.proposal.participants)
-        )
-
-        # Finalize with current votes
-        await self._finalize_proposal(proposal_id)
+        try:
+            # The votes first: a node that counts them itself also writes the session marker.
+            await self._send_votes(peer_id, ended["signed_votes"])
+            await self.core_service.p2p_manager.send_message_to_peer(
+                peer_id, {"command": "NEW_SESSION_RESULT", "payload": ended["result_payload"]})
+        except Exception as e:  # noqa: BLE001
+            self.logger.warning("Could not tell %s how %s ended: %s", peer_id[:20], proposal_id[:8], e)
 
     async def _broadcast_proposal(self, proposal: NewSessionProposal) -> None:
         """
@@ -419,13 +537,7 @@ class NewSessionProposalManager:
         """
         message = {
             "command": "PROPOSE_NEW_SESSION",
-            "payload": {
-                "proposal_id": proposal.proposal_id,
-                "initiator_node_id": proposal.initiator_node_id,
-                "conversation_id": proposal.conversation_id,
-                "timestamp": proposal.timestamp,
-                "participants": list(proposal.participants)
-            }
+            "payload": self._proposal_payload(proposal),
         }
 
         # Send to all participants except self
@@ -434,11 +546,16 @@ class NewSessionProposalManager:
                 continue
 
             if node_id in self.core_service.p2p_manager.peers:
+                self._offered[node_id, proposal.proposal_id] = self.core_service.p2p_manager.peers[node_id]
                 try:
                     await self.core_service.p2p_manager.send_message_to_peer(node_id, message)
+                    # The author's own signed yes: with it a member can give the author its
+                    # vote back after a restart.
+                    await self._send_votes(node_id, proposal.signed_votes)
                     self.logger.debug("Sent PROPOSE_NEW_SESSION to %s", node_id[:20])
                 except Exception as e:
                     self.logger.error("Error sending proposal to %s: %s", node_id[:20], e)
+                    self._offered.pop((node_id, proposal.proposal_id), None)
 
     async def handle_proposal_message(self, sender_node_id: str, payload: Dict[str, Any]) -> None:
         """
@@ -462,6 +579,9 @@ class NewSessionProposalManager:
                 proposal_id[:8], sender_node_id[:20], len(existing.proposal.votes)
             )
             return
+        if proposal_id in self.finalized_proposals:
+            await self._tell_how_it_ended(sender_node_id, proposal_id)
+            return
 
         self.logger.info(
             "Received new session proposal %s from %s for conversation %s",
@@ -470,25 +590,34 @@ class NewSessionProposalManager:
             conversation_id[:20]
         )
 
+        # An author has one open vote per chat: a later one means a restart lost the earlier,
+        # which a participant that was away may still offer. The times are the author's own.
+        initiator = payload.get("initiator_node_id")
+        for old_id, old in list(self.active_sessions.items()):
+            if (old.proposal.conversation_id, old.proposal.initiator_node_id) != (conversation_id, initiator):
+                continue
+            if str(old.proposal.timestamp) > str(payload.get("timestamp")):
+                self.logger.info("Ignoring proposal %s: %s of the same author is later",
+                                 proposal_id[:8], old_id[:8])
+                return
+            self.logger.info("Proposal %s replaces %s of the same author", proposal_id[:8], old_id[:8])
+            self._close_unanswered(old_id)
+
+        # This node's own vote coming back after its restart: its yes comes signed with the
+        # offer, and is not taken from whoever says this node asked.
+        is_initiator = initiator == self.core_service.p2p_manager.node_id
+
         # Create local proposal object
         proposal = NewSessionProposal(
             proposal_id=proposal_id,
-            initiator_node_id=payload.get("initiator_node_id"),
+            initiator_node_id=initiator,
             conversation_id=conversation_id,
             timestamp=payload.get("timestamp"),
             participants=set(payload.get("participants", [])),
-            votes={payload.get("initiator_node_id"): True},  # Initiator already voted approve
-            deadline=time.time() + 60
+            votes={} if is_initiator else {initiator: True},  # Initiator already voted approve
         )
 
-        # Create voting session (not initiator)
-        session = VotingSession(
-            proposal=proposal,
-            is_initiator=False,
-            timeout_task=asyncio.create_task(self._handle_timeout(proposal_id))
-        )
-
-        self.active_sessions[proposal_id] = session
+        self.active_sessions[proposal_id] = VotingSession(proposal=proposal, is_initiator=is_initiator)
 
         # Notify UI via callback
         if self.on_proposal_received:
@@ -537,7 +666,7 @@ class NewSessionProposalManager:
             NewSessionProposal if one exists, None otherwise
         """
         for session in self.active_sessions.values():
-            if session.proposal.conversation_id == conversation_id:
+            if self.local_chat(session.proposal) == conversation_id:
                 return session.proposal
         return None
 

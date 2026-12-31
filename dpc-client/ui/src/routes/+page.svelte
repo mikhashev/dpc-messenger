@@ -6,11 +6,11 @@
   import { chatTextSelection, providerSelection, providerToRemember } from '$lib/utils/rememberedProvider';
   import { DEFAULT_AI_CHAT_NAME, DEFAULT_CHAT_INSTRUCTION_SET } from '$lib/utils/aiChatStore';
   import { voteStatusAppliesTo } from '$lib/utils/voteStatusIdentity';
-  import { chatOfProposal, leaveResult, leaveVote, openVotes, resultOnScreen, setVotesOfChat, showResult, showVote } from '$lib/services/openVotes';
+  import { chatOfProposal, leaveResult, leaveVote, openVotes, resultOnScreen, setVotesOfChat, showResult, showVote, voterName } from '$lib/services/openVotes';
   import { writable, get } from "svelte/store";
   import { chatKindHeading, chatKindLabel, chatKindNote } from '$lib/utils/chatKind';
   import GroupAudienceSelect from '$lib/components/GroupAudienceSelect.svelte';
-  import { connectionStatus, nodeStatus, sendCommand, resetReconnection, connectToCoreService, knowledgeCommitProposal, knowledgeVoteStatus, personalContext, tokenWarning, extractionFailure, extractionFallback, availableProviders, peerProviders, unreadMessageCounts, resetUnreadCount, setActiveChat, newSessionProposal, proposeNewSession, voteNewSession, defaultProviders, providersList, groupChats, listAgents, agentsList, sleepStateChanged, sleepProgress, sleepAgentStates, tokenUsageUpdated, setGroupReasoningEffort, setGroupAudience, updateAgentConfig, blockedNodeIds, loadGroups, noticeToast } from "$lib/coreService";
+  import { connectionStatus, nodeStatus, sendCommand, resetReconnection, connectToCoreService, knowledgeCommitProposal, knowledgeVoteStatus, personalContext, tokenWarning, extractionFailure, extractionFallback, availableProviders, peerProviders, unreadMessageCounts, resetUnreadCount, setActiveChat, proposeNewSession, voteNewSession, withdrawNewSession, defaultProviders, providersList, groupChats, listAgents, agentsList, sleepStateChanged, sleepProgress, sleepAgentStates, tokenUsageUpdated, setGroupReasoningEffort, setGroupAudience, updateAgentConfig, blockedNodeIds, loadGroups, noticeToast } from "$lib/coreService";
   import ComfyUIFailureToast from "$lib/components/ComfyUIFailureToast.svelte";
   import { loadBlockedNodes, resetBlockedNodesLoad, blockPeer, unblockPeer } from "$lib/services/blockedPeers";
   import { cachedNamesKey, offlineMembersOf, peerDisplayNameMap } from "$lib/utils/peerDisplayNames";
@@ -22,6 +22,7 @@
   import { mapBackendMessage, dedupeMessagesById, formatDedupeDrop } from "$lib/utils/messageMapper";
   import { HISTORY_PAGE_LIMIT, olderThanPage, mergeReloadedPage, historyPagers, recordPageReload, resetPager, liveTotalFor, storedMessageCount } from "$lib/utils/historyPaging";
   import KnowledgeCommitDialog from "$lib/components/KnowledgeCommitDialog.svelte";
+  import { chatOfSessionVote, leaveSessionVote, openSessionVotes, sessionVoteOnScreen, setSessionVotesOfChat } from '$lib/services/openSessionVotes';
   import NewSessionDialog from "$lib/components/NewSessionDialog.svelte";
   import VoteResultDialog from "$lib/components/VoteResultDialog.svelte";
   import ModelDownloadPanel from "$lib/panels/ModelDownloadPanel.svelte";
@@ -209,7 +210,6 @@
   let showCommitDialog = $state(false);
   let commitVoteError = $state("");
   let extractingChats = $state(new Set<string>());
-  let showNewSessionDialog = $state(false);  // v0.11.3: mutual session approval
   let showNewGroupDialog = $state(false);  // v0.19.0: group chat creation
   // showGroupInviteDialog + pendingGroupInvite moved to GroupPanel.svelte (Step 7)
   let showGroupSettingsDialog = $state(false);  // v0.19.0: group settings/members panel
@@ -383,6 +383,8 @@
   // "Start new session?" confirmation state (#7 fix: confirm BEFORE reset)
   let showNewSessionConfirm = $state(false);
   let pendingNewSessionChatId = $state<string | null>(null);
+  // Shown one after another: a second must not take the first off the screen unread.
+  let sessionsNotApproved = $state<string[]>([]);
 
   // Connection state (Phase 2: UX improvements)
   let isConnecting = $state(false);
@@ -973,10 +975,12 @@
   async function refreshOpenVotes(chatId: string) {
     if (!chatId) return;
     const asked = new Set(get(openVotes).map((v) => v.proposal.proposal_id));
+    const askedSessions = new Set(get(openSessionVotes).map((v) => v.proposal.proposal_id));
     try {
       const result: any = await sendCommand("get_open_proposals", { group_id: chatId });
       if (result?.status !== "success") return;
       setVotesOfChat(chatId, selfNodeId, result.proposals ?? [], asked);
+      setSessionVotesOfChat(chatId, selfNodeId, result.new_session ?? [], askedSessions);
     } catch (err) {
       console.warn("Could not read the open votes of", chatId, err);
     }
@@ -994,7 +998,10 @@
   $effect(() => {
     if ($connectionStatus !== 'connected' || !selfNodeId) return;
     untrack(() => {
-      const chats = new Set(get(openVotes).map((v) => chatOfProposal(v.proposal, selfNodeId)));
+      const chats = new Set([
+        ...get(openVotes).map((v) => chatOfProposal(v.proposal, selfNodeId)),
+        ...get(openSessionVotes).map((v) => chatOfSessionVote(v.proposal, selfNodeId)),
+      ]);
       chats.delete(activeChatId);
       for (const chat of chats) void refreshOpenVotes(chat);
     });
@@ -1036,15 +1043,42 @@
     leaveVote();
   }
 
-  function handleSessionVote(event: CustomEvent) {
-    const { proposal_id, vote } = event.detail;
-    voteNewSession(proposal_id, vote);
-    showNewSessionDialog = false;
+  // The dialog stays open with the backend's words when an answer was not taken.
+  let sessionVoteError = $state("");
+  let sessionVoteShown: string | undefined;
+  $effect(() => {
+    const id = $sessionVoteOnScreen?.proposal.proposal_id;
+    if (id === sessionVoteShown) return;
+    sessionVoteShown = id;
+    sessionVoteError = "";
+  });
+
+  async function sendToSessionVote(proposalId: string, send: () => Promise<any>) {
+    let failure = "";
+    try {
+      const result: any = await send();
+      if (result === false) failure = "Not connected to the backend — nothing was sent";
+      else if (result?.status === "error") failure = result.message || "The backend refused it";
+    } catch (err: any) {
+      failure = err?.message || "The backend did not answer";
+    }
+    if ($sessionVoteOnScreen?.proposal.proposal_id !== proposalId) return;
+    if (failure) sessionVoteError = failure;
+    else leaveSessionVote();
   }
 
-  function closeNewSessionDialog() {
-    showNewSessionDialog = false;
-    newSessionProposal.set(null);
+  async function handleSessionVote(event: CustomEvent) {
+    const { proposal_id, vote } = event.detail;
+    await sendToSessionVote(proposal_id, () => voteNewSession(proposal_id, vote));
+  }
+
+  async function handleWithdrawSession(event: CustomEvent) {
+    const { proposal_id } = event.detail;
+    const ok = await confirmAsync(
+      'Withdraw this New Session? The vote ends for everyone and the history stays.',
+      { kind: 'warning', title: 'Withdraw the New Session' },
+    );
+    if (ok) await sendToSessionVote(proposal_id, () => withdrawNewSession(proposal_id));
   }
 
   // handleCreateGroup, handleLeaveGroup, handleDeleteGroup moved to GroupManagementPanel.svelte
@@ -1168,6 +1202,9 @@
         commitResultType = 'error';
         toastVoteResult = null;
         showCommitResultToast = true;
+      } else if (result?.proposal_id) {
+        // Others vote on it: the chat's notice says so from now on.
+        void refreshOpenVotes(pendingNewSessionChatId);
       }
     }
     showNewSessionConfirm = false;
@@ -1710,10 +1747,14 @@
 />
 
 <NewSessionDialog
-  bind:open={showNewSessionDialog}
-  proposal={$newSessionProposal}
+  vote={$sessionVoteOnScreen}
+  chat={$sessionVoteOnScreen ? chatLabel(chatOfSessionVote($sessionVoteOnScreen.proposal, selfNodeId)) : ''}
+  {selfNodeId}
+  nameOf={(id) => voterName(id, '', getPeerDisplayName)}
+  error={sessionVoteError}
   on:vote={handleSessionVote}
-  on:close={closeNewSessionDialog}
+  on:withdraw={handleWithdrawSession}
+  on:close={leaveSessionVote}
 />
 
 <!-- New Group Dialog (v0.19.0) -->
@@ -1875,6 +1916,19 @@
   />
 {/if}
 
+<!-- Stays until it is closed: whoever asked may be away when the vote ends. -->
+{#key sessionsNotApproved}
+  {#if sessionsNotApproved.length}
+    <Toast
+      message={sessionsNotApproved[0]}
+      type="warning"
+      duration={0}
+      dismissible={true}
+      onDismiss={() => { sessionsNotApproved = sessionsNotApproved.slice(1); }}
+    />
+  {/if}
+{/key}
+
 <!-- Clear messages after knowledge extraction? -->
 <!-- Start new session? Confirm BEFORE reset (#7 fix) -->
 {#if showNewSessionConfirm}
@@ -2009,7 +2063,7 @@
 <SessionEventsPanel
   {chatHistories}
   {getPeerDisplayName}
-  onOpenNewSessionDialog={() => { showNewSessionDialog = true; }}
+  onNotApproved={(message, conversationId) => { sessionsNotApproved = [...sessionsNotApproved, `${chatLabel(conversationId)}: ${message}`]; }}
   onConversationReset={(_convId, clear) => {
     // Auto-clear without confirm dialog.
     // User already confirmed via New Session dialog (Dialog 2).

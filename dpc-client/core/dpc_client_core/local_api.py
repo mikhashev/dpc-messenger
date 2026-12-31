@@ -370,6 +370,7 @@ ALLOWED_COMMANDS: frozenset = frozenset({
     # Session management
     "propose_new_session",
     "vote_new_session",
+    "withdraw_new_session",
     # Group chat
     "create_group_chat",
     "set_group_agents",

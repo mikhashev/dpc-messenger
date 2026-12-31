@@ -6,11 +6,13 @@
   import type { Writable } from 'svelte/store';
   import {
     newSessionProposal,
+    nodeStatus,
     newSessionResult,
     conversationReset,
     loadRejectedRecords,
   } from '$lib/coreService';
   import { showNotificationIfBackground } from '$lib/notificationService';
+  import { sessionResultText } from '$lib/services/openSessionVotes';
 
   // ---------------------------------------------------------------------------
   // Props
@@ -18,13 +20,14 @@
   let {
     chatHistories,
     getPeerDisplayName,
-    onOpenNewSessionDialog,
+    onNotApproved,
     onClearStateForConversation,
     onConversationReset,
   }: {
     chatHistories: Writable<Map<string, any[]>>;
     getPeerDisplayName: (id: string) => string;
-    onOpenNewSessionDialog: () => void;
+    /** The vote ended and the history stays: `message` says who was against or silent. */
+    onNotApproved: (message: string, conversationId: string) => void;
     onClearStateForConversation: (conversationId: string) => void;
     onConversationReset?: (conversationId: string, clear: () => void) => void;
   } = $props();
@@ -36,13 +39,16 @@
   // Effects
   // ---------------------------------------------------------------------------
 
-  // Open new session dialog when proposal received (v0.11.3)
+  // The dialog opens by itself (openSessionVotes.ts); this tells a person whose window is behind others.
   $effect(() => {
-    if ($newSessionProposal) {
-      onOpenNewSessionDialog();
+    const proposal = $newSessionProposal;
+    if (proposal) {
+      newSessionProposal.set(null);
+      // This node's own vote, given back after its restart.
+      if (proposal.initiator_node_id === $nodeStatus?.node_id) return;
 
       (async () => {
-        const initiatorName = getPeerDisplayName($newSessionProposal.initiator_node_id);
+        const initiatorName = getPeerDisplayName(proposal.initiator_node_id);
         const notified = await showNotificationIfBackground({
           title: 'New Session Requested',
           body: `${initiatorName} wants to start a new session`
@@ -52,13 +58,23 @@
     }
   });
 
+  $effect(() => {
+    const ended = $newSessionResult;
+    if (!ended || ended.result === "approved") return;
+    newSessionResult.set(null);
+    const message = sessionResultText(ended, $nodeStatus?.node_id || '', getPeerDisplayName);
+    if (!message) return;
+    onNotApproved(message, ended.conversation_id);
+    void showNotificationIfBackground({ title: 'New Session not approved', body: message });
+  });
+
   // Clear frontend state when new session approved (v0.11.3)
   $effect(() => {
     if ($newSessionResult && $newSessionResult.result === "approved") {
       // v0.20.0 FIX: Prioritize conversation_id over sender_node_id
       // For group chats, conversation_id is the group_id (correct)
       // sender_node_id is only used as fallback for legacy peer chats
-      const conversationId = $newSessionResult.conversation_id || $newSessionResult.sender_node_id;
+      const conversationId = $newSessionResult.conversation_id || $newSessionResult.sender_node_id || '';
 
       (async () => {
         const notified = await showNotificationIfBackground({

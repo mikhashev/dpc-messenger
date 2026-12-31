@@ -166,8 +166,9 @@ by the person who answers for the node and by that choice, not by the count.
 - **Positive:** a reader knows whether a person or an agent wrote a line, and whom to ask.
 - **Negative:** in a group of one person and two agent nodes the agents are the majority. With
   three members a commit needs all three (the threshold is 75 %), so one agent's "no" stops it.
-- **Negative:** a New Session needs everyone online and a yes from each within 60 seconds. An
-  agent node that is silent fails it, and one that is gone for good blocks it until the creator
+- **Negative:** a New Session needs everyone online and a yes from each. An agent node that is
+  silent keeps the vote open until its author withdraws it (there was a 60-second limit until
+  Mike's call of 2027-01-01), and one that is gone for good blocks it until the creator
   removes it from the group.
 - **Negative:** an undeclared agent node reads as a person's until the creator marks it. The
   creator can also mark a person by mistake; that person's mentions then wake no agent on

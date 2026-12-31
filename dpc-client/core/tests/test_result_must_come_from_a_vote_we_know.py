@@ -66,6 +66,8 @@ def _service(session=None, finalized=None):
         get_session=lambda pid: active.get(pid),
         active_sessions=active,
         finalized_proposals=dict(finalized or {}),
+        ui_result=lambda proposal, payload: payload,
+        close=lambda pid, payload: active.pop(pid, None),
     )
     manager.confirms_our_own_decision = (
         lambda pid, cid, sender: NewSessionProposalManager.confirms_our_own_decision(

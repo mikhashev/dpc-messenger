@@ -167,6 +167,7 @@ import { addStopNote, clearStopNotes, isStopNote } from './utils/stopNotes';
 import { telegramEnabled, telegramConnected, telegramStatus, telegramError, telegramLinkedChats, telegramMessages, telegramMessageReceived, telegramVoiceReceived, telegramImageReceived, telegramFileReceived, agentTelegramLinked, agentTelegramUnlinked, agentHistoryUpdated } from './services/telegram';
 import { personalContext, contextUpdated, peerContextUpdated, knowledgeCommitProposal, knowledgeCommitResult, knowledgeVoteStatus, extractionFailure, extractionCancelled, extractionFallback, tokenWarning, integrityWarnings, groupKnowledgeChanged } from './services/knowledge';
 import { noteProposal, noteResult, noteVote } from './services/openVotes';
+import { noteSessionProposal, noteSessionResult, noteSessionVote } from './services/openSessionVotes';
 import { historyRestored, newSessionProposal, newSessionResult, conversationReset, conversationSettings, conversationSettingsChanged, conversationDeleted } from './services/session';
 import type { MusicComment } from './utils/musicComments';
 import type { PrepReport } from './utils/musicLyricsPrep';
@@ -536,22 +537,13 @@ export async function connectToCoreService() {
                 else if (message.event === "new_session_proposed") {
                     console.log("New session proposal received:", message.payload);
                     newSessionProposal.set(message.payload);
+                    noteSessionProposal(message.payload, get(nodeStatus)?.node_id || '');
+                } else if (message.event === "new_session_vote_received") {
+                    noteSessionVote(message.payload);
                 } else if (message.event === "new_session_result") {
                     console.log("New session result received:", message.payload);
+                    noteSessionResult(message.payload, get(nodeStatus)?.node_id || '');
                     newSessionResult.set(message.payload);
-
-                    // Clear proposal after result
-                    newSessionProposal.set(null);
-
-                    // Show toast notification
-                    const result = message.payload.result;
-                    if (result === "approved") {
-                        console.log("✅ New session approved - conversation history cleared");
-                    } else if (result === "rejected") {
-                        console.log("❌ New session rejected");
-                    } else if (result === "timeout") {
-                        console.log("⏱️ New session request timed out");
-                    }
                 }
                 // Conversation reset handler (v0.11.3 - for AI chats and approved P2P resets)
                 else if (message.event === "conversation_reset") {
@@ -1979,6 +1971,10 @@ export async function voteNewSession(proposalId: string, vote: boolean): Promise
         proposal_id: proposalId,
         vote: vote
     });
+}
+
+export async function withdrawNewSession(proposalId: string): Promise<any> {
+    return sendCommand('withdraw_new_session', { proposal_id: proposalId });
 }
 
 // Voice transcription config commands (v0.13.2+)

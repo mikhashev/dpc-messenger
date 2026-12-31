@@ -55,10 +55,10 @@ async def _waiting(core):
     return answer["approvals"]
 
 
-def _session(core, votes, left=30.0, proposal_id="p1"):
+def _session(core, votes, proposal_id="p1"):
     core.session_manager.active_sessions[proposal_id] = VotingSession(proposal=NewSessionProposal(
         proposal_id=proposal_id, initiator_node_id=PEER, conversation_id="group-1", timestamp="t",
-        participants={ME, PEER}, votes=votes, deadline=time.time() + left), is_initiator=False)
+        participants={ME, PEER}, votes=votes), is_initiator=False)
 
 
 @pytest.mark.asyncio
@@ -105,15 +105,14 @@ async def test_a_card_no_longer_waited_for_is_not_told(node, monkeypatch, how):
 
 
 @pytest.mark.asyncio
-async def test_a_new_session_is_told_until_this_node_has_voted_or_its_time_is_over(node):
+async def test_a_new_session_is_told_until_this_node_has_voted(node):
     _session(node, {PEER: True})
     _session(node, {PEER: True, ME: False}, proposal_id="voted")
-    _session(node, {PEER: True}, left=-1, proposal_id="late")
     (row,) = await _waiting(node)
     assert row["event"] == "new_session_proposed"
     assert row["payload"]["proposal_id"] == "p1" and row["payload"]["initiator_node_id"] == PEER
     assert sorted(row["payload"]["participants"]) == [ME, PEER]
-    assert 0 < row["payload"]["timeout_seconds"] <= 30
+    assert "timeout_seconds" not in row["payload"]    # a New Session vote has no deadline
 
 
 @pytest.mark.asyncio

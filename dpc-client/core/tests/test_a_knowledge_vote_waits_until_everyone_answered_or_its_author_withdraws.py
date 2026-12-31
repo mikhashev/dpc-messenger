@@ -279,6 +279,7 @@ async def test_the_author_is_not_offered_its_own_proposal():
 def _core(svc):
     core = CoreService.__new__(CoreService)
     core.knowledge_service, core.group_manager = svc, svc.group_manager
+    core.session_manager = SimpleNamespace(open_votes=lambda _chat: [])
     return core
 
 

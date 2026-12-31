@@ -245,12 +245,14 @@ async def test_finalising_leaves_the_decision_behind_for_the_confirmation_to_fin
     manager.logger = logging.getLogger("test")
     manager.active_sessions = {}
     manager.finalized_proposals = {}
+    manager._offered = {}
     manager.on_result_broadcast = None
 
     async def _broadcast(event, payload):
         pass
 
     manager.core_service = SimpleNamespace(
+        p2p_manager=SimpleNamespace(node_id=ME, peers={}),
         group_manager=SimpleNamespace(get_group=lambda gid: None, set_session_marker=lambda *a, **k: None),
         _get_or_create_conversation_monitor=lambda cid: SimpleNamespace(
             reset_conversation=lambda preserve=True, max_sessions=0: None
@@ -270,7 +272,6 @@ async def test_finalising_leaves_the_decision_behind_for_the_confirmation_to_fin
                 timestamp="2026-09-07T18:01:46Z",
                 participants={ME, PEER},
                 votes={ME: True, PEER: True},
-                deadline=0,
             ),
             is_initiator=True,
         )
@@ -304,8 +305,10 @@ def _finalising_manager(is_initiator):
     manager = NewSessionProposalManager.__new__(NewSessionProposalManager)
     manager.logger = logging.getLogger("test")
     manager.finalized_proposals = {}
+    manager._offered = {}
     manager.on_result_broadcast = None
     manager.core_service = SimpleNamespace(
+        p2p_manager=SimpleNamespace(node_id=ME, peers={}),
         group_manager=SimpleNamespace(
             get_group=lambda gid: SimpleNamespace(is_discord_bridge=False),
             set_session_marker=lambda *a, **k: None,
@@ -327,7 +330,6 @@ def _finalising_manager(is_initiator):
                 timestamp="2026-09-07T21:04:46Z",
                 participants={ME, PEER},
                 votes={ME: True, PEER: True},
-                deadline=0,
             ),
             is_initiator=is_initiator,
         )

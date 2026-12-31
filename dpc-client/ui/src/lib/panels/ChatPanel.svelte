@@ -16,6 +16,7 @@
   import { sentAttachments, takeRecordId, upsertById } from '$lib/utils/telegramLiveMessage';
   import { knowledgeVoteStatus } from '$lib/services/knowledge';
   import { openVotes, voteNoticeText, voteOfChat } from '$lib/services/openVotes';
+  import { openSessionVotes, sessionVoteNotice, sessionVoteOfChat, showSessionVote } from '$lib/services/openSessionVotes';
   import {
     connectionStatus,
     nodeStatus,
@@ -211,6 +212,7 @@
 
   const selfNodeId = $derived($nodeStatus?.node_id || '');
   const openVote = $derived(voteOfChat($openVotes, activeChatId, selfNodeId));
+  const sessionVote = $derived(sessionVoteOfChat($openSessionVotes, activeChatId, selfNodeId));
 
   // Where a recording can actually go. An AI or agent chat has no node to
   // send audio to, and a group of one with no agent routes to dictation
@@ -1979,6 +1981,12 @@
       {#if onOpenVote}
         <button type="button" onclick={() => onOpenVote?.(openVote.proposal.proposal_id)}>Open the vote</button>
       {/if}
+    </div>
+  {/if}
+  {#if sessionVote}
+    <div class="voting-notice" role="status">
+      <span>{sessionVoteNotice(sessionVote, selfNodeId)}</span>
+      <button type="button" onclick={() => showSessionVote(sessionVote.proposal.proposal_id)}>Open the vote</button>
     </div>
   {/if}
 
