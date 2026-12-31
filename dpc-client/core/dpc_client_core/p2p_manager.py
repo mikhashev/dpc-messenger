@@ -133,8 +133,9 @@ async def _within(awaitable, deadline: Optional[float]) -> bool:
 MOVE_DIAL_TIMEOUT_S = 10.0
 # After a better interface did not answer, files go over the connection there is for this long.
 MOVE_RETRY_AFTER_S = 60.0
-# Two nodes that dial each other within this long made one connection each way for one purpose.
-CROSSED_DIALS_S = 5.0
+# A peer's dial that reaches this node within this long of its own dial to that peer having
+# succeeded was on its way before the peer knew (`P2PManager._peers_dial_crossed_ours`).
+CROSSED_DIALS_S = 2.0
 
 # The write marks of a direct connection's transport (send_lanes.py): above
 # HIGH its `drain` waits until the buffer is down to LOW. asyncio's TCP
@@ -888,6 +889,7 @@ class P2PManager:
 
         self._pending_hello_counts[peer_ip] = self._pending_hello_counts.get(peer_ip, 0) + 1
         try:
+            accepted_at = time.monotonic()
             logger.info("Received a direct TLS connection attempt from %s", peer_addr_str)
             await asyncio.sleep(0.01)
 
@@ -966,6 +968,12 @@ class P2PManager:
                 writer.close()
                 return
 
+            # Before HELLO_ACK: the peer's dial fails and it keeps the connection it has.
+            if self._peers_dial_crossed_ours(peer_node_id, accepted_at):
+                logger.info("The dial of %s crossed ours, which stands", peer_node_id)
+                writer.close()
+                return
+
             # Keep what the three checks above just proved — otherwise every
             # signature this peer ever makes verifies as None ("cannot verify").
             self._persist_peer_certificate(peer_node_id, cert_pem)
@@ -1012,8 +1020,9 @@ class P2PManager:
             else:
                 peer.strategy_used = "ipv4_direct"  # Default fallback
 
-            if self._crossed_dial_loses(peer):
-                logger.info("Crossed dials with %s: the other connection is kept", peer_node_id)
+            # Our dial succeeded while HELLO_ACK was being written: the peer keeps that one
+            if self._peers_dial_crossed_ours(peer_node_id, accepted_at):
+                logger.info("The dial of %s crossed ours, which stands", peer_node_id)
                 await peer.close()
                 return
 
@@ -1026,6 +1035,8 @@ class P2PManager:
                 logger.info("Connection with %s replaced by a new one", peer_node_id)
                 await replaced.close()
             await self._notify_peer_change()
+            if self.peers.get(peer_node_id) is not peer:
+                return  # replaced during the two waits above: the entry and its listener are the other's
             logger.info("Direct TLS connection established with %s", peer_node_id)
 
             # Update peer cache with incoming connection info
@@ -1130,23 +1141,30 @@ class P2PManager:
         except Exception as e:
             return (False, f"Port test failed: {e}")
 
-    def _crossed_dial_loses(self, new: PeerConnection) -> bool:
-        """Whether a just opened connection gives way to the one the peer opened at the same moment.
+    # Two nodes that dial each other at once. Each end used to keep the connection that
+    # came last and close the other, so the ends could keep different ones and lose both.
+    # The dial of the lower node id stands: its end refuses the other before HELLO_ACK,
+    # and where the two answers cross, the higher end keeps the one it was given.
 
-        Each end used to keep the one that came last and close the other. When both
-        dialled at once the ends kept different ones, and both were closed. Of two
-        connections in opposite directions made within CROSSED_DIALS_S, both ends keep
-        the one dialled by the lower node id. An older one, one in the same direction
-        and one that is closing are replaced.
-        """
-        old = self.peers.get(new.node_id)
-        if (getattr(old, "connection_type", None) != "direct_tls"
-                or {getattr(old, "direction", None), new.direction} != {"in", "out"}
-                or old.writer.is_closing()
-                or new.opened_at - old.opened_at > CROSSED_DIALS_S):
-            return False
-        dialled_by = self.node_id if new.direction == "out" else new.node_id
-        return dialled_by != min(self.node_id, new.node_id)
+    def _peers_dial_crossed_ours(self, peer_node_id: str, accepted_at: float) -> bool:
+        """The lower end, of an inbound connection: our own dial has just succeeded and stands."""
+        old = self.peers.get(peer_node_id)
+        return (self.node_id < peer_node_id
+                and getattr(old, "connection_type", None) == "direct_tls"
+                and getattr(old, "direction", None) == "out"
+                and not old.writer.is_closing()
+                and accepted_at - old.opened_at < CROSSED_DIALS_S)
+
+    def _connection_given_meanwhile(self, target_node_id: str, dial_started: float) -> Optional[PeerConnection]:
+        """The higher end, of its own dial: the connection the peer's dial made since ours began."""
+        old = self.peers.get(target_node_id)
+        if (self.node_id > target_node_id
+                and getattr(old, "connection_type", None) == "direct_tls"
+                and getattr(old, "direction", None) == "in"
+                and not old.writer.is_closing()
+                and old.opened_at >= dial_started):
+            return old
+        return None
 
     async def move_to_better_interface(self, node_id: str) -> bool:
         """Before a large file: replace a direct connection by one over a better interface.
@@ -1167,6 +1185,8 @@ class P2PManager:
             sockname = peer.writer.get_extra_info("sockname")
             if cached is None or not sockname:
                 return False
+            # A dial this soon after the peer's own is refused as crossing it
+            settled = peer.opened_at + CROSSED_DIALS_S + 0.5 - time.monotonic()
             own_ip = normalise_ip(sockname[0])
             entries = addresses_to_try(cached, getattr(self, "own_addresses", None))
             interfaces = await asyncio.to_thread(lan_interfaces)
@@ -1176,6 +1196,8 @@ class P2PManager:
                       if i is not None and (current is None or i.rank < current.rank)]
             if not better:
                 return False
+            if settled > 0 and peer.direction == "in":
+                await asyncio.sleep(settled)
             answers = await asyncio.gather(*(answers_over(i, e["ip"], e["port"]) for i, e in better))
             answering = sorted((p for p, ok in zip(better, answers) if ok), key=lambda p: p[0].rank)
             for _, entry in answering:
@@ -1190,7 +1212,8 @@ class P2PManager:
             if now is not None and now is not peer:
                 logger.info("Connection with %s moved to a better interface of this node", node_id[:20])
                 return True
-            self._no_move_before[node_id] = time.monotonic() + MOVE_RETRY_AFTER_S
+            if now is peer:
+                self._no_move_before[node_id] = time.monotonic() + MOVE_RETRY_AFTER_S
             return False
 
     async def connect_directly(self, host: str, port: int, target_node_id: str, timeout: float = None):
@@ -1258,6 +1281,7 @@ class P2PManager:
         ssl_context.check_hostname = False  # We validate manually via CN
         ssl_context.verify_mode = ssl.CERT_NONE  # Required for self-signed certs
 
+        dial_started, writer = time.monotonic(), None
         try:
             # The connect gets what the pre-flight left, and the handshake reads
             # below get what the connect left: a peer that completes TLS and then
@@ -1471,10 +1495,11 @@ class P2PManager:
             else:
                 peer.strategy_used = "ipv4_direct"  # Default fallback
 
-            if self._crossed_dial_loses(peer):
-                logger.info("Crossed dials with %s: the other connection is kept", target_node_id)
+            given = self._connection_given_meanwhile(target_node_id, dial_started)
+            if given is not None:
+                logger.info("Our dial to %s crossed its own, which stands", target_node_id)
                 await peer.close()
-                return self.peers.get(target_node_id)
+                return given
 
             # A dial to a node we still hold a session with: the new, identity-verified
             # connection replaces the old one, which is closed below rather than left
@@ -1555,6 +1580,12 @@ class P2PManager:
         except SelfDialError:
             raise  # already logged at INFO, with the cache entry dealt with
         except Exception as e:
+            given = self._connection_given_meanwhile(target_node_id, dial_started)
+            if given is not None:  # refused because the peer's own dial stands
+                logger.info("Our dial to %s crossed its own, which stands", target_node_id)
+                if writer is not None:
+                    writer.close()
+                return given
             # Use target_node_id in error since actual_node_id may not be set yet
             logger.error("Failed to establish direct connection with %s: %s", target_node_id, e, exc_info=True)
             raise

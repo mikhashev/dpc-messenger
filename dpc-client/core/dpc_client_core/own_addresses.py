@@ -164,7 +164,7 @@ def _is_wireless(name: str, platform: Optional[str] = None) -> bool:
             import socket
             import struct
             with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:  # struct ifmediareq, 44 bytes
-                reply = fcntl.ioctl(s, _DARWIN_SIOCGIFMEDIA, struct.pack("16s28x", name.encode()))
+                reply = fcntl.ioctl(s, _DARWIN_SIOCGIFMEDIA, struct.pack("16s28x", name.encode()[:15]))
             return struct.unpack_from("i", reply, 16)[0] & _DARWIN_IFM_TYPE_MASK == _DARWIN_IFM_IEEE80211
         device = _SYS_CLASS_NET / name
         return (device / "wireless").exists() or (device / "phy80211").exists()

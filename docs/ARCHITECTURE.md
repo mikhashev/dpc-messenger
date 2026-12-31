@@ -35,8 +35,9 @@ tries each strategy in priority order until one succeeds, making the Hub optiona
      operating system says which adapter is Wi-Fi, not its name. Before a file of 4 MiB or more
      is offered, a connection that runs over something worse is moved
      (`P2PManager.move_to_better_interface`)
-   - Two nodes that dial each other within 5 s keep the connection dialled by the lower node id
-     (`P2PManager._crossed_dial_loses`)
+   - Of two nodes that dial each other at once the lower node id's dial stands: its end refuses
+     the other's before HELLO_ACK, for 2 s after its own dial succeeded
+     (`P2PManager._peers_dial_crossed_ours`)
    - **Dual-stack support**: IPv4 and IPv6
    - **Configuration**: Set `listen_host` in config.ini:
      - `dual` (default) - Listens on both IPv4 and IPv6

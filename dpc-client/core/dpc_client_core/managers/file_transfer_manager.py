@@ -3766,6 +3766,8 @@ class FileTransferManager:
             # connection that was being replaced.
             await self.handle_file_accept(node_id, transfer_id)
             return
+        if transfer.status == TransferStatus.TRANSFERRING and transfer.unsent_from is None:
+            return  # accepted a moment ago: the stream is about to start from the first chunk
 
         waiting = transfer.reconnect_wait is not None and transfer.stream is None
         if transfer.status == TransferStatus.TRANSFERRING and transfer.unsent_from is not None and (

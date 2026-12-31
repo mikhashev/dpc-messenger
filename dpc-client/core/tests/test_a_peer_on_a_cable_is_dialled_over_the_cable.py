@@ -399,19 +399,22 @@ async def _frames_pass(a, b):
     await _until(lambda: {"FROM_A", "FROM_B"} <= set(got))
 
 
-@pytest.mark.parametrize("first, gap", [(0, 0.0), (0, 0.06), (1, 0.06)])
+@pytest.mark.parametrize("first, gap", [(i, gap) for i in (0, 1) for gap in (0.0, 0.005, 0.01, 0.015, 0.02, 0.03, 0.06)])
 @pytest.mark.asyncio
 async def test_two_nodes_that_dial_each_other_keep_one_connection(tmp_path, first, gap):
-    nodes = [await _node(tmp_path, n) for n in ("a", "b")]
+    # The lower node id first, so that `first` says which of the two begins
+    nodes = sorted([await _node(tmp_path, n) for n in ("a", "b")], key=lambda n: n[0].node_id)
     (a, _, _), (b, _, _) = nodes
     try:
         async def dial(i):
             if i != first:
                 await asyncio.sleep(gap)
             other, _, port = nodes[1 - i]
-            await nodes[i][0].connect_directly("127.0.0.1", port, other.node_id, timeout=10)
+            return await nodes[i][0].connect_directly("127.0.0.1", port, other.node_id, timeout=10)
 
-        await asyncio.gather(dial(0), dial(1))
+        # A dial that was refused for the other's is no failure once that one is here
+        results = await asyncio.gather(dial(0), dial(1), return_exceptions=True)
+        assert not isinstance(results[0], Exception)
 
         def same_wire():
             at_a, at_b = a.peers.get(b.node_id), b.peers.get(a.node_id)
@@ -430,25 +433,91 @@ async def test_two_nodes_that_dial_each_other_keep_one_connection(tmp_path, firs
 
 
 def _opened(direction, at, closing=False, kind="direct_tls"):
-    return SimpleNamespace(node_id="n5", direction=direction, opened_at=at, connection_type=kind,
+    return SimpleNamespace(direction=direction, opened_at=at, connection_type=kind,
                            writer=SimpleNamespace(is_closing=lambda: closing))
 
 
-@pytest.mark.parametrize("own, old, new, loses", [
-    ("n1", _opened("out", 10), _opened("in", 10.1), True),    # ours is the lower id: ours stays
-    ("n1", _opened("in", 10), _opened("out", 10.1), False),
-    ("n9", _opened("in", 10), _opened("out", 10.1), True),    # the same two, seen from the other end
-    ("n9", _opened("out", 10), _opened("in", 10.1), False),
-    ("n1", _opened("out", 10), _opened("in", 10 + p2p_module.CROSSED_DIALS_S + 1), False),  # an old one
-    ("n1", _opened("out", 10, closing=True), _opened("in", 10.1), False),
-    ("n1", _opened("in", 10), _opened("in", 10.1), False),    # the peer dialled again
-    ("n1", _opened("out", 10, kind="webrtc"), _opened("in", 10.1), False),
-    ("n1", None, _opened("in", 10.1), False),
-])
-def test_both_ends_choose_the_same_one_of_two_crossed_dials(own, old, new, loses):
+def _holding(own, old):
     manager = p2p_module.P2PManager.__new__(p2p_module.P2PManager)
     manager.node_id, manager.peers = own, {"n5": old} if old else {}
-    assert manager._crossed_dial_loses(new) is loses
+    return manager
+
+
+@pytest.mark.parametrize("own, old, accepted_at, refused", [
+    ("n1", _opened("out", 10), 10.1, True),
+    ("n1", _opened("out", 10), 9.9, True),       # it came while our HELLO_ACK was on its way
+    ("n9", _opened("out", 10), 10.1, False),     # the higher end refuses nobody
+    ("n1", _opened("in", 10), 10.1, False),      # the peer dials again: its old one is dead
+    ("n1", _opened("out", 10), 10 + p2p_module.CROSSED_DIALS_S, False),
+    ("n1", _opened("out", 10, closing=True), 10.1, False),
+    ("n1", _opened("out", 10, kind="webrtc"), 10.1, False),
+    ("n1", None, 10.1, False),
+])
+def test_the_lower_end_refuses_a_dial_that_crossed_its_own(own, old, accepted_at, refused):
+    assert _holding(own, old)._peers_dial_crossed_ours("n5", accepted_at) is refused
+
+
+@pytest.mark.parametrize("own, old, dial_started, kept", [
+    ("n9", _opened("in", 10), 9.9, True),
+    ("n9", _opened("in", 10), 10.1, False),      # it was here before we dialled: we are moving off it
+    ("n1", _opened("in", 10), 9.9, False),       # the lower end's own dial stands
+    ("n9", _opened("in", 10, closing=True), 9.9, False),
+    ("n9", _opened("out", 10), 9.9, False),
+    ("n9", None, 9.9, False),
+])
+def test_the_higher_end_keeps_what_the_peer_opened_during_its_dial(own, old, dial_started, kept):
+    assert _holding(own, old)._connection_given_meanwhile("n5", dial_started) is (old if kept else None)
+
+
+@pytest.mark.parametrize("mover", [0, 1])
+@pytest.mark.parametrize("wait", [False, True])
+@pytest.mark.asyncio
+async def test_a_second_dial_right_after_the_first_never_loses_both(tmp_path, mover, wait, monkeypatch):
+    """The other end dials back at once (a move to the cable), or after the crossing time."""
+    if wait:
+        monkeypatch.setattr(p2p_module, "CROSSED_DIALS_S", 0.0)
+    nodes = sorted([await _node(tmp_path, n) for n in ("a", "b")], key=lambda n: n[0].node_id)
+    here, there = nodes[mover], nodes[1 - mover]
+    try:
+        await there[0].connect_directly("127.0.0.1", here[2], here[0].node_id, timeout=10)
+        await _until(lambda: there[0].node_id in here[0].peers)
+        await asyncio.sleep(0.1)
+        first = here[0].peers[there[0].node_id]
+        refused = mover == 1 and not wait
+        try:
+            await here[0].connect_directly("127.0.0.1", there[2], there[0].node_id, timeout=10)
+            assert not refused
+        except ConnectionError:
+            assert refused
+        await asyncio.sleep(0.3)
+        assert (here[0].peers[there[0].node_id] is first) is refused
+        await _frames_pass(here[0], there[0])
+    finally:
+        for manager, server, _ in nodes:
+            for peer in list(manager.peers.values()):
+                await peer.close()
+            server.close()
+
+
+@needs_two_loopbacks
+@pytest.mark.asyncio
+async def test_a_move_right_after_the_peers_dial_waits_until_it_will_not_be_refused(tmp_path, monkeypatch):
+    way = _TwoWays(tmp_path, monkeypatch)
+    await way.start(monkeypatch)
+    slept, real_sleep = [], asyncio.sleep
+
+    async def sleep(seconds, *args):
+        slept.append(seconds)
+        await real_sleep(0)
+
+    try:
+        way.manager.peers[way.target].direction = "in"
+        monkeypatch.setattr(p2p_module.asyncio, "sleep", sleep)
+        assert await way.manager.move_to_better_interface(way.target) is True
+        monkeypatch.undo()
+        assert any(p2p_module.CROSSED_DIALS_S - 1 < s <= p2p_module.CROSSED_DIALS_S + 0.5 for s in slept)
+    finally:
+        await _finish(way.manager, way.wifi, way.cable)
 
 
 # --- the sender asks for it --------------------------------------------------------------
@@ -519,6 +588,31 @@ async def test_a_chunk_asked_for_before_the_accept_came_is_the_accept(status, ac
     manager.handle_file_accept = accept
     await manager.handle_file_chunk_retry(PEER, {"transfer_id": "t", "chunk_index": 0})
     assert taken == ([(PEER, "t")] if accepted else [])
+
+
+@pytest.mark.asyncio
+async def test_a_burst_of_asks_before_the_stream_starts_sends_no_chunk_twice(monkeypatch):
+    manager = _sender(_P2P())
+    monkeypatch.setattr(ftm, "note_transfer", lambda *a, **k: None)
+    transfer = SimpleNamespace(
+        node_id=PEER, direction="upload", status=ftm.TransferStatus.PENDING, total_chunks=64,
+        size_bytes=1, transfer_id="t", group_id=None, answer_timer=None, reconnect_wait=None,
+        stream=None, unsent_from=None, filename="a.zip", link=None, window=None, resend_lock=None)
+    manager.active_transfers = {"t": transfer}
+    streams, resent = [], []
+
+    async def broadcast(*args):
+        await asyncio.sleep(0.05)
+
+    async def stream(node_id, sent, first):
+        streams.append(first)
+
+    manager.local_api = SimpleNamespace(broadcast_event=broadcast)
+    manager._stream_chunks = stream
+    manager._read_chunk_frames = lambda sent, index, count: resent.append(index)
+    await asyncio.gather(*(
+        manager.handle_file_chunk_retry(PEER, {"transfer_id": "t", "chunk_index": i}) for i in range(64)))
+    assert streams == [0] and resent == []
 
 
 @pytest.mark.parametrize("given, steps", [(None, ["move", "size"]), (65536, [])])
