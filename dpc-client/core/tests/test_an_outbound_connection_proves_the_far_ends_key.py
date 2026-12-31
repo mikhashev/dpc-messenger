@@ -55,7 +55,9 @@ def _identity(cn=None):
 
 def _manager():
     """A P2PManager without touching ~/.dpc — only the cert path is exercised."""
-    return P2PManager.__new__(P2PManager)
+    manager = P2PManager.__new__(P2PManager)
+    manager.node_id, manager.peers = "dpc-node-" + "0" * 32, {}
+    return manager
 
 
 # --- the predicate -----------------------------------------------------------

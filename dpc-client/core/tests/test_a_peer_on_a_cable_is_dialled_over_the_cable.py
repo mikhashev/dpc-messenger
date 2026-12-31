@@ -21,6 +21,7 @@ import socket
 import ssl
 import sys
 import time
+from functools import partial
 from types import SimpleNamespace
 
 import pytest
@@ -217,7 +218,16 @@ def _seen_from(remote):
     return [w.get_extra_info("peername")[0] for w in remote.writers]
 
 
+def _patient(monkeypatch):
+    """Loopback answers at once, but not within 1.5 s on a machine busy with something else
+    (one failure in a full suite, 2026-12-31): these tests are not about that limit."""
+    monkeypatch.setattr(own_addresses_module, "LAN_ANSWER_TIMEOUT_S", 10.0)
+    monkeypatch.setattr(p2p_module, "answers_over",
+                        partial(own_addresses_module.answers_over, timeout=10.0))
+
+
 def _interfaces(monkeypatch, *interfaces):
+    _patient(monkeypatch)
     for module in (p2p_module, own_addresses_module):
         monkeypatch.setattr(module, "lan_interfaces", lambda: list(interfaces))
 
@@ -283,6 +293,7 @@ class _TwoWays:
         self.target = identity.node_id
         self.interfaces = [_interface("127.0.0.2", "127.0.0.2/31"),
                            _interface("127.0.0.9", "127.0.0.0/31", wireless=True)]
+        _patient(monkeypatch)
         for module in (p2p_module, own_addresses_module):
             monkeypatch.setattr(module, "lan_interfaces", lambda: list(self.interfaces))
 
@@ -512,6 +523,8 @@ async def test_a_move_right_after_the_peers_dial_waits_until_it_will_not_be_refu
 
     try:
         way.manager.peers[way.target].direction = "in"
+        # Now, whatever the handshake took on a busy machine
+        way.manager.peers[way.target].opened_at = time.monotonic()
         monkeypatch.setattr(p2p_module.asyncio, "sleep", sleep)
         assert await way.manager.move_to_better_interface(way.target) is True
         monkeypatch.undo()

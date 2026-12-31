@@ -78,7 +78,7 @@ async def _tls_server(cert_pem, key_pem, tmp_path, name):
 def _manager(own_id, tmp_path, peer_id, port):
     """A dialler that knows `peer_id` at the listener's address and at two others."""
     manager = P2PManager.__new__(P2PManager)
-    manager.node_id = own_id
+    manager.node_id, manager.peers = own_id, {}
     manager.peer_cache = PeerCache(tmp_path / "known_peers.json")
     manager._persist_peer_certificate = lambda nid, pem: True
     manager.peer_cache.add_or_update_peer(
