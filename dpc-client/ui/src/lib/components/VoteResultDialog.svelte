@@ -3,10 +3,13 @@
 
 <script lang="ts">
   import { createEventDispatcher } from 'svelte';
+  import { voterName } from '$lib/services/openVotes';
 
   // Props
   export let result: VoteResult | null = null;
   export let open: boolean = false;
+  export let selfNodeId: string = '';
+  export let nameOf: (nodeId: string) => string = (id) => id;
 
   const dispatch = createEventDispatcher();
 
@@ -89,11 +92,6 @@
     }
   }
 
-  function formatNodeId(nodeId: string): string {
-    // Show first 20 characters of node ID
-    return nodeId.length > 20 ? nodeId.substring(0, 20) + '...' : nodeId;
-  }
-
   function formatTimestamp(timestamp: string): string {
     return new Date(timestamp).toLocaleString();
   }
@@ -167,7 +165,7 @@
                 <div class="vote-icon">{getVoteIcon(vote.vote)}</div>
                 <div class="vote-info">
                   <div class="vote-label">{getVoteLabel(vote.vote)}</div>
-                  <div class="voter-id" title={vote.node_id}>{formatNodeId(vote.node_id)}</div>
+                  <div class="voter-id" title={vote.node_id}>{voterName(vote.node_id, selfNodeId, nameOf)}</div>
                   {#if vote.is_required_dissent}
                     <span class="dissent-badge" title="Devil's Advocate - Required dissenting voice">
                       👿 Devil's Advocate
@@ -176,10 +174,12 @@
                 </div>
                 <div class="vote-time">{formatTimestamp(vote.timestamp)}</div>
               </div>
-              {#if vote.comment}
+              {#if vote.comment?.trim()}
                 <div class="vote-comment">
                   <strong>Comment:</strong> {vote.comment}
                 </div>
+              {:else if vote.vote === 'request_changes' || vote.vote === 'reject'}
+                <div class="vote-comment">No explanation given</div>
               {/if}
             </div>
           {/each}
@@ -417,7 +417,6 @@
   .voter-id {
     font-size: 0.85rem;
     color: #666;
-    font-family: monospace;
   }
 
   .dissent-badge {

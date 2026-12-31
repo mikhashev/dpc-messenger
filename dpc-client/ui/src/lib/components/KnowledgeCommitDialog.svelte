@@ -5,6 +5,7 @@
   import { createEventDispatcher } from 'svelte';
   import type { KnowledgeCommitProposal, KnowledgeEntry } from '$lib/types.js';
   import { getKnowledgeExtractionConfig, saveKnowledgeExtractionConfig } from '$lib/coreService';
+  import { lacksExplanation } from '$lib/services/openVotes';
   import { logAction } from '$lib/utils/actionLog';
 
   // Props
@@ -40,6 +41,10 @@
   const dispatch = createEventDispatcher();
 
   let voteComment = '';
+  let commentField: HTMLTextAreaElement;
+  // Request Changes was pressed with nothing written: the field says so until there is text.
+  let askForComment = false;
+  $: if (voteComment.trim()) askForComment = false;
   let showDetails = false;
 
   // Phase 5: Inline editing state
@@ -58,6 +63,7 @@
     edited = false;
     editMode = false;
     voteComment = '';
+    askForComment = false;
     readTo = 0;
   }
 
@@ -128,6 +134,11 @@
   }
 
   function handleVote(vote: 'approve' | 'reject' | 'request_changes', event?: Event) {
+    if (lacksExplanation(vote, voteComment)) {
+      askForComment = true;
+      commentField?.focus();
+      return;
+    }
     logAction('vote', `${proposal?.proposal_id ?? 'proposal'}:${vote}`, event);
     dispatch('vote', {
       proposal_id: proposal?.proposal_id,
@@ -138,7 +149,7 @@
       entries: edited ? proposal?.entries : undefined,
       summary: edited ? proposal?.summary : undefined
     });
-    voteComment = '';
+    // The comment stays: a refused vote is sent again with it, another proposal clears it.
   }
 
   function withdraw() {
@@ -399,13 +410,19 @@
         <!-- Comment -->
         {#if !myVote}
           <div class="section">
-            <label for="comment">Your Comment (optional):</label>
+            <label for="comment">Your Comment (optional{canEdit ? '' : '; Request Changes needs one'}):</label>
             <textarea
               id="comment"
+              bind:this={commentField}
               bind:value={voteComment}
+              aria-invalid={askForComment}
+              aria-describedby={askForComment ? 'comment-needed' : undefined}
               placeholder="Add any notes or suggestions..."
               rows="3"
             ></textarea>
+            {#if askForComment}
+              <p id="comment-needed" class="comment-needed" role="alert">Write what to change, then press Request Changes again.</p>
+            {/if}
           </div>
         {/if}
       </div>
@@ -472,6 +489,12 @@
 
   .btn-withdraw:hover {
     background: #f0f0f0;
+  }
+
+  .comment-needed {
+    margin: 0.5rem 0 0;
+    color: #c62828;
+    font-size: 0.9rem;
   }
 
   .vote-error {

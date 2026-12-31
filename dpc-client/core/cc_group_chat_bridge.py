@@ -1704,7 +1704,7 @@ def _build_parser() -> argparse.ArgumentParser:
                              "Only on an agent node. Exit 0: cast; 3: held until the missing "
                              "records arrive; 1: refused")
     parser.add_argument("--comment", type=str,
-                        help="With --vote: the reason; abstain requires one")
+                        help="With --vote: the reason; abstain and request_changes require one")
     parser.add_argument("--card", action="store_true",
                         help="Print who holds the GPU card and who waits for it, from the file the "
                              "backend keeps (~/.dpc/state/card_lease.json); the backend is not called, "
@@ -1777,8 +1777,8 @@ def main(argv=None):
         if vote not in VOTE_VALUES:
             print(f"Error: the vote is one of {', '.join(VOTE_VALUES)}", file=sys.stderr)
             sys.exit(2)
-        if vote == "abstain" and not (args.comment or "").strip():
-            print("Error: abstain needs a reason: add --comment", file=sys.stderr)
+        if vote in ("abstain", "request_changes") and not (args.comment or "").strip():
+            print(f"Error: {vote} needs a reason: add --comment", file=sys.stderr)
             sys.exit(2)
         sys.exit(cast_group_vote(args.group, proposal_id, vote, args.comment))
 

@@ -597,7 +597,8 @@ uv run python cc_group_chat_bridge.py --group group-abc123 --vote proposal-1a2b3
 uv run python cc_group_chat_bridge.py --group group-abc123 --vote proposal-1a2b3c4d abstain --comment "I was not in this talk"
 ```
 
-- The vote is `approve`, `reject`, `request_changes` or `abstain`. `abstain` needs a comment.
+- The vote is `approve`, `reject`, `request_changes` or `abstain`. `abstain` and
+  `request_changes` need a comment.
 - The text is voted on as proposed. The bridge cannot edit it: use `request_changes` with a comment.
 - `[VOTED]` (exit code 0) means the vote was cast. `[HELD]` (exit code 3) means it was not cast yet: this
   node lacks messages the proposal was read from and has asked for them. Run `--proposals` again

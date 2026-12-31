@@ -41,6 +41,9 @@ logger = logging.getLogger(__name__)
 
 # A vote carrying an edit to a proposal other participants vote on (GLOSSARY).
 EDIT_REFUSED_REASON = "shared_proposal_not_editable"
+CHANGES_NEED_A_COMMENT_MESSAGE = (
+    "Write in the comment what to change: a change request without one tells the author nothing."
+)
 EDIT_REFUSED_MESSAGE = (
     "Other participants vote on this text, so it cannot be edited here: "
     "approve it, reject it, or ask for changes with a comment."
@@ -746,6 +749,14 @@ class KnowledgeService:
                 )
                 if refused:
                     return refused
+
+            # Before the vote may be held for missing records. A peer's vote without a
+            # comment is still counted: an older node sends it so, and the vote has no
+            # deadline that would end it.
+            asked = self.consensus_manager.sessions.get(proposal_id)
+            if (vote == "request_changes" and not (comment or "").strip()
+                    and asked is not None and asked.status == "voting"):
+                return {"status": "error", "message": CHANGES_NEED_A_COMMENT_MESSAGE}
 
             # Only a vote that asserts something about the text needs the text.
             # A refusal is «I do not sign this»; an abstention is «I cannot
@@ -2239,12 +2250,14 @@ class KnowledgeService:
                     "is_required_dissent": v.is_required_dissent,
                 }
                 for v in votes.values()
-                if v.vote == "request_changes" and v.comment
+                if v.vote == "request_changes" and (v.comment or "").strip()
             ]
 
             logger.info(
-                "Revision needed for proposal %s: %d change request(s)",
-                proposal.proposal_id, len(change_requests),
+                "Revision needed for proposal %s: %d change request(s), %d of them with a comment",
+                proposal.proposal_id,
+                sum(1 for v in votes.values() if v.vote == "request_changes"),
+                len(change_requests),
             )
             for cr in change_requests:
                 logger.info(

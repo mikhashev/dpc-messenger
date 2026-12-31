@@ -50,6 +50,8 @@ class VotingSession:
 
 
 VOTE_VALUES = ("approve", "reject", "request_changes", "abstain")
+# These answers mean nothing to the others without a word of explanation.
+VOTES_THAT_NEED_A_COMMENT = ("abstain", "request_changes")
 
 # The `origin` of a commit this node minted from a proposal a peer made: the
 # hash is computed here (every participant computes the same one), but the
@@ -375,9 +377,9 @@ class ConsensusManager:
             logger.warning("cast_vote: refusing unknown vote value %r", vote)
             return False
         # An abstention counts in the denominator and therefore blocks, so it
-        # has to say why.
-        if vote == "abstain" and not (comment or "").strip():
-            logger.warning("cast_vote: refusing an abstention with no reason")
+        # has to say why; a change request has to say what to change.
+        if vote in VOTES_THAT_NEED_A_COMMENT and not (comment or "").strip():
+            logger.warning("cast_vote: refusing %s with no comment", vote)
             return False
 
         session = self.sessions[proposal_id]

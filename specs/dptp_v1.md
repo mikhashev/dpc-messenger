@@ -1051,7 +1051,7 @@ Casts a vote on a knowledge commit proposal.
 - `proposal_id` (string, required): Proposal identifier being voted on
 - `voter_node_id` (string, required): Node ID of voter
 - `vote` (string, required): Vote choice - `"approve"` | `"reject"` | `"request_changes"` | `"abstain"`
-- `comment` (string, optional; **required for `"abstain"`**): Comment/feedback. An abstention blocks the commit, so it must say why it could not be judged
+- `comment` (string, optional; **required for `"abstain"`**; a sender MUST give it with `"request_changes"`): Comment/feedback. An abstention blocks the commit, so it must say why it could not be judged; a receiver drops one without a comment. A change request without a comment, which a node before 2027 may send, is counted
 - `timestamp` (string, required): ISO 8601 timestamp of vote
 - `is_required_dissent` (boolean, required): True if voter is assigned devil's advocate
 - `conversation_id` (string, sent): The proposal's conversation, carried so a receiver can

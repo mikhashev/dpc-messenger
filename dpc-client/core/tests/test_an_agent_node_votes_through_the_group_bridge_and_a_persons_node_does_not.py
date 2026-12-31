@@ -478,7 +478,10 @@ def test_a_vote_says_whether_it_was_cast(bridge, monkeypatch, capsys, answer, co
 
 @pytest.mark.parametrize("args", [
     ["--vote", "proposal-1", "yes"], ["--vote", "proposal-1", "abstain"],
-    ["--vote", "proposal-1", "abstain", "--comment", " "], ["--comment", "why"],
+    ["--vote", "proposal-1", "abstain", "--comment", " "],
+    ["--vote", "proposal-1", "request_changes"],
+    ["--vote", "proposal-1", "request_changes", "--comment", " "],
+    ["--comment", "why"],
     ["--vote", "proposal-1", "approve", "--proposals"], ["--vote", "proposal-1", "approve", "--send", "hi"],
 ])
 def test_a_wrong_vote_line_is_refused_before_the_backend(bridge, monkeypatch, args):

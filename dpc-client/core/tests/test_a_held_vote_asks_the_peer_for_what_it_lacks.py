@@ -186,7 +186,8 @@ async def test_asking_for_changes_is_a_judgement_and_stays_held():
     _drop_last_message(monitor)
     svc, sent, _events, votes = _service(monitor, window)
 
-    result = await KnowledgeService.vote_knowledge_commit(svc, "p1", "request_changes")
+    result = await KnowledgeService.vote_knowledge_commit(
+        svc, "p1", "request_changes", "name the source")
 
     assert result["status"] == "pending"
     assert not votes

@@ -1928,6 +1928,8 @@
 <VoteResultDialog
   result={$resultOnScreen as any}
   open={$resultOnScreen !== null}
+  nameOf={getPeerDisplayName}
+  selfNodeId={$nodeStatus?.node_id || ''}
   on:close={leaveResult}
 />
 

@@ -62,6 +62,18 @@ export function voteNoticeText(vote: OpenVote, selfNodeId: string): string {
     return `You voted on a knowledge commit; still to answer: ${stillToAnswer(vote).length}. ${next}`;
 }
 
+/** A change request without a word of explanation tells the author nothing. */
+export function lacksExplanation(vote: string, comment: string | null | undefined): boolean {
+    return vote === 'request_changes' && !comment?.trim();
+}
+
+/** "Bob | dpc-node-…" is the name alone; a node without a name keeps its cut id. */
+export function voterName(nodeId: string, selfNodeId: string, nameOf: (id: string) => string): string {
+    if (selfNodeId && nodeId === selfNodeId) return 'You';
+    const name = nameOf(nodeId).split(' | ')[0].trim();
+    return name && name !== nodeId ? name.slice(0, 40) : `${nodeId.slice(0, 20)}…`;
+}
+
 /** Put a vote on screen: the dialog opens on `knowledgeCommitProposal`. */
 export function showVote(proposalId: string): void {
     const vote = get(openVotes).find((v) => idOf(v) === proposalId);
