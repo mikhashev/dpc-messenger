@@ -107,6 +107,12 @@ INLINE_ON_PURPOSE: Dict[str, str] = {
         "service.py:2774). A read that sets a store: answers arriving out of order could "
         "leave an older snapshot on screen."
     ),
+    "get_conversation_history": (
+        "Reads one session archive in a thread when `session_archive` names it "
+        "(`_session_archive_page`), so that a file of tens of MiB does not stop the whole "
+        "node; the live history is still read inline. Answers of one chat's history must "
+        "come in the order they were asked for: a late older snapshot would replace a newer one."
+    ),
     # --- local work in a thread, bounded and reused, kept inline (Mike's call, 2026-10-30) ---
     "clear_peer_cache": _STATUS_PUSH_SCAN,
     "remove_cached_peer": _STATUS_PUSH_SCAN,

@@ -24,6 +24,8 @@ from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from typing import Dict, Any, Optional
 
+from . import session_archive
+
 logger = logging.getLogger(__name__)
 
 
@@ -1237,11 +1239,18 @@ class AgentService:
     # Session archive management
     # ─────────────────────────────────────────────────────────────
 
-    async def get_session_archive_info(self, conversation_id: str) -> Dict[str, Any]:
-        """Return archive metadata for a conversation's session archive folder."""
+    async def get_session_archive_info(
+        self, conversation_id: str, limit: Optional[int] = None
+    ) -> Dict[str, Any]:
+        """Return archive metadata for a conversation's session archive folder.
+
+        `sessions` is oldest first; `limit` keeps the newest that many, while
+        `count` is always all of them.
+        """
         try:
-            from dpc_protocol.paths import dpc_home
-            archive_dir = dpc_home() / "conversations" / conversation_id / "archive"
+            if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int) or limit < 1):
+                raise ValueError(f"limit must be a whole number of sessions, at least 1, got {limit!r}")
+            archive_dir = session_archive.archive_dir_of(conversation_id)
             if self.firewall:
                 _, max_sessions = self.firewall.get_history_settings(conversation_id)
             else:
@@ -1257,19 +1266,11 @@ class AgentService:
                     "sessions": [],
                 }
 
-            archives = sorted(archive_dir.rglob("*_session.json"))
-            sessions = []
-            for p in archives:
-                try:
-                    data = json.loads(p.read_text(encoding="utf-8"))
-                    sessions.append({
-                        "filename": p.name,
-                        "archived_at": data.get("archived_at", ""),
-                        "reason": data.get("session_reason", ""),
-                        "message_count": data.get("message_count", 0),
-                    })
-                except Exception:
-                    sessions.append({"filename": p.name, "archived_at": "", "reason": "", "message_count": 0})
+            def look():
+                found = session_archive.archive_files(archive_dir)
+                return found, [session_archive.describe(p) for p in (found[-limit:] if limit else found)]
+
+            archives, sessions = await asyncio.to_thread(look)
 
             return {
                 "status": "success",
@@ -1286,13 +1287,12 @@ class AgentService:
     async def clear_session_archives(self, conversation_id: str, keep_latest: int = 0) -> Dict[str, Any]:
         """Delete archived sessions, optionally keeping the most recent N."""
         try:
-            from dpc_protocol.paths import dpc_home
-            archive_dir = dpc_home() / "conversations" / conversation_id / "archive"
+            archive_dir = session_archive.archive_dir_of(conversation_id)
 
             if not archive_dir.exists():
                 return {"status": "success", "deleted_count": 0, "remaining": 0}
 
-            archives = sorted(archive_dir.rglob("*_session.json"))
+            archives = session_archive.archive_files(archive_dir)
             keep_latest = max(0, int(keep_latest))
             to_delete = archives[: max(0, len(archives) - keep_latest)]
 

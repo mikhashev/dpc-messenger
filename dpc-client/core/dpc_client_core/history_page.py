@@ -72,12 +72,14 @@ def page_of(
     limit: int,
     render: Callable[[Dict[str, Any]], Dict[str, Any]] = lambda m: m,
     budget: int = PAGE_BYTES,
+    where: str = "the live history",
 ) -> Tuple[List[Dict[str, Any]], bool]:
     """The page ending just before `before_message_id` (newest when None) and `has_older`.
 
     `render` turns a record into what the UI is sent; only the records of the
     page are rendered, and the byte budget is counted on what it returns. A page
-    holds at least one message, however large.
+    holds at least one message, however large. `where` names the records in the
+    refusal of an unknown cursor: a session archive is paged the same way.
     """
     ordered = [m for _, m in sorted(enumerate(records), key=_chronological_key)]
     end = len(ordered)
@@ -85,7 +87,7 @@ def page_of(
         end = next((i for i, m in enumerate(ordered) if record_id(m) == before_message_id), -1)
         if end < 0:
             raise HistoryPageError(
-                f"before_message_id {before_message_id!r} is not in the live history"
+                f"before_message_id {before_message_id!r} is not in {where}"
             )
     page: List[Dict[str, Any]] = []
     used = 0

@@ -120,6 +120,7 @@ from . import conversation_paths
 from . import ai_chats
 from .tool_detail import clip_tool_calls
 from . import history_page
+from . import session_archive as session_archives
 from .stun_discovery import discover_external_ip
 from .inference_orchestrator import InferenceOrchestrator
 from .context_coordinator import ContextCoordinator
@@ -1319,6 +1320,30 @@ async def _send_ai_query_response(
         command_id=command_id, command=command, status=status,
         payload={**payload, "conversation_id": conversation_id},
     )
+
+
+def _disk_record_for_ui(service: Any, conversation_id: str, msg: Dict[str, Any]) -> Dict[str, Any]:
+    """A stored record as the chat window is sent it: a group's, or an archived one."""
+    out = dict(msg)
+    if conversation_id.startswith("group-"):
+        out.setdefault("sender_type", "human")
+        out.setdefault("agent_owner", None)
+    out.setdefault("message_id", out.get("id"))
+    # Megabytes of tool output the UI would hide (tool_detail.py).
+    if "tool_calls" in out:
+        out["tool_calls"] = clip_tool_calls(out["tool_calls"])
+    # A synced record may name a file on its author's disk:
+    # the UI then offers to request it instead of a player.
+    if out.get("attachments") and conversation_id.startswith(("group-", "dpc-node-")):
+        out["attachments"] = [
+            settled_attachment(
+                getattr(service, "file_transfer_manager", None), conversation_id, msg, i,
+                served_voice_attachment(
+                    service, conversation_id, msg, mark_availability(dict(a))))
+            if isinstance(a, dict) else a
+            for i, a in enumerate(out["attachments"])
+        ]
+    return out
 
 
 class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMixin, ProcessCommandsMixin):
@@ -8113,9 +8138,12 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             )
             return {"status": "error", "message": str(e)}
 
-    async def get_session_archive_info(self, conversation_id: str) -> Dict[str, Any]:
+    @slow_command
+    async def get_session_archive_info(
+        self, conversation_id: str, limit: Optional[int] = None
+    ) -> Dict[str, Any]:
         """Delegated to AgentService."""
-        return await self.agent_service.get_session_archive_info(conversation_id)
+        return await self.agent_service.get_session_archive_info(conversation_id, limit)
 
     async def clear_session_archives(self, conversation_id: str, keep_latest: int = 0) -> Dict[str, Any]:
         """Delegated to AgentService."""
@@ -8522,13 +8550,44 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             return 0
         return self.agent_service._resolve_agent_token_limit(agent_id)
 
+    async def _session_archive_page(
+        self, conversation_id: str, filename: str, cursor: Optional[str], limit: int
+    ) -> Dict[str, Any]:
+        """`get_conversation_history` for one session archive."""
+        def look():
+            data = session_archives.read(conversation_id, filename)
+            page = history_page.page_of(
+                data["messages"], cursor, limit,
+                lambda msg: _disk_record_for_ui(self, conversation_id, msg),
+                where=f"session archive {filename!r}")
+            return page, len(data["messages"])
+
+        try:
+            (messages, has_older), count = await asyncio.to_thread(look)
+        except ValueError as e:  # HistoryPageError included
+            return self._history_page_refused(conversation_id, e)
+        return {
+            "status": "success",
+            "conversation_id": conversation_id,
+            "session_archive": filename,
+            "messages": messages,
+            "message_count": count,
+            "has_older": has_older,
+        }
+
     async def get_conversation_history(
         self,
         conversation_id: str,
         before_message_id: Optional[str] = None,
         limit: Optional[int] = None,
+        session_archive: Optional[str] = None,
     ) -> Dict[str, Any]:
         """One page of a conversation's live history (history_page.py).
+
+        With `session_archive`, the `filename` of one row of `get_session_archive_info`,
+        the page is of that closed session instead, and `message_count` is its own.
+        It is for the owner's eyes: nothing of it enters the live history, a monitor
+        or a prompt.
 
         The newest page when `before_message_id` is None, else the page before
         that record. `message_count` and the token fields describe the whole
@@ -8539,6 +8598,9 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
             page_limit = history_page.checked_limit(limit)
         except history_page.HistoryPageError as e:
             return self._history_page_refused(conversation_id, e)
+
+        if session_archive is not None:
+            return await self._session_archive_page(conversation_id, session_archive, cursor, page_limit)
 
         try:
             if conversation_id.startswith("group-"):
@@ -8661,28 +8723,9 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                             data = _json.load(f)
                         records = data.get("messages", [])
 
-                        def render_group(msg):
-                            out = dict(msg)
-                            out.setdefault("sender_type", "human")
-                            out.setdefault("agent_owner", None)
-                            out.setdefault("message_id", out.get("id"))
-                            # Megabytes of tool output the UI would hide (tool_detail.py).
-                            if "tool_calls" in out:
-                                out["tool_calls"] = clip_tool_calls(out["tool_calls"])
-                            # A synced record may name a file on its author's disk:
-                            # the UI then offers to request it instead of a player.
-                            if out.get("attachments"):
-                                out["attachments"] = [
-                                    settled_attachment(
-                                        getattr(self, "file_transfer_manager", None), conversation_id, msg, i,
-                                        served_voice_attachment(
-                                            self, conversation_id, msg, mark_availability(dict(a))))
-                                    if isinstance(a, dict) else a
-                                    for i, a in enumerate(out["attachments"])
-                                ]
-                            return out
-
-                        messages, has_older = history_page.page_of(records, cursor, page_limit, render_group)
+                        messages, has_older = history_page.page_of(
+                            records, cursor, page_limit,
+                            lambda msg: _disk_record_for_ui(self, conversation_id, msg))
                         history_tokens = sum(len(msg.get("content", "") or "") for msg in records) // 4
                         token_limit = 0
                         if hasattr(self, 'llm_manager') and self.llm_manager:
