@@ -289,7 +289,11 @@ class P2PCoordinator:
         host, port, target_node_id = parse_dpc_uri(uri)
 
         # Test port connectivity
-        success, message = await self.p2p_manager.test_port_connectivity(host, port)
+        # As a dial does it: over the interface in the peer's subnet first
+        if await self.p2p_manager.own_address_toward(host, port, 10.0) is not None:
+            success, message = True, f"Port {port} is accessible on {host}"
+        else:
+            success, message = await self.p2p_manager.test_port_connectivity(host, port)
 
         return {
             "success": success,

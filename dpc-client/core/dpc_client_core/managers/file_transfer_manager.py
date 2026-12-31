@@ -121,6 +121,9 @@ def _discard_result(future) -> None:
 # build keeps one chunk well inside it (chunk_window.py: at most 1 MiB until it
 # has measured the link, then what the link moves in CHAT_WAIT_SLO_S).
 RECEIVE_STALL_TIMEOUT_S = 30.0
+# From this size on the sender first looks for a better interface to the peer (a cable
+# beside Wi-Fi, P2PManager.move_to_better_interface): less than this is gone sooner.
+BETTER_INTERFACE_MIN_BYTES = 4 * 1024 * 1024
 # Indices re-asked per round: 64 chunks (4 MB at the default size) keeps one
 # re-ask from flooding the sender, which answers each with its own file read.
 RECEIVE_REASK_BATCH = 64
@@ -987,6 +990,8 @@ class FileTransferManager:
         # FILE_COMPLETEs this node sent, transfer_id -> (when, node, connection,
         # payload): one that went into a dying connection is sent again on the next.
         self._completes_sent: Dict[str, tuple] = {}
+        # Uploads accepted and now choosing the connection they go over.
+        self._accepts_moving: set = set()
         # What this run still owes a word on: (conversation, message, attachment
         # index, node). See sent_file_status.py.
         self.open_sent_files: set = set()
@@ -1890,8 +1895,22 @@ class FileTransferManager:
             logger.info(f"FILE_ACCEPT again for {transfer.filename}, already accepted")
             return
 
-        transfer.status = TransferStatus.TRANSFERRING
+        if transfer_id in self._accepts_moving:
+            return  # a second accept while the first one is choosing the connection
         self._stop_answer_timer(transfer)
+        if transfer.size_bytes >= BETTER_INTERFACE_MIN_BYTES and self._has_data_lane():
+            # Still PENDING: the new connection finds no stream of this file to go on with
+            self._accepts_moving.add(transfer_id)
+            try:
+                await self.p2p_manager.move_to_better_interface(node_id)
+            except Exception as e:  # noqa: BLE001 - the file goes over the connection there is
+                logger.warning("Could not look for a better interface to %s: %s", node_id[:20], e)
+            finally:
+                self._accepts_moving.discard(transfer_id)
+            if self.active_transfers.get(transfer_id) is not transfer or transfer.status != TransferStatus.PENDING:
+                return  # cancelled meanwhile
+
+        transfer.status = TransferStatus.TRANSFERRING
         note_transfer(self, transfer, SENDING)
         logger.info(f"FILE_ACCEPT received, starting chunk transfer: {transfer.filename}")
 

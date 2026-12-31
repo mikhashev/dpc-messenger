@@ -11,7 +11,7 @@ and A-PEERS-CACHED-ENDPOINT on the board.
 import ipaddress
 import logging
 import sys
-from typing import Dict, Iterable, List, Optional, Set
+from typing import Any, Dict, Iterable, Iterator, List, NamedTuple, Optional, Set, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -135,6 +135,94 @@ def _note_full_tunnel(route_ip: Optional[str], candidates: List[str]) -> None:
     )
 
 
+# A wireless adapter, by the lower-cased interface name: psutil gives no adapter
+# type. A name that is not here counts as a cable, and then the speed decides.
+_WIRELESS_NAME_PREFIXES = (
+    "wl",           # Linux wlan0, wlp3s0; the German and Chinese Windows "WLAN"
+    "wi-fi",        # Windows
+    "wifi",
+    "wireless",     # "Wireless Network Connection"
+    "\u0431\u0435\u0441\u043f\u0440\u043e\u0432\u043e\u0434\u043d\u0430\u044f",  # "wireless" on a Russian Windows
+)
+
+
+class LanInterface(NamedTuple):
+    """One IPv4 address of this node on a real local network, with its subnet."""
+    ip: str
+    network: ipaddress.IPv4Network
+    wireless: bool
+    speed: int  # Mbit/s as the OS gives it, 0 when it gives none
+
+    @property
+    def rank(self) -> Tuple[bool, int]:
+        """Lower is better: a cable before Wi-Fi, then the faster one."""
+        return (self.wireless, -self.speed)
+
+
+def lan_interfaces() -> List[LanInterface]:
+    """The addresses `lan_addresses` lists, each with its subnet; the best interface first.
+
+    [] when the interfaces cannot be read; an address without a usable netmask is left out.
+    """
+    try:
+        found: List[LanInterface] = []
+        for name, stats, ip, addr in _real_lan_addresses():
+            try:
+                network = ipaddress.IPv4Network(f"{ip}/{addr.netmask}", strict=False)
+            except (AttributeError, ValueError):
+                continue
+            found.append(LanInterface(
+                str(ip), network, name.lower().startswith(_WIRELESS_NAME_PREFIXES),
+                int(getattr(stats, "speed", 0) or 0)))
+        return sorted(found, key=lambda i: i.rank)
+    except Exception as e:  # noqa: BLE001 — a dial goes out without this knowledge too
+        logger.debug("Could not list LAN interfaces: %s", e)
+        return []
+
+
+def interface_toward(host: Any, interfaces: Iterable[LanInterface]) -> Optional[LanInterface]:
+    """The best of `interfaces` whose subnet `host` is in; None for our own address or no such subnet."""
+    try:
+        ip = ipaddress.IPv4Address(host)
+    except ValueError:
+        return None
+    inside = [i for i in interfaces if ip in i.network]
+    if not inside or any(i.ip == str(ip) for i in inside):
+        return None
+    return min(inside, key=lambda i: i.rank)
+
+
+def _real_lan_addresses() -> Iterator[Tuple[str, Any, ipaddress.IPv4Address, Any]]:
+    """(interface name, its psutil stats, private IPv4 address, its psutil entry), as
+    `lan_addresses` describes them, in psutil's order."""
+    import socket as _socket
+
+    import psutil
+
+    stats = psutil.net_if_stats()
+    all_addrs = psutil.net_if_addrs()
+    link_family = getattr(psutil, "AF_LINK", None)
+    # Trust "no MAC" only where the platform reports MACs at all.
+    mac_known = link_family is not None and any(
+        _has_link_address(addrs, link_family) for addrs in all_addrs.values()
+    )
+    for name, addrs in all_addrs.items():
+        st = stats.get(name)
+        if st is None or not st.isup or _is_virtual_interface(name):
+            continue
+        if mac_known and not _has_link_address(addrs, link_family):
+            continue
+        for addr in addrs:
+            if addr.family != _socket.AF_INET:
+                continue
+            try:
+                ip = ipaddress.IPv4Address(str(addr.address).split("%")[0])
+            except ValueError:
+                continue
+            if any(ip in net for net in _PRIVATE_RANGES):
+                yield name, st, ip, addr
+
+
 def lan_addresses(route_ip: Optional[str] = None) -> List[str]:
     """This node's IPv4 addresses on real local networks, 192.168/16 first.
 
@@ -150,35 +238,10 @@ def lan_addresses(route_ip: Optional[str] = None) -> List[str]:
     default route; that is logged once per process.
     """
     try:
-        import socket as _socket
-
-        import psutil
-
-        stats = psutil.net_if_stats()
-        all_addrs = psutil.net_if_addrs()
-        link_family = getattr(psutil, "AF_LINK", None)
-        # Trust "no MAC" only where the platform reports MACs at all.
-        mac_known = link_family is not None and any(
-            _has_link_address(addrs, link_family) for addrs in all_addrs.values()
-        )
-        found: List[tuple] = []
-        for name, addrs in all_addrs.items():
-            st = stats.get(name)
-            if st is None or not st.isup or _is_virtual_interface(name):
-                continue
-            if mac_known and not _has_link_address(addrs, link_family):
-                continue
-            for addr in addrs:
-                if addr.family != _socket.AF_INET:
-                    continue
-                try:
-                    ip = ipaddress.IPv4Address(str(addr.address).split("%")[0])
-                except ValueError:
-                    continue
-                for rank, net in enumerate(_PRIVATE_RANGES):
-                    if ip in net:
-                        found.append((rank, str(ip)))
-                        break
+        found = [
+            (next(rank for rank, net in enumerate(_PRIVATE_RANGES) if ip in net), str(ip))
+            for _, _, ip, _ in _real_lan_addresses()
+        ]
         ordered: List[str] = []
         # sorted() is stable: inside a range the default route first, then psutil's order.
         for _, _, ip in sorted(

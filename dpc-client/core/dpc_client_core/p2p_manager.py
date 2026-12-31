@@ -39,9 +39,9 @@ from .webrtc_peer import WebRTCPeerConnection
 from .dht import DHTManager, DHTConfig
 from .peer_cache import (
     PeerCache, addresses_to_try, dial_in_order,
-    checked_local_addresses, local_addresses_to_advertise,
+    checked_local_addresses, local_addresses_to_advertise, normalise_ip,
 )
-from .own_addresses import OwnAddresses, lan_addresses
+from .own_addresses import OwnAddresses, interface_toward, lan_addresses, lan_interfaces
 from .running_code import code_line, running_code, stated_code
 from .send_lanes import (
     LOOP_TURNS_PER_WAIT, READING_WAIT_MAX_S, DataWindowResult, LoopLagProbe, TransportReader,
@@ -125,6 +125,14 @@ async def _within(awaitable, deadline: Optional[float]) -> bool:
     except asyncio.TimeoutError:
         return False
 
+
+# A host in this node's own subnet answers a connect in milliseconds; 2 s covers one
+# lost SYN, after which a plain dial has the rest of the caller's budget.
+LAN_ANSWER_TIMEOUT_S = 2.0
+# TLS and HELLO with a peer that has just answered on that interface.
+MOVE_DIAL_TIMEOUT_S = 10.0
+# After a better interface did not answer, files go over the connection there is for this long.
+MOVE_RETRY_AFTER_S = 60.0
 
 # The write marks of a direct connection's transport (send_lanes.py): above
 # HIGH its `drain` waits until the buffer is down to LOW. asyncio's TCP
@@ -392,6 +400,9 @@ class P2PManager:
         # Past HELLO_ACK the pending count is released, and a node id costs one
         # key pair: inbound proved connections are bounded per address as well.
         self._max_proved_connections_per_ip = settings.get_max_proved_connections_per_ip() if settings else 8
+        # `move_to_better_interface`: one at a time per peer, and not before this moment.
+        self._interface_moves: Dict[str, asyncio.Lock] = {}
+        self._no_move_before: Dict[str, float] = {}
         # A link to a peer that advertised link_ping ends after this much silence.
         self._link_silence_timeout = settings.get_link_silence_timeout() if settings else 90.0
 
@@ -757,7 +768,7 @@ class P2PManager:
         # Try 0: Peer cache (fastest - no DHT lookup needed)
         cached_peer = self.peer_cache.get_peer(target_node_id)
         candidates = (
-            addresses_to_try(cached_peer, getattr(self, "own_addresses", None))
+            addresses_to_try(cached_peer, getattr(self, "own_addresses", None), lan_interfaces())
             if cached_peer and cached_peer.is_recently_seen(hours=168)  # 7 days
             else []
         )
@@ -1111,6 +1122,76 @@ class P2PManager:
         except Exception as e:
             return (False, f"Port test failed: {e}")
 
+    async def own_address_toward(self, host: str, port: int, timeout: float) -> Optional[str]:
+        """This node's address in the subnet `host` is in, when `host` answers a connect from it.
+
+        A VPN can hold a route to the same subnet with a lower metric, and a plain
+        connect then leaves through the VPN and reaches nobody (seen on Windows,
+        2026-12-31, team chat 593). Bound to the address of the interface that is in
+        the subnet, it leaves by that interface. None: no such interface, or no
+        answer, and the caller dials plainly.
+        """
+        interface = interface_toward(host, lan_interfaces())
+        if interface is None:
+            return None
+        try:
+            _, writer = await asyncio.wait_for(
+                asyncio.open_connection(host, port, local_addr=(interface.ip, 0)),
+                timeout=min(timeout, LAN_ANSWER_TIMEOUT_S),
+            )
+        except (OSError, asyncio.TimeoutError) as e:
+            logger.debug("No answer over the interface in the peer's subnet: %s", e or "timeout")
+            return None
+        writer.close()
+        try:
+            await writer.wait_closed()
+        except OSError:
+            pass
+        return interface.ip
+
+    async def move_to_better_interface(self, node_id: str) -> bool:
+        """Before a large file: replace a direct connection by one over a better interface.
+
+        Better is an address of the peer in the subnet of one of this node's
+        interfaces, when the connection now runs through none of them or through a
+        worse one (Wi-Fi beside a cable). The new connection replaces the old one as
+        any reconnect does. False, and the old one stays, when there is nothing
+        better or it does not answer; that is not asked again for a minute.
+        """
+        lock = self._interface_moves.setdefault(node_id, asyncio.Lock())
+        async with lock:  # of two files at once the second finds the work done
+            peer = self.peers.get(node_id)
+            if getattr(peer, "connection_type", None) != "direct_tls":
+                return False
+            cached = self.peer_cache.get_peer(node_id)
+            peername = peer.writer.get_extra_info("peername")
+            if cached is None or not peername:
+                return False
+            interfaces = lan_interfaces()
+            current = interface_toward(normalise_ip(peername[0]), interfaces)
+            better = []
+            for entry in addresses_to_try(cached, getattr(self, "own_addresses", None), interfaces):
+                interface = interface_toward(entry["ip"], interfaces)
+                if interface is not None and (current is None or interface.rank < current.rank):
+                    better.append(entry)
+            if not better or time.monotonic() < self._no_move_before.get(node_id, 0.0):
+                return False
+            for entry in better:
+                if await self.own_address_toward(entry["ip"], entry["port"], LAN_ANSWER_TIMEOUT_S) is None:
+                    continue
+                if self.peers.get(node_id) is not peer:
+                    return False  # gone or replaced meanwhile: not ours to dial again
+                try:
+                    await self.connect_directly(
+                        entry["ip"], entry["port"], node_id, timeout=MOVE_DIAL_TIMEOUT_S)
+                except Exception as e:  # noqa: BLE001 - the old connection still stands
+                    logger.info("Could not move the connection with %s to a better interface: %s", node_id[:20], e)
+                    continue
+                logger.info("Connection with %s moved to a better interface of this node", node_id[:20])
+                return True
+            self._no_move_before[node_id] = time.monotonic() + MOVE_RETRY_AFTER_S
+            return False
+
     async def connect_directly(self, host: str, port: int, target_node_id: str, timeout: float = None):
         """
         Initiates a direct TLS connection to a peer (Client-side).
@@ -1147,8 +1228,12 @@ class P2PManager:
         # This provides clearer error messages than cryptic SSL errors (e.g., WinError 121)
         logger.debug("Running pre-flight port connectivity check for %s:%d", host, port)
         # Respect caller's timeout (e.g., 5s for quick cache probes) up to 60s max for slow networks
-        preflight_timeout = max(0.0, min(_budget_left(), 60.0))
-        port_accessible, port_message = await self.test_port_connectivity(host, port, preflight_timeout)
+        own_address = await self.own_address_toward(host, port, max(0.0, _budget_left()))
+        if own_address is not None:
+            port_accessible, port_message = True, ""
+        else:
+            preflight_timeout = max(0.0, min(_budget_left(), 60.0))
+            port_accessible, port_message = await self.test_port_connectivity(host, port, preflight_timeout)
 
         if not port_accessible:
             error_msg = (
@@ -1177,7 +1262,9 @@ class P2PManager:
             # below get what the connect left: a peer that completes TLS and then
             # says nothing used to hold this task for ever.
             reader, writer = await asyncio.wait_for(
-                asyncio.open_connection(host, port, ssl=ssl_context),
+                asyncio.open_connection(
+                    host, port, ssl=ssl_context,
+                    **({"local_addr": (own_address, 0)} if own_address else {})),
                 timeout=max(0.0, _budget_left()),
             )
 

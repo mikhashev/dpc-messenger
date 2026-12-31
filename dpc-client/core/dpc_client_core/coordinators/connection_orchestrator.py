@@ -26,6 +26,7 @@ from ..connection_strategies.hub_webrtc import HubWebRTCStrategy
 from ..connection_strategies.udp_hole_punch import UDPHolePunchStrategy
 from ..connection_strategies.volunteer_relay import VolunteerRelayStrategy
 from ..connection_strategies.gossip_store_forward import GossipStoreForwardStrategy
+from ..own_addresses import lan_interfaces
 from ..peer_cache import addresses_to_try, dial_in_order
 
 if TYPE_CHECKING:
@@ -179,7 +180,7 @@ class ConnectionOrchestrator:
             # through it. The dial settles it instead: reaching ourselves returns
             # our own node_id, and the HELLO_ACK comparison rejects that already.
             own = getattr(self.p2p_manager, "own_addresses", None)
-            candidates = addresses_to_try(cached, own) if cached else []
+            candidates = addresses_to_try(cached, own, lan_interfaces()) if cached else []
             for entry in candidates:
                 if own and own.contains(entry["ip"]):
                     logger.warning(

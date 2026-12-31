@@ -28,6 +28,10 @@ tries each strategy in priority order until one succeeds, making the Hub optiona
 **Priority 2: IPv4 Direct** (Local network / port forward)
    - Direct TLS connection over IPv4
    - Uses self-signed X.509 certificates for node identity
+   - A peer's address in the subnet of one of this node's own interfaces is dialled first, a
+     cable's before Wi-Fi's, and from that interface's address, so a VPN route to the same
+     subnet does not take it (`own_addresses.lan_interfaces`). A file of 4 MiB or more first
+     moves a connection that runs over something worse (`P2PManager.move_to_better_interface`)
    - **Dual-stack support**: IPv4 and IPv6
    - **Configuration**: Set `listen_host` in config.ini:
      - `dual` (default) - Listens on both IPv4 and IPv6
