@@ -9,7 +9,8 @@
   import { mapBackendMessage, foreignRecordName, isForeignNodeRecord, dedupeMessagesById, formatDedupeDrop, isLocalHumanRecord } from '$lib/utils/messageMapper';
   import { mergeBackfillWithLive, unconfirmedUserBubbles } from '$lib/utils/liveMessageIdentity';
   import { isAIChatId, legacyImportPending } from '$lib/utils/aiChatStore';
-  import { HISTORY_PAGE_LIMIT, historyPagers, setPager, pageFacts, unloadedOlderCount, storedMessageCount, oldestRecordId, prependOlderPage, stopPagerUntilReopen, forgetPagerOnReopen, placeholdersOnly } from '$lib/utils/historyPaging';
+  import { HISTORY_PAGE_LIMIT, historyPagers, recordPageReload, setPager, pageFacts, unloadedOlderCount, storedMessageCount, oldestRecordId, prependOlderPage, stopPagerUntilReopen, forgetPagerOnReopen, placeholdersOnly } from '$lib/utils/historyPaging';
+  import type { ArchivePage } from '$lib/utils/sessionArchives';
   import { onMount, untrack } from 'svelte';
   import { get } from 'svelte/store';
   import type { Message } from '$lib/types.js';
@@ -175,6 +176,38 @@
       console.error(`[ChatHistory] Older page for ${chatId.slice(0,20)} failed, pager stopped until the chat is reopened:`, e);
       stopPagerUntilReopen(chatId, reloadOnOpen);
       return 0;
+    }
+  }
+
+  /**
+   * One page of a closed session, for the chat window to draw above the live messages.
+   * It goes back to the caller only: not into chatHistories and not into
+   * processedMessageIds. Throws with the backend's words when the page is refused.
+   */
+  export async function loadArchivePage(chatId: string, filename: string, beforeMessageId?: string): Promise<ArchivePage> {
+    const result = await sendCommand('get_conversation_history', {
+      conversation_id: chatId, session_archive: filename, limit: HISTORY_PAGE_LIMIT,
+      ...(beforeMessageId ? { before_message_id: beforeMessageId } : {}),
+    });
+    // An older backend does not know `session_archive`, and its answer names none.
+    if (result?.status !== 'success' || result.session_archive !== filename) {
+      throw new Error(result?.message || 'The archived session could not be read');
+    }
+    return { messages: mapLoadedPage(result.messages || [], chatId), hasOlder: result.has_older === true };
+  }
+
+  /**
+   * The chat was reset under the window: its pager went with the old messages, so ask
+   * again where the live history begins now. Without it the line at the top, and the way
+   * into the archive beside it, came back only after a restart.
+   */
+  export async function refreshPager(chatId: string): Promise<void> {
+    try {
+      const result = await sendCommand('get_conversation_history', { conversation_id: chatId, limit: HISTORY_PAGE_LIMIT });
+      if (result?.status !== 'success' || (result.conversation_id && result.conversation_id !== chatId)) return;
+      recordPageReload(chatId, result, storedMessageCount(get(chatHistories).get(chatId) || []));
+    } catch (e) {
+      console.warn(`[ChatHistory] Could not read where ${chatId.slice(0,20)} begins after its reset:`, e);
     }
   }
 

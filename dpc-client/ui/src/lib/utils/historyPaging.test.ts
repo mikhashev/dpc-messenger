@@ -401,6 +401,19 @@ describe('startLineText', () => {
         expect(startLineText(reset, false, iso)).toContain('Session started');
     });
 
+    it('does not send the reader to an archive that holds nothing', () => {
+        const reset = { ...open, hasOlder: false, boundary: '2026-10-27T17:31:25+00:00' };
+        expect(startLineText(reset, true, iso, 0))
+            .toBe('Session started 2026-10-27T17:31:25.000Z — no earlier messages are kept on this node');
+        expect(startLineText(reset, true, iso, 3)).toContain('earlier messages are in the archive');
+    });
+
+    it('does not say "no older messages" in a chat with archives and no boundary', () => {
+        expect(startLineText({ ...open, hasOlder: false }, true, iso, 2)).toBe('Earlier messages are in the archive');
+        expect(startLineText({ ...open, hasOlder: false }, true, iso, 0)).toBe(NO_OLDER);
+        expect(startLineText(open, true, iso, 2)).toBeNull();
+    });
+
     it('is nothing above an empty chat that was never reset', () => {
         expect(startLineText({ ...open, hasOlder: false }, false)).toBeNull();
     });

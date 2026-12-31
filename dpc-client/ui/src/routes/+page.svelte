@@ -1552,6 +1552,7 @@
         selfNodeId={$nodeStatus?.node_id || ''}
         selfName={$personalContext?.profile?.name || ''}
         onLoadOlder={(chatId, beforeInsert) => chatHistorySyncComp?.loadOlderPage(chatId, beforeInsert) ?? Promise.resolve(0)}
+        onLoadArchivePage={(chatId, filename, before) => chatHistorySyncComp?.loadArchivePage(chatId, filename, before) ?? Promise.reject(new Error('Not ready yet'))}
       />
 
       <ChatPanel
@@ -2072,6 +2073,7 @@
   }}
   onClearStateForConversation={(convId) => {
     resetPager(convId);
+    void chatHistorySyncComp?.refreshPager(convId);
     tokenUsageMap = new Map(tokenUsageMap);
     tokenUsageMap.delete(convId);
     lastSentContextHash = new Map(lastSentContextHash);

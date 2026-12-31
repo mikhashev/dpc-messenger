@@ -291,15 +291,18 @@ export function readerIsAtBottom(
     return el.scrollHeight - el.scrollTop - el.clientHeight < thresholdPx;
 }
 
-/** The line at the start of a chat whose live history begins at a reset. */
+/** The line at the start of a chat whose live history begins at a reset. `archiveCount`: its session archives, null while unknown. */
 export function boundaryLineText(
     boundary: string | null | undefined,
     format: (d: Date) => string = (d) => d.toLocaleString(),
+    archiveCount: number | null = null,
 ): string | null {
     if (!boundary) return null;
     const when = new Date(boundary);
     if (Number.isNaN(when.getTime())) return null;
-    return `Session started ${format(when)} — earlier messages are in the archive`;
+    return archiveCount === 0
+        ? `Session started ${format(when)} — no earlier messages are kept on this node`
+        : `Session started ${format(when)} — earlier messages are in the archive`;
 }
 
 /**
@@ -314,9 +317,12 @@ export function startLineText(
     pager: HistoryPager | undefined,
     hasMessages: boolean,
     format?: (d: Date) => string,
+    archiveCount: number | null = null,
 ): string | null {
     if (!pager || pager.hasOlder) return null;
-    const boundary = boundaryLineText(pager.boundary, format);
+    const boundary = boundaryLineText(pager.boundary, format, archiveCount);
     if (boundary) return boundary;
+    // A chat reset before this node kept boundaries: it has none, but it has archives.
+    if (archiveCount) return 'Earlier messages are in the archive';
     return hasMessages ? 'No older messages on this node' : null;
 }

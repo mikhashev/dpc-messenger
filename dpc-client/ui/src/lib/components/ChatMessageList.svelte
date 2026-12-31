@@ -32,8 +32,13 @@
   import { tick } from 'svelte';
   import {
     historyPagers, shouldLoadOlder, pickAnchorIndex, scrollTopKeepingAnchor,
-    readerIsAtBottom, startLineText,
+    readerIsAtBottom, startLineText, TOP_THRESHOLD_PX,
   } from '$lib/utils/historyPaging';
+  import SessionArchiveDialog from './SessionArchiveDialog.svelte';
+  import {
+    archiveBefore, archiveTitle, messagesWord, withOlderPage,
+    type ArchivePage, type SessionArchive, type ShownArchive,
+  } from '$lib/utils/sessionArchives';
 
   // "Show in folder" failures, by the path that failed (file gone, no file manager).
   let revealErrors = $state<Record<string, string>>({});
@@ -138,6 +143,8 @@
     selfName = "",  // v0.19.1+: Current user's display name
     // Loads the page before the oldest message (ChatHistorySyncPanel.loadOlderPage).
     onLoadOlder = undefined,
+    // One page of a closed session (ChatHistorySyncPanel.loadArchivePage).
+    onLoadArchivePage = undefined,
   }: {
     messages: Message[];
     conversationId: string;
@@ -155,6 +162,7 @@
     selfNodeId?: string;
     selfName?: string;
     onLoadOlder?: (chatId: string, beforeInsert: () => void) => Promise<number>;
+    onLoadArchivePage?: (chatId: string, filename: string, beforeMessageId?: string) => Promise<ArchivePage>;
   } = $props();
 
   // Last wall before the keyed {#each} below: the seven batch guards upstream
@@ -172,10 +180,10 @@
   // run's key (the id of its first message), its length, and whether this is the first.
   let blockedSet = $derived(new Set($blockedNodeIds));
   let expandedRuns = $state<Record<string, boolean>>({});
-  let runAt = $derived.by(() => {
+  function blockedRunsOf(messages: Message[]) {
     const at = new Map<number, { key: string; count: number; first: boolean }>();
     if (!conversationId.startsWith('group-') || blockedSet.size === 0) return at;
-    const rows = foldBlockedRuns(displayMessages, (m) =>
+    const rows = foldBlockedRuns(messages, (m) =>
       isBlockedAuthor(blockedSet, { sender: m.sender, agentOwner: m.agentOwner }));
     for (const row of rows) {
       if (row.kind !== 'run') continue;
@@ -185,7 +193,8 @@
       });
     }
     return at;
-  });
+  }
+  let runAt = $derived(blockedRunsOf(displayMessages));
 
   // Records this node refused for a wrong signature (DPC #111), shown as red
   // rows at their own place in time. They are not messages: displayMessages,
@@ -282,7 +291,8 @@
   // scroll handlers write them and nothing renders from them.
   // ---------------------------------------------------------------------------
   let pager = $derived($historyPagers.get(conversationId));
-  let startLine = $derived(startLineText(pager, displayMessages.length > 0));
+  let archiveCount = $state<number | null>(null);   // this chat's session archives; null until the backend answered
+  let startLine = $derived(startLineText(pager, displayMessages.length > 0, undefined, archiveCount));
   let lastScrollTop = 0;
   let userScrolled = false;   // the reader has touched this chat's scroll since it opened
   let atBottom = true;        // as of the last scroll: live content may follow the reader
@@ -299,10 +309,19 @@
   type Anchor = { node: Element; offset: number };
 
   function topVisibleMessage(el: HTMLElement): Anchor | null {
-    const nodes = Array.from(el.querySelectorAll(':scope > .message'));
+    const nodes = Array.from(el.querySelectorAll(':scope > .message, :scope > .archived-session > .message'));
     const top = el.getBoundingClientRect().top;
     const i = pickAnchorIndex(nodes.map((n) => n.getBoundingClientRect()), top);
     return i < 0 ? null : { node: nodes[i], offset: nodes[i].getBoundingClientRect().top - top };
+  }
+
+  function jumpTo(el: HTMLElement, top: number) {
+    // `scroll-behavior: smooth` on the window would animate this jump.
+    const behavior = el.style.scrollBehavior;
+    el.style.scrollBehavior = 'auto';
+    el.scrollTop = top;
+    el.style.scrollBehavior = behavior;
+    lastScrollTop = el.scrollTop;
   }
 
   // Put the anchor back where it was. By hand rather than CSS overflow-anchor,
@@ -312,12 +331,7 @@
     if (!anchor.node.isConnected) return;
     const after = anchor.node.getBoundingClientRect().top - el.getBoundingClientRect().top;
     if (after === anchor.offset) return;
-    // `scroll-behavior: smooth` on the window would animate this jump.
-    const behavior = el.style.scrollBehavior;
-    el.style.scrollBehavior = 'auto';
-    el.scrollTop = scrollTopKeepingAnchor(el.scrollTop, anchor.offset, after);
-    el.style.scrollBehavior = behavior;
-    lastScrollTop = el.scrollTop;
+    jumpTo(el, scrollTopKeepingAnchor(el.scrollTop, anchor.offset, after));
   }
 
   async function loadOlder() {
@@ -340,6 +354,126 @@
     }
   }
 
+  // ---------------------------------------------------------------------------
+  // Closed sessions above the live messages (sessionArchives.ts), for viewing only.
+  // ---------------------------------------------------------------------------
+  let shownArchives = $state<ShownArchive[]>([]);      // oldest first, as drawn
+  let archiveChoices = $state<SessionArchive[] | null>(null);   // the open list
+  let archiveBusy = $state(false);
+  let archiveError = $state('');
+  let archiveView = 0;    // moves on with the chat and its boundary, so a late answer is dropped
+  let boundary = $derived(pager?.boundary ?? null);
+  let atLiveStart = $derived(!!pager && !pager.hasOlder);
+
+  async function listArchives(chatId: string, limit?: number): Promise<{ count: number; sessions: SessionArchive[] }> {
+    const answer: any = await sendCommand('get_session_archive_info', { conversation_id: chatId, ...(limit ? { limit } : {}) });
+    if (answer?.status !== 'success') throw new Error(answer?.message || 'The archive could not be read');
+    return { count: answer.count ?? 0, sessions: answer.sessions ?? [] };
+  }
+
+  // Another chat, or a new session in this one: what was open stood above other messages.
+  $effect(() => {
+    void conversationId; void boundary;
+    archiveView += 1;
+    archiveCount = null;
+    shownArchives = [];
+    archiveChoices = null;
+    archiveBusy = false;
+    archiveError = '';
+  });
+
+  $effect(() => {
+    void boundary;
+    if (!atLiveStart) return;
+    const chatId = conversationId;
+    const view = archiveView;
+    listArchives(chatId, 1)
+      .then(({ count }) => { if (view === archiveView) archiveCount = count; })
+      .catch((e) => console.warn(`[ChatMessageList] Archive of ${chatId} not counted:`, e));
+  });
+
+  /** One archive request at a time; an answer for a chat no longer open is dropped. */
+  async function readArchive(work: (chatId: string, isCurrent: () => boolean) => Promise<void>) {
+    if (archiveBusy) return;
+    const view = archiveView;
+    const isCurrent = () => view === archiveView;
+    archiveBusy = true;
+    archiveError = '';
+    try {
+      await work(conversationId, isCurrent);
+    } catch (e) {
+      if (isCurrent()) archiveError = e instanceof Error ? e.message : String(e);
+    } finally {
+      if (isCurrent()) archiveBusy = false;
+    }
+  }
+
+  /** Draw a session on top of `below`, and bring its last messages into view. */
+  async function showArchive(chatId: string, isCurrent: () => boolean, archive: SessionArchive, below: ShownArchive[]) {
+    if (!onLoadArchivePage) return;
+    const page = await onLoadArchivePage(chatId, archive.filename);
+    if (!isCurrent()) return;
+    shownArchives = [{ archive, ...page }, ...below];
+    await tick();
+    const el = chatWindowElement;
+    const end = el?.querySelector(':scope > .archived-session');
+    if (!el || !end) return;
+    // Its end a little above the bottom of the window: what the reader left stays in sight.
+    const offset = end.getBoundingClientRect().bottom - el.getBoundingClientRect().top;
+    jumpTo(el, el.scrollTop + offset - el.clientHeight * 0.8);
+  }
+
+  function showPreviousArchive() {
+    return readArchive(async (chatId, isCurrent) => {
+      const { count, sessions } = await listArchives(chatId);
+      if (!isCurrent()) return;
+      archiveCount = count;
+      const previous = archiveBefore(sessions, shownArchives[0]?.archive.filename ?? null);
+      if (previous) await showArchive(chatId, isCurrent, previous, shownArchives);
+      else archiveError = 'No earlier session in the archive';
+    });
+  }
+
+  function chooseArchive() {
+    return readArchive(async (chatId, isCurrent) => {
+      const { count, sessions } = await listArchives(chatId);
+      if (!isCurrent()) return;
+      archiveCount = count;
+      archiveChoices = sessions;
+    });
+  }
+
+  function pickArchive(archive: SessionArchive) {
+    archiveChoices = null;
+    // Alone: the sessions between it and those already open would be missing without a word.
+    return readArchive((chatId, isCurrent) => showArchive(chatId, isCurrent, archive, []));
+  }
+
+  function hideArchive(filename: string) {
+    // With everything above it, or the sessions left would stand beside ones they did not follow.
+    const at = shownArchives.findIndex((s) => s.archive.filename === filename);
+    shownArchives = shownArchives.slice(at + 1);
+    archiveError = '';
+  }
+
+  function loadOlderArchived() {
+    const el = chatWindowElement;
+    const top = shownArchives[0];
+    const cursor = top?.messages[0]?.id;
+    if (!el || !top?.hasOlder || !cursor || !onLoadArchivePage || archiveError) return;
+    const load = onLoadArchivePage;
+    void readArchive(async (chatId, isCurrent) => {
+      const page = await load(chatId, top.archive.filename, cursor);
+      if (!isCurrent() || shownArchives[0]?.archive.filename !== top.archive.filename) return;
+      const anchor = topVisibleMessage(el);
+      shownArchives = [withOlderPage(shownArchives[0], page), ...shownArchives.slice(1)];
+      if (!anchor) return;
+      await tick();
+      keepAnchor(el, anchor);
+      requestAnimationFrame(() => keepAnchor(el, anchor));
+    });
+  }
+
   function onScroll() {
     const el = chatWindowElement;
     if (!el) return;
@@ -347,6 +481,7 @@
     lastScrollTop = el.scrollTop;
     atBottom = readerIsAtBottom(el);
     if (shouldLoadOlder({ pager, scrollTop: el.scrollTop, movedUp, userScrolled })) loadOlder();
+    if (movedUp && userScrolled && el.scrollTop <= TOP_THRESHOLD_PX) loadOlderArchived();
   }
 
   // A wheel up at the very top moves nothing, so no scroll event says so.
@@ -356,6 +491,7 @@
     const el = chatWindowElement;
     if (!el || e.deltaY >= 0) return;
     if (shouldLoadOlder({ pager, scrollTop: el.scrollTop, movedUp: true, userScrolled })) loadOlder();
+    if (el.scrollTop <= TOP_THRESHOLD_PX) loadOlderArchived();
   }
 
   function onReaderInput() {
@@ -449,13 +585,13 @@
 
 <!-- The row under an attachment whose file is not on this node: its state, and
      "Request file" while no request is under way. Never drawn for a file that is here. -->
-{#snippet missingFileRow(messageId: string | undefined, attachment: any)}
-  {@const request = requestOf(messageId, attachment)}
+{#snippet missingFileRow(messageId: string | undefined, attachment: any, archived = false)}
+  {@const request = archived ? undefined : requestOf(messageId, attachment)}
   <div class="file-missing-row">
     <span class="file-missing-state" class:file-missing-failed={request && ['not_held', 'no_answer', 'no_peers', 'failed', 'error'].includes(request.state)}>
       {requestStatusText(request, requestPercent(messageId, attachment))}
     </span>
-    {#if showsRequestButton(attachment, request) && messageId}
+    {#if !archived && showsRequestButton(attachment, request) && messageId}
       <button
         type="button"
         class="file-reveal-btn"
@@ -544,274 +680,309 @@
   </div>
 {/snippet}
 
+<!-- One message. `archived`: of a closed session shown above the live ones, for viewing
+     only — nothing on it asks a peer for a file or sends one again, and it takes no
+     #msg-N address, which belongs to the live messages. -->
+{#snippet messageRow(msg: Message, i: number, archived = false)}
+  {@const verdict = verdictNote(msg.verification)}
+  {@const isForeignMsg = isForeignMessage(conversationId, msg, selfNodeId)}
+  <div id={archived ? undefined : `msg-${i}`} class="message" class:user={msg.sender === 'user'} class:system={msg.sender === 'system'} class:error={msg.isError || msg.turnEnd === 'failed'} class:muted={!!msg.turnEnd && msg.turnEnd !== 'failed'}>
+    <div class="message-header">
+      <strong>
+        {#if msg.sender === 'user'}
+          {#if conversationId.startsWith('group-') && selfName}
+            {selfName}
+          {:else if conversationId.startsWith('agent_') || conversationId.startsWith('agent-')}
+            You
+          {:else}
+            {msg.senderName || 'You'}
+          {/if}
+        {:else if msg.sender === 'ai'}
+          {msg.senderName || (msg.model ? `AI (${msg.model})` : 'AI Assistant')}
+        {:else}
+          {#if conversationId.startsWith('group-')}
+            {#if msg.isAgent && msg.senderName}
+              {msg.senderName} <span class="agent-badge" title={msg.agentOwner || ''}>(agent{#if msg.agentOwner}, {msg.agentOwner.startsWith('dpc-node-') ? truncateNodeId(msg.agentOwner) : msg.agentOwner}{/if})</span>
+            {:else}
+              {peerDisplayNames.get(msg.sender)?.split(' | ')[0] || msg.senderName || msg.sender}
+              {#if msg.sender && msg.sender.startsWith('dpc-node-') && msg.sender !== 'user'}
+                <span class="node-id-badge" title={msg.sender}>({truncateNodeId(msg.sender)})</span>
+              {/if}
+            {/if}
+          {:else}
+            {msg.senderName || msg.sender}
+          {/if}
+        {/if}
+      </strong>
+      <!-- The signature verdict's quiet note (DPC #111): "awaiting certificate"
+           when the author's certificate has not arrived on this machine.
+           That one kind is all the row draws — 'verified' and an absent
+           verdict say nothing (absence on old records is not an alarm),
+           'legacy', a record from before signatures existed and most of the
+           owner's history, says nothing either: verdictNote keeps its words
+           for the step that needs them, but on the row the note would only
+           repeat. A verdict this build does not know, and this node's own
+           word 'own', draw nothing too: a note is drawn only for a verdict
+           whose meaning is known to be "not checked". The note is text, not
+           a colour or an icon, so it reads as words. -->
+      <span class="timestamp">{#if msg.msg_index}<span class="msg-index">#{msg.msg_index}</span> {/if}{archived ? new Date(msg.timestamp).toLocaleString() : new Date(msg.timestamp).toLocaleTimeString()}{#if verdict.kind === 'awaiting-certificate'} <span class="verdict-note">{verdict.text}</span>{/if}</span>
+    </div>
+    <!-- Whose reasoning is shown is a property of the surface, not of the
+         sender: an agent chat renders rounds and tool calls of its own, and
+         the local AI chat has nothing else — while marking its own answers
+         `sender: 'ai'`, which is how it fell under a rule written for agents
+         and could never draw this block at all. -->
+    {#if msg.thinking && showsThinkingBlock(conversationId, isAiSender(msg.sender, msg))}
+      <ThinkingBlock thinking={msg.thinking} tokenCount={msg.thinkingTokens} tokenSource={msg.thinkingSource} />
+    {/if}
+
+    <!-- Message text (hidden for voice attachments with transcription to avoid duplication, v0.15.1+,
+         and when it is only the "Sent file: <name> (<MB> MB)" line the attachment card repeats) -->
+    {#if msg.text}
+      {@const visibleText = isForeignMsg ? msg.text : stripPerImageVlBlocks(msg.text, msg.attachments)}
+      {#if visibleText && visibleText !== '[Image]' && !msg.attachments?.some(a => a.type === 'voice' && a.transcription)
+           && !isAttachmentPlaceholderText(visibleText, msg.attachments)}
+        {#if enableMarkdown}
+          <MarkdownMessage content={visibleText} />
+        {:else if msg.mentions && msg.mentions.length > 0}
+          <!-- Group chat message with @-mentions -->
+          <p>{@html highlightMentions(visibleText, msg.mentions)}</p>
+        {:else}
+          <p>{@html linkifyMessageRefs(escapeHtml(visibleText))}</p>
+        {/if}
+      {/if}
+    {/if}
+
+    <!-- Tool calls collapsible (ADR-030 v3 / UI-AGENT-ACTIONS-COLLAPSIBLE) -->
+    {#if isAiSender(msg.sender, msg) && ((msg.tool_calls && msg.tool_calls.length > 0) || (msg.stop_notes && msg.stop_notes.length > 0) || msg.unbacked_claim) && ownsToolCalls(msg)}
+      <AgentProgressCollapsible
+        toolCalls={msg.tool_calls ?? []}
+        agentName={msg.senderName || ''}
+        speed={msg.speed_summary || null}
+        savedStopNotes={msg.stop_notes ?? []}
+        unbackedClaim={msg.unbacked_claim ?? null}
+      />
+    {/if}
+
+    <!-- Raw streaming output hidden for all agent messages -->
+    {#if !isAiSender(msg.sender, msg) && msg.streamingRaw && msg.streamingRaw.length > 50}
+      <details class="streaming-raw-details">
+        <summary class="streaming-raw-summary">
+          <span class="streaming-raw-icon">📝</span>
+          <span>Raw output ({msg.streamingRaw.length} chars)</span>
+        </summary>
+        <pre class="streaming-raw-content">{msg.streamingRaw}</pre>
+      </details>
+    {/if}
+
+    <!-- Attachments (Phase 2.5: Images + Files + v0.13.0: Voice). An agent's answer may be
+         only a file, with no text (chat_post_file), so the bubble is made of this list alone. -->
+    {#if renderableAttachments(msg.attachments).length > 0}
+      <div class="message-attachments">
+        {#each renderableAttachments(msg.attachments) as attachment}
+          {#if attachment.type === 'image' && isMissingHere(attachment)}
+            <!-- An image whose file is not here: its thumbnail, if the record has one, and the request -->
+            <ImageMessage attachment={{ ...attachment, file_path: undefined }} {conversationId} messageText={msg.text} describing={!!msg.describing} isForeign={isForeignMsg} />
+            {@render missingFileRow(msg.id, attachment, archived)}
+          {:else if attachment.type === 'image'}
+            <!-- Image attachment (Phase 2.5: Screenshot + Vision) -->
+            <ImageMessage {attachment} {conversationId} messageText={msg.text} describing={!!msg.describing} isForeign={isForeignMsg} />
+            {#if !archived}{@render sentFileRow(msg, attachment, true)}{/if}
+          {:else if attachment.type === 'voice' && attachment.voice_metadata}
+            <!-- Voice attachment (v0.13.0: Voice Messages) -->
+            <div class="voice-attachment">
+              {#if isMissingHere(attachment)}
+                <div class="voice-pending">
+                  <span>Voice message ({attachment.voice_metadata.duration_seconds}s)</span>
+                </div>
+                {@render missingFileRow(msg.id, attachment, archived)}
+              {:else if attachment.file_path}
+                {#key attachment.transfer_id || attachment.file_path}
+                  <VoicePlayer
+                    audioUrl={attachment.file_path}
+                    filePath={attachment.file_path}
+                    duration={attachment.voice_metadata.duration_seconds}
+                    timestamp={attachment.voice_metadata.recorded_at}
+                    transcription={showTranscription ? attachment.transcription : undefined}
+                    showTranscriberName={false}
+                  />
+                {/key}
+              {:else}
+                <div class="voice-pending">
+                  <span>Voice message ({attachment.voice_metadata.duration_seconds}s)</span>
+                  {#if attachment.status}
+                    • {attachment.status}
+                  {/if}
+                </div>
+              {/if}
+              {#if !archived}{@render sentFileRow(msg, attachment, true)}{/if}
+            </div>
+          {:else}
+            <!-- Regular file attachment; audio/* plays inline (ADR-051 D19) and image/* previews inline -->
+            {@const missingHere = isMissingHere(attachment)}
+            {@const imagePreview = !missingHere && previewsImageInline(attachment)}
+            <div
+              class="file-attachment"
+              class:audio-file={!missingHere && playsInline(attachment)}
+              class:image-file={imagePreview}
+            >
+              <div class="file-details">
+                <div class="file-name">{attachment.filename}</div>
+                <div class="file-meta">
+                  {attachment.size_mb ? `${attachment.size_mb} MB` : `${(attachment.size_bytes / (1024 * 1024)).toFixed(2)} MB`}
+                  {#if attachment.mime_type}
+                    • {attachment.mime_type}
+                  {/if}
+                  {#each audioMetaParts(attachment) as part}
+                    • {part}
+                  {/each}
+                  {#if !missingHere && sentStatusText(attachment, sentPercent(attachment))}
+                    • {sentStatusText(attachment, sentPercent(attachment))}
+                  {/if}
+                </div>
+                {#if attachmentCaption(attachment)}
+                  <div class="file-caption">{attachmentCaption(attachment)}</div>
+                {/if}
+                {#if missingHere}
+                  {@render missingFileRow(msg.id, attachment, archived)}
+                {:else if playsInline(attachment)}
+                  <div class="file-audio-player">
+                    {#key attachment.file_path}
+                      <VoicePlayer
+                        audioUrl={attachment.file_path ?? ''}
+                        filePath={attachment.file_path}
+                        duration={knownDurationSeconds(attachment)}
+                        downloadName={attachment.filename}
+                        showDownload={false}
+                      />
+                    {/key}
+                  </div>
+                {:else if imagePreview}
+                  <div class="file-image-preview">
+                    <ImageMessage {attachment} {conversationId} hideInfo={true} messageText={msg.text} describing={!!msg.describing} isForeign={isForeignMsg} />
+                  </div>
+                {/if}
+                {#if !imagePreview && isImageLikeAttachment(attachment)}
+                  {@const vlBadge = imageVlBadge(attachment, { conversationId, messageText: msg.text, describing: !!msg.describing, isForeign: isForeignMsg })}
+                  {#if vlBadge}
+                    <div
+                      class="vl-status-badge"
+                      class:vl-status-described={vlBadge.state === 'described'}
+                      class:vl-status-describing={vlBadge.state === 'describing'}
+                      class:vl-status-error={vlBadge.state === 'not_described' && !!vlBadge.reason}
+                      class:vl-status-none={vlBadge.state === 'not_described' && !vlBadge.reason}
+                    >
+                      {vlBadge.label}
+                    </div>
+                  {/if}
+                {/if}
+                {#if !imagePreview && showsVisionResult(attachment, isForeignMsg)}
+                  <div class="file-vision-result">
+                    <div class="file-vision-header">🔍 Vision Analysis:</div>
+                    <div class="file-vision-text">{attachment.vision_result}</div>
+                  </div>
+                {/if}
+                {#if !archived}{@render sentFileRow(msg, attachment)}{/if}
+                {#if attachment.file_path && revealErrors[attachment.file_path]}
+                  <div class="file-reveal-error">{revealErrors[attachment.file_path]}</div>
+                {/if}
+              </div>
+              {#if showsOpenInPlayer(attachment) || (attachment.file_path && !missingHere)}
+                <div class="file-actions">
+                  {#if showsOpenInPlayer(attachment)}
+                    {@const trackId = musicTrackIdOf(attachment) ?? ''}
+                    <button
+                      type="button"
+                      class="file-reveal-btn file-open-player-btn"
+                      title="Open this track in the Music Player"
+                      onclick={() => openTrackInPlayer(trackId)}
+                    >Open in player</button>
+                  {/if}
+                  {#if attachment.file_path && !missingHere}
+                    {@const savedPath = attachment.file_path}
+                    <button
+                      type="button"
+                      class="file-reveal-btn"
+                      title={savedPath}
+                      onclick={() => showInFolder(savedPath)}
+                    >Show in folder</button>
+                  {/if}
+                </div>
+              {/if}
+            </div>
+          {/if}
+        {/each}
+        {#if !archived && againIndexes(msg).length > 1}
+          <button type="button" class="file-reveal-btn send-all-again" onclick={() => sendAgain(msg.id, againIndexes(msg))}>
+            Send all {againIndexes(msg).length} again
+          </button>
+        {/if}
+      </div>
+    {/if}
+
+    <!-- Optimistic VL indicator: shown while the backend runs the vision pass
+         for a pasted group image opted into "Describe for agents (VL)". -->
+    {#if msg.describing}
+      <div class="vl-describing">
+        <span class="vl-spinner"></span>
+        <span>Describing… (VL)</span>
+      </div>
+    {/if}
+  </div>
+{/snippet}
+
+<!-- The row that stands for a run of messages from a blocked node -->
+{#snippet blockedRunRow(run: { key: string; count: number })}
+  <button
+    type="button"
+    class="blocked-run"
+    aria-expanded={!!expandedRuns[run.key]}
+    onclick={() => { expandedRuns = { ...expandedRuns, [run.key]: !expandedRuns[run.key] }; }}
+  >{expandedRuns[run.key] ? '▼' : '▶'} {blockedRunLabel(run.count)}</button>
+{/snippet}
+
 <div
   class="chat-window"
   bind:this={chatWindowElement}
   onscroll={onScroll}
 >
   {#if startLine}
+    {#if archiveCount}
+      <div class="archive-bar">
+        {#if !shownArchives[0]?.hasOlder}
+          <button type="button" class="file-reveal-btn" disabled={archiveBusy} onclick={showPreviousArchive}>Show previous session</button>
+        {/if}
+        <button type="button" class="file-reveal-btn" disabled={archiveBusy} onclick={chooseArchive}>Archive…</button>
+        {#if archiveError}<span class="archive-error">{archiveError}</span>{/if}
+      </div>
+    {/if}
+    {#each shownArchives as shown (shown.archive.filename)}
+      {@const runs = blockedRunsOf(shown.messages)}
+      <section class="archived-session" aria-label={archiveTitle(shown.archive)}>
+        <div class="archived-header">
+          <span><strong>{archiveTitle(shown.archive)}</strong> · {messagesWord(shown.archive.message_count)} · view only, not in context</span>
+          <button type="button" class="file-reveal-btn" onclick={() => hideArchive(shown.archive.filename)}>Hide</button>
+        </div>
+        {#each shown.messages as msg, i (msg.id)}
+          {@const run = runs.get(i)}
+          {#if run?.first}{@render blockedRunRow(run)}{/if}
+          {#if !run || expandedRuns[run.key]}{@render messageRow(msg, i, true)}{/if}
+        {/each}
+      </section>
+    {/each}
     <div class="history-boundary">{startLine}</div>
   {/if}
   {#if displayMessages.length > 0}
     {#each displayMessages as msg, i (msg.id)}
       {@const run = runAt.get(i)}
-      {@const verdict = verdictNote(msg.verification)}
-      {@const isForeignMsg = isForeignMessage(conversationId, msg, selfNodeId)}
       {#each rejectedSlots.get(i) ?? [] as row (row.key)}
         {@render rejectedRow(row)}
       {/each}
       {#if run?.first}
-        <button
-          type="button"
-          class="blocked-run"
-          aria-expanded={!!expandedRuns[run.key]}
-          onclick={() => { expandedRuns = { ...expandedRuns, [run.key]: !expandedRuns[run.key] }; }}
-        >{expandedRuns[run.key] ? '▼' : '▶'} {blockedRunLabel(run.count)}</button>
+        {@render blockedRunRow(run)}
       {/if}
       {#if !run || expandedRuns[run.key]}
-      <div id="msg-{i}" class="message" class:user={msg.sender === 'user'} class:system={msg.sender === 'system'} class:error={msg.isError || msg.turnEnd === 'failed'} class:muted={!!msg.turnEnd && msg.turnEnd !== 'failed'}>
-        <div class="message-header">
-          <strong>
-            {#if msg.sender === 'user'}
-              {#if conversationId.startsWith('group-') && selfName}
-                {selfName}
-              {:else if conversationId.startsWith('agent_') || conversationId.startsWith('agent-')}
-                You
-              {:else}
-                {msg.senderName || 'You'}
-              {/if}
-            {:else if msg.sender === 'ai'}
-              {msg.senderName || (msg.model ? `AI (${msg.model})` : 'AI Assistant')}
-            {:else}
-              {#if conversationId.startsWith('group-')}
-                {#if msg.isAgent && msg.senderName}
-                  {msg.senderName} <span class="agent-badge" title={msg.agentOwner || ''}>(agent{#if msg.agentOwner}, {msg.agentOwner.startsWith('dpc-node-') ? truncateNodeId(msg.agentOwner) : msg.agentOwner}{/if})</span>
-                {:else}
-                  {peerDisplayNames.get(msg.sender)?.split(' | ')[0] || msg.senderName || msg.sender}
-                  {#if msg.sender && msg.sender.startsWith('dpc-node-') && msg.sender !== 'user'}
-                    <span class="node-id-badge" title={msg.sender}>({truncateNodeId(msg.sender)})</span>
-                  {/if}
-                {/if}
-              {:else}
-                {msg.senderName || msg.sender}
-              {/if}
-            {/if}
-          </strong>
-          <!-- The signature verdict's quiet note (DPC #111): "awaiting certificate"
-               when the author's certificate has not arrived on this machine.
-               That one kind is all the row draws — 'verified' and an absent
-               verdict say nothing (absence on old records is not an alarm),
-               'legacy', a record from before signatures existed and most of the
-               owner's history, says nothing either: verdictNote keeps its words
-               for the step that needs them, but on the row the note would only
-               repeat. A verdict this build does not know, and this node's own
-               word 'own', draw nothing too: a note is drawn only for a verdict
-               whose meaning is known to be "not checked". The note is text, not
-               a colour or an icon, so it reads as words. -->
-          <span class="timestamp">{#if msg.msg_index}<span class="msg-index">#{msg.msg_index}</span> {/if}{new Date(msg.timestamp).toLocaleTimeString()}{#if verdict.kind === 'awaiting-certificate'} <span class="verdict-note">{verdict.text}</span>{/if}</span>
-        </div>
-        <!-- Whose reasoning is shown is a property of the surface, not of the
-             sender: an agent chat renders rounds and tool calls of its own, and
-             the local AI chat has nothing else — while marking its own answers
-             `sender: 'ai'`, which is how it fell under a rule written for agents
-             and could never draw this block at all. -->
-        {#if msg.thinking && showsThinkingBlock(conversationId, isAiSender(msg.sender, msg))}
-          <ThinkingBlock thinking={msg.thinking} tokenCount={msg.thinkingTokens} tokenSource={msg.thinkingSource} />
-        {/if}
-
-        <!-- Message text (hidden for voice attachments with transcription to avoid duplication, v0.15.1+,
-             and when it is only the "Sent file: <name> (<MB> MB)" line the attachment card repeats) -->
-        {#if msg.text}
-          {@const visibleText = isForeignMsg ? msg.text : stripPerImageVlBlocks(msg.text, msg.attachments)}
-          {#if visibleText && visibleText !== '[Image]' && !msg.attachments?.some(a => a.type === 'voice' && a.transcription)
-               && !isAttachmentPlaceholderText(visibleText, msg.attachments)}
-            {#if enableMarkdown}
-              <MarkdownMessage content={visibleText} />
-            {:else if msg.mentions && msg.mentions.length > 0}
-              <!-- Group chat message with @-mentions -->
-              <p>{@html highlightMentions(visibleText, msg.mentions)}</p>
-            {:else}
-              <p>{@html linkifyMessageRefs(escapeHtml(visibleText))}</p>
-            {/if}
-          {/if}
-        {/if}
-
-        <!-- Tool calls collapsible (ADR-030 v3 / UI-AGENT-ACTIONS-COLLAPSIBLE) -->
-        {#if isAiSender(msg.sender, msg) && ((msg.tool_calls && msg.tool_calls.length > 0) || (msg.stop_notes && msg.stop_notes.length > 0) || msg.unbacked_claim) && ownsToolCalls(msg)}
-          <AgentProgressCollapsible
-            toolCalls={msg.tool_calls ?? []}
-            agentName={msg.senderName || ''}
-            speed={msg.speed_summary || null}
-            savedStopNotes={msg.stop_notes ?? []}
-            unbackedClaim={msg.unbacked_claim ?? null}
-          />
-        {/if}
-
-        <!-- Raw streaming output hidden for all agent messages -->
-        {#if !isAiSender(msg.sender, msg) && msg.streamingRaw && msg.streamingRaw.length > 50}
-          <details class="streaming-raw-details">
-            <summary class="streaming-raw-summary">
-              <span class="streaming-raw-icon">📝</span>
-              <span>Raw output ({msg.streamingRaw.length} chars)</span>
-            </summary>
-            <pre class="streaming-raw-content">{msg.streamingRaw}</pre>
-          </details>
-        {/if}
-
-        <!-- Attachments (Phase 2.5: Images + Files + v0.13.0: Voice). An agent's answer may be
-             only a file, with no text (chat_post_file), so the bubble is made of this list alone. -->
-        {#if renderableAttachments(msg.attachments).length > 0}
-          <div class="message-attachments">
-            {#each renderableAttachments(msg.attachments) as attachment}
-              {#if attachment.type === 'image' && isMissingHere(attachment)}
-                <!-- An image whose file is not here: its thumbnail, if the record has one, and the request -->
-                <ImageMessage attachment={{ ...attachment, file_path: undefined }} {conversationId} messageText={msg.text} describing={!!msg.describing} isForeign={isForeignMsg} />
-                {@render missingFileRow(msg.id, attachment)}
-              {:else if attachment.type === 'image'}
-                <!-- Image attachment (Phase 2.5: Screenshot + Vision) -->
-                <ImageMessage {attachment} {conversationId} messageText={msg.text} describing={!!msg.describing} isForeign={isForeignMsg} />
-                {@render sentFileRow(msg, attachment, true)}
-              {:else if attachment.type === 'voice' && attachment.voice_metadata}
-                <!-- Voice attachment (v0.13.0: Voice Messages) -->
-                <div class="voice-attachment">
-                  {#if isMissingHere(attachment)}
-                    <div class="voice-pending">
-                      <span>Voice message ({attachment.voice_metadata.duration_seconds}s)</span>
-                    </div>
-                    {@render missingFileRow(msg.id, attachment)}
-                  {:else if attachment.file_path}
-                    {#key attachment.transfer_id || attachment.file_path}
-                      <VoicePlayer
-                        audioUrl={attachment.file_path}
-                        filePath={attachment.file_path}
-                        duration={attachment.voice_metadata.duration_seconds}
-                        timestamp={attachment.voice_metadata.recorded_at}
-                        transcription={showTranscription ? attachment.transcription : undefined}
-                        showTranscriberName={false}
-                      />
-                    {/key}
-                  {:else}
-                    <div class="voice-pending">
-                      <span>Voice message ({attachment.voice_metadata.duration_seconds}s)</span>
-                      {#if attachment.status}
-                        • {attachment.status}
-                      {/if}
-                    </div>
-                  {/if}
-                  {@render sentFileRow(msg, attachment, true)}
-                </div>
-              {:else}
-                <!-- Regular file attachment; audio/* plays inline (ADR-051 D19) and image/* previews inline -->
-                {@const missingHere = isMissingHere(attachment)}
-                {@const imagePreview = !missingHere && previewsImageInline(attachment)}
-                <div
-                  class="file-attachment"
-                  class:audio-file={!missingHere && playsInline(attachment)}
-                  class:image-file={imagePreview}
-                >
-                  <div class="file-details">
-                    <div class="file-name">{attachment.filename}</div>
-                    <div class="file-meta">
-                      {attachment.size_mb ? `${attachment.size_mb} MB` : `${(attachment.size_bytes / (1024 * 1024)).toFixed(2)} MB`}
-                      {#if attachment.mime_type}
-                        • {attachment.mime_type}
-                      {/if}
-                      {#each audioMetaParts(attachment) as part}
-                        • {part}
-                      {/each}
-                      {#if !missingHere && sentStatusText(attachment, sentPercent(attachment))}
-                        • {sentStatusText(attachment, sentPercent(attachment))}
-                      {/if}
-                    </div>
-                    {#if attachmentCaption(attachment)}
-                      <div class="file-caption">{attachmentCaption(attachment)}</div>
-                    {/if}
-                    {#if missingHere}
-                      {@render missingFileRow(msg.id, attachment)}
-                    {:else if playsInline(attachment)}
-                      <div class="file-audio-player">
-                        {#key attachment.file_path}
-                          <VoicePlayer
-                            audioUrl={attachment.file_path ?? ''}
-                            filePath={attachment.file_path}
-                            duration={knownDurationSeconds(attachment)}
-                            downloadName={attachment.filename}
-                            showDownload={false}
-                          />
-                        {/key}
-                      </div>
-                    {:else if imagePreview}
-                      <div class="file-image-preview">
-                        <ImageMessage {attachment} {conversationId} hideInfo={true} messageText={msg.text} describing={!!msg.describing} isForeign={isForeignMsg} />
-                      </div>
-                    {/if}
-                    {#if !imagePreview && isImageLikeAttachment(attachment)}
-                      {@const vlBadge = imageVlBadge(attachment, { conversationId, messageText: msg.text, describing: !!msg.describing, isForeign: isForeignMsg })}
-                      {#if vlBadge}
-                        <div
-                          class="vl-status-badge"
-                          class:vl-status-described={vlBadge.state === 'described'}
-                          class:vl-status-describing={vlBadge.state === 'describing'}
-                          class:vl-status-error={vlBadge.state === 'not_described' && !!vlBadge.reason}
-                          class:vl-status-none={vlBadge.state === 'not_described' && !vlBadge.reason}
-                        >
-                          {vlBadge.label}
-                        </div>
-                      {/if}
-                    {/if}
-                    {#if !imagePreview && showsVisionResult(attachment, isForeignMsg)}
-                      <div class="file-vision-result">
-                        <div class="file-vision-header">🔍 Vision Analysis:</div>
-                        <div class="file-vision-text">{attachment.vision_result}</div>
-                      </div>
-                    {/if}
-                    {@render sentFileRow(msg, attachment)}
-                    {#if attachment.file_path && revealErrors[attachment.file_path]}
-                      <div class="file-reveal-error">{revealErrors[attachment.file_path]}</div>
-                    {/if}
-                  </div>
-                  {#if showsOpenInPlayer(attachment) || (attachment.file_path && !missingHere)}
-                    <div class="file-actions">
-                      {#if showsOpenInPlayer(attachment)}
-                        {@const trackId = musicTrackIdOf(attachment) ?? ''}
-                        <button
-                          type="button"
-                          class="file-reveal-btn file-open-player-btn"
-                          title="Open this track in the Music Player"
-                          onclick={() => openTrackInPlayer(trackId)}
-                        >Open in player</button>
-                      {/if}
-                      {#if attachment.file_path && !missingHere}
-                        {@const savedPath = attachment.file_path}
-                        <button
-                          type="button"
-                          class="file-reveal-btn"
-                          title={savedPath}
-                          onclick={() => showInFolder(savedPath)}
-                        >Show in folder</button>
-                      {/if}
-                    </div>
-                  {/if}
-                </div>
-              {/if}
-            {/each}
-            {#if againIndexes(msg).length > 1}
-              <button type="button" class="file-reveal-btn send-all-again" onclick={() => sendAgain(msg.id, againIndexes(msg))}>
-                Send all {againIndexes(msg).length} again
-              </button>
-            {/if}
-          </div>
-        {/if}
-
-        <!-- Optimistic VL indicator: shown while the backend runs the vision pass
-             for a pasted group image opted into "Describe for agents (VL)". -->
-        {#if msg.describing}
-          <div class="vl-describing">
-            <span class="vl-spinner"></span>
-            <span>Describing… (VL)</span>
-          </div>
-        {/if}
-      </div>
+        {@render messageRow(msg, i)}
       {/if}
     {/each}
   {:else}
@@ -861,6 +1032,10 @@
   {/if}
 </div>
 
+{#if archiveChoices}
+  <SessionArchiveDialog archives={archiveChoices} onPick={pickArchive} onClose={() => { archiveChoices = null; }} />
+{/if}
+
 <style>
   .chat-window {
     flex: 1;
@@ -879,6 +1054,54 @@
     margin: 0 0 1rem;
     padding: 0.4rem 0;
     border-bottom: 1px dashed #ddd;
+  }
+
+  .archive-bar {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+    margin-bottom: 0.5rem;
+  }
+
+  .archive-error {
+    color: #b3261e;
+    font-size: 0.8rem;
+  }
+
+  .archived-session {
+    margin-bottom: 1rem;
+    padding: 0.5rem;
+    border: 1px dashed #ccc;
+    border-radius: 8px;
+    background: #efefef;
+  }
+
+  .archived-session > .message {
+    opacity: 0.75;
+  }
+
+  /* [N] counts the live messages: from here it would lead to one of them. */
+  .archived-session :global(a[href^="#msg-"]) {
+    pointer-events: none;
+    color: inherit;
+  }
+
+  /* Stays in view while the session is read, so its messages are never taken for live ones. */
+  .archived-header {
+    position: sticky;
+    top: -1rem;
+    z-index: 1;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem;
+    margin-bottom: 0.75rem;
+    padding: 0.4rem 0.5rem;
+    background: #efefef;
+    color: #555;
+    font-size: 0.8rem;
   }
 
   .blocked-run {

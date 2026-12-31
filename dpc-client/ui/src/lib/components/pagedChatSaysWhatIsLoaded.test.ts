@@ -16,8 +16,8 @@ import page from "../../routes/+page.svelte?raw";
 
 describe("the chat window's top line", () => {
     it("comes from the pager through startLineText, the one line for both ends", () => {
-        expect(chatList).toMatch(/startLineText\(pager, displayMessages\.length > 0\)/);
-        expect(chatList).toMatch(/\{#if startLine\}\s*<div class="history-boundary">\{startLine\}<\/div>/);
+        expect(chatList).toMatch(/startLineText\(pager, displayMessages\.length > 0, undefined, archiveCount\)/);
+        expect(chatList.match(/<div class="history-boundary">\{startLine\}<\/div>/g)).toHaveLength(1);
         // A second, separate boundary line would draw two lines at the top.
         expect(chatList).not.toMatch(/boundaryLineText\(/);
     });
