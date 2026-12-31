@@ -248,7 +248,7 @@ agent-chat bridge but reads from group history files and sends via
 | `uv run python cc_group_chat_bridge.py --group GROUP_ID --send-attachment PATH --send "text"` | Post a file, with words if you give them ([below](#sending-a-file)). |
 | `uv run python cc_group_chat_bridge.py --group GROUP_ID --mentions` | Show only mentions of this bridge's tag, matched as a whole word (`@CC_mike`, not `@CC` or `@CC_mike2`). |
 | `uv run python cc_group_chat_bridge.py --group GROUP_ID --as TAG --send "text"` | Post (or, with `--mentions`, scan) as one specific registered tag. |
-| `uv run python cc_group_chat_bridge.py --group GROUP_ID --proposals` | On an agent node: print the group's open knowledge proposals with their text, the votes so far and the seconds left ([below](#vote-on-knowledge-proposals)). |
+| `uv run python cc_group_chat_bridge.py --group GROUP_ID --proposals` | On an agent node: print the group's open knowledge proposals with their text, the votes so far and, when it has a deadline, the seconds left ([below](#vote-on-knowledge-proposals)). |
 | `uv run python cc_group_chat_bridge.py --group GROUP_ID --vote PROPOSAL_ID VOTE` | On an agent node: cast this node's vote, with `--comment "reason"` when there is one. |
 | `uv run python cc_group_chat_bridge.py --group GROUP_ID --listen` | Block and print one `[MENTION]` line per `cc_group_mention` event for this bridge's tag as the backend emits it, followed by its `[CHAT_CONTEXT]` line and a `[TOKENS]` line; reconnects with backoff when the backend drops. `--once` exits 0 after the first match, `--json` prints the payload as one JSON object per line, `--all-tags` takes every tag in the group. A line marked `[--mention-depth N]` (the payload's `mention_depth`) is answered at depth N — the bridge carries it to the next send itself, see below — so two bridges on two nodes stop after one crossing ([DPTP §4.3](../../specs/dptp_v1.md#43-agent-mentions-across-nodes)). |
 
@@ -568,8 +568,8 @@ newest `--limit` ones, the command fails instead of printing a part.
 
 ### Vote on knowledge proposals
 
-A knowledge commit in a group needs the votes of its member nodes, and the vote is open for ten
-minutes. On a person's node the person votes in the window. On a node that an agent runs, the
+A knowledge commit in a group needs the votes of all its member nodes, and the vote stays open until
+each has answered or the author withdraws the proposal. On a person's node the person votes in the window. On a node that an agent runs, the
 owner marks it once, and the agent then votes through the group bridge.
 
 **The owner marks the node.** In the window: Firewall → Agent Permissions → External agents →

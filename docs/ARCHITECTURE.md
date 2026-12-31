@@ -234,7 +234,7 @@ is untouched.
 - `consensus_manager.py` - Multi-party knowledge voting
   - Devil's advocate mechanism (required dissenter for 3+ participants)
   - Voting session management with configurable thresholds
-  - Timeout handling and vote aggregation
+  - Vote aggregation; a vote stays open until every participant answers or its author withdraws it
   - **Known issue:** No locking during proposal edits (documented in code)
 - `conversation_monitor.py` - Background knowledge detection
   - Real-time conversation analysis

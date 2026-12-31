@@ -1,6 +1,6 @@
-# DPTP Specification: D-PC Transfer Protocol v1.28
+# DPTP Specification: D-PC Transfer Protocol v1.29
 
-**Version:** 1.28
+**Version:** 1.29
 **Status:** Draft / PoC
 **Date:** December 2026
 **License:** CC0 1.0 Universal (Public Domain)
@@ -1002,12 +1002,22 @@ Proposes a new knowledge commit for collaborative knowledge building after multi
 - `alternatives` (array, optional): Alternative interpretations
 - `devil_advocate` (string, optional): Critical analysis for anti-groupthink
 - `avg_confidence` (number, required): Average confidence score (0.0-1.0)
-- `vote_deadline` (string, optional): ISO 8601 deadline for voting
+- `vote_deadline` (string or null, optional): ISO 8601 deadline for voting. Null or absent (what a
+  node sends since v1.29): the vote stays open until every participant has answered or its author
+  withdraws it. The author's node alone runs the deadline; a receiver ends its session on
+  KNOWLEDGE_COMMIT_RESULT
 - `required_dissenter` (string, optional): Node assigned as devil's advocate
 - `extraction_model` (string, optional): AI model used for extraction
 - `extraction_host` (string, optional): Node that performed extraction
 
 **Response:** VOTE_KNOWLEDGE_COMMIT messages from each participant
+
+**The same proposal again:** the author sends an open proposal once more to a participant that was
+disconnected. A receiver whose session is still voting on the same `summary` and `entries` keeps it
+with its votes, shows nothing again, and when it has voted already sends its vote to the author once
+more. Another text under the same `proposal_id` is a revision and starts the votes over. A new
+proposal of the same author in the same conversation closes the receiver's session of the earlier
+one: its author no longer holds it.
 
 **UI Behavior:** Opens voting dialog showing proposal details, bias mitigation info, and voting options (approve/reject/request_changes)
 
@@ -1052,13 +1062,13 @@ Casts a vote on a knowledge commit proposal.
   message signing of §4.1. Absent when this node holds no signing key, in which case the
   receiver treats the vote as unsigned/legacy — see the same rule under VOTE_NEW_SESSION.
 
-**Response:** KNOWLEDGE_COMMIT_RESULT (when all votes collected or deadline reached)
+**Response:** KNOWLEDGE_COMMIT_RESULT (when all votes are collected, the author withdraws the proposal, or a deadline is reached)
 
 ---
 
 #### KNOWLEDGE_COMMIT_RESULT
 
-Notifies all participants of voting outcome after all votes are collected or the deadline is reached.
+Notifies all participants of voting outcome after all votes are collected, the author withdraws the proposal, or a deadline is reached.
 
 **Format:**
 ```json
@@ -1134,6 +1144,9 @@ Notifies all participants of voting outcome after all votes are collected or the
   - `is_required_dissent` (boolean): Devil's advocate flag
   - `timestamp` (string): ISO 8601 vote timestamp
 - `commit_id` (string, optional): Commit ID if status is "approved"
+- `withdrawn` (boolean, optional, v1.29): `true` beside `status: "timeout"` when the author ended the
+  vote. It is not a status of its own, because a receiver before v1.29 drops a result whose status it
+  does not know and would keep its vote open
 - `timestamp` (string, required): ISO 8601 timestamp of result finalization
 
 **Response:** None (notification message)
@@ -4861,6 +4874,13 @@ DPTP is designed to be extensible. New commands can be added by:
 - **Privacy Rules Format**: Firewall configuration - See `~/.dpc/privacy_rules.json`
 
 ## 9. Changelog
+
+### v1.29 (December 2026)
+- **§3.7 PROPOSE_KNOWLEDGE_COMMIT** — a vote has no deadline: `vote_deadline` is null, and the vote
+  ends when every participant has answered or its author withdraws it (Mike's call, 2026-12-31).
+  A repeated proposal with the same text keeps the receiver's votes.
+- **§3.7 KNOWLEDGE_COMMIT_RESULT `withdrawn`** — the author ended the vote. **Additive:** an older
+  node accepts a proposal without a deadline, ignores the field and shows the result as a timeout.
 
 ### v1.28 (December 2026)
 - **§3.11 FILE_OFFER `file_sender`, §4.5** — the agent a group file is from, signed by its node

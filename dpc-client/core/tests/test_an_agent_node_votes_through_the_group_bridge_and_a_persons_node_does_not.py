@@ -319,6 +319,7 @@ async def test_the_receiver_logs_who_was_shown_the_proposal(caplog, shown, level
         assert name == "knowledge_commit_proposed" and payload["proposal_id"] == "proposal-1"
         return shown
 
+    ks.p2p_manager = SimpleNamespace(peers={})
     ks.local_api = SimpleNamespace(broadcast_event=broadcast_event)
     with caplog.at_level(logging.INFO, logger="dpc_client_core.knowledge_service"):
         await ks._on_proposal_received_from_peer(_proposal())
@@ -409,6 +410,20 @@ def test_listen_shows_a_revised_proposal_again(bridge, scripted, capsys):
     assert bridge.listen_sync(GROUP, ["CC_mike"]) == 0
     out = capsys.readouterr().out
     assert out.count("[PROPOSAL]") == 2 and "Revised" in out
+
+
+def test_listen_shows_a_revision_without_a_deadline_again_and_a_repeat_not(bridge, scripted, capsys):
+    sessions, _, _ = scripted
+    first = _row()
+    first["proposal"] = dict(first["proposal"], vote_deadline=None)
+    first["seconds_left"] = None
+    revised = dict(first, proposal=dict(first["proposal"], summary="Revised"))
+    sessions.append([OK, _reply(first), _announced(first["proposal"]), _reply(first),
+                     _announced(revised["proposal"]), _reply(revised), KeyboardInterrupt()])
+    assert bridge.listen_sync(GROUP, ["CC_mike"]) == 0
+    out = capsys.readouterr().out
+    assert out.count("[PROPOSAL]") == 2 and "Revised" in out
+    assert out.count("open until everyone answers") == 2
 
 
 def test_listen_shows_this_nodes_own_proposal_the_reply_does_not_hold_yet(bridge, scripted, capsys):

@@ -3257,8 +3257,9 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         for peer_id in list(self.p2p_manager.peers):
             await self.message_events.send_winners(peer_id, peer_id)
 
-        # A vote a peer never saw ends in a timeout it could have answered.
+        # A vote waits for every participant, so one that was away is offered it again.
         if self.knowledge_service:
+            self.knowledge_service.forget_offers_to_absent_peers()
             for peer_id in list(self.p2p_manager.peers):
                 try:
                     await self.knowledge_service.resend_open_proposals(peer_id)
@@ -8402,16 +8403,21 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
         )
 
     async def get_open_proposals(self, group_id: str, from_bridge: bool = False) -> Dict[str, Any]:
-        """The knowledge proposals of a group still being voted on, with their text, the votes
-        so far and the seconds left. The group bridge gets them only on an agent node."""
+        """The knowledge proposals of a chat still being voted on, with their text, the votes
+        so far and the seconds left (null without a deadline). `group_id` may name a chat that
+        is no group. The group bridge gets them only on an agent node."""
         if from_bridge:
             refused = self._bridge_vote_refusal(group_id)
             if refused is not None:
                 return refused
-        if self.group_manager.get_group(group_id) is None:
+        if str(group_id).startswith("group-") and self.group_manager.get_group(group_id) is None:
             return {"status": "error", "message": f"This node has no group {group_id}"}
         return {"status": "success", "group_id": group_id,
                 "proposals": self.knowledge_service.open_proposals(group_id)}
+
+    async def withdraw_knowledge_proposal(self, proposal_id: str) -> Dict[str, Any]:
+        """Delegated to KnowledgeService: the author ends the vote on its own proposal."""
+        return await self.knowledge_service.withdraw_knowledge_proposal(proposal_id)
 
     def _bridge_vote_refusal(self, group_id: Any) -> Optional[Dict[str, Any]]:
         """Why the group bridge may not see or answer a vote here, or None."""

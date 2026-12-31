@@ -786,15 +786,16 @@ async def collect_votes(proposal: KnowledgeCommitProposal):
             "ai_critique": proposal.devil_advocate
         })
 
-    # Collect votes until the roster has answered or the deadline arrives.
+    # Collect votes until the roster has answered or the author withdraws the
+    # proposal. There is no deadline: a participant takes the time it needs to read.
     # A participant that cannot judge the proposal — it does not hold the
     # messages the extraction read — answers "abstain" with a reason.
-    votes = await collect_until_deadline(proposal)   # {node_id: "approve"|"reject"|"request_changes"|"abstain"}
+    votes = await collect_until_answered(proposal)   # {node_id: "approve"|"reject"|"request_changes"|"abstain"}
 
     # Check consensus. The denominator is the roster, never the votes that
-    # arrived, and a deadline that leaves anyone unanswered ends the proposal
-    # rather than carrying it: silence is not consent.
-    if deadline_reached and len(votes) < len(proposal.participants):
+    # arrived, and a withdrawn proposal ends without a commit: silence is not
+    # consent.
+    if withdrawn_by_author:
         await expire(proposal, votes)
     elif approvals(votes) / len(proposal.participants) >= 0.75:
         await apply_commit(proposal)

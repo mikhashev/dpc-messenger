@@ -50,8 +50,8 @@ CONSENT_TARGET_FIELDS = knowledge_routing.CONSENT_TARGET_FIELDS
 
 NODE_KEY = "node.key"
 
-# Slice of the ten-minute voting deadline a deferred vote spends waiting for the
-# records it asked for, before the person is told nobody answered.
+# How long a deferred vote waits for the records it asked for, before the person is told
+# nobody answered.
 PENDING_VOTE_TIMEOUT_SECONDS = 90
 
 
@@ -98,7 +98,6 @@ class KnowledgeService:
         self.consensus_manager = ConsensusManager(
             node_id=p2p_manager.node_id,
             pcm_core=self.pcm_core,
-            vote_timeout_minutes=10,
         )
         # Shared references (same dict objects as CoreService)
         self.conversation_monitors = conversation_monitors
@@ -158,6 +157,7 @@ class KnowledgeService:
         self.consensus_manager.on_result_broadcast = self._broadcast_commit_result
         self.consensus_manager.on_commit_revision_needed = self._on_commit_revision_needed
         self.consensus_manager.on_vote_received = self._on_vote_received
+        self.consensus_manager.on_vote_missing = self._send_own_vote_again
         self.consensus_manager.on_commit_approved = self._on_commit_approved
         self.consensus_manager.on_commit_rejected = self._on_commit_rejected
         self.consensus_manager.peer_proposal_roster = self._local_roster_for_peer_proposal
@@ -864,20 +864,19 @@ class KnowledgeService:
 
         A proposal is broadcast once. A node that was away when it went out, or
         that dropped and came back, holds no session and shows no dialog — and
-        with approval counted over participants its silence can only end the
-        vote in a timeout. Re-offering costs one message and gives the vote back.
+        the vote waits for its answer. Re-offering costs one message and gives
+        the vote back.
 
-        Skipped for a participant whose vote already arrived: the receiver
-        rebuilds its session from the proposal, which would discard the record
-        of the vote it has already cast.
+        Skipped for the author, for a participant whose vote already arrived, and
+        for one that was sent the proposal and has stayed connected since
+        (`_proposal_sent_to`): a node before 2026-12-31 rebuilds its session from
+        the proposal, dropping the votes it holds, and opens the dialog again.
         """
         sessions = getattr(self.consensus_manager, "sessions", None) or {}
         open_ids = {
             pid for pid, s in sessions.items() if getattr(s, "status", None) == "voting"
         }
-        offered = getattr(self, "_reoffered_proposals", None)
-        if offered is None:
-            offered = self._reoffered_proposals = set()
+        offered = self._offered_proposals()
         offered.intersection_update({(p, pid) for p, pid in offered if pid in open_ids})
 
         sent = 0
@@ -885,6 +884,8 @@ class KnowledgeService:
             session = sessions[proposal_id]
             proposal = session.proposal
             if peer_id not in (getattr(proposal, "participants", None) or ()):
+                continue
+            if peer_id == getattr(proposal, "proposed_by", None):
                 continue
             if peer_id in (getattr(session, "votes", None) or {}):
                 continue
@@ -905,6 +906,49 @@ class KnowledgeService:
                 proposal_id, peer_id[:20],
             )
         return sent
+
+    def _offered_proposals(self) -> set:
+        """(peer, proposal_id) pairs sent over a link that is still up, tolerating a service
+        built without __init__."""
+        offered = getattr(self, "_reoffered_proposals", None)
+        if offered is None:
+            offered = self._reoffered_proposals = set()
+        return offered
+
+    def _proposal_sent_to(self, proposal_id: str, peers) -> None:
+        self._offered_proposals().update((peer, proposal_id) for peer in peers)
+
+    def forget_offers_to_absent_peers(self) -> None:
+        """A participant whose link went down is offered its open proposals once it is back,
+        however often that happens: with no deadline the vote waits for it."""
+        connected = getattr(self.p2p_manager, "peers", None) or {}
+        offered = self._offered_proposals()
+        offered.intersection_update({pair for pair in offered if pair[0] in connected})
+
+    async def _send_own_vote_again(self, author: str, message: Dict[str, Any]) -> None:
+        """The author offers a proposal this node has answered: the vote was lost on the way."""
+        try:
+            await self.p2p_manager.send_message_to_peer(author, message)
+            logger.info("Sent this node's vote on %s to its author %s again",
+                        message["payload"].get("proposal_id"), author[:20])
+        except Exception as e:
+            logger.warning("Could not send this node's vote to %s again: %s", author[:20], e)
+
+    async def withdraw_knowledge_proposal(self, proposal_id: str) -> Dict[str, Any]:
+        """End the vote on a proposal this node made (GLOSSARY withdraw_knowledge_proposal)."""
+        session = self.consensus_manager.sessions.get(proposal_id)
+        if session is None:
+            return {"status": "error", "message": "Proposal not found"}
+        if session.received_from is not None:
+            return {"status": "error", "reason": "not_the_author",
+                    "message": "Only the node that made a proposal can withdraw it"}
+        if not await self.consensus_manager.withdraw_proposal(proposal_id):
+            return {"status": "error", "reason": "already_decided", "decided_as": session.status,
+                    "message": f"Voting already closed ({session.status})"}
+        held = self._pending_vote_store().pop(proposal_id, None)
+        if held and held.get("timeout_task") is not None:
+            held["timeout_task"].cancel()
+        return {"status": "success", "proposal_id": proposal_id}
 
     def _offline_participants(self, conversation_id: str) -> Dict[str, str]:
         """Members of this group that are not connected right now, by name.
@@ -1024,8 +1068,8 @@ class KnowledgeService:
         """Stop the extraction a press is running, while the model is still working.
 
         GLOSSARY cancel_knowledge_extraction. Only before the vote: once the
-        proposal is announced there is no withdraw, and this refuses with
-        `vote_in_progress` (a session is voting) or `extraction_not_running`
+        proposal is announced this refuses with `vote_in_progress` (a session is
+        voting; its author ends it with withdraw_knowledge_proposal) or `extraction_not_running`
         (nothing runs). The pressed `end_conversation_session` answers
         `cancelled` and broadcasts `knowledge_extraction_cancelled`; this waits
         until that press has released the pin, so a press sent after this
@@ -1054,7 +1098,7 @@ class KnowledgeService:
                 "reason": "vote_in_progress",
                 "proposal_id": session.proposal.proposal_id,
                 "message": "The vote on this knowledge commit has already started; "
-                           "it cannot be cancelled, only voted on.",
+                           "it can be voted on, or withdrawn by its author.",
             }
         return {
             "status": "error",
@@ -1466,15 +1510,14 @@ class KnowledgeService:
                 refused = await self._refuse_extraction(
                     conversation_id, "vote_in_progress",
                     "A knowledge commit for this conversation is still being "
-                    "voted on. Finish that vote before extracting again.",
+                    "voted on. Finish or withdraw that vote before extracting again.",
                 )
                 refused["proposal_id"] = open_session.proposal.proposal_id
                 return refused
 
             # Everyone who has to vote must be able to. Under a denominator
             # counted over participants a missing member cannot be outvoted,
-            # only waited for, so the vote would spend its ten minutes and end
-            # as a timeout — after the extraction had already been paid for.
+            # only waited for, after the extraction had already been paid for.
             offline = self._offline_participants(conversation_id)
             if offline:
                 names = ", ".join(offline.values())
@@ -1732,6 +1775,8 @@ class KnowledgeService:
                     async def _group_broadcast(message: Dict[str, Any], _gid=conversation_id) -> None:
                         reached = await self._broadcast_to_group(_gid, message)
                         self._log_proposal_sent(proposal.proposal_id, _gid, reached)
+                        if isinstance(reached, dict):
+                            self._proposal_sent_to(proposal.proposal_id, reached.get("sent") or ())
 
                     await self.consensus_manager.propose_commit(
                         proposal=proposal,
@@ -1743,6 +1788,8 @@ class KnowledgeService:
                         proposal=proposal,
                         broadcast_func=self._broadcast_to_peers,
                     )
+                    self._proposal_sent_to(
+                        proposal.proposal_id, getattr(self.p2p_manager, "peers", None) or ())
 
                 return {
                     "status": "success",
@@ -1767,6 +1814,9 @@ class KnowledgeService:
 
     async def _on_proposal_received_from_peer(self, proposal) -> None:
         """Callback when knowledge proposal received from peer. Broadcasts to UI."""
+        # The handler relays it to the members connected now, so none needs it again.
+        self._proposal_sent_to(
+            proposal.proposal_id, getattr(self.p2p_manager, "peers", None) or ())
         await self._show_proposal(proposal)
 
     async def _show_proposal(self, proposal) -> None:
@@ -1778,9 +1828,8 @@ class KnowledgeService:
                         proposal.proposal_id, proposal.conversation_id, ", ".join(shown))
         else:
             logger.warning("Proposal %s in %s was shown to nobody on this node: no window and no "
-                           "listening bridge is connected; the vote ends at %s",
-                           proposal.proposal_id, proposal.conversation_id,
-                           getattr(proposal, "vote_deadline", None) or "its deadline")
+                           "listening bridge is connected",
+                           proposal.proposal_id, proposal.conversation_id)
 
     @staticmethod
     def _log_proposal_sent(proposal_id: str, group_id: str, reached: Any) -> None:
@@ -1794,22 +1843,25 @@ class KnowledgeService:
                 ", ".join(n[:20] for n in nodes) or "none" for nodes in (sent, away, failed)))
 
     def _open_vote(self, session) -> bool:
-        """Still voting and before its deadline. A session a peer opened keeps `voting` until
-        the result comes, so its deadline is read too."""
+        """Still voting and before its deadline, if it has one: a proposal from a node before
+        2026-12-31 does, and keeps `voting` here until the result comes."""
         if session.status != "voting":
             return False
         ends = getattr(session.proposal, "vote_deadline", None)
         return not ends or _instant(ends) > datetime.now(timezone.utc)
 
     def open_proposals(self, group_id: str) -> List[Dict[str, Any]]:
-        """The open proposals of this group, soonest deadline first: the proposal as it
-        travels, the votes counted here, this node's own among them, and the seconds left."""
+        """The open proposals of this chat, soonest deadline first: the proposal as it
+        travels, the votes counted here, this node's own among them, and the seconds left
+        (None: no deadline)."""
         me = getattr(self.p2p_manager, "node_id", None)
         now = datetime.now(timezone.utc)
         found = []
         for session in list(self.consensus_manager.sessions.values()):
             proposal = session.proposal
-            if proposal.conversation_id != group_id or not self._open_vote(session):
+            # A peer names the 1:1 chat by our node id, and its window knows it by the peer's.
+            chat = proposal.proposed_by if proposal.conversation_id == me else proposal.conversation_id
+            if chat != group_id or not self._open_vote(session):
                 continue
             votes = {node: {"vote": v.vote, "comment": v.comment or ""}
                      for node, v in (session.votes or {}).items()}

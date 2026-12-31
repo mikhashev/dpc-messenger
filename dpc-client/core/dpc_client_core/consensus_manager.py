@@ -38,6 +38,11 @@ class VotingSession:
     # Decides whose commit an approval makes (_finalize_vote) and whether this
     # node may revise it (KnowledgeService._agent_auto_revise_proposal).
     received_from: Optional[str] = None
+    # Set by withdraw_proposal: the author ended the vote before everyone answered.
+    withdrawn: bool = False
+    # The signed VOTE_KNOWLEDGE_COMMIT this node cast here, kept to send it once more to an
+    # author that lost it with the link.
+    own_vote_message: Optional[Dict[str, Any]] = None
 
     def __post_init__(self):
         if self.votes is None:
@@ -53,6 +58,13 @@ PEER_PROPOSAL_ORIGIN = "peer_proposal"
 
 # What a finalize ends in (_build_result_payload), and so all a peer's result may say.
 RESULT_OUTCOMES = ("approved", "rejected", "revision_needed", "timeout")
+
+
+def _same_text(held: KnowledgeCommitProposal, offered: KnowledgeCommitProposal) -> bool:
+    """Whether a proposal offered again says what the one held here says: a revision keeps
+    the proposal id and changes the summary or the entries."""
+    return held.summary == offered.summary and (
+        [asdict(e) for e in held.entries] == [asdict(e) for e in offered.entries])
 
 
 # --- group knowledge (ADR-056) ---------------------------------------------
@@ -177,7 +189,7 @@ class ConsensusManager:
     - Multi-party voting with configurable thresholds
     - Required dissent mechanism (anti-groupthink)
     - Devil's advocate assignment
-    - Vote deadline management
+    - A vote that stays open until every participant answers or its author withdraws it
     - Automatic commit application on approval
     """
 
@@ -185,7 +197,7 @@ class ConsensusManager:
         self,
         node_id: str,
         pcm_core: PCMCore,
-        vote_timeout_minutes: int = 10,
+        vote_timeout_minutes: Optional[int] = None,
         consensus_threshold: float = 0.75  # 75% approval required
     ):
         """Initialize consensus manager
@@ -193,7 +205,9 @@ class ConsensusManager:
         Args:
             node_id: This node's identifier
             pcm_core: PCMCore instance for applying commits
-            vote_timeout_minutes: Minutes until vote deadline
+            vote_timeout_minutes: Minutes until vote deadline; None, what the service
+                uses, sets no deadline (Mike's call, 2026-12-31: ten minutes ended votes
+                while a participant was still reading)
             consensus_threshold: Fraction of votes needed to approve (0.0-1.0)
         """
         self.node_id = node_id
@@ -207,6 +221,9 @@ class ConsensusManager:
         # Callbacks for notifications
         self.on_proposal_received: Optional[Callable] = None
         self.on_vote_received: Optional[Callable] = None
+        # Called when the author offers a proposal this node has answered already, so its
+        # vote did not arrive; args: (author's node id, the signed vote message)
+        self.on_vote_missing: Optional[Callable] = None
         self.on_commit_approved: Optional[Callable] = None
         self.on_commit_rejected: Optional[Callable] = None
         self.on_commit_revision_needed: Optional[Callable] = None  # Called when revision requested; arg: (proposal, votes)
@@ -274,9 +291,8 @@ class ConsensusManager:
             except Exception:
                 pass  # Leave as None for the first-ever commit
 
-        # Set deadline
-        deadline = datetime.now(timezone.utc) + timedelta(minutes=self.vote_timeout_minutes)
-        proposal.vote_deadline = deadline.isoformat()
+        deadline = self._next_deadline()
+        proposal.vote_deadline = deadline.isoformat() if deadline else None
         proposal.status = 'voting'
 
         # Create session
@@ -308,10 +324,31 @@ class ConsensusManager:
             },
         )
 
-        # Start deadline timer
-        asyncio.create_task(self._handle_vote_deadline(proposal.proposal_id))
+        if deadline:
+            asyncio.create_task(self._handle_vote_deadline(proposal.proposal_id))
 
         return session
+
+    def _next_deadline(self) -> Optional[datetime]:
+        """When a vote opened now ends by itself, or None: it does not."""
+        if self.vote_timeout_minutes is None:
+            return None
+        return datetime.now(timezone.utc) + timedelta(minutes=self.vote_timeout_minutes)
+
+    async def withdraw_proposal(self, proposal_id: str) -> bool:
+        """End the vote on a proposal this node made, before everyone has answered.
+
+        It ends as "timeout" with `withdrawn` beside it in the result: a node that does not
+        know the field still closes its vote, where a new status would be ignored and leave
+        it open. False when there is no such vote here to end.
+        """
+        session = self.sessions.get(proposal_id)
+        if session is None or session.received_from is not None or session.status != "voting":
+            return False
+        session.withdrawn = True
+        session.status = "timeout"
+        await self._finalize_vote(session)
+        return True
 
     async def cast_vote(
         self,
@@ -394,11 +431,9 @@ class ConsensusManager:
                 timestamp=vote_obj.timestamp,
             )
         )
+        session.own_vote_message = {'command': 'VOTE_KNOWLEDGE_COMMIT', 'payload': vote_payload}
         if broadcast_func:
-            await broadcast_func({
-                'command': 'VOTE_KNOWLEDGE_COMMIT',
-                'payload': vote_payload
-            })
+            await broadcast_func(session.own_vote_message)
 
         # Every participant has answered — the deadline has nothing left
         # to add. Votes from outside the roster do not fill a seat.
@@ -420,7 +455,7 @@ class ConsensusManager:
     ) -> bool:
         """Restart voting on a revised proposal after a revision_needed outcome.
 
-        Clears all previous votes, resets the deadline, applies content updates,
+        Clears all previous votes, resets the deadline if there is one, applies content updates,
         and re-broadcasts PROPOSE_KNOWLEDGE_COMMIT to all participants so they
         can vote on the revised version.
 
@@ -459,10 +494,11 @@ class ConsensusManager:
         # Clear all votes for a fresh round
         session.votes = {}
 
-        # Reset deadline
-        deadline = datetime.now(timezone.utc) + timedelta(minutes=self.vote_timeout_minutes)
+        session.own_vote_message = None
+
+        deadline = self._next_deadline()
         session.deadline = deadline
-        session.proposal.vote_deadline = deadline.isoformat()
+        session.proposal.vote_deadline = deadline.isoformat() if deadline else None
 
         # Restore voting state
         session.status = "voting"
@@ -474,8 +510,8 @@ class ConsensusManager:
             'payload': session.proposal.to_dict()
         })
 
-        # Start a new deadline timer for this revision round
-        asyncio.create_task(self._handle_vote_deadline(proposal_id))
+        if deadline:
+            asyncio.create_task(self._handle_vote_deadline(proposal_id))
 
         logger.info("Restarted voting on revised proposal %s", proposal_id)
         return True
@@ -562,6 +598,7 @@ class ConsensusManager:
                          session.proposal.proposal_id, session.status)
             return
         deadline_fired = session.status == "timeout"
+        withdrawn = getattr(session, "withdrawn", False)
         # Mark as finalizing immediately (before any awaits) to block re-entry from the
         # other path. No await between this line and the check above — asyncio guarantees
         # no task switch between consecutive synchronous statements.
@@ -596,7 +633,8 @@ class ConsensusManager:
         if total_votes == 0:
             session.status = "timeout"
             proposal.status = "timeout"
-            logger.info("Proposal %s expired with no votes cast", proposal.proposal_id)
+            logger.info("Proposal %s %s with no votes cast", proposal.proposal_id,
+                        "was withdrawn by its author" if withdrawn else "expired")
             if self.on_commit_rejected:
                 await self.on_commit_rejected(proposal, votes)
 
@@ -607,6 +645,7 @@ class ConsensusManager:
                 proposal, "timeout", votes,
                 approve_count=0, reject_count=0, change_count=0, abstain_count=0,
                 total_votes=0, participant_count=participant_count, approval_rate=0,
+                withdrawn=withdrawn,
             )
             if self.on_result_broadcast:
                 await self.on_result_broadcast(result_payload, proposal.participants)
@@ -617,7 +656,12 @@ class ConsensusManager:
         if deadline_fired:
             session.status = "timeout"
             proposal.status = "timeout"
-            if participant_count:
+            if withdrawn:
+                logger.info(
+                    "Proposal %s was withdrawn by its author with %d of %d participants answered",
+                    proposal.proposal_id, total_votes, participant_count,
+                )
+            elif participant_count:
                 logger.info(
                     "Proposal %s reached its deadline with %d of %d participants answered — "
                     "not approved", proposal.proposal_id, total_votes, participant_count,
@@ -725,6 +769,7 @@ class ConsensusManager:
             abstain_count=abstain_count, total_votes=total_votes,
             participant_count=participant_count, approval_rate=approval_rate,
             commit_id=commit.commit_id if session.status == "approved" else None,
+            withdrawn=withdrawn,
         )
 
         # Fire result_broadcast callback — recipient filtering (self vs remote)
@@ -751,6 +796,7 @@ class ConsensusManager:
         participant_count: int,
         approval_rate: float,
         commit_id: Optional[str] = None,
+        withdrawn: bool = False,
     ) -> Dict[str, Any]:
         """Build the KNOWLEDGE_COMMIT_RESULT payload (spec §3.7).
 
@@ -785,6 +831,7 @@ class ConsensusManager:
             ],
             "timestamp": datetime.now(timezone.utc).isoformat(),
             **({"commit_id": commit_id} if commit_id is not None else {}),
+            **({"withdrawn": True} if withdrawn else {}),
         }
 
     async def _apply_commit(
@@ -1243,11 +1290,12 @@ class ConsensusManager:
             return
 
         session = self.sessions[proposal_id]
-        if session.deadline:
-            now = datetime.now(timezone.utc)
-            if session.deadline > now:
-                wait_seconds = (session.deadline - now).total_seconds()
-                await asyncio.sleep(wait_seconds)
+        if not session.deadline:
+            return
+        now = datetime.now(timezone.utc)
+        if session.deadline > now:
+            wait_seconds = (session.deadline - now).total_seconds()
+            await asyncio.sleep(wait_seconds)
 
         # Check if still voting
         if proposal_id in self.sessions:
@@ -1365,10 +1413,32 @@ class ConsensusManager:
                 )
                 return False
 
+            # The same text offered again, not a revision: rebuilding the session would drop
+            # the votes it holds and open the dialog over the person reading it.
+            if existing is not None and existing.status == "voting" and _same_text(
+                    existing.proposal, proposal):
+                logger.debug("Proposal %s offered again by %s: its vote is open here already",
+                             proposal.proposal_id, sender_node_id)
+                if (existing.own_vote_message and self.on_vote_missing
+                        and sender_node_id == proposal.proposed_by):
+                    await self.on_vote_missing(sender_node_id, existing.own_vote_message)
+                return True
+
             # The roster this node counts against is its own, not the payload's.
             proposal.participants = list(roster)
             if proposal.required_dissenter not in roster:
                 proposal.required_dissenter = None
+
+            # An author has one open vote per chat, so its new proposal means the earlier one
+            # ended there: a restart loses a vote and nobody is told.
+            for other in self.sessions.values():
+                if (other.status == "voting" and other.received_from == sender_node_id
+                        and other.proposal.proposal_id != proposal.proposal_id
+                        and other.proposal.conversation_id == conversation_id
+                        and other.proposal.proposed_by == proposal.proposed_by):
+                    other.status = "timeout"
+                    logger.info("Proposal %s closed: its author now proposes %s in %s",
+                                other.proposal.proposal_id, proposal.proposal_id, conversation_id)
 
             # Create voting session
             session = VotingSession(

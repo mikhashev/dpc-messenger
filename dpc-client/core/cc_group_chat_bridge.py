@@ -1110,7 +1110,10 @@ def format_proposal(row: dict) -> str:
     """One open knowledge proposal: what is voted on, by whom, and until when."""
     p = row.get("proposal") or {}
     left = row.get("seconds_left")
-    ends = f"until {_flat(p.get('vote_deadline')) or '?'}" if left is None else f"{max(0, left)} s left"
+    if left is not None:
+        ends = f"{max(0, left)} s left"
+    else:
+        ends = f"until {_flat(p['vote_deadline'])}" if p.get("vote_deadline") else "open until everyone answers"
     said = ", ".join(f"{_flat(node)[:20]} {_flat(v.get('vote'))}"
                      for node, v in (row.get("votes") or {}).items())
     held = row.get("held_vote")
@@ -1205,7 +1208,7 @@ class _ProposalWatch:
     def __init__(self, group_id: str):
         self.group_id = group_id
         self.announced = []     # payloads of events whose answer has not come yet
-        self.shown = set()      # (proposal_id, vote_deadline): a revised one has a new deadline
+        self.shown = set()      # (proposal_id, deadline, text): a revised one has another text
 
     def command(self) -> dict:
         return _open_proposals_command(self.group_id, self.REPLY_ID)
@@ -1237,7 +1240,8 @@ class _ProposalWatch:
         fresh = []
         for row in rows:
             proposal = row.get("proposal") or {}
-            key = (proposal.get("proposal_id"), proposal.get("vote_deadline"))
+            key = (proposal.get("proposal_id"), proposal.get("vote_deadline"),
+                   json.dumps([proposal.get("summary"), proposal.get("entries")], sort_keys=True, default=str))
             if key not in self.shown:
                 self.shown.add(key)
                 fresh.append(row)

@@ -397,6 +397,7 @@ ALLOWED_COMMANDS: frozenset = frozenset({
     "set_group_audience",
     # Knowledge
     "vote_knowledge_commit",
+    "withdraw_knowledge_proposal",
     "get_open_proposals",
     # Group knowledge (ADR-056): a member reads its group's approved commits
     "list_group_knowledge",
