@@ -3259,7 +3259,6 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
 
         # A vote waits for every participant, so one that was away is offered it again.
         if self.knowledge_service:
-            self.knowledge_service.forget_offers_to_absent_peers()
             for peer_id in list(self.p2p_manager.peers):
                 try:
                     await self.knowledge_service.resend_open_proposals(peer_id)

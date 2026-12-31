@@ -868,8 +868,8 @@ class KnowledgeService:
         the vote back.
 
         Skipped for the author, for a participant whose vote already arrived, and
-        for one that was sent the proposal and has stayed connected since
-        (`_proposal_sent_to`): a node before 2026-12-31 rebuilds its session from
+        for one that was sent the proposal over the connection it still has
+        (`_offered_proposals`): a node before 2026-12-31 rebuilds its session from
         the proposal, dropping the votes it holds, and opens the dialog again.
         """
         sessions = getattr(self.consensus_manager, "sessions", None) or {}
@@ -877,7 +877,9 @@ class KnowledgeService:
             pid for pid, s in sessions.items() if getattr(s, "status", None) == "voting"
         }
         offered = self._offered_proposals()
-        offered.intersection_update({(p, pid) for p, pid in offered if pid in open_ids})
+        for pair in [pair for pair in offered if pair[1] not in open_ids]:
+            del offered[pair]
+        link = (getattr(self.p2p_manager, "peers", None) or {}).get(peer_id)
 
         sent = 0
         for proposal_id in open_ids:
@@ -889,17 +891,23 @@ class KnowledgeService:
                 continue
             if peer_id in (getattr(session, "votes", None) or {}):
                 continue
-            if (peer_id, proposal_id) in offered:
+            if (peer_id, proposal_id) in offered and offered[peer_id, proposal_id] is link:
                 continue
+            # Before the send: the peer list may change again while it waits.
+            offered[peer_id, proposal_id] = link
             try:
                 await self.p2p_manager.send_message_to_peer(peer_id, {
                     "command": "PROPOSE_KNOWLEDGE_COMMIT",
                     "payload": proposal.to_dict(),
                 })
+                # A participant that restarted holds no votes and would wait for this one.
+                own_vote = getattr(session, "own_vote_message", None)
+                if own_vote:
+                    await self.p2p_manager.send_message_to_peer(peer_id, own_vote)
             except Exception as e:
                 logger.debug("Could not re-offer %s to %s: %s", proposal_id, peer_id[:20], e)
+                offered.pop((peer_id, proposal_id), None)
                 continue
-            offered.add((peer_id, proposal_id))
             sent += 1
             logger.info(
                 "Re-offered open proposal %s to %s — it has not answered yet",
@@ -907,32 +915,33 @@ class KnowledgeService:
             )
         return sent
 
-    def _offered_proposals(self) -> set:
-        """(peer, proposal_id) pairs sent over a link that is still up, tolerating a service
-        built without __init__."""
+    def _offered_proposals(self) -> Dict[tuple, Any]:
+        """(peer, proposal_id) -> the connection the proposal was sent over, tolerating a
+        service built without __init__. The connection and not the peer's id: a participant
+        that crashed and dials again replaces its entry in `peers` and is never absent there."""
         offered = getattr(self, "_reoffered_proposals", None)
         if offered is None:
-            offered = self._reoffered_proposals = set()
+            offered = self._reoffered_proposals = {}
         return offered
 
-    def _proposal_sent_to(self, proposal_id: str, peers) -> None:
-        self._offered_proposals().update((peer, proposal_id) for peer in peers)
+    def _proposal_sent_to(self, proposal_id: str, peers, links: Dict[str, Any]) -> None:
+        """`links`: the connections as they were before the sending."""
+        self._offered_proposals().update({(p, proposal_id): links.get(p) for p in peers})
 
-    def forget_offers_to_absent_peers(self) -> None:
-        """A participant whose link went down is offered its open proposals once it is back,
-        however often that happens: with no deadline the vote waits for it."""
-        connected = getattr(self.p2p_manager, "peers", None) or {}
-        offered = self._offered_proposals()
-        offered.intersection_update({pair for pair in offered if pair[0] in connected})
-
-    async def _send_own_vote_again(self, author: str, message: Dict[str, Any]) -> None:
-        """The author offers a proposal this node has answered: the vote was lost on the way."""
+    async def _send_own_vote_again(self, to_node: str, message: Dict[str, Any]) -> None:
+        """A node that offers a proposal this node has answered lacks the vote; a relaying
+        member passes it on to the author."""
         try:
-            await self.p2p_manager.send_message_to_peer(author, message)
-            logger.info("Sent this node's vote on %s to its author %s again",
-                        message["payload"].get("proposal_id"), author[:20])
+            await self.p2p_manager.send_message_to_peer(to_node, message)
+            logger.info("Sent this node's vote on %s to %s again",
+                        message["payload"].get("proposal_id"), to_node[:20])
         except Exception as e:
-            logger.warning("Could not send this node's vote to %s again: %s", author[:20], e)
+            logger.warning("Could not send this node's vote to %s again: %s", to_node[:20], e)
+
+    def _drop_held_vote(self, proposal_id: str) -> None:
+        held = self._pending_vote_store().pop(proposal_id, None)
+        if held and held.get("timeout_task") is not None:
+            held["timeout_task"].cancel()
 
     async def withdraw_knowledge_proposal(self, proposal_id: str) -> Dict[str, Any]:
         """End the vote on a proposal this node made (GLOSSARY withdraw_knowledge_proposal)."""
@@ -945,9 +954,7 @@ class KnowledgeService:
         if not await self.consensus_manager.withdraw_proposal(proposal_id):
             return {"status": "error", "reason": "already_decided", "decided_as": session.status,
                     "message": f"Voting already closed ({session.status})"}
-        held = self._pending_vote_store().pop(proposal_id, None)
-        if held and held.get("timeout_task") is not None:
-            held["timeout_task"].cancel()
+        self._drop_held_vote(proposal_id)
         return {"status": "success", "proposal_id": proposal_id}
 
     def _offline_participants(self, conversation_id: str) -> Dict[str, str]:
@@ -1773,10 +1780,11 @@ class KnowledgeService:
                     )
 
                     async def _group_broadcast(message: Dict[str, Any], _gid=conversation_id) -> None:
+                        links = dict(getattr(self.p2p_manager, "peers", None) or {})
                         reached = await self._broadcast_to_group(_gid, message)
                         self._log_proposal_sent(proposal.proposal_id, _gid, reached)
                         if isinstance(reached, dict):
-                            self._proposal_sent_to(proposal.proposal_id, reached.get("sent") or ())
+                            self._proposal_sent_to(proposal.proposal_id, reached.get("sent") or (), links)
 
                     await self.consensus_manager.propose_commit(
                         proposal=proposal,
@@ -1784,12 +1792,12 @@ class KnowledgeService:
                     )
                 else:
                     logger.info("Peer Chat - broadcasting knowledge proposal to peers for consensus")
+                    links = dict(getattr(self.p2p_manager, "peers", None) or {})
                     await self.consensus_manager.propose_commit(
                         proposal=proposal,
                         broadcast_func=self._broadcast_to_peers,
                     )
-                    self._proposal_sent_to(
-                        proposal.proposal_id, getattr(self.p2p_manager, "peers", None) or ())
+                    self._proposal_sent_to(proposal.proposal_id, links, links)
 
                 return {
                     "status": "success",
@@ -1815,8 +1823,13 @@ class KnowledgeService:
     async def _on_proposal_received_from_peer(self, proposal) -> None:
         """Callback when knowledge proposal received from peer. Broadcasts to UI."""
         # The handler relays it to the members connected now, so none needs it again.
-        self._proposal_sent_to(
-            proposal.proposal_id, getattr(self.p2p_manager, "peers", None) or ())
+        links = getattr(self.p2p_manager, "peers", None) or {}
+        self._proposal_sent_to(proposal.proposal_id, links, links)
+        # It may have closed an earlier proposal of its author, with a vote held here.
+        for held in list(self._pending_vote_store()):
+            session = self.consensus_manager.sessions.get(held)
+            if session is not None and session.status != "voting":
+                self._drop_held_vote(held)
         await self._show_proposal(proposal)
 
     async def _show_proposal(self, proposal) -> None:

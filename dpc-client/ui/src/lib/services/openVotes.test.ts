@@ -3,7 +3,7 @@ import { get } from 'svelte/store';
 import type { KnowledgeCommitProposal } from '$lib/types';
 import { knowledgeCommitProposal } from './knowledge';
 import {
-    leaveVote, noteProposal, noteResult, noteVote, openVotes, setVotesOfChat, showVote,
+    leaveResult, leaveVote, noteProposal, noteResult, noteVote, openVotes, resultOnScreen, setVotesOfChat, showVote,
     stillToAnswer, voteNoticeText, voteOfChat,
 } from './openVotes';
 import page from '../../routes/+page.svelte?raw';
@@ -19,7 +19,7 @@ const onScreen = () => get(knowledgeCommitProposal)?.proposal_id ?? null;
 const held = () => get(openVotes).map((v) => v.proposal.proposal_id);
 const vote = (id: string, node: string) => noteVote({ proposal_id: id, voter_node_id: node, vote: 'approve' });
 
-beforeEach(() => { openVotes.set([]); knowledgeCommitProposal.set(null); });
+beforeEach(() => { openVotes.set([]); resultOnScreen.set(false); knowledgeCommitProposal.set(null); });
 
 describe('a vote outlives its dialog', () => {
     it('is opened again after the dialog was closed, before and after the own vote', () => {
@@ -61,6 +61,34 @@ describe('two chats vote at once', () => {
         expect(onScreen()).toBe('p1');
         expect(voteOfChat(get(openVotes), 'group-1', ME)?.proposal.proposal_id).toBe('p1');
         expect(voteOfChat(get(openVotes), 'group-2', ME)).toBeNull();
+    });
+});
+
+describe('a result is on screen', () => {
+    it('the vote waiting in another chat opens after the result is closed, not over it', () => {
+        noteProposal(proposal('p1'));
+        noteProposal(proposal('p2', 'group-2'));
+        noteResult('p1');
+        expect(onScreen()).toBeNull();
+        leaveResult();
+        expect(onScreen()).toBe('p2');
+    });
+
+    it('a proposal arriving meanwhile waits too', () => {
+        noteProposal(proposal('p1'));
+        noteResult('p1');
+        noteProposal(proposal('p2'));
+        expect(onScreen()).toBeNull();
+        leaveResult();
+        expect(onScreen()).toBe('p2');
+    });
+
+    it('closing it leaves a vote being read alone', () => {
+        noteProposal(proposal('p1'));
+        noteResult('p9');
+        noteProposal(proposal('p2', 'group-2'));
+        leaveResult();
+        expect(onScreen()).toBe('p1');
     });
 });
 
@@ -149,7 +177,7 @@ describe('the window around it', () => {
     });
 
     it('a closed dialog keeps the comment and the place for the same proposal', () => {
-        expect(dialog).toContain("$: if (proposal && (proposal.proposal_id ?? '') !== editedFor)");
+        expect(dialog).toContain('$: if (proposal && proposal !== editedFor)');
         expect(dialog).toContain('use:keepPlace');
     });
 });

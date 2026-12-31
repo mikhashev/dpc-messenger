@@ -50,11 +50,11 @@
   // Set only when Save changed something: an untouched proposal goes back to
   // the backend as nothing, never as a copy of itself.
   let edited = false;
-  let editedFor = '';
-  // Another proposal starts clean; a closed dialog (null) keeps what was written and how
-  // far it was read, for the same proposal opened again.
-  $: if (proposal && (proposal.proposal_id ?? '') !== editedFor) {
-    editedFor = proposal.proposal_id ?? '';
+  let editedFor: KnowledgeCommitProposal | null = null;
+  // Another proposal, or a revision under the same id, starts clean; a closed dialog (null)
+  // keeps what was written and how far it was read, for the same proposal opened again.
+  $: if (proposal && proposal !== editedFor) {
+    editedFor = proposal;
     edited = false;
     editMode = false;
     voteComment = '';

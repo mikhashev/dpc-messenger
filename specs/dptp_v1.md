@@ -1012,10 +1012,10 @@ Proposes a new knowledge commit for collaborative knowledge building after multi
 
 **Response:** VOTE_KNOWLEDGE_COMMIT messages from each participant
 
-**The same proposal again:** the author sends an open proposal once more to a participant that was
-disconnected. A receiver whose session is still voting on the same `summary` and `entries` keeps it
-with its votes, shows nothing again, and when it has voted already sends its vote to the author once
-more. Another text under the same `proposal_id` is a revision and starts the votes over. A new
+**The same proposal again:** a node holding an open proposal sends it once more to a participant that
+has a new connection and has not answered, followed by its own VOTE_KNOWLEDGE_COMMIT if it has voted. A receiver whose session is still voting on the same `summary` and `entries` keeps it
+with its votes, shows nothing again, and when it has voted already sends its vote once more to the
+node the proposal came from. Another text under the same `proposal_id` is a revision and starts the votes over. A new
 proposal of the same author in the same conversation closes the receiver's session of the earlier
 one: its author no longer holds it.
 

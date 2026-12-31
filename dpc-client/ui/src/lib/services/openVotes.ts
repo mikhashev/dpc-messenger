@@ -27,6 +27,9 @@ export interface OpenProposalRow {
 
 export const openVotes = writable<OpenVote[]>([]);
 
+/** The result dialog is open: no vote opens over it by itself. */
+export const resultOnScreen = writable(false);
+
 const idOf = (vote: OpenVote) => vote.proposal.proposal_id;
 
 /** The chat of a proposal on this node: a 1:1 proposal from a peer names it by our id. */
@@ -61,6 +64,17 @@ export function showVote(proposalId: string): void {
 /** Take the vote off the screen; one that arrived meanwhile and was never shown follows. */
 export function leaveVote(): void {
     knowledgeCommitProposal.set(null);
+    showNextVote();
+}
+
+/** The person closed the result dialog. */
+export function leaveResult(): void {
+    resultOnScreen.set(false);
+    showNextVote();
+}
+
+function showNextVote(): void {
+    if (get(resultOnScreen) || get(knowledgeCommitProposal)) return;
     const next = get(openVotes).find((v) => !v.shown);
     if (next) showVote(idOf(next));
 }
@@ -76,6 +90,7 @@ export function noteProposal(proposal: KnowledgeCommitProposal): void {
     ]);
     const onScreen = get(knowledgeCommitProposal);
     // Another vote being read is not replaced under the reader's hands.
+    if (get(resultOnScreen) && onScreen?.proposal_id !== proposal.proposal_id) return;
     if (!onScreen || !get(openVotes).some((v) => idOf(v) === onScreen.proposal_id)
         || onScreen.proposal_id === proposal.proposal_id) {
         showVote(proposal.proposal_id);
@@ -88,8 +103,9 @@ export function noteVote(event: { proposal_id: string; voter_node_id: string; vo
         : v)));
 }
 
-/** The vote ended; the dialog leaves the screen only if it was showing this one. */
+/** The vote ended and its result dialog opens; the vote dialog leaves only if it showed this one. */
 export function noteResult(proposalId: string): void {
+    resultOnScreen.set(true);
     openVotes.update((all) => all.filter((v) => idOf(v) !== proposalId));
     if (get(knowledgeCommitProposal)?.proposal_id === proposalId) leaveVote();
 }

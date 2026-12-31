@@ -6,7 +6,7 @@
   import { chatTextSelection, providerSelection, providerToRemember } from '$lib/utils/rememberedProvider';
   import { DEFAULT_AI_CHAT_NAME, DEFAULT_CHAT_INSTRUCTION_SET } from '$lib/utils/aiChatStore';
   import { voteStatusAppliesTo } from '$lib/utils/voteStatusIdentity';
-  import { chatOfProposal, leaveVote, openVotes, setVotesOfChat, showVote } from '$lib/services/openVotes';
+  import { chatOfProposal, leaveResult, leaveVote, openVotes, resultOnScreen, setVotesOfChat, showVote } from '$lib/services/openVotes';
   import { writable, get } from "svelte/store";
   import { chatKindHeading, chatKindLabel, chatKindNote } from '$lib/utils/chatKind';
   import GroupAudienceSelect from '$lib/components/GroupAudienceSelect.svelte';
@@ -920,6 +920,10 @@
       closeCommitDialog();
       return;
     }
+    // The answer may come when another vote is on screen: its dialog shows no error of this one.
+    const say = (text: string) => {
+      if ($knowledgeCommitProposal?.proposal_id === proposal_id) commitVoteError = text;
+    };
     let result: any;
     try {
       result = await sendCommand("vote_knowledge_commit", {
@@ -930,16 +934,16 @@
         summary
       });
     } catch (err: any) {
-      commitVoteError = err?.message || "Vote could not be cast";
+      say(err?.message || "Vote could not be cast");
       return;
     }
     if (result === false) {
-      commitVoteError = "Not connected to the backend — vote was not sent";
+      say("Not connected to the backend — vote was not sent");
       return;
     }
     // Both keep the dialog open: a held vote is not a cast one either.
     if (result?.status === "pending" || result?.status === "error") {
-      commitVoteError = result.message || "Vote could not be cast";
+      say(result.message || "Vote could not be cast");
       return;
     }
     // The last vote closes the proposal at once, and the next one may be on screen already.
@@ -972,24 +976,25 @@
     try {
       const result: any = await sendCommand("get_open_proposals", { group_id: chatId });
       if (result?.status !== "success") return;
-      setVotesOfChat(chatId, $nodeStatus?.node_id || '', result.proposals ?? [], asked);
+      setVotesOfChat(chatId, selfNodeId, result.proposals ?? [], asked);
     } catch (err) {
       console.warn("Could not read the open votes of", chatId, err);
     }
   }
 
+  // Not before this node's id is known: without it a 1:1 vote belongs to no chat.
+  const selfNodeId = $derived($nodeStatus?.node_id || '');
   $effect(() => {
-    if ($connectionStatus !== 'connected') return;
+    if ($connectionStatus !== 'connected' || !selfNodeId) return;
     const chat = activeChatId;
     untrack(() => { void refreshOpenVotes(chat); });
   });
 
   // A backend that came back holds none of the votes it had, in any chat.
   $effect(() => {
-    if ($connectionStatus !== 'connected') return;
+    if ($connectionStatus !== 'connected' || !selfNodeId) return;
     untrack(() => {
-      const self = $nodeStatus?.node_id || '';
-      const chats = new Set(get(openVotes).map((v) => chatOfProposal(v.proposal, self)));
+      const chats = new Set(get(openVotes).map((v) => chatOfProposal(v.proposal, selfNodeId)));
       chats.delete(activeChatId);
       for (const chat of chats) void refreshOpenVotes(chat);
     });
@@ -997,13 +1002,14 @@
 
   // The dialog follows the proposal on screen, whoever put it there or took it away.
   // Above the held vote's effect, which writes its text over the cleared one.
-  let voteOnScreen = "";
+  // By the proposal and not its id: a revision keeps the id and starts without the old error.
+  let voteOnScreen: unknown = null;
   $effect(() => {
-    const id = $knowledgeCommitProposal?.proposal_id ?? "";
-    if (id === voteOnScreen) return;
-    voteOnScreen = id;
+    const proposal = $knowledgeCommitProposal;
+    if (proposal === voteOnScreen) return;
+    voteOnScreen = proposal;
     commitVoteError = "";
-    showCommitDialog = !!id;
+    showCommitDialog = !!proposal;
   });
 
   $effect(() => {
@@ -1863,6 +1869,7 @@
     }}
     onClick={() => {
       showVoteResultDialog = true;
+      resultOnScreen.set(true);
       showCommitResultToast = false;
     }}
   />
@@ -1923,6 +1930,7 @@
   open={showVoteResultDialog}
   on:close={() => {
     showVoteResultDialog = false;
+    leaveResult();
   }}
 />
 

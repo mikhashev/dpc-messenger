@@ -221,8 +221,8 @@ class ConsensusManager:
         # Callbacks for notifications
         self.on_proposal_received: Optional[Callable] = None
         self.on_vote_received: Optional[Callable] = None
-        # Called when the author offers a proposal this node has answered already, so its
-        # vote did not arrive; args: (author's node id, the signed vote message)
+        # Called when a node offers a proposal this node has answered already, so that node
+        # lacks the vote; args: (the offering node's id, the signed vote message)
         self.on_vote_missing: Optional[Callable] = None
         self.on_commit_approved: Optional[Callable] = None
         self.on_commit_rejected: Optional[Callable] = None
@@ -1419,8 +1419,7 @@ class ConsensusManager:
                     existing.proposal, proposal):
                 logger.debug("Proposal %s offered again by %s: its vote is open here already",
                              proposal.proposal_id, sender_node_id)
-                if (existing.own_vote_message and self.on_vote_missing
-                        and sender_node_id == proposal.proposed_by):
+                if existing.own_vote_message and self.on_vote_missing:
                     await self.on_vote_missing(sender_node_id, existing.own_vote_message)
                 return True
 
@@ -1430,9 +1429,10 @@ class ConsensusManager:
                 proposal.required_dissenter = None
 
             # An author has one open vote per chat, so its new proposal means the earlier one
-            # ended there: a restart loses a vote and nobody is told.
+            # ended there: a restart loses a vote and nobody is told. Either may have come
+            # through a relaying member.
             for other in self.sessions.values():
-                if (other.status == "voting" and other.received_from == sender_node_id
+                if (other.status == "voting" and other.received_from is not None
                         and other.proposal.proposal_id != proposal.proposal_id
                         and other.proposal.conversation_id == conversation_id
                         and other.proposal.proposed_by == proposal.proposed_by):

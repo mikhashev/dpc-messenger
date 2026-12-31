@@ -187,15 +187,28 @@ async def test_a_changed_text_starts_the_votes_over_and_is_shown(change):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("again_from,told", [(PEER, [(PEER, "VOTE_KNOWLEDGE_COMMIT")]), (OTHER, [])])
-async def test_a_vote_lost_with_the_link_goes_to_the_author_once_more(again_from, told):
-    """Only to the author: a member relaying the proposal is not waiting for the vote."""
+@pytest.mark.parametrize("again_from", [PEER, OTHER])
+async def test_a_vote_lost_with_the_link_goes_once_more_to_whoever_offers_the_proposal(again_from):
+    """The author, or the member relaying for an author this node has no link to."""
     svc, consensus = _node()
     offer = _proposal(by=PEER).to_dict()
     await consensus.handle_proposal_message(PEER, offer)
     await consensus.cast_vote("proposal-1", "approve")
     await consensus.handle_proposal_message(again_from, offer)
-    assert _sent(svc) == told
+    assert _sent(svc) == [(again_from, "VOTE_KNOWLEDGE_COMMIT")]
+
+
+@pytest.mark.asyncio
+async def test_a_new_proposal_through_a_relay_closes_the_one_that_came_directly():
+    svc, consensus = _node()
+    await consensus.handle_proposal_message(PEER, _proposal(by=PEER, proposal_id="proposal-0").to_dict())
+    waiting = asyncio.create_task(asyncio.sleep(60))
+    svc._pending_vote_store()["proposal-0"] = {"vote": "approve", "timeout_task": waiting}
+    await consensus.handle_proposal_message(OTHER, _proposal(by=PEER).to_dict())
+    assert consensus.sessions["proposal-0"].status == "timeout"
+    assert svc._pending_vote_store() == {}
+    await asyncio.sleep(0)
+    assert waiting.cancelled()
 
 
 @pytest.mark.asyncio
@@ -220,25 +233,35 @@ async def test_an_authors_new_proposal_closes_its_earlier_one_in_the_chat(earlie
 async def test_another_node_connecting_offers_nothing_to_one_that_stayed():
     svc, consensus = _node()
     await consensus.propose_commit(_proposal(), AsyncMock())
-    svc._proposal_sent_to("proposal-1", [PEER, OTHER])
+    svc._proposal_sent_to("proposal-1", [PEER, OTHER], svc.p2p_manager.peers)
     svc.p2p_manager.peers["dpc-node-" + "d" * 32] = object()
-    svc.forget_offers_to_absent_peers()
     assert await svc.resend_open_proposals(PEER) == 0
 
 
 @pytest.mark.asyncio
 async def test_every_return_is_offered_it_again():
+    """Also one that crashed and dialled again before its old connection was given up: the
+    entry in `peers` is replaced and the node is never absent."""
     svc, consensus = _node()
     await consensus.propose_commit(_proposal(), AsyncMock())
-    svc._proposal_sent_to("proposal-1", [PEER, OTHER])
+    svc._proposal_sent_to("proposal-1", [PEER, OTHER], svc.p2p_manager.peers)
     for _ in range(2):
-        link = svc.p2p_manager.peers.pop(PEER)
-        svc.forget_offers_to_absent_peers()
-        svc.p2p_manager.peers[PEER] = link
-        svc.forget_offers_to_absent_peers()
+        svc.p2p_manager.peers[PEER] = object()
         assert await svc.resend_open_proposals(PEER) == 1
         assert await svc.resend_open_proposals(PEER) == 0
     assert await svc.resend_open_proposals(OTHER) == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("voted", [False, True])
+async def test_this_nodes_own_vote_goes_with_the_proposal(voted):
+    """A participant that restarted holds no vote and would wait for the author's."""
+    svc, consensus = _node()
+    await consensus.propose_commit(_proposal(), AsyncMock())
+    if voted:
+        await consensus.cast_vote("proposal-1", "approve")
+    await svc.resend_open_proposals(PEER)
+    assert _sent(svc) == [(PEER, "PROPOSE_KNOWLEDGE_COMMIT")] + [(PEER, "VOTE_KNOWLEDGE_COMMIT")] * voted
 
 
 @pytest.mark.asyncio
