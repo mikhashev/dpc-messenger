@@ -17,6 +17,19 @@
   // This node's id: a proposal with any other participant cannot be edited here,
   // because an edit changes this node's copy only and the commit hash would differ.
   export let selfNodeId: string = '';
+  // The votes counted so far, by node id. Who is awaited is shown, how they voted is not:
+  // that comes with the result.
+  export let votes: Record<string, { vote: string }> = {};
+  export let nameOf: (nodeId: string) => string = (id) => id;
+
+  const VOTED_AS: Record<string, string> = {
+    approve: 'approve', reject: 'reject', request_changes: 'request changes', abstain: 'abstain',
+  };
+  $: myVote = selfNodeId ? votes[selfNodeId]?.vote : undefined;
+  $: awaited = (proposal?.participants ?? []).filter((p) => !votes[p]);
+  // "Bob | dpc-node-…" in one line of text is the name alone; the full ids stand under Participants.
+  const shortName = (id: string) => (id === selfNodeId ? 'you' : nameOf(id).split(' | ')[0].slice(0, 40));
+  $: canWithdraw = !!proposal && !!selfNodeId && proposal.proposed_by === selfNodeId;
 
   // selfNodeId is empty while the socket is down or restarting; a lone participant
   // is still a solo proposal then, so Edit stays. The backend decides in the end.
@@ -38,10 +51,22 @@
   // the backend as nothing, never as a copy of itself.
   let edited = false;
   let editedFor = '';
-  $: if ((proposal?.proposal_id ?? '') !== editedFor) {
-    editedFor = proposal?.proposal_id ?? '';
+  // Another proposal starts clean; a closed dialog (null) keeps what was written and how
+  // far it was read, for the same proposal opened again.
+  $: if (proposal && (proposal.proposal_id ?? '') !== editedFor) {
+    editedFor = proposal.proposal_id ?? '';
     edited = false;
     editMode = false;
+    voteComment = '';
+    readTo = 0;
+  }
+
+  let readTo = 0;
+  function keepPlace(body: HTMLElement) {
+    body.scrollTop = readTo;
+    const note = () => { readTo = body.scrollTop; };
+    body.addEventListener('scroll', note);
+    return { destroy: () => body.removeEventListener('scroll', note) };
   }
 
   // Initialize edited entries when entering edit mode
@@ -114,6 +139,10 @@
       summary: edited ? proposal?.summary : undefined
     });
     voteComment = '';
+  }
+
+  function withdraw() {
+    dispatch('withdraw', { proposal_id: proposal?.proposal_id });
   }
 
   function close() {
@@ -203,7 +232,7 @@
         </div>
       </div>
 
-      <div class="modal-body">
+      <div class="modal-body" use:keepPlace>
         <!-- Summary -->
         <div class="section">
           <h3>Summary</h3>
@@ -337,7 +366,7 @@
 
         <!-- Participants -->
         <div class="section participants">
-          <strong>Participants:</strong> {proposal.participants.join(', ')}
+          <strong>Participants:</strong> {proposal.participants.map(nameOf).join(', ')}
         </div>
 
         <!-- Extraction settings ([knowledge] keys, config-parity card order 7) -->
@@ -368,41 +397,83 @@
         </details>
 
         <!-- Comment -->
-        <div class="section">
-          <label for="comment">Your Comment (optional):</label>
-          <textarea
-            id="comment"
-            bind:value={voteComment}
-            placeholder="Add any notes or suggestions..."
-            rows="3"
-          ></textarea>
-        </div>
+        {#if !myVote}
+          <div class="section">
+            <label for="comment">Your Comment (optional):</label>
+            <textarea
+              id="comment"
+              bind:value={voteComment}
+              placeholder="Add any notes or suggestions..."
+              rows="3"
+            ></textarea>
+          </div>
+        {/if}
       </div>
 
       {#if voteError}
         <div class="vote-error" role="alert">{voteError}</div>
       {/if}
 
-      <div class="modal-footer">
-        <button class="btn btn-approve" on:click={(e) => handleVote('approve', e)}>
-          Approve
-        </button>
-        <!-- A solo proposal is fixed with Edit; Request Changes there ended in
-             revision_needed with nobody to revise. Mike's call, 2026-11-16. -->
-        {#if !canEdit}
-          <button class="btn btn-changes" on:click={(e) => handleVote('request_changes', e)}>
-            Request Changes
+      {#if !canEdit}
+        <div class="vote-standing" role="status">
+          <span>
+            {#if myVote}You voted: {VOTED_AS[myVote] ?? myVote}.{:else}No time limit: take the time to read. You can close this and open it again from the chat.{/if}
+            {#if awaited.length > 0}Waiting for: {awaited.map(shortName).join(', ')}.{/if}
+          </span>
+          {#if canWithdraw}
+            <button class="btn-withdraw" on:click={withdraw}>Withdraw the proposal</button>
+          {/if}
+        </div>
+      {/if}
+
+      {#if !myVote}
+        <div class="modal-footer">
+          <button class="btn btn-approve" on:click={(e) => handleVote('approve', e)}>
+            Approve
           </button>
-        {/if}
-        <button class="btn btn-reject" on:click={(e) => handleVote('reject', e)}>
-          Reject
-        </button>
-      </div>
+          <!-- A solo proposal is fixed with Edit; Request Changes there ended in
+               revision_needed with nobody to revise. Mike's call, 2026-11-16. -->
+          {#if !canEdit}
+            <button class="btn btn-changes" on:click={(e) => handleVote('request_changes', e)}>
+              Request Changes
+            </button>
+          {/if}
+          <button class="btn btn-reject" on:click={(e) => handleVote('reject', e)}>
+            Reject
+          </button>
+        </div>
+      {/if}
     </div>
   </div>
 {/if}
 
 <style>
+  .vote-standing {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem;
+    padding: 0.75rem 1.5rem;
+    border-top: 1px solid #e0e0e0;
+    font-size: 0.9rem;
+    color: #555;
+  }
+
+  .btn-withdraw {
+    flex-shrink: 0;
+    padding: 0.4rem 0.8rem;
+    border: 1px solid #bbb;
+    border-radius: 6px;
+    background: none;
+    color: #555;
+    font-size: 0.9rem;
+    cursor: pointer;
+  }
+
+  .btn-withdraw:hover {
+    background: #f0f0f0;
+  }
+
   .vote-error {
     margin: 0 1.5rem 0.75rem;
     padding: 0.6rem 0.8rem;

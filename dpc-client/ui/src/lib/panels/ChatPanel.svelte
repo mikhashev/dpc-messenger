@@ -14,7 +14,8 @@
   import AgentTaskBoard from '$lib/components/AgentTaskBoard.svelte';
   import { fitChatPanelHeight } from '$lib/utils/chatPanelHeight';
   import { sentAttachments, takeRecordId, upsertById } from '$lib/utils/telegramLiveMessage';
-  import { votingConversationId, knowledgeVoteStatus } from '$lib/services/knowledge';
+  import { knowledgeVoteStatus } from '$lib/services/knowledge';
+  import { openVotes, voteNoticeText, voteOfChat } from '$lib/services/openVotes';
   import {
     connectionStatus,
     nodeStatus,
@@ -200,13 +201,16 @@
     chatPanelHeight?: number;
     showAgentBoard?: boolean;
     currentInput?: string;
-    onOpenVote?: (() => void) | null;
+    onOpenVote?: ((proposalId: string) => void) | null;
     /** The page's Extract Knowledge handler, shared with SessionControls. */
     onEndSession: (conversationId: string) => void | Promise<void>;
     /** Whether the active chat is extracting (the page's extractingChats), and its Cancel. */
     isExtracting?: boolean;
     onCancelExtraction?: (conversationId: string) => void | Promise<void>;
   } = $props();
+
+  const selfNodeId = $derived($nodeStatus?.node_id || '');
+  const openVote = $derived(voteOfChat($openVotes, activeChatId, selfNodeId));
 
   // Where a recording can actually go. An AI or agent chat has no node to
   // send audio to, and a group of one with no agent routes to dictation
@@ -1963,6 +1967,21 @@
     onDismissToast={() => (showFileOfferToast = false)}
   />
 
+  {#if openVote}
+    <!-- Its own line above the input: the chat is deliberately not frozen during a vote -->
+    <div class="voting-notice" role="status">
+      <span>
+        {voteNoticeText(openVote, selfNodeId)}
+        {#if $knowledgeVoteStatus && $knowledgeVoteStatus.proposal_id === openVote.proposal.proposal_id && $knowledgeVoteStatus.status !== 'success'}
+          {$knowledgeVoteStatus.message}
+        {/if}
+      </span>
+      {#if onOpenVote}
+        <button type="button" onclick={() => onOpenVote?.(openVote.proposal.proposal_id)}>Open the vote</button>
+      {/if}
+    </div>
+  {/if}
+
   <div class="input-row">
     <!-- A provider waiting out a backoff. Not per-chat: the wait belongs to the
          provider, and whoever is watching is the one sitting at the input. -->
@@ -1985,21 +2004,6 @@
         onCancelExtraction={() => onCancelExtraction?.(activeChatId)}
         dismissible={tokenWarningLevel !== 'critical'}
       />
-    {/if}
-
-    {#if $votingConversationId && $votingConversationId === activeChatId}
-      <div class="voting-notice" role="status">
-        A knowledge commit is being voted on. Messages written now are not part
-        of it — they will go into the next one.
-        {#if $knowledgeVoteStatus && $knowledgeVoteStatus.conversation_id === activeChatId && $knowledgeVoteStatus.status !== 'success'}
-          <div class="vote-held">
-            <span>{$knowledgeVoteStatus.message}</span>
-            {#if onOpenVote}
-              <button type="button" onclick={onOpenVote}>Open the vote</button>
-            {/if}
-          </div>
-        {/if}
-      </div>
     {/if}
 
     <!-- The microphone, the file and Send sit inside the input's frame, which still resizes. -->
@@ -2087,15 +2091,8 @@
 <style>
   @import "./panels.css";
 
-  .vote-held {
-    margin-top: 0.4rem;
-    display: flex;
-    gap: 0.5rem;
-    align-items: baseline;
-    flex-wrap: wrap;
-  }
-
-  .vote-held button {
+  .voting-notice button {
+    flex-shrink: 0;
     background: none;
     border: 1px solid currentColor;
     border-radius: 4px;
@@ -2106,6 +2103,10 @@
   }
 
   .voting-notice {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem;
     margin: 0 0 0.5rem;
     padding: 0.5rem 0.75rem;
     border-radius: 6px;

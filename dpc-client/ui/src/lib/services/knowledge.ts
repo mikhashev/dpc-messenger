@@ -19,13 +19,9 @@ export const personalContext = writable<any>(null);
 export const contextUpdated = writable<ContextUpdatedEvent | null>(null);
 export const peerContextUpdated = writable<ContextUpdatedEvent | null>(null);
 
-// Knowledge commit voting — full proposal payload from knowledge_commit_proposed event
+// The knowledge proposal the vote dialog shows, or null; every open one is in openVotes.ts
 export const knowledgeCommitProposal = writable<KnowledgeCommitProposal | null>(null);
 export const knowledgeCommitResult = writable<KnowledgeCommitResultEvent | null>(null);
-// Conversation with a knowledge vote still open. Messages written now are
-// outside that commit's scope — the chat is deliberately not frozen, so the
-// only honest thing left is to say so where the person is typing.
-export const votingConversationId = writable<string | null>(null);
 
 // A vote the backend is holding: the proposal was read from messages this node
 // does not hold, and they have been requested from the peer.

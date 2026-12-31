@@ -904,9 +904,10 @@ export interface KnowledgeExtractionFallbackEvent {
 
 export interface KnowledgeCommitResultEvent {
     proposal_id: string;
-    status: 'approved' | 'rejected' | 'revision_needed';
+    status: 'approved' | 'rejected' | 'revision_needed' | 'timeout';
     vote_tally: VoteTally;       // Always present in result events
     topic?: string;
+    withdrawn?: boolean;         // Beside "timeout": the author ended the vote
 }
 
 // --- Provider Event Payloads ---

@@ -28,7 +28,6 @@
     onExtractionCancelled,
     onShowExtractionFallback,
     onShowCommitResult,
-    onCloseCommitDialog,
     onUpdateContextHash,
     onUpdatePeerContextHash,
   }: {
@@ -39,7 +38,6 @@
     onExtractionCancelled: (conversationId: string | null) => void;
     onShowExtractionFallback: (message: string, conversationId: string | null) => void;
     onShowCommitResult: (message: string, type: 'info' | 'error' | 'warning', result: any) => void;
-    onCloseCommitDialog: () => void;
     onUpdateContextHash: (hash: string) => void;
     onUpdatePeerContextHash: (nodeId: string, hash: string) => void;
   } = $props();
@@ -56,7 +54,7 @@
       (async () => {
         const notified = await showNotificationIfBackground({
           title: 'Vote Requested',
-          body: $knowledgeCommitProposal.proposal?.topic || 'Knowledge commit proposal'
+          body: $knowledgeCommitProposal.topic || 'Knowledge commit proposal'
         });
         console.log(`[Notifications] Knowledge proposal notification: ${notified ? 'system' : 'skip'}`);
       })();
@@ -141,7 +139,7 @@
   // Handle knowledge commit voting results
   $effect(() => {
     if ($knowledgeCommitResult) {
-      const { status, topic, vote_tally } = $knowledgeCommitResult;
+      const { status, topic, vote_tally, withdrawn } = $knowledgeCommitResult;
 
       let message: string;
       let type: 'info' | 'error' | 'warning';
@@ -154,6 +152,9 @@
       } else if (status === "revision_needed") {
         message = `📝 Changes requested for: ${topic} (${vote_tally.request_changes}/${vote_tally.total} requested changes) - Click for details`;
         type = "warning";
+      } else if (withdrawn) {
+        message = `↩️ Vote withdrawn by its author: ${topic} (${vote_tally.total} votes received) - Click for details`;
+        type = "warning";
       } else {
         // timeout
         message = `⏱️ Voting timeout for: ${topic} (${vote_tally.total} votes received) - Click for details`;
@@ -161,12 +162,11 @@
       }
 
       onShowCommitResult(message, type, $knowledgeCommitResult);
-      onCloseCommitDialog();
 
       (async () => {
         const notified = await showNotificationIfBackground({
           title: 'Vote Complete',
-          body: `${topic} - ${status}`
+          body: `${topic} - ${withdrawn ? 'withdrawn by its author' : status}`
         });
         console.log(`[Notifications] Knowledge commit result notification: ${notified ? 'system' : 'skip'}`);
       })();

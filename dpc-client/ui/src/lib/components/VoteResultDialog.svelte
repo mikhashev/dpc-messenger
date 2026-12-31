@@ -35,6 +35,7 @@
     };
     votes: VoteDetail[];
     commit_id?: string;
+    withdrawn?: boolean;
     timestamp: string;
   };
 
@@ -114,7 +115,7 @@
                class:rejected={result.status === 'rejected'}
                class:revision={result.status === 'revision_needed'}
                class:timeout={result.status === 'timeout'}>
-            {getStatusIcon(result.status)} {getStatusLabel(result.status)}
+            {#if result.withdrawn}↩️ Withdrawn by its author{:else}{getStatusIcon(result.status)} {getStatusLabel(result.status)}{/if}
           </div>
           <h3>{result.topic}</h3>
           <p class="summary">{result.summary}</p>

@@ -6,6 +6,7 @@
   import { chatTextSelection, providerSelection, providerToRemember } from '$lib/utils/rememberedProvider';
   import { DEFAULT_AI_CHAT_NAME, DEFAULT_CHAT_INSTRUCTION_SET } from '$lib/utils/aiChatStore';
   import { voteStatusAppliesTo } from '$lib/utils/voteStatusIdentity';
+  import { chatOfProposal, leaveVote, openVotes, setVotesOfChat, showVote } from '$lib/services/openVotes';
   import { writable, get } from "svelte/store";
   import { chatKindHeading, chatKindLabel, chatKindNote } from '$lib/utils/chatKind';
   import GroupAudienceSelect from '$lib/components/GroupAudienceSelect.svelte';
@@ -916,8 +917,7 @@
     // refusal went nowhere and the click looked accepted.
     if (!proposal_id) {
       commitVoteError = "";
-      showCommitDialog = false;
-      knowledgeCommitProposal.set(null);
+      closeCommitDialog();
       return;
     }
     let result: any;
@@ -942,9 +942,69 @@
       commitVoteError = result.message || "Vote could not be cast";
       return;
     }
-    commitVoteError = "";
-    showCommitDialog = false;
+    // The last vote closes the proposal at once, and the next one may be on screen already.
+    if ($knowledgeCommitProposal?.proposal_id === proposal_id) closeCommitDialog();
   }
+
+  async function handleWithdrawProposal(event: CustomEvent) {
+    const { proposal_id } = event.detail;
+    const ok = await confirmAsync(
+      'Withdraw this proposal? The vote ends for everyone and nothing is saved.',
+      { kind: 'warning', title: 'Withdraw the proposal' },
+    );
+    if (!ok) return;
+    let failure = "";
+    try {
+      const result: any = await sendCommand("withdraw_knowledge_proposal", { proposal_id });
+      if (result === false) failure = "Not connected to the backend — the proposal was not withdrawn";
+      else if (result?.status === "error") failure = result.message || "The proposal could not be withdrawn";
+    } catch (err: any) {
+      failure = err?.message || "The proposal could not be withdrawn";
+    }
+    if (failure && $knowledgeCommitProposal?.proposal_id === proposal_id) commitVoteError = failure;
+  }
+
+  // What the backend holds decides: this window may have been reloaded, or the backend
+  // restarted, since the votes were announced.
+  async function refreshOpenVotes(chatId: string) {
+    if (!chatId) return;
+    const asked = new Set(get(openVotes).map((v) => v.proposal.proposal_id));
+    try {
+      const result: any = await sendCommand("get_open_proposals", { group_id: chatId });
+      if (result?.status !== "success") return;
+      setVotesOfChat(chatId, $nodeStatus?.node_id || '', result.proposals ?? [], asked);
+    } catch (err) {
+      console.warn("Could not read the open votes of", chatId, err);
+    }
+  }
+
+  $effect(() => {
+    if ($connectionStatus !== 'connected') return;
+    const chat = activeChatId;
+    untrack(() => { void refreshOpenVotes(chat); });
+  });
+
+  // A backend that came back holds none of the votes it had, in any chat.
+  $effect(() => {
+    if ($connectionStatus !== 'connected') return;
+    untrack(() => {
+      const self = $nodeStatus?.node_id || '';
+      const chats = new Set(get(openVotes).map((v) => chatOfProposal(v.proposal, self)));
+      chats.delete(activeChatId);
+      for (const chat of chats) void refreshOpenVotes(chat);
+    });
+  });
+
+  // The dialog follows the proposal on screen, whoever put it there or took it away.
+  // Above the held vote's effect, which writes its text over the cleared one.
+  let voteOnScreen = "";
+  $effect(() => {
+    const id = $knowledgeCommitProposal?.proposal_id ?? "";
+    if (id === voteOnScreen) return;
+    voteOnScreen = id;
+    commitVoteError = "";
+    showCommitDialog = !!id;
+  });
 
   $effect(() => {
     const held = $knowledgeVoteStatus;
@@ -957,18 +1017,17 @@
     // the same store on conversation_id — this is the same rule, by proposal.
     if (!voteStatusAppliesTo(held, $knowledgeCommitProposal)) return;
     if (held.status === "success") {
-      commitVoteError = "";
-      showCommitDialog = false;
-      knowledgeCommitProposal.set(null);
+      // Said once: left in the store it would close the dialog opened to read it again.
+      knowledgeVoteStatus.set(null);
+      closeCommitDialog();
     } else {
       commitVoteError = held.message;
     }
   });
 
+  // The vote itself stays open: the chat's notice opens it again.
   function closeCommitDialog() {
-    commitVoteError = "";
-    showCommitDialog = false;
-    knowledgeCommitProposal.set(null);
+    leaveVote();
   }
 
   function handleSessionVote(event: CustomEvent) {
@@ -1453,7 +1512,7 @@
 
       <ChatPanel
         bind:this={chatPanelRef}
-        onOpenVote={() => { if ($knowledgeCommitProposal) { commitVoteError = ""; showCommitDialog = true; } }}
+        onOpenVote={showVote}
         {activeChatId}
         {chatHistories}
         {commandToChatMap}
@@ -1633,10 +1692,13 @@
 <KnowledgeCommitDialog
   bind:open={showCommitDialog}
   proposal={$knowledgeCommitProposal}
-  sourceChat={chatLabel($knowledgeCommitProposal?.conversation_id ?? '')}
+  sourceChat={$knowledgeCommitProposal ? chatLabel(chatOfProposal($knowledgeCommitProposal, $nodeStatus?.node_id || '')) : ''}
+  votes={$openVotes.find((v) => v.proposal.proposal_id === $knowledgeCommitProposal?.proposal_id)?.votes ?? {}}
+  nameOf={getPeerDisplayName}
   voteError={commitVoteError}
   selfNodeId={$nodeStatus?.node_id || ''}
   on:vote={handleCommitVote}
+  on:withdraw={handleWithdrawProposal}
   on:close={closeCommitDialog}
 />
 
@@ -1894,7 +1956,7 @@
 
 <!-- KnowledgeEventsPanel: commit/token/extraction/context hash events -->
 <KnowledgeEventsPanel
-  onOpenCommitDialog={(conversationId) => { commitVoteError = ""; showCommitDialog = true; stopExtracting(conversationId); }}
+  onOpenCommitDialog={(conversationId) => { stopExtracting(conversationId); }}
   onUpdateTokenUsage={(convId, usage) => {
     tokenUsageMap = new Map(tokenUsageMap);
     tokenUsageMap.set(convId, usage);
@@ -1910,10 +1972,10 @@
     // A proposal can be announced and then refused a few milliseconds later.
     // A dialog left standing over it takes votes on a proposal no vote was
     // opened for, and the backend answers every one of them "Proposal not found".
-    if ($knowledgeCommitProposal &&
-        (!conversationId || $knowledgeCommitProposal.conversation_id === conversationId)) {
-      closeCommitDialog();
-    }
+    // A press refused because the vote is still open comes here too, so the backend is
+    // asked which of the two it was.
+    const chat = conversationId || $knowledgeCommitProposal?.conversation_id;
+    if (chat) void refreshOpenVotes(chat);
   }}
   onExtractionCancelled={(conversationId) => stopExtracting(conversationId)}
   onShowExtractionFallback={(message, conversationId) => {
@@ -1930,11 +1992,6 @@
     // click the toast in time. See backlog: knowledge_extraction_ux.
     showVoteResultDialog = true;
     showCommitResultToast = true;
-  }}
-  onCloseCommitDialog={() => {
-    commitVoteError = "";
-    showCommitDialog = false;
-    knowledgeCommitProposal.set(null);
   }}
   onUpdateContextHash={(hash) => { currentContextHash = hash; }}
   onUpdatePeerContextHash={(nodeId, hash) => {

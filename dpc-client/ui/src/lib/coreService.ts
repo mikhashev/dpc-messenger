@@ -165,7 +165,8 @@ import { agentsList, agentCreated, agentUpdated, agentDeleted, agentProfiles, ag
 import { onCardLeaseUpdated } from './services/cardLease';
 import { addStopNote, clearStopNotes, isStopNote } from './utils/stopNotes';
 import { telegramEnabled, telegramConnected, telegramStatus, telegramError, telegramLinkedChats, telegramMessages, telegramMessageReceived, telegramVoiceReceived, telegramImageReceived, telegramFileReceived, agentTelegramLinked, agentTelegramUnlinked, agentHistoryUpdated } from './services/telegram';
-import { personalContext, contextUpdated, peerContextUpdated, knowledgeCommitProposal, knowledgeCommitResult, knowledgeVoteStatus, extractionFailure, extractionCancelled, extractionFallback, tokenWarning, integrityWarnings, votingConversationId, groupKnowledgeChanged } from './services/knowledge';
+import { personalContext, contextUpdated, peerContextUpdated, knowledgeCommitProposal, knowledgeCommitResult, knowledgeVoteStatus, extractionFailure, extractionCancelled, extractionFallback, tokenWarning, integrityWarnings, groupKnowledgeChanged } from './services/knowledge';
+import { noteProposal, noteResult, noteVote } from './services/openVotes';
 import { historyRestored, newSessionProposal, newSessionResult, conversationReset, conversationSettings, conversationSettingsChanged, conversationDeleted } from './services/session';
 import type { MusicComment } from './utils/musicComments';
 import type { PrepReport } from './utils/musicLyricsPrep';
@@ -201,7 +202,7 @@ export { groupChats, groupTextReceived, groupFileReceived, groupInviteReceived, 
 export { rejectedRecords, rejectedRecordsMeta, upsertRejectedRecord, replaceRejectedRecords, loadRejectedRecords };
 export { agentsList, agentCreated, agentUpdated, agentDeleted, agentProfiles, agentProgress, agentProgressClear, agentLiveTools, agentLiveAgentIds, agentStopNotes, agentTextChunk, agentChatMessage, userMessageConfirmed, sleepStateChanged, sleepProgress, sleepAgentStates, agentTurns };
 export { telegramEnabled, telegramConnected, telegramStatus, telegramError, telegramLinkedChats, telegramMessages, telegramMessageReceived, telegramVoiceReceived, telegramImageReceived, telegramFileReceived, agentTelegramLinked, agentTelegramUnlinked, agentHistoryUpdated };
-export { personalContext, contextUpdated, peerContextUpdated, knowledgeCommitProposal, knowledgeCommitResult, knowledgeVoteStatus, extractionFailure, extractionCancelled, extractionFallback, tokenWarning, integrityWarnings, votingConversationId, groupKnowledgeChanged };
+export { personalContext, contextUpdated, peerContextUpdated, knowledgeCommitProposal, knowledgeCommitResult, knowledgeVoteStatus, extractionFailure, extractionCancelled, extractionFallback, tokenWarning, integrityWarnings, groupKnowledgeChanged };
 export { historyRestored, newSessionProposal, newSessionResult, conversationReset, conversationSettings, conversationSettingsChanged, conversationDeleted };
 
 // A group event whose author node (or the node owning the agent that wrote it) is blocked.
@@ -493,8 +494,9 @@ export async function connectToCoreService() {
                 // Knowledge Architecture event handlers
                 else if (message.event === "knowledge_commit_proposed") {
                     console.log("Knowledge commit proposal received:", message.payload?.proposal_id, message.payload?.conversation_id);
-                    knowledgeCommitProposal.set(message.payload);
-                    votingConversationId.set(message.payload?.conversation_id ?? null);
+                    noteProposal(message.payload);
+                } else if (message.event === "knowledge_vote_received") {
+                    noteVote(message.payload);
                 } else if (message.event === "knowledge_commit_approved") {
                     console.log("Knowledge commit approved:", message.payload?.proposal_id, message.payload?.conversation_id);
                     // A group commit lives in the group's folder, not in personal.json (ADR-056):
@@ -525,8 +527,10 @@ export async function connectToCoreService() {
                 } else if (message.event === "knowledge_commit_result") {
                     console.log("Knowledge commit result received:", message.payload?.proposal_id, message.payload?.status);
                     knowledgeCommitResult.set(message.payload);
-                    votingConversationId.set(null);
-                    knowledgeVoteStatus.set(null);
+                    noteResult(message.payload?.proposal_id);
+                    if (get(knowledgeVoteStatus)?.proposal_id === message.payload?.proposal_id) {
+                        knowledgeVoteStatus.set(null);
+                    }
                 }
                 // New session proposal handlers (v0.11.3)
                 else if (message.event === "new_session_proposed") {
