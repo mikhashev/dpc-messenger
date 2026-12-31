@@ -512,7 +512,9 @@ async def test_a_second_dial_right_after_the_first_never_loses_both(tmp_path, mo
 
 @needs_two_loopbacks
 @pytest.mark.asyncio
-async def test_a_move_right_after_the_peers_dial_waits_until_it_will_not_be_refused(tmp_path, monkeypatch):
+async def test_a_move_right_after_the_peers_dial_waits_until_it_will_not_be_refused(
+        tmp_path, monkeypatch, caplog):
+    caplog.set_level("DEBUG", logger="dpc_client_core")
     way = _TwoWays(tmp_path, monkeypatch)
     await way.start(monkeypatch)
     slept, real_sleep = [], asyncio.sleep
@@ -526,7 +528,8 @@ async def test_a_move_right_after_the_peers_dial_waits_until_it_will_not_be_refu
         # Now, whatever the handshake took on a busy machine
         way.manager.peers[way.target].opened_at = time.monotonic()
         monkeypatch.setattr(p2p_module.asyncio, "sleep", sleep)
-        assert await way.manager.move_to_better_interface(way.target) is True
+        # Failed once on an idle machine for a reason nobody saw: the log says which
+        assert await way.manager.move_to_better_interface(way.target) is True, caplog.text
         monkeypatch.undo()
         assert any(p2p_module.CROSSED_DIALS_S - 1 < s <= p2p_module.CROSSED_DIALS_S + 0.5 for s in slept)
     finally:
