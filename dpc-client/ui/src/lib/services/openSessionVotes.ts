@@ -5,7 +5,7 @@
 import { derived, get, writable } from 'svelte/store';
 import type { NewSessionProposalEvent, NewSessionResultEvent } from '$lib/types';
 import { knowledgeCommitProposal } from './knowledge';
-import { voterName, voteResults } from './openVotes';
+import { sessionVoteOpen, voterName, voteResults } from './openVotes';
 
 export interface OpenSessionVote {
     proposal: NewSessionProposalEvent;
@@ -18,6 +18,8 @@ export interface OpenSessionVote {
 /** A row of `new_session` in the answer of `get_open_proposals`. */
 export type OpenSessionVoteRow = Pick<OpenSessionVote, 'proposal' | 'votes'>;
 
+const idOf = (vote: OpenSessionVoteRow) => vote.proposal.proposal_id;
+
 export const openSessionVotes = writable<OpenSessionVote[]>([]);
 const onScreenId = writable<string | null>(null);
 
@@ -26,8 +28,7 @@ export const sessionVoteOnScreen = derived(
     [openSessionVotes, onScreenId],
     ([votes, id]) => votes.find((v) => idOf(v) === id) ?? null,
 );
-
-const idOf = (vote: OpenSessionVoteRow) => vote.proposal.proposal_id;
+sessionVoteOnScreen.subscribe((vote) => sessionVoteOpen.set(vote !== null));
 
 /** The chat of a proposal on this node: a 1:1 proposal from a peer names it by our id. */
 export function chatOfSessionVote(proposal: NewSessionProposalEvent, selfNodeId: string): string {

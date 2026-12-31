@@ -3264,9 +3264,12 @@ class CoreService(MusicCommandsMixin, MusicQcCommandsMixin, CardLeaseCommandsMix
                     await self.knowledge_service.resend_open_proposals(peer_id)
                 except Exception as e:
                     logger.debug("Could not re-offer open proposals to %s: %s", peer_id[:20], e)
-        if self.session_manager:
+        if getattr(self, "session_manager", None):
             for peer_id in list(self.p2p_manager.peers):
-                await self.session_manager.offer_open_votes(peer_id)
+                try:
+                    await self.session_manager.offer_open_votes(peer_id)
+                except Exception as e:
+                    logger.debug("Could not re-offer New Session votes to %s: %s", peer_id[:20], e)
 
         # v0.20.0: Exchange deleted group IDs for offline deletion notification
         deleted_groups = self.group_manager.get_deleted_group_ids()

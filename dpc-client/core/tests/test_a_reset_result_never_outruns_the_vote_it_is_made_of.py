@@ -255,7 +255,7 @@ async def test_finalising_leaves_the_decision_behind_for_the_confirmation_to_fin
         p2p_manager=SimpleNamespace(node_id=ME, peers={}),
         group_manager=SimpleNamespace(get_group=lambda gid: None, set_session_marker=lambda *a, **k: None),
         _get_or_create_conversation_monitor=lambda cid: SimpleNamespace(
-            reset_conversation=lambda preserve=True, max_sessions=0: None
+            message_history=[], reset_conversation=lambda **_k: None
         ),
         firewall=SimpleNamespace(get_history_settings=lambda cid: (True, 0)),
         _group_agent_context={},
@@ -314,7 +314,7 @@ def _finalising_manager(is_initiator):
             set_session_marker=lambda *a, **k: None,
         ),
         _get_or_create_conversation_monitor=lambda cid: SimpleNamespace(
-            reset_conversation=lambda preserve=True, max_sessions=0: None
+            message_history=[], reset_conversation=lambda **_k: None
         ),
         firewall=SimpleNamespace(get_history_settings=lambda cid: (True, 0)),
         _group_agent_context={},

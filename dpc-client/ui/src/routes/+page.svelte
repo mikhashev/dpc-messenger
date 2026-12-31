@@ -384,7 +384,7 @@
   let showNewSessionConfirm = $state(false);
   let pendingNewSessionChatId = $state<string | null>(null);
   // Shown one after another: a second must not take the first off the screen unread.
-  let sessionsNotApproved = $state<string[]>([]);
+  let sessionsNotApproved = $state.raw<{ text: string }[]>([]);
 
   // Connection state (Phase 2: UX improvements)
   let isConnecting = $state(false);
@@ -1917,10 +1917,10 @@
 {/if}
 
 <!-- Stays until it is closed: whoever asked may be away when the vote ends. -->
-{#key sessionsNotApproved}
+{#key sessionsNotApproved[0]}
   {#if sessionsNotApproved.length}
     <Toast
-      message={sessionsNotApproved[0]}
+      message={sessionsNotApproved[0].text}
       type="warning"
       duration={0}
       dismissible={true}
@@ -2063,7 +2063,7 @@
 <SessionEventsPanel
   {chatHistories}
   {getPeerDisplayName}
-  onNotApproved={(message, conversationId) => { sessionsNotApproved = [...sessionsNotApproved, `${chatLabel(conversationId)}: ${message}`]; }}
+  onNotApproved={(message, conversationId) => { sessionsNotApproved = [...sessionsNotApproved, { text: `${chatLabel(conversationId)}: ${message}` }]; }}
   onConversationReset={(_convId, clear) => {
     // Auto-clear without confirm dialog.
     // User already confirmed via New Session dialog (Dialog 2).

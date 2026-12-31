@@ -26,6 +26,7 @@ from dpc_client_core.conversation_monitor import (
 from dpc_client_core.knowledge_service import KnowledgeService
 from dpc_client_core.managers.group_manager import GroupManager
 from dpc_client_core.message_handlers.chat_history_handlers import HistoryRequestRegistry
+from dpc_client_core.session_manager import clear_for_new_session
 from dpc_client_core.message_handlers.group_handler import (
     GroupHistoryRequestHandler,
     GroupHistoryResponseHandler,
@@ -301,6 +302,38 @@ async def test_a_boundary_from_the_future_is_ignored(pair, caplog):
     reply = net.commands("GROUP_HISTORY_STATUS")[0]["payload"]
     assert reply["digest_since"] is None
     assert reply["history_digest"] == digest_for(OLD, B_ID)
+
+
+@pytest.mark.parametrize("settings,archived", [((True, 0), ["r1", "r2"]), ((False, 0), []), ((True, 1), ["r1", "r2"])])
+def test_an_approval_learned_late_clears_by_the_nodes_archive_settings_and_keeps_what_followed(pair, settings, archived):
+    net, a, b, gid = pair
+    monitor = _seed(net, a, gid, [_rec("r0", A_ID, 1)])
+    monitor.reset_conversation()
+    # As if that session had ended long ago: its boundary and its archive are the older ones.
+    monitor._save_conversation_settings({})
+    (earlier,) = _archive_files(net, a, gid)
+    earlier.rename(earlier.with_name("2026-01-01T00-00-00_reset_session.json"))
+    _seed(net, a, gid, OLD)
+    monitor.current_token_count, monitor.knowledge_score = 900, 0.7
+    a.service._group_agent_context = {gid: "old"}
+    a.service.firewall = SimpleNamespace(get_history_settings=lambda _c: settings)
+
+    assert clear_for_new_session(a.service, gid, _t(3)) is True
+    assert _live_ids(net, a, gid) == ["r3"] and monitor.live_history_boundary == _t(3)
+    assert [i for i in _archived_ids(net, a, gid) if i != "r0"] == archived
+    assert len(_archive_files(net, a, gid)) == (1 if settings != (True, 0) else 2)
+    assert (monitor.current_token_count, monitor.knowledge_score) == (0, 0.0)
+    assert a.service._group_agent_context == {}
+
+
+@pytest.mark.asyncio
+async def test_a_message_of_the_new_session_that_comes_after_the_approval_stays_live(pair):
+    net, a, b, gid = pair
+    _seed(net, a, gid, OLD[:2])
+    a.service._group_agent_context, a.service.firewall = {}, None
+    assert clear_for_new_session(a.service, gid, _t(3)) is False
+    net.monitor(a, gid).merge_history([_rec("r2b", B_ID, 2), _rec("r4", B_ID, 4)])
+    assert _live_ids(net, a, gid) == ["r4"]
 
 
 def test_the_boundary_only_moves_forward_and_sync_never_touches_it(pair):

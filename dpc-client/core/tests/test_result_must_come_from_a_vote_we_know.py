@@ -51,9 +51,7 @@ def _service(session=None, finalized=None):
 
     def _monitor_for(conversation_id):
         return SimpleNamespace(
-            reset_conversation=lambda preserve=True, max_sessions=0: cleared.append(
-                conversation_id
-            )
+            message_history=[], reset_conversation=lambda **_k: cleared.append(conversation_id)
         )
 
     async def _broadcast(event, payload):
@@ -68,6 +66,7 @@ def _service(session=None, finalized=None):
         finalized_proposals=dict(finalized or {}),
         ui_result=lambda proposal, payload: payload,
         close=lambda pid, payload: active.pop(pid, None),
+        local_chat=lambda proposal: proposal.conversation_id,
     )
     manager.confirms_our_own_decision = (
         lambda pid, cid, sender: NewSessionProposalManager.confirms_our_own_decision(

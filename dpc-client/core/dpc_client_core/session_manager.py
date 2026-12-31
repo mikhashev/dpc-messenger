@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
 from .conversation_monitor import parse_moment
+from .managers.group_manager import _marker_refusal
 
 logger = logging.getLogger(__name__)
 
@@ -69,8 +70,6 @@ class VotingSession:
 
 
 _FINALIZED_KEPT = 64
-# A node that learns of an approval later than this keeps what the new session already holds.
-_LATE_SECONDS = 60
 
 
 def session_start(proposal: NewSessionProposal) -> str:
@@ -86,18 +85,33 @@ def session_start(proposal: NewSessionProposal) -> str:
     return min(now, max(moments)).isoformat()
 
 
-def clear_for_new_session(service: Any, chat_id: str, started_at: Any) -> None:
-    """Archive and clear the session that ended, by this node's own archive settings."""
+def clear_for_new_session(service: Any, chat_id: str, started_at: Any) -> bool:
+    """Archive and clear the session that ended, by this node's own archive settings.
+
+    True when messages of the new session were already here and stay: a group's node may
+    learn of the approval after the others began to write.
+    """
     monitor = service._get_or_create_conversation_monitor(chat_id)
-    started = parse_moment(started_at)
-    late = (datetime.now(timezone.utc) - started).total_seconds() > _LATE_SECONDS if started else False
-    if late and str(chat_id).startswith("group-"):
-        monitor.clear_before(started_at)
-    else:
-        firewall = getattr(service, "firewall", None)
-        preserve, max_sessions = firewall.get_history_settings(chat_id) if firewall else (True, 0)
-        monitor.reset_conversation(preserve=preserve, max_sessions=max_sessions)
+    firewall = getattr(service, "firewall", None)
+    preserve, max_sessions = firewall.get_history_settings(chat_id) if firewall else (True, 0)
     service._group_agent_context.pop(chat_id, None)
+    now = datetime.now(timezone.utc)
+    started = min(parse_moment(started_at) or now, now)
+    if str(chat_id).startswith("group-"):
+        moments = (parse_moment(m.get("timestamp")) for m in monitor.message_history)
+        if any(moment and moment >= started for moment in moments):
+            monitor.clear_before(started.isoformat(), preserve=preserve, max_sessions=max_sessions)
+            return True
+        monitor.reset_conversation(preserve=preserve, max_sessions=max_sessions,
+                                   boundary=started.isoformat())
+    else:
+        monitor.reset_conversation(preserve=preserve, max_sessions=max_sessions)
+    return False
+
+
+async def tell_window_of_kept_messages(service: Any, chat_id: str) -> None:
+    """The window empties the chat on an approval; this makes it read what stayed."""
+    await service.local_api.broadcast_event("group_history_synced", {"group_id": chat_id})
 
 
 class NewSessionProposalManager:
@@ -433,9 +447,10 @@ class NewSessionProposalManager:
                                   local_conversation_id, e)
 
         # If approved: clear local history
+        kept = False
         if is_approved:
             self.logger.info("Proposal approved, clearing local conversation history for %s", local_conversation_id[:20] if local_conversation_id else "unknown")
-            clear_for_new_session(self.core_service, local_conversation_id, started_at)
+            kept = clear_for_new_session(self.core_service, local_conversation_id, started_at)
 
         # Broadcast result to all participants (use original conversation_id so initiator can look it up)
         if self.on_result_broadcast:
@@ -446,6 +461,8 @@ class NewSessionProposalManager:
             "new_session_result",
             self.ui_result(proposal, result_payload)
         )
+        if kept:
+            await tell_window_of_kept_messages(self.core_service, local_conversation_id)
 
         # GROUP-SLEEP-1: auto-trigger sleep for all agents after group New Session.
         # Not on the node that asked for the reset (Mike's call, 2026-09-07): the
@@ -557,13 +574,40 @@ class NewSessionProposalManager:
                     self.logger.error("Error sending proposal to %s: %s", node_id[:20], e)
                     self._offered.pop((node_id, proposal.proposal_id), None)
 
-    async def handle_proposal_message(self, sender_node_id: str, payload: Dict[str, Any]) -> None:
+    def _why_refused(self, sender_node_id: str, payload: Dict[str, Any]) -> Optional[str]:
+        """Why a peer's proposal opens no vote here, or None: the rule a knowledge proposal meets.
+
+        It must name a chat this node shares with the sender, with that chat's roster as this
+        node knows it, or the vote would wait for an answer that cannot come.
+        """
+        me = self.core_service.p2p_manager.node_id
+        chat, author = str(payload.get("conversation_id") or ""), payload.get("initiator_node_id")
+        if chat.startswith("dpc-node-"):
+            # The author names a 1:1 chat by the other node.
+            shared = (author, chat) in ((sender_node_id, me), (me, sender_node_id))
+            roster = {me, sender_node_id} if shared else set()
+        else:
+            group = self.core_service.group_manager.get_group(chat)
+            roster = set(group.members) if group else set()
+        if me not in roster or sender_node_id not in roster:
+            return "not a chat this node shares with the sender"
+        if author not in roster:
+            return "its author is not in this chat"
+        if set(payload.get("participants") or ()) != roster:
+            return "its participants are not this chat's members here"
+        bad_time = _marker_refusal(payload.get("timestamp"))
+        return f"its time cannot be used: {bad_time}" if bad_time else None
+
+    async def handle_proposal_message(self, sender_node_id: str, payload: Dict[str, Any]) -> bool:
         """
         Handle incoming PROPOSE_NEW_SESSION message from peer.
 
         Args:
             sender_node_id: Node ID of the sender
             payload: Proposal payload
+
+        Returns:
+            False when the proposal was refused, so it is not to be relayed either.
         """
         proposal_id = payload.get("proposal_id")
         conversation_id = payload.get("conversation_id")
@@ -578,10 +622,16 @@ class NewSessionProposalManager:
                 "Ignoring duplicate proposal %s from %s: %d vote(s) already recorded",
                 proposal_id[:8], sender_node_id[:20], len(existing.proposal.votes)
             )
-            return
+            return True
         if proposal_id in self.finalized_proposals:
             await self._tell_how_it_ended(sender_node_id, proposal_id)
-            return
+            return True
+
+        refusal = self._why_refused(sender_node_id, payload)
+        if refusal:
+            self.logger.warning("Refusing PROPOSE_NEW_SESSION from %s for %s: %s",
+                                sender_node_id[:20], str(conversation_id)[:20], refusal)
+            return False
 
         self.logger.info(
             "Received new session proposal %s from %s for conversation %s",
@@ -596,10 +646,10 @@ class NewSessionProposalManager:
         for old_id, old in list(self.active_sessions.items()):
             if (old.proposal.conversation_id, old.proposal.initiator_node_id) != (conversation_id, initiator):
                 continue
-            if str(old.proposal.timestamp) > str(payload.get("timestamp")):
+            if parse_moment(old.proposal.timestamp) > parse_moment(payload["timestamp"]):
                 self.logger.info("Ignoring proposal %s: %s of the same author is later",
                                  proposal_id[:8], old_id[:8])
-                return
+                return True
             self.logger.info("Proposal %s replaces %s of the same author", proposal_id[:8], old_id[:8])
             self._close_unanswered(old_id)
 
@@ -619,9 +669,20 @@ class NewSessionProposalManager:
 
         self.active_sessions[proposal_id] = VotingSession(proposal=proposal, is_initiator=is_initiator)
 
+        # The handler relays it to the members connected now, so none needs it again. The author
+        # does when another node brought it: it may have ended the vote, and this node forgotten.
+        links = self.core_service.p2p_manager.peers
+        ask_author = initiator in links and initiator != sender_node_id
+        for node_id in proposal.participants & set(links):
+            if node_id != initiator or not ask_author:
+                self._offered[node_id, proposal_id] = links[node_id]
+
         # Notify UI via callback
         if self.on_proposal_received:
             await self.on_proposal_received(payload)
+        if ask_author:
+            await self.offer_open_votes(initiator)
+        return True
 
     async def handle_vote_message(
         self,

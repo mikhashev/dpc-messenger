@@ -242,7 +242,8 @@ async def test_a_receiving_node_applies_its_own_archive_settings():
     )
     service = SimpleNamespace(
         _get_or_create_conversation_monitor=lambda cid: SimpleNamespace(
-            reset_conversation=lambda preserve=True, max_sessions=0: applied.append(
+            message_history=[],
+            reset_conversation=lambda preserve, max_sessions, boundary: applied.append(
                 (preserve, max_sessions)
             )
         ),
@@ -251,6 +252,7 @@ async def test_a_receiving_node_applies_its_own_archive_settings():
         session_manager=SimpleNamespace(
             get_session=lambda pid: session, active_sessions={},
             ui_result=lambda proposal, payload: payload, close=lambda pid, payload: None,
+            local_chat=lambda proposal: proposal.conversation_id,
         ),
         local_api=SimpleNamespace(broadcast_event=_noop),
         _processed_message_ids=set(),
@@ -285,7 +287,7 @@ def _manager(cleared):
 
     def _monitor_for(conversation_id):
         return SimpleNamespace(
-            reset_conversation=lambda preserve=True, max_sessions=0: cleared.append(conversation_id)
+            message_history=[], reset_conversation=lambda **_k: cleared.append(conversation_id)
         )
 
     core = SimpleNamespace(

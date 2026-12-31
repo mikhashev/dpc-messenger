@@ -2,6 +2,7 @@
   import { createEventDispatcher } from 'svelte';
   import { logAction } from '$lib/utils/actionLog';
   import { notAnswered, type OpenSessionVote } from '$lib/services/openSessionVotes';
+  import { resultOnScreen } from '$lib/services/openVotes';
 
   // Props
   let { vote = null, chat = '', selfNodeId = '', nameOf = (id: string) => id, error = '' }: {
@@ -37,7 +38,7 @@
   }
 </script>
 
-<svelte:window onkeydown={(e) => { if (proposal && e.key === 'Escape') close(); }} />
+<svelte:window onkeydown={(e) => { if (proposal && !$resultOnScreen && e.key === 'Escape') close(); }} />
 
 {#if vote && proposal}
   <div class="modal-overlay" role="presentation">
@@ -69,7 +70,9 @@
           {#if myVote !== undefined && !isAuthor}
             <p>You {myVote ? 'approved' : 'rejected'} this request.</p>
           {/if}
-          <p>Still to answer: {waitingFor.map((id) => (id === selfNodeId ? 'you' : nameOf(id))).join(', ')}</p>
+          {#if waitingFor.length}
+            <p>Still to answer: {waitingFor.map((id) => (id === selfNodeId ? 'you' : nameOf(id))).join(', ')}</p>
+          {/if}
           <p>There is no time limit: you can close this and open it again from the chat. {isAuthor
             ? 'The vote ends when everyone has answered or you withdraw it.'
             : 'The vote ends when everyone has answered or its author withdraws it.'}</p>

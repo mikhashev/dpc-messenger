@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import { get } from 'svelte/store';
 import type { KnowledgeCommitProposal, KnowledgeCommitResultEvent, NewSessionProposalEvent, NewSessionResultEvent } from '$lib/types';
 import { knowledgeCommitProposal } from './knowledge';
-import { voteResults } from './openVotes';
+import { leaveVote, noteProposal, noteResult, openVotes, resultOnScreen, showResult, voterName, voteResults } from './openVotes';
 import {
     leaveSessionVote, noteSessionProposal, noteSessionResult, noteSessionVote, notAnswered, openSessionVotes,
     sessionResultText, sessionVoteNotice, sessionVoteOfChat, sessionVoteOnScreen, setSessionVotesOfChat, showSessionVote,
@@ -25,7 +25,7 @@ const held = () => get(openSessionVotes).map((v) => v.proposal.proposal_id);
 const names = (id: string) => ({ [BOB]: `Bob | ${BOB}`, [EVA]: 'Eva' })[id] ?? id;
 
 beforeEach(() => {
-    openSessionVotes.set([]); leaveSessionVote(); voteResults.set([]); knowledgeCommitProposal.set(null);
+    openVotes.set([]); openSessionVotes.set([]); leaveSessionVote(); voteResults.set([]); knowledgeCommitProposal.set(null);
 });
 
 describe('a New Session vote outlives its dialog', () => {
@@ -67,6 +67,36 @@ describe('a New Session vote outlives its dialog', () => {
         expect(onScreen()).toBeNull();
         voteResults.set([]);
         expect(onScreen()).toBe('s1');
+    });
+});
+
+describe('a knowledge vote does not open over a New Session vote being read', () => {
+    const knowledge = (id: string) => ({ proposal_id: id, conversation_id: 'group-2', proposed_by: BOB }) as unknown as KnowledgeCommitProposal;
+    const ended = (id: string) => ({ proposal_id: id, status: 'approved' }) as unknown as KnowledgeCommitResultEvent;
+    const knowledgeOnScreen = () => get(knowledgeCommitProposal)?.proposal_id ?? null;
+
+    it('it follows once the dialog is closed, and the next New Session vote waits for it in turn', () => {
+        arrive('s1');
+        noteProposal(knowledge('k1'));
+        arrive('s2', 'group-3');
+        expect([onScreen(), knowledgeOnScreen()]).toEqual(['s1', null]);
+        leaveSessionVote();
+        expect([onScreen(), knowledgeOnScreen()]).toEqual([null, 'k1']);
+        leaveVote();
+        expect([onScreen(), knowledgeOnScreen()]).toEqual(['s2', null]);
+    });
+
+    it('a result waits too, also when the New Session vote ends by itself, unless the person asked for it', () => {
+        arrive('s1');
+        noteResult(ended('k1'));
+        expect(get(resultOnScreen)).toBeNull();
+        noteSessionResult(result('s1'), ME);
+        expect(get(resultOnScreen)?.proposal_id).toBe('k1');
+        voteResults.set([]);
+        arrive('s2');
+        showResult(ended('k2'));
+        expect(get(resultOnScreen)?.proposal_id).toBe('k2');
+        expect(dialog).toContain("!$resultOnScreen && e.key === 'Escape'");
     });
 });
 
@@ -121,6 +151,11 @@ describe('what the person is told', () => {
         expect(sessionVoteNotice(vote(), ME)).toContain('still to answer: 1');
     });
 
+    it('cuts a long node id and leaves a short one as it is', () => {
+        expect(voterName('dpc-node-0123456789ab', '', (id) => id)).toBe('dpc-node-0123456789a…');
+        expect(voterName('dpc-node-0123456789a', '', (id) => id)).toBe('dpc-node-0123456789a');
+    });
+
     it('a refusal names who was against', () => {
         const text = sessionResultText(result('s1', {
             participants: [ME, BOB, EVA], votes: { [ME]: true, [BOB]: false, [EVA]: true },
@@ -165,7 +200,7 @@ describe('the window is wired to it', () => {
 
     it('a vote that was not approved is said until the person closes it', () => {
         expect(eventsPanel).toContain('onNotApproved(message, ended.conversation_id)');
-        const toast = page.slice(page.indexOf('message={sessionsNotApproved[0]}'));
+        const toast = page.slice(page.indexOf('message={sessionsNotApproved[0].text}'));
         expect(toast.slice(0, 120)).toContain('duration={0}');
     });
 });

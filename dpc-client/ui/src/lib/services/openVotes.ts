@@ -30,13 +30,16 @@ export const openVotes = writable<OpenVote[]>([]);
 /** Results the person has not closed yet, the first one next: no vote opens over it by itself. */
 export const voteResults = writable<KnowledgeCommitResultEvent[]>([]);
 
+/** A New Session vote is on screen (openSessionVotes.ts sets it): nothing opens over it by itself. */
+export const sessionVoteOpen = writable(false);
+
 /** The person asked for the result, so it may stand over the vote being read. */
 const resultAsked = writable(false);
 
 /** What the result dialog shows: a result that came while a vote is read waits for its end. */
 export const resultOnScreen = derived(
-    [voteResults, knowledgeCommitProposal, resultAsked],
-    ([results, reading, asked]) => (reading && !asked ? null : results[0] ?? null),
+    [voteResults, knowledgeCommitProposal, sessionVoteOpen, resultAsked],
+    ([results, reading, session, asked]) => ((reading || session) && !asked ? null : results[0] ?? null),
 );
 
 const idOf = (vote: OpenVote) => vote.proposal.proposal_id;
@@ -71,7 +74,8 @@ export function lacksExplanation(vote: string, comment: string | null | undefine
 export function voterName(nodeId: string, selfNodeId: string, nameOf: (id: string) => string): string {
     if (selfNodeId && nodeId === selfNodeId) return 'You';
     const name = nameOf(nodeId).split(' | ')[0].trim();
-    return name && name !== nodeId ? name.slice(0, 40) : `${nodeId.slice(0, 20)}…`;
+    if (name && name !== nodeId) return name.slice(0, 40);
+    return nodeId.length > 20 ? `${nodeId.slice(0, 20)}…` : nodeId;
 }
 
 /** Put a vote on screen: the dialog opens on `knowledgeCommitProposal`. */
@@ -102,10 +106,11 @@ export function showResult(result: KnowledgeCommitResultEvent): void {
 }
 
 function showNextVote(): void {
-    if (get(voteResults).length || get(knowledgeCommitProposal)) return;
+    if (get(voteResults).length || get(knowledgeCommitProposal) || get(sessionVoteOpen)) return;
     const next = get(openVotes).find((v) => !v.shown);
     if (next) showVote(idOf(next));
 }
+sessionVoteOpen.subscribe((open) => { if (!open) showNextVote(); });
 
 /** A proposal arrived, or a revision of one: its votes start from nothing. */
 export function noteProposal(proposal: KnowledgeCommitProposal): void {
@@ -118,7 +123,7 @@ export function noteProposal(proposal: KnowledgeCommitProposal): void {
     ]);
     const onScreen = get(knowledgeCommitProposal);
     // Another vote being read is not replaced under the reader's hands.
-    if (!onScreen && get(voteResults).length) return;
+    if (!onScreen && (get(voteResults).length || get(sessionVoteOpen))) return;
     if (!onScreen || !get(openVotes).some((v) => idOf(v) === onScreen.proposal_id)
         || onScreen.proposal_id === proposal.proposal_id) {
         showVote(proposal.proposal_id);

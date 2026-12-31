@@ -2,7 +2,7 @@
 
 from typing import Dict, Any, Optional
 from . import MessageHandler
-from ..session_manager import clear_for_new_session
+from ..session_manager import clear_for_new_session, tell_window_of_kept_messages
 
 
 class ProposeNewSessionHandler(MessageHandler):
@@ -32,7 +32,8 @@ class ProposeNewSessionHandler(MessageHandler):
         )
 
         # Forward to session manager
-        await self.service.session_manager.handle_proposal_message(sender_node_id, payload)
+        if await self.service.session_manager.handle_proposal_message(sender_node_id, payload) is False:
+            return None
 
         # Relay to group members that can't reach the proposer directly (star topology)
         conversation_id = payload.get("conversation_id", "")
@@ -215,16 +216,21 @@ class NewSessionResultHandler(MessageHandler):
             # is not one we should repeat to anyone else.
             return None
 
-        # If approved and clear_history flag set: clear local conversation
+        # If approved and clear_history flag set: clear local conversation. The payload names a
+        # 1:1 chat as its author does, by this node's own id.
+        local_chat = self.service.session_manager.local_chat(session.proposal)
+        kept = False
         if result == "approved" and clear_history:
-            self.logger.info("Clearing local conversation history for %s", conversation_id[:20])
-            clear_for_new_session(self.service, conversation_id, payload.get("timestamp"))
+            self.logger.info("Clearing local conversation history for %s", local_chat[:20])
+            kept = clear_for_new_session(self.service, local_chat, payload.get("timestamp"))
 
         # Broadcast event to UI (add sender_node_id for frontend conversation lookup)
         ui_payload = {**self.service.session_manager.ui_result(session.proposal, payload),
                       "sender_node_id": sender_node_id}
         self.service.session_manager.close(proposal_id, payload)
         await self.service.local_api.broadcast_event("new_session_result", ui_payload)
+        if kept:
+            await tell_window_of_kept_messages(self.service, local_chat)
 
         await self._relay_result_once(payload, sender_node_id, conversation_id, proposal_id)
 

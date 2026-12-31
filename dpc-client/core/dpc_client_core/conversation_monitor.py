@@ -2935,7 +2935,7 @@ PARTICIPANTS' CULTURAL CONTEXTS:
                     changed += 1
         return changed
 
-    def clear_before(self, boundary: str) -> int:
+    def clear_before(self, boundary: str, preserve: bool = True, max_sessions: int = 0) -> int:
         """Archive messages older than a session boundary, keep the rest live.
 
         A reset agreed while this node was away arrives as a fact rather than a
@@ -2947,6 +2947,8 @@ PARTICIPANTS' CULTURAL CONTEXTS:
         Returns how many left the live history, so the caller can stay quiet
         when the answer is none. They are archived first; a failed archive
         cancels the trim, so a wrong marker hides messages but cannot destroy them.
+        `preserve` and `max_sessions` are this node's archive settings, as in
+        `reset_conversation`; the caller that applies a synced marker archives always.
         """
         if not boundary:
             return 0
@@ -2961,7 +2963,9 @@ PARTICIPANTS' CULTURAL CONTEXTS:
             return 0
 
         try:
-            archive_path = self._archive_messages(cut, reason="marker")
+            archive_path = self._archive_messages(cut, reason="marker") if preserve else None
+            if archive_path:
+                self._prune_archives(self._get_history_path().parent / "archive", max_sessions)
         except Exception as e:  # noqa: BLE001 — any failure keeps the history
             logger.error(
                 "Monitor %s: could not archive the %d message(s) predating %s (%s) — nothing dropped",
@@ -2979,12 +2983,17 @@ PARTICIPANTS' CULTURAL CONTEXTS:
             m for m in self.message_buffer if m.message_id in kept_ids
         ]
         self.rebuild_message_ids()
+        # What the counters measured is gone with the old session.
+        self.current_token_count = 0
+        self._tokens_after_last_response = 0
+        self._tokens_after_last_response_at = None
+        self.knowledge_score = 0.0
         self._history_dirty = True
         self.save_history()
         logger.info(
             "Monitor %s: moved %d message(s) predating %s (%s .. %s) to the archive at %s",
             self.conversation_id, dropped, boundary,
-            cut[0].get("timestamp"), cut[-1].get("timestamp"), archive_path or "nowhere: history not persisted",
+            cut[0].get("timestamp"), cut[-1].get("timestamp"), archive_path or "nowhere: not kept by this node's settings",
         )
         return dropped
 
@@ -3318,24 +3327,29 @@ PARTICIPANTS' CULTURAL CONTEXTS:
             # Generate incremental session digest (derived data — can be rebuilt from archives)
             self._generate_session_digest(data, archive_path)
 
-            # Prune oldest archives beyond max_sessions (rglob for YYYY/MM layout).
-            # ARCH-19: max_sessions == 0 means unlimited retention — skip prune.
-            archives = sorted(archive_base.rglob("*_session.json"))
-            if max_sessions > 0 and len(archives) > max_sessions:
-                for old in archives[: len(archives) - max_sessions]:
-                    old.unlink()
-                    logger.debug(f"Pruned old archive: {old.name}")
-                    # Clean up empty YYYY/MM dirs after pruning
-                    try:
-                        old.parent.rmdir()  # only removes if empty
-                    except OSError:
-                        pass
+            self._prune_archives(archive_base, max_sessions)
 
             return len(list(archive_base.rglob("*_session.json")))
 
         except Exception as e:
             logger.warning(f"Failed to archive session for {self.conversation_id}: {e}")
             return 0
+
+    @staticmethod
+    def _prune_archives(archive_base: Path, max_sessions: int) -> None:
+        """Prune oldest archives beyond max_sessions (rglob for YYYY/MM layout).
+
+        ARCH-19: max_sessions == 0 means unlimited retention — skip prune."""
+        archives = sorted(archive_base.rglob("*_session.json"))
+        if max_sessions > 0 and len(archives) > max_sessions:
+            for old in archives[: len(archives) - max_sessions]:
+                old.unlink()
+                logger.debug(f"Pruned old archive: {old.name}")
+                # Clean up empty YYYY/MM dirs after pruning
+                try:
+                    old.parent.rmdir()  # only removes if empty
+                except OSError:
+                    pass
 
     def _group_at_archive(self, conversation_dir: Path) -> Optional[Dict[str, Any]]:
         """`group_id`, `members` and `version` of this group as its metadata says now.
@@ -3456,12 +3470,15 @@ PARTICIPANTS' CULTURAL CONTEXTS:
             # Digest failure must not block archival
             logger.warning(f"Failed to generate session digest: {e}")
 
-    def reset_conversation(self, preserve: bool = True, max_sessions: int = 0) -> int:
+    def reset_conversation(self, preserve: bool = True, max_sessions: int = 0,
+                           boundary: Optional[str] = None) -> int:
         """Reset conversation history and context tracking (for "New Chat" button).
 
         Args:
             preserve: If True, archive the current session before clearing.
             max_sessions: Max archives to keep. 0 (default) = unlimited.
+            boundary: When the new session began; now, when None. An earlier moment lets
+                in what others already wrote in it and this node has not received.
 
         Returns:
             Archive count after reset (0 if preserve=False or nothing was archived).
@@ -3469,7 +3486,7 @@ PARTICIPANTS' CULTURAL CONTEXTS:
         # Archive before wiping
         archive_count = self._archive_current_session(reason="reset", max_sessions=max_sessions) if preserve else 0
         # Without it the next reconnect merges the dropped records straight back.
-        self._advance_live_history_boundary(datetime.now(timezone.utc).isoformat())
+        self._advance_live_history_boundary(boundary or datetime.now(timezone.utc).isoformat())
 
         self.message_history = []
         self.message_ids = set()

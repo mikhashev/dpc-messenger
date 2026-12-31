@@ -28,7 +28,8 @@ GROUP = "group-1234567890ab"
 
 def _manager():
     core = SimpleNamespace(
-        p2p_manager=SimpleNamespace(node_id=ME),
+        p2p_manager=SimpleNamespace(node_id=ME, peers={}),
+        group_manager=SimpleNamespace(get_group=lambda gid: SimpleNamespace(members=[ME, BOB, CAROL])),
         local_api=SimpleNamespace(broadcast_event=_noop),
     )
     manager = NewSessionProposalManager(core)

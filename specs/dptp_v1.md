@@ -1051,7 +1051,7 @@ Casts a vote on a knowledge commit proposal.
 - `proposal_id` (string, required): Proposal identifier being voted on
 - `voter_node_id` (string, required): Node ID of voter
 - `vote` (string, required): Vote choice - `"approve"` | `"reject"` | `"request_changes"` | `"abstain"`
-- `comment` (string, optional; **required for `"abstain"`**; a sender MUST give it with `"request_changes"`): Comment/feedback. An abstention blocks the commit, so it must say why it could not be judged; a receiver drops one without a comment. A change request without a comment, which a node before 2027 may send, is counted
+- `comment` (string, optional; **required for `"abstain"`**; a sender MUST give it with `"request_changes"`): Comment/feedback. An abstention blocks the commit, so it must say why it could not be judged; a receiver drops an abstention without a comment. A change request without a comment, which a node before 2027 may send, is counted
 - `timestamp` (string, required): ISO 8601 timestamp of vote
 - `is_required_dissent` (boolean, required): True if voter is assigned devil's advocate
 - `conversation_id` (string, sent): The proposal's conversation, carried so a receiver can
@@ -2696,8 +2696,15 @@ NEW_SESSION_RESULT `"rejected"` that ends the vote for everyone.
 **Sent again (v1.30):** on a new connection a node sends the peer every open proposal that names
 it as a participant, followed by the signed VOTE_NEW_SESSION payloads it holds, other nodes'
 included. A receiver that holds the proposal ignores the copy. A receiver that saw the vote end
-answers with the signed votes it kept and the NEW_SESSION_RESULT. A later proposal of the same
-initiator for the same conversation (by `timestamp`) replaces its earlier one.
+answers with the signed votes it kept and the NEW_SESSION_RESULT. A receiver to whom a node other
+than the initiator brought an unknown proposal offers it to the initiator in turn, which may have
+ended it. A later proposal of the same initiator for the same conversation (by `timestamp`)
+replaces its earlier one.
+
+**Refused (v1.30):** a proposal opens no vote and is not relayed when it names a conversation the
+receiver does not share with the sender, an `initiator_node_id` outside it, `participants` other
+than its members as the receiver knows them, or a `timestamp` that is unreadable or lies more than
+five minutes ahead of the receiver's clock.
 
 **UI Behavior:** Opens voting dialog showing proposal details and who has not answered yet
 
