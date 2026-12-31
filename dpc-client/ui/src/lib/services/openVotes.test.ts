@@ -1,10 +1,10 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import { get } from 'svelte/store';
-import type { KnowledgeCommitProposal } from '$lib/types';
+import type { KnowledgeCommitProposal, KnowledgeCommitResultEvent } from '$lib/types';
 import { knowledgeCommitProposal } from './knowledge';
 import {
-    leaveResult, leaveVote, noteProposal, noteResult, noteVote, openVotes, resultOnScreen, setVotesOfChat, showVote,
-    stillToAnswer, voteNoticeText, voteOfChat,
+    leaveResult, leaveVote, noteProposal, noteResult, noteVote, openVotes, resultOnScreen, setVotesOfChat, showResult,
+    showVote, stillToAnswer, voteNoticeText, voteOfChat, voteResults,
 } from './openVotes';
 import page from '../../routes/+page.svelte?raw';
 import panel from '../panels/ChatPanel.svelte?raw';
@@ -16,10 +16,12 @@ const proposal = (id: string, chat = 'group-1', by = BOB, summary = 's') => ({
     proposal_id: id, conversation_id: chat, proposed_by: by, participants: [ME, BOB], summary, entries: [],
 }) as unknown as KnowledgeCommitProposal;
 const onScreen = () => get(knowledgeCommitProposal)?.proposal_id ?? null;
+const result = (id: string) => ({ proposal_id: id, status: 'approved', topic: id }) as unknown as KnowledgeCommitResultEvent;
+const shownResult = () => get(resultOnScreen)?.proposal_id ?? null;
 const held = () => get(openVotes).map((v) => v.proposal.proposal_id);
 const vote = (id: string, node: string) => noteVote({ proposal_id: id, voter_node_id: node, vote: 'approve' });
 
-beforeEach(() => { openVotes.set([]); resultOnScreen.set(false); knowledgeCommitProposal.set(null); });
+beforeEach(() => { openVotes.set([]); voteResults.set([]); knowledgeCommitProposal.set(null); });
 
 describe('a vote outlives its dialog', () => {
     it('is opened again after the dialog was closed, before and after the own vote', () => {
@@ -37,7 +39,7 @@ describe('a vote outlives its dialog', () => {
 
     it('a vote already ended cannot be put on screen', () => {
         noteProposal(proposal('p1'));
-        noteResult('p1');
+        noteResult(result('p1'));
         showVote('p1');
         expect(onScreen()).toBeNull();
     });
@@ -57,7 +59,7 @@ describe('two chats vote at once', () => {
     it('the result of one leaves the other on screen and in its chat', () => {
         noteProposal(proposal('p1'));
         noteProposal(proposal('p2', 'group-2'));
-        noteResult('p2');
+        noteResult(result('p2'));
         expect(onScreen()).toBe('p1');
         expect(voteOfChat(get(openVotes), 'group-1', ME)?.proposal.proposal_id).toBe('p1');
         expect(voteOfChat(get(openVotes), 'group-2', ME)).toBeNull();
@@ -68,7 +70,7 @@ describe('a result is on screen', () => {
     it('the vote waiting in another chat opens after the result is closed, not over it', () => {
         noteProposal(proposal('p1'));
         noteProposal(proposal('p2', 'group-2'));
-        noteResult('p1');
+        noteResult(result('p1'));
         expect(onScreen()).toBeNull();
         leaveResult();
         expect(onScreen()).toBe('p2');
@@ -76,7 +78,7 @@ describe('a result is on screen', () => {
 
     it('a proposal arriving meanwhile waits too', () => {
         noteProposal(proposal('p1'));
-        noteResult('p1');
+        noteResult(result('p1'));
         noteProposal(proposal('p2'));
         expect(onScreen()).toBeNull();
         leaveResult();
@@ -85,10 +87,63 @@ describe('a result is on screen', () => {
 
     it('closing it leaves a vote being read alone', () => {
         noteProposal(proposal('p1'));
-        noteResult('p9');
+        noteResult(result('p9'));
+        showResult(result('p9'));
         noteProposal(proposal('p2', 'group-2'));
+        expect(shownResult()).toBe('p9');
         leaveResult();
+        expect(shownResult()).toBeNull();
         expect(onScreen()).toBe('p1');
+    });
+});
+
+describe('a result comes while another vote is being read', () => {
+    it('waits until that vote is closed, and the next vote waits for the result', () => {
+        noteProposal(proposal('p1'));
+        noteProposal(proposal('p2', 'group-2'));
+        noteResult(result('p9'));
+        expect(shownResult()).toBeNull();
+        leaveVote();
+        expect([shownResult(), onScreen()]).toEqual(['p9', null]);
+        leaveResult();
+        expect([shownResult(), onScreen()]).toEqual([null, 'p2']);
+    });
+
+    it('two of them are shown one after the other, none is lost', () => {
+        noteProposal(proposal('p1'));
+        noteResult(result('p8'));
+        noteResult(result('p9'));
+        leaveVote();
+        expect(shownResult()).toBe('p8');
+        leaveResult();
+        expect(shownResult()).toBe('p9');
+        leaveResult();
+        expect(shownResult()).toBeNull();
+    });
+
+    it('a click on the notification shows it at once, also again after it was closed', () => {
+        noteProposal(proposal('p1'));
+        noteResult(result('p9'));
+        showResult(result('p9'));
+        expect([shownResult(), onScreen()]).toEqual(['p9', 'p1']);
+        leaveResult();
+        showResult(result('p9'));
+        expect(shownResult()).toBe('p9');
+        leaveResult();
+        expect([shownResult(), onScreen()]).toEqual([null, 'p1']);
+    });
+
+    it('a new proposal of the author still replaces the one being read', () => {
+        noteProposal(proposal('p1'));
+        noteResult(result('p9'));
+        noteProposal(proposal('p2'));
+        expect(onScreen()).toBe('p2');
+    });
+
+    it('the result of the vote being read opens at once', () => {
+        noteProposal(proposal('p1'));
+        noteResult(result('p1'));
+        expect([shownResult(), onScreen()]).toEqual(['p1', null]);
     });
 });
 

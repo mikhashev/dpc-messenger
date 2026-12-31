@@ -3,8 +3,8 @@
 // A vote has no deadline: it stays here until its result, so a person can close the
 // dialog and open it again from the chat.
 
-import { get, writable } from 'svelte/store';
-import type { KnowledgeCommitProposal } from '$lib/types';
+import { derived, get, writable } from 'svelte/store';
+import type { KnowledgeCommitProposal, KnowledgeCommitResultEvent } from '$lib/types';
 import { knowledgeCommitProposal } from './knowledge';
 
 export interface CountedVote {
@@ -27,8 +27,17 @@ export interface OpenProposalRow {
 
 export const openVotes = writable<OpenVote[]>([]);
 
-/** The result dialog is open: no vote opens over it by itself. */
-export const resultOnScreen = writable(false);
+/** Results the person has not closed yet, the first one next: no vote opens over it by itself. */
+export const voteResults = writable<KnowledgeCommitResultEvent[]>([]);
+
+/** The person asked for the result, so it may stand over the vote being read. */
+const resultAsked = writable(false);
+
+/** What the result dialog shows: a result that came while a vote is read waits for its end. */
+export const resultOnScreen = derived(
+    [voteResults, knowledgeCommitProposal, resultAsked],
+    ([results, reading, asked]) => (reading && !asked ? null : results[0] ?? null),
+);
 
 const idOf = (vote: OpenVote) => vote.proposal.proposal_id;
 
@@ -69,12 +78,19 @@ export function leaveVote(): void {
 
 /** The person closed the result dialog. */
 export function leaveResult(): void {
-    resultOnScreen.set(false);
+    resultAsked.set(false);
+    voteResults.update((all) => all.slice(1));
     showNextVote();
 }
 
+/** The person clicked the notification of a result, also of one closed before. */
+export function showResult(result: KnowledgeCommitResultEvent): void {
+    voteResults.update((all) => [result, ...all.filter((r) => r.proposal_id !== result.proposal_id)]);
+    resultAsked.set(true);
+}
+
 function showNextVote(): void {
-    if (get(resultOnScreen) || get(knowledgeCommitProposal)) return;
+    if (get(voteResults).length || get(knowledgeCommitProposal)) return;
     const next = get(openVotes).find((v) => !v.shown);
     if (next) showVote(idOf(next));
 }
@@ -90,7 +106,7 @@ export function noteProposal(proposal: KnowledgeCommitProposal): void {
     ]);
     const onScreen = get(knowledgeCommitProposal);
     // Another vote being read is not replaced under the reader's hands.
-    if (get(resultOnScreen) && onScreen?.proposal_id !== proposal.proposal_id) return;
+    if (!onScreen && get(voteResults).length) return;
     if (!onScreen || !get(openVotes).some((v) => idOf(v) === onScreen.proposal_id)
         || onScreen.proposal_id === proposal.proposal_id) {
         showVote(proposal.proposal_id);
@@ -103,9 +119,10 @@ export function noteVote(event: { proposal_id: string; voter_node_id: string; vo
         : v)));
 }
 
-/** The vote ended and its result dialog opens; the vote dialog leaves only if it showed this one. */
-export function noteResult(proposalId: string): void {
-    resultOnScreen.set(true);
+/** The vote ended; the vote dialog leaves only if it showed this one. */
+export function noteResult(result: KnowledgeCommitResultEvent): void {
+    const proposalId = result.proposal_id;
+    voteResults.update((all) => [...all.filter((r) => r.proposal_id !== proposalId), result]);
     openVotes.update((all) => all.filter((v) => idOf(v) !== proposalId));
     if (get(knowledgeCommitProposal)?.proposal_id === proposalId) leaveVote();
 }

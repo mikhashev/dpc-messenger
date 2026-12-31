@@ -6,7 +6,7 @@
   import { chatTextSelection, providerSelection, providerToRemember } from '$lib/utils/rememberedProvider';
   import { DEFAULT_AI_CHAT_NAME, DEFAULT_CHAT_INSTRUCTION_SET } from '$lib/utils/aiChatStore';
   import { voteStatusAppliesTo } from '$lib/utils/voteStatusIdentity';
-  import { chatOfProposal, leaveResult, leaveVote, openVotes, resultOnScreen, setVotesOfChat, showVote } from '$lib/services/openVotes';
+  import { chatOfProposal, leaveResult, leaveVote, openVotes, resultOnScreen, setVotesOfChat, showResult, showVote } from '$lib/services/openVotes';
   import { writable, get } from "svelte/store";
   import { chatKindHeading, chatKindLabel, chatKindNote } from '$lib/utils/chatKind';
   import GroupAudienceSelect from '$lib/components/GroupAudienceSelect.svelte';
@@ -230,8 +230,8 @@
   let showCommitResultToast = $state(false);
   let commitResultMessage = $state("");
   let commitResultType = $state<"info" | "error" | "warning">("info");
-  let showVoteResultDialog = $state(false);
-  let currentVoteResult = $state<any>(null);
+  // The result the toast speaks of; null when it speaks of something else.
+  let toastVoteResult = $state<any>(null);
 
   // Model download dialog state (v0.13.5)
   // Model download state moved to ModelDownloadPanel.svelte (Step 8)
@@ -1166,6 +1166,7 @@
       if (result?.status === 'error') {
         commitResultMessage = result.message || 'Failed to start new session';
         commitResultType = 'error';
+        toastVoteResult = null;
         showCommitResultToast = true;
       }
     }
@@ -1868,8 +1869,7 @@
       showCommitResultToast = false;
     }}
     onClick={() => {
-      showVoteResultDialog = true;
-      resultOnScreen.set(true);
+      if (toastVoteResult) showResult(toastVoteResult);
       showCommitResultToast = false;
     }}
   />
@@ -1926,12 +1926,9 @@
 
 <!-- Vote Result Details Dialog -->
 <VoteResultDialog
-  result={currentVoteResult}
-  open={showVoteResultDialog}
-  on:close={() => {
-    showVoteResultDialog = false;
-    leaveResult();
-  }}
+  result={$resultOnScreen as any}
+  open={$resultOnScreen !== null}
+  on:close={leaveResult}
 />
 
 <!-- AddAIChatPanel: Add AI Chat dialog + handlers (Step 8) -->
@@ -1993,12 +1990,10 @@
   onShowCommitResult={(message, type, result) => {
     commitResultMessage = message;
     commitResultType = type;
-    currentVoteResult = result;
-    // Open the full Voting Results dialog automatically. The toast still
-    // appears as a secondary notification, but the dialog is the primary
-    // surface — without auto-open, results were lost if the user didn't
-    // click the toast in time. See backlog: knowledge_extraction_ux.
-    showVoteResultDialog = true;
+    // The full Voting Results dialog opens by itself (openVotes.ts): a toast
+    // alone loses the result of whoever did not click it in time. While
+    // another vote is being read it waits for that dialog to close.
+    toastVoteResult = result;
     showCommitResultToast = true;
   }}
   onUpdateContextHash={(hash) => { currentContextHash = hash; }}

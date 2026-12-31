@@ -527,7 +527,7 @@ export async function connectToCoreService() {
                 } else if (message.event === "knowledge_commit_result") {
                     console.log("Knowledge commit result received:", message.payload?.proposal_id, message.payload?.status);
                     knowledgeCommitResult.set(message.payload);
-                    noteResult(message.payload?.proposal_id);
+                    noteResult(message.payload);
                     if (get(knowledgeVoteStatus)?.proposal_id === message.payload?.proposal_id) {
                         knowledgeVoteStatus.set(null);
                     }
