@@ -304,6 +304,20 @@ def test_without_the_dictionary_the_meter_and_the_audit_still_work_and_the_repor
     assert r["records"]["plain"]["dictionary_state"] == "missing"
 
 
+def test_a_call_without_a_dictionary_says_not_given_and_never_missing():
+    """A caller that passes none learns nothing about the disk: `missing` is `open_dictionary`'s word."""
+    r = lp.prepare_lyrics("домой", "ru")
+    assert r["dictionary"]["state"] == "not_given" and "open_dictionary" in r["dictionary"]["message"]
+    assert words(r, 1)["домой"]["reason"] == "dictionary_not_given"
+    assert r["summary"]["pronunciation"] == "dictionary_not_given"
+    assert r["records"]["plain"]["dictionary_state"] == "not_given"
+
+
+def test_an_unreadable_dictionary_keeps_its_own_state_and_message():
+    r = lp.prepare_lyrics("домой", "ru", dictionary_state="error", dictionary_message="bad file")
+    assert r["dictionary"] == {"state": "error", "message": "bad file"}
+
+
 def test_a_file_that_is_not_a_stress_dictionary_is_an_error_not_a_crash(tmp_path):
     bad = tmp_path / "forms.sqlite"
     bad.write_bytes(b"this is not sqlite")

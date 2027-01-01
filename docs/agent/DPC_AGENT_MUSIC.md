@@ -36,13 +36,13 @@ you read the result.
 
 ## Turning the Tools On
 
-All twelve `music_*` tools are opt-in: each has `default_enabled=False`
+All thirteen `music_*` tools are opt-in: each has `default_enabled=False`
 ([CONFIGURATION.md](../CONFIGURATION.md#agent-tools-default_enabled-is-required-s148)).
 The owner switches them on per agent in the **Agent Permissions** panel (Firewall Rules,
 Agent tab), category **Music Tools (generate and play music)**, or by listing the tools under
 that agent's profile in `~/.dpc/privacy_rules.json` (see
 [DPC_AGENT_GUIDE.md](DPC_AGENT_GUIDE.md#tool-access-control)). The same category lists
-`chat_post_file`, which is not one of the twelve (see "What Is Not Possible Yet").
+`chat_post_file`, which is not one of the thirteen (see "What Is Not Possible Yet").
 
 If `music_capabilities` is not in your tool list, the tools are off for you: say so and
 tell the owner where to switch them on. Do not look for a workaround.
@@ -59,7 +59,7 @@ tracks **you** made in **this chat**; the owner's library and playlists are clos
 
 ---
 
-## The Twelve Tools
+## The Thirteen Tools
 
 | Tool | Takes | Returns |
 |---|---|---|
@@ -71,6 +71,7 @@ tracks **you** made in **this chat**; the owner's library and playlists are clos
 | `music_list_takes` | `job_id` | Each take: id, variant, length, loudness (LUFS), QA verdict, library track, file; for a job made from a library track, first the source track's loudness and true peak, and each take's difference from it in LU |
 | `music_list_library` | optional `query`, `limit` (default 50, at most 200) | JSON: tracks (id, title, artist, album, length, origin) and the person's playlists |
 | `music_get_lyrics` | `track_id` | The track's stored or local lyrics, one line per row, with source and language; a synced line starts with its `[mm:ss]`, and lines squeezed into the take's last second are flagged `<- not sung` |
+| `music_prepare_lyrics` | `lyrics`, optional `engine` (`yue2` by default) | JSON on a text you are about to send: marks against the Russian stress dictionary, homographs with their readings, words the dictionary lacks, lines off the meter, and `marked_lyrics` with the sure marks added. Reads only, no GPU |
 | `music_describe_track` | `track_id` / `take_id`, or `track_ids` / `take_ids` (at most 20), `refresh` | What it sounds like: vocals, genre, instruments, mood, BPM, key, style |
 | `music_playlist_add` | `playlist_id`, `track_ids` and/or `take_id` | How many tracks were added to the end of the playlist |
 | `music_inspect_track` | `track_id` or `take_id`, optional `start_s`, `end_s` | In numbers, what the spectrogram shows: clipped places, the top end, silences and dropouts; the loudness of the whole file; a take's QA verdict. No GPU |
@@ -354,6 +355,30 @@ Synced lyrics come with the `[mm:ss]` each line starts at. A take that stopped a
 its last lines with no voice, and the alignment spreads them over the last second: those lines
 are marked `<- not sung`, with a note naming the first one.
 
+### Check the stress of a Russian text first
+
+Before a Russian vocal job on `yue2` (a song from text, or `generate_similar` with your own `lyrics`),
+call `music_prepare_lyrics` with the whole text. Do not mark stresses by hand from memory, and do not
+import `lyrics_prep` in a script: called without a dictionary it answers `not_given`, which says
+nothing about whether one is installed.
+
+1. Read `dictionary.state`. `ok`: go on. `missing` or `error`: the stress was not looked up; tell the
+   person, and send the text without marks of your own.
+2. `marks_against_the_dictionary`: each mark you wrote that the dictionary contradicts, with the
+   form it has. Correct it. It is a question, not an order: the dictionary can lack a right form (утра́
+   after a numeral), so keep a mark only when you can say why.
+3. `ambiguous`: a word with several readings gets no mark. Write the mark of the reading the line
+   means (U+0301 right after the vowel), or ask the person.
+4. `unusable_marks`: a mark on a consonant, doubled, or beside ё. Remove it.
+5. After a correction call the tool again, and send its `marked_lyrics`, or your own text when
+   `marks_added` is 0.
+
+The tool never changes a mark of yours. Only `yue2` reads the marks: for `acestep` and `acemusic` no
+marked text is given. Whether a mark changes what is sung is not established, so do not promise it. A
+cover takes the track's stored lyrics as they are, so there is nothing to mark there.
+
+### The vocal language
+
 For ACE-Step 1.5 (`acestep` on `audio.cpp`) and ACE Music (`acemusic`) the language of sung lyrics is a param, `vocal_language` (a code such as `en`
 or `ru`; a code DPC does not know is refused with the list of accepted ones). Since commit
 `0b3d8633` DPC tells ACE-Step the language instead of letting its model guess:
@@ -471,7 +496,7 @@ Failures read `⚠️ <doing> failed: <code>: <message>`.
   every other job type, ACE-Step and ACE Music run on this node's engines only. A peer can run
   YuE2 on `audio.cpp` (`stock`, `rs-ftw-4.6b-v2`, `rs-ftw-4.6b`; on `stock` with up to
   1 AR + 1 NAR adapter; `rs-tw` is retired for new jobs).
-- **No file posting among the twelve.** `chat_post_file` is a separate tool: it can post a take
+- **No file posting among the thirteen.** `chat_post_file` is a separate tool: it can post a take
   into the chat as an audio attachment, and only when the person asks for it.
 - **No scoring.** `music_describe_track`, `music_inspect_track` and QA describe or measure; none of them says which take is best.
 - **No spectrogram picture.** `music_inspect_track` gives numbers, not the image the person sees.

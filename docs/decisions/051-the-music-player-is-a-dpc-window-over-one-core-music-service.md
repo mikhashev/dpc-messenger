@@ -2029,3 +2029,17 @@ maximum quality. A precision fixed in code is not acceptable: the choice is free
   496 and 500, 2026-12-17).
 - Backlog: YUE2-RUNS-ONLY-ITS-Q8-0-BACKBONE-AND-NOBODY-HAS-HEARD-BF16-AGAINST-IT and
   A-MUSIC-ENGINE-LOADS-ONLY-THE-PRECISION-ITS-CODE-NAMES-SO-THE-PERSON-CANNOT-CHOOSE-ANOTHER.
+
+## Amendment 2027-01-01 — An agent checks the stress of its lyrics with a tool of its own
+
+Mike's call (2027-01-01). D39's check was reachable only from the Create form, so an agent marked
+Russian lyrics by hand; in the two texts read, 14 of its 15 marks that contradict the dictionary were wrong.
+
+- **`music_prepare_lyrics`** joins D42's tools: read-only, 30 s, no wait budget, off by default, and
+  the owner is asked when someone else asked for the turn. It wraps `prepare_music_lyrics`, names
+  what the dictionary contradicts and returns the text with the sure marks added. It gates nothing:
+  `music_propose_job` takes a text that was not checked, and the agent's own marks are never changed.
+- **A call without a dictionary says `not_given`, not `missing`.** `missing` is a statement about
+  the disk, and only the code that looked may make it.
+- **The same-style form takes the person's own text and offers the same check.** A cover does not: it
+  sings the track's stored lyrics, so no text is typed there.

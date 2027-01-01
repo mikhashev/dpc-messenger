@@ -48,7 +48,8 @@ after the stressed vowel (or e-diaeresis), several forms for a homograph joined 
 `cap(k, f)` the same for names, consulted when `forms` has no entry; `about(k, v)` with
 `source`, `licence`, `built`, `lang`, `keys`. Opened read-only, once per file and cached.
 Without the file everything but the stress resolver still works, and the report says
-`dictionary.state = "missing"`.
+`dictionary.state = "missing"`. `prepare_lyrics` called without a dictionary says `not_given`: that is
+about the call, not about the disk.
 
 **What the engine receives** (SPEC section 1 flow "Lyrics -> new song", decision 40 and the
 yue2.cpp trial `trial.md` (c)): yue2.cpp's tokenizer applies NFC, which leaves U+0301 as a
@@ -81,6 +82,11 @@ REPORT_SCHEMA = "dpc.lyrics_prep.report/1"
 MARK = "́"
 # What the engines do with U+0301: see the module docstring.
 ENGINES_WITH_STRESS_MARKS = frozenset({"yue2"})
+
+# `dictionary.state` of a report made without a dictionary (the other states are `open_dictionary`'s).
+DICTIONARY_NOT_GIVEN = "not_given"
+NOT_GIVEN_MESSAGE = ("prepare_lyrics was called without a dictionary; this does not say whether one is installed "
+                     "(open it with open_dictionary(default_dictionary_path(<model files folder>)))")
 
 DICTIONARY_RELATIVE_PATH = Path("lyrics") / "stress" / "ru" / "forms.sqlite"
 
@@ -491,18 +497,22 @@ def _tolerance_for(typical: int, override: Optional[int]) -> int:
 
 
 def prepare_lyrics(text: str, language: str = "auto", *, dictionary: Optional[StressDictionary] = None,
-                   dictionary_state: str = "missing", dictionary_message: Optional[str] = None,
+                   dictionary_state: str = DICTIONARY_NOT_GIVEN, dictionary_message: Optional[str] = None,
                    choices: Optional[Mapping[str, Any]] = None, engine: Optional[str] = None,
                    tolerance: Optional[int] = None) -> Dict[str, Any]:
     """The report on `text` (see the module docstring); `text` is never changed.
 
     `language` is `auto` (read from the script), or a code the person names; Cyrillic words
     are resolved when it is `auto` or `ru`. `dictionary` is an open `StressDictionary`, or
-    None with `dictionary_state` (`missing`, `error`). `choices` maps a word's `key`
+    None with the `dictionary_state` `open_dictionary` answered (`missing`, `error`); `not_given`
+    when the caller says nothing. `choices` maps a word's `key`
     (`"<line>:<column>"`) to one of its `options`, the person's pick for a homograph.
     `engine` (`yue2`, `acestep`) decides whether marked lyrics are offered."""
     if not isinstance(text, str):
         raise TypeError("text must be a string")
+    if dictionary is None and dictionary_state == DICTIONARY_NOT_GIVEN and dictionary_message is None:
+        dictionary_message = NOT_GIVEN_MESSAGE
+    no_dictionary = ("dictionary_not_given" if dictionary_state == DICTIONARY_NOT_GIVEN else "dictionary_missing")
     requested = (language or "auto").strip().lower() or "auto"
     raw_lines = text.split("\n")
     # Pass 1: tokens of every line, to detect the language.
@@ -617,7 +627,7 @@ def prepare_lyrics(text: str, language: str = "auto", *, dictionary: Optional[St
                 words.append(word)
                 continue
             if dictionary is None:
-                word.update(status="unknown", reason="dictionary_missing")
+                word.update(status="unknown", reason=no_dictionary)
                 counts["unknown"] += 1
                 words.append(word)
                 continue
@@ -697,7 +707,7 @@ def prepare_lyrics(text: str, language: str = "auto", *, dictionary: Optional[St
     if resolver_wanted == 0 and not counts["author_marked"]:
         pron = "not_applicable"
     elif dictionary is None and counts["unknown"] and not counts["resolved"]:
-        pron = "dictionary_missing"
+        pron = no_dictionary
     elif counts["ambiguous"] or counts["unknown"] or counts["invalid_mark"]:
         pron = "open_spots"
     else:

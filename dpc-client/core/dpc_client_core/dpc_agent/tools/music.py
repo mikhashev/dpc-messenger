@@ -1,10 +1,10 @@
 """
 DPC Agent — music tools for the owner's agent (ADR-051 D42-D51; ADR-052 section 3.5).
 
-Twelve tools over the core music service: `music_capabilities`, `music_propose_job`,
+Thirteen tools over the core music service: `music_capabilities`, `music_propose_job`,
 `music_check`, `music_wait`, `music_cancel_job`, `music_list_takes`, `music_list_library`,
-`music_get_lyrics`, `music_describe_track`, `music_playlist_add`, `music_inspect_track`,
-`music_get_lineage` (`chat_post_file`, the thirteenth name, is its own module). Each is off by default. They were `owner_only` (D43); since ADR-053 each asks the
+`music_get_lyrics`, `music_prepare_lyrics`, `music_describe_track`, `music_playlist_add`,
+`music_inspect_track`, `music_get_lineage` (`chat_post_file`, the fourteenth name, is its own module). Each is off by default. They were `owner_only` (D43); since ADR-053 each asks the
 owner when someone other than the owner asked for the turn (`owner_approval_for_others`, the
 registry's gate), and each checks again, per call, as a second line (`_not_owner`).
 
@@ -36,6 +36,9 @@ gives the take's own file and nothing of the job's request (D44).
   difference from it (#59). `music_get_lineage` gives the parents and children of one track or take
   from the Evolution view's builder (`music/lineage.py`, #60); in a chat-scoped turn a node of
   another chat is named without its id.
+- `music_prepare_lyrics` checks a lyrics text the agent is about to send (`prepare_music_lyrics`): the
+  stress marks that contradict the Russian dictionary, the homographs with their readings, the words the
+  dictionary lacks, and the text with the sure marks added. It reads nothing of the library.
 - No output carries elapsed seconds: they would make every poll look new to the loop guard
   (`guards._OUTPUT_KEYED_TOOLS` holds `music_wait` and `music_check`).
 
@@ -70,8 +73,8 @@ log = logging.getLogger(__name__)
 
 MUSIC_TOOL_NAMES = frozenset({
     "music_capabilities", "music_propose_job", "music_check", "music_wait", "music_cancel_job",
-    "music_list_takes", "music_list_library", "music_get_lyrics", "music_describe_track",
-    "music_playlist_add", "music_inspect_track", "music_get_lineage",
+    "music_list_takes", "music_list_library", "music_get_lyrics", "music_prepare_lyrics",
+    "music_describe_track", "music_playlist_add", "music_inspect_track", "music_get_lineage",
 })
 
 # music_wait (D42): poll every 2 s; `timeout` 600 s by default, 900 s at most; the tool's own
@@ -109,6 +112,9 @@ UNKNOWN_ETA_S = 180
 
 LIBRARY_LIMIT_DEFAULT = 50
 LIBRARY_LIMIT_MAX = 200
+
+# music_prepare_lyrics names at most this many words of each kind; the counts are always whole.
+PREPARED_WORDS_MAX = 60
 
 _FINISHED = frozenset({js.REVIEW}) | js.TERMINAL_STATES
 _UNFINISHED = frozenset({js.QUEUED, js.RUNNING})
@@ -1323,6 +1329,80 @@ def music_get_lyrics(ctx: ToolContext, track_id: str) -> str:
     return body
 
 
+def _prepare_lyrics_args(lyrics: Any, engine: Any) -> Optional[str]:
+    """Why these arguments of `music_prepare_lyrics` cannot be checked, or None."""
+    if not isinstance(lyrics, str) or not lyrics.strip():
+        return "⚠️ music_prepare_lyrics: lyrics is required: the text to check, with its [verse]/[chorus] tags."
+    if engine not in js.FROM_TEXT_ENGINES:
+        return f"⚠️ music_prepare_lyrics: engine must be one of {', '.join(js.FROM_TEXT_ENGINES)}, got {engine!r}."
+    return None
+
+
+def _prepared_words(rows: Iterable[tuple]) -> Dict[str, Any]:
+    """`(line, word, extra)` rows grouped by word and extra, each with the lines it stands on, in order."""
+    groups: Dict[tuple, Dict[str, Any]] = {}
+    for line, word, extra in rows:
+        key = (word.lower(), json.dumps(extra, ensure_ascii=False, sort_keys=True))
+        entry = groups.setdefault(key, {"word": word, **extra, "lines": []})
+        if line not in entry["lines"]:
+            entry["lines"].append(line)
+    listed = list(groups.values())
+    out: Dict[str, Any] = {"words": listed[:PREPARED_WORDS_MAX]}
+    if len(listed) > PREPARED_WORDS_MAX:
+        out["not_shown"] = len(listed) - PREPARED_WORDS_MAX
+    return out
+
+
+@_guarded("music_prepare_lyrics")
+def music_prepare_lyrics(ctx: ToolContext, lyrics: str, engine: str = js.ENGINE_YUE2) -> str:
+    """Check a lyrics text before it is proposed: its stress marks against the Russian dictionary, the
+    homographs, the words the dictionary lacks, the meter, and the text with the sure marks added."""
+    bad = _prepare_lyrics_args(lyrics, engine)
+    if bad:
+        return bad
+    answer = _service_call(ctx, "prepare_music_lyrics", text=lyrics, language="auto", engine=engine)
+    refused = _error_text(answer, "checking the lyrics")
+    if refused:
+        return refused
+    report = answer["report"]
+    summary, dictionary = report["summary"], report["dictionary"]
+    lines = [ln for ln in report["lines"] if ln["kind"] == "lyric"]
+    out: Dict[str, Any] = {
+        "dictionary": {k: dictionary.get(k) for k in ("state", "message") if dictionary.get(k)},
+        "engine": {"key": engine, "reads_stress_marks": report["engine"]["accepts_marks"]},
+        "counts": summary["counts"],
+    }
+    issues = report["issues"]
+    against = [(i["line"], i["word"], {"dictionary_has": i.get("options") or []})
+               for i in issues if i["kind"] == "contradicts_dictionary"]
+    unusable = [(i["line"], i["word"], {"problem": i["message"]})
+                for i in issues if i["kind"] != "contradicts_dictionary"]
+    words = [(ln["n"], w) for ln in lines for w in ln["words"]]
+    found = {
+        "marks_against_the_dictionary": against,
+        "unusable_marks": unusable,
+        "ambiguous": [(n, w["text"], {"readings": w["options"]}) for n, w in words if w["status"] == "ambiguous"],
+    }
+    # Without the dictionary every word is unknown: the state above says it once.
+    if dictionary["state"] == "ok":
+        found["not_in_dictionary"] = [(n, w["text"], {}) for n, w in words if w["status"] == "unknown"]
+    for name, rows in found.items():
+        if rows:
+            out[name] = _prepared_words(rows)
+    typical = {s["index"]: s["typical"] for s in report["sections"]}
+    off = [{"line": ln["n"], "syllables": ln["syllables"], "section_typical": typical.get(ln["section"])}
+           for ln in lines if ln["meter"]["flag"]]
+    if off:
+        out["lines_off_the_meter"] = off[:PREPARED_WORDS_MAX]
+        if len(off) > PREPARED_WORDS_MAX:
+            out["lines_off_the_meter_not_shown"] = len(off) - PREPARED_WORDS_MAX
+    added = summary["marks_insertable"] if report["engine"]["accepts_marks"] else 0
+    out["marks_added"] = added
+    if added:
+        out["marked_lyrics"] = report["marked_text"]
+    return json.dumps(out, ensure_ascii=False)
+
+
 _DESCRIBE_BATCH_MAX = 20
 
 
@@ -2017,7 +2097,8 @@ def get_tools() -> List[ToolEntry]:
                                         "library track)."},
                 "params": {"type": "object",
                            "description": "generate_from_text: style (text, required), lyrics (text with "
-                                          "[verse]/[chorus] tags; null for an instrumental), variants (1-4), "
+                                          "[verse]/[chorus] tags; null for an instrumental; check Russian lyrics for "
+                                          "yue2 with music_prepare_lyrics first), variants (1-4), "
                                           "duration_s, engine (yue2, acestep, or acemusic: ACE Music V1 Flash on audio.cpp, new songs "
                                           "from text only; see music_capabilities), seed, vocal_language (below); on yue2 also "
                                           "backbone (stock by default, or another one music_capabilities "
@@ -2149,6 +2230,19 @@ def get_tools() -> List[ToolEntry]:
                "take's last second are flagged as not sung (a take cut at its duration cap).",
                {"track_id": {"type": "string", "description": "A library track id."}},
                ["track_id"], music_get_lyrics),
+        _entry("music_prepare_lyrics",
+               "Check a lyrics text before you propose a song with it. For Russian it names the stress marks "
+               "(U+0301 after the vowel) that contradict the dictionary, the words with several readings "
+               "(write the mark of the one that is meant), the words the dictionary lacks, and returns "
+               "marked_lyrics: your text with a mark (or ё) added where the dictionary has one reading. Use it "
+               "instead of marking by hand, before every Russian vocal job on yue2. Your own marks are kept as "
+               "written, so correct a wrong one yourself and check again; the dictionary can lack a right form, "
+               "such as утра́ after a numeral. Also names the lines off their section's meter. Reads and changes "
+               "nothing else; no GPU.",
+               {"lyrics": {"type": "string", "description": "The whole text, with its [verse]/[chorus] tags."},
+                "engine": {"type": "string", "enum": list(js.FROM_TEXT_ENGINES), "default": js.ENGINE_YUE2,
+                           "description": "The engine that will sing it; only yue2 reads stress marks."}},
+               ["lyrics"], music_prepare_lyrics),
         _entry("music_describe_track",
                "Describe what library tracks (track_id or track_ids) or generated takes (take_id or "
                "take_ids, including unpromoted takes) sound like using Music Flamingo: vocals, genre, "
@@ -2273,6 +2367,16 @@ def _lyrics_approval(ctx: ToolContext, args: Dict[str, Any]):
     return Ask(f"read lyrics of track {track_id} (chat {_chat_label(ctx)})")
 
 
+def _prepare_lyrics_approval(ctx: ToolContext, args: Dict[str, Any]):
+    from ..owner_approval import Ask, Refuse
+    lyrics = args.get("lyrics")
+    bad = _prepare_lyrics_args(lyrics, args.get("engine", js.ENGINE_YUE2))
+    if bad:
+        return Refuse(bad)
+    return Ask(f"check the stress marks and meter of a lyrics text of {len(lyrics)} characters "
+               f"(chat {_chat_label(ctx)})")
+
+
 def _describe_approval(ctx: ToolContext, args: Dict[str, Any]):
     from ..owner_approval import Ask, GPU_CARD_COST_LINE, Refuse
     targets, do_refresh, _is_batch, err = _describe_targets_validate(
@@ -2356,6 +2460,7 @@ def get_tools() -> List[ToolEntry]:  # noqa: F811
         "music_list_takes": _job_read_approval("list takes of music job"),
         "music_list_library": _library_approval,
         "music_get_lyrics": _lyrics_approval,
+        "music_prepare_lyrics": _prepare_lyrics_approval,
         "music_describe_track": _describe_approval,
         "music_playlist_add": _playlist_add_approval,
         "music_inspect_track": _track_or_take_approval("music_inspect_track", "inspecting",
