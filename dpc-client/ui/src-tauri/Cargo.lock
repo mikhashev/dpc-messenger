@@ -882,6 +882,7 @@ dependencies = [
  "tauri-plugin-fs",
  "tauri-plugin-notification",
  "tauri-plugin-opener",
+ "webkit2gtk",
 ]
 
 [[package]]

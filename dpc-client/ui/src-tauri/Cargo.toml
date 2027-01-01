@@ -29,3 +29,8 @@ serde_json = "1"
 # Audio recording for voice messages (Linux workaround for getUserMedia)
 cpal = "0.15"
 byteorder = "1.4"          # Little-endian byte order for WAV files
+
+# The signal that the page's process ended (src/page_process.rs). The major
+# version is the one tauri uses: `inner()` hands out its WebView.
+[target.'cfg(target_os = "linux")'.dependencies]
+webkit2gtk = { version = "3", features = ["v2_20"] }

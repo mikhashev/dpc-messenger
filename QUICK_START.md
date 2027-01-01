@@ -227,6 +227,10 @@ and the reader can read the window. The choice is made when the window starts: s
 first, or restart the window after it. The terminal shows one line saying what was decided. A
 value you set yourself wins.
 
+**If the page stops anyway (Linux),** the window loads it again and says so; text you typed but
+did not send is lost, and a voice recording is stopped. After three reloads within a minute it
+shows a plain page with a link instead. The backend is a separate process and keeps running.
+
 ---
 
 ## Updating an existing copy

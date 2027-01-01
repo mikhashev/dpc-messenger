@@ -14,6 +14,9 @@ mod webview_rendering;
 // Linux: keep WebKit off the accessibility bus when no screen reader is on
 mod accessibility_bus;
 
+// Linux: load the page again when the process that draws it ends
+mod page_process;
+
 // File metadata helper for dynamic timeout calculation (v0.11.2+)
 #[tauri::command]
 fn get_file_metadata(path: String) -> Result<FileMetadata, String> {
@@ -69,6 +72,7 @@ fn main() {
             get_file_metadata,
             get_home_directory,
             get_ws_token,
+            page_process::take_page_notice,
             audio_recorder::tauri_start_recording,
             audio_recorder::tauri_stop_recording,
             audio_recorder::tauri_get_recording_status,
@@ -80,6 +84,10 @@ fn main() {
                 if let Some(window) = app.get_webview_window("main") {
                     window.open_devtools();
                 }
+            }
+            #[cfg(target_os = "linux")]
+            if let Some(window) = app.get_webview_window("main") {
+                page_process::watch(&window)?;
             }
             Ok(())
         })

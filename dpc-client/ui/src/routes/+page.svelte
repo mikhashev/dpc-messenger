@@ -11,6 +11,7 @@
   import { chatKindHeading, chatKindLabel, chatKindNote } from '$lib/utils/chatKind';
   import GroupAudienceSelect from '$lib/components/GroupAudienceSelect.svelte';
   import { connectionStatus, nodeStatus, sendCommand, resetReconnection, connectToCoreService, knowledgeCommitProposal, knowledgeVoteStatus, personalContext, tokenWarning, extractionFailure, extractionFallback, availableProviders, peerProviders, unreadMessageCounts, resetUnreadCount, setActiveChat, proposeNewSession, voteNewSession, withdrawNewSession, defaultProviders, providersList, groupChats, listAgents, agentsList, sleepStateChanged, sleepProgress, sleepAgentStates, tokenUsageUpdated, setGroupReasoningEffort, setGroupAudience, updateAgentConfig, blockedNodeIds, loadGroups, noticeToast } from "$lib/coreService";
+  import { takePageNotice } from "$lib/utils/pageNotice";
   import ComfyUIFailureToast from "$lib/components/ComfyUIFailureToast.svelte";
   import { loadBlockedNodes, resetBlockedNodesLoad, blockPeer, unblockPeer } from "$lib/services/blockedPeers";
   import { cachedNamesKey, offlineMembersOf, peerDisplayNameMap } from "$lib/utils/peerDisplayNames";
@@ -409,6 +410,8 @@
 
     // Load Tauri dialog APIs if in Tauri environment
     if (isTauri) {
+      // The shell loaded this page again after its process ended: say so once.
+      void takePageNotice().then((notice) => { if (notice) noticeToast.set(notice); });
       try {
         const dialog = await import('@tauri-apps/plugin-dialog');
         ask = dialog.ask;
