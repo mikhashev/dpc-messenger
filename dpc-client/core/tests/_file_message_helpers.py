@@ -47,6 +47,25 @@ class AnswerClocks:
                 out.set()
 
 
+class WaitedSeconds:
+    """How long a test has waited, without the time its process stood still.
+
+    The nodes of a test share its event loop, and each status of a file is an fsync on
+    it, so on a slow disk a wait by the wall clock ends while the nodes still work
+    (CI run 53097384549). One turn therefore counts for MAX_TURN_S at the most."""
+
+    MAX_TURN_S = 0.05
+
+    def __init__(self):
+        self.total = 0.0
+
+    async def turn(self, seconds):
+        loop = asyncio.get_running_loop()
+        before = loop.time()
+        await asyncio.sleep(seconds)
+        self.total += min(loop.time() - before, self.MAX_TURN_S)
+
+
 class FileNetwork:
     def __init__(self):
         self.nodes = {}
@@ -100,24 +119,38 @@ class FileNetwork:
             self.in_flight -= 1
 
     async def until(self, true, what, limit_s=10.0):
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + limit_s
+        waited = WaitedSeconds()
         while not true():
             assert not self.errors, self.errors
-            assert loop.time() < deadline, f"never happened: {what}"
-            await asyncio.sleep(0.01)
+            assert waited.total < limit_s, f"never happened: {what}\n{self.state()}"
+            await waited.turn(0.01)
+
+    def state(self):
+        """What each node holds open and its newest message's files, and the last frames."""
+        lines = []
+        for node in self.nodes.values():
+            lines.append(f"{node.me[9:10]} open: " + str([
+                (t.direction, t.filename, t.node_id[9:10], t.status.value)
+                for t in node.manager.active_transfers.values()]))
+            for chat, monitor in node.monitors.items():
+                files = (monitor.message_history[-1].get("attachments") if monitor.message_history else None) or []
+                lines += [f"{node.me[9:10]} {chat[:20]} {f.get('filename')}: " + str(
+                    {m[9:10]: (r.get("status"), r.get("reason")) for m, r in f["member_status"].items()}
+                    if f.get("member_status") else (f.get("status"), f.get("reason"))) for f in files]
+        lines += [f"{frm[9:10]}>{to[9:10]} {command} {payload.get('filename') or payload.get('transfer_id')} "
+                  f"{payload.get('reason') or ''}" for to, frm, command, payload in self.frames[-20:]]
+        return "\n".join([*lines, f"in flight: {self.in_flight}"])
 
     async def settle(self, quiet_s=0.25, limit_s=10.0):
         """Wait until nothing has crossed the network for `quiet_s`."""
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + limit_s
-        seen, since = -1, loop.time()
+        waited = WaitedSeconds()
+        seen, since = -1, waited.total
         while True:
-            assert loop.time() < deadline, "the network never went quiet"
-            await asyncio.sleep(0.02)
+            assert waited.total < limit_s, f"the network never went quiet\n{self.state()}"
+            await waited.turn(0.02)
             if self.in_flight or len(self.frames) != seen:
-                seen, since = len(self.frames), loop.time()
-            elif loop.time() - since >= quiet_s:
+                seen, since = len(self.frames), waited.total
+            elif waited.total - since >= quiet_s:
                 assert not self.errors, self.errors
                 return
 

@@ -12,6 +12,7 @@ Two whole nodes over an in-process network (`_file_message_helpers.py`).
 """
 
 import asyncio
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -407,6 +408,28 @@ async def test_a_group_message_is_one_question_too_and_its_sender_sees_each_memb
     assert all("status" not in f for f in a.attachments(GROUP)), "no word for the whole group"
     assert {f["member_status"][C]["reason"] for f in a.attachments(GROUP)} == {"user_rejected"}
 
+
+@pytest.mark.asyncio
+async def test_a_slow_disk_is_not_a_lost_answer_and_a_lost_answer_is_named(net, tmp_path):
+    """The wait of these tests, on the two cases it has to tell apart."""
+    a, b = Node(net, tmp_path, "a", "b"), Node(net, tmp_path, "b", "a")
+
+    async def slow_disk():
+        for _ in range(6):
+            time.sleep(0.15)  # an fsync holds the loop like this
+            await asyncio.sleep(0)
+
+    saving = asyncio.create_task(slow_disk())
+    await net.until(saving.done, "the last save", limit_s=0.5)
+
+    await a.service.send_group_attachments(GROUP, a.outbox(1), text="")
+    await net.settle()
+    net.lose = lambda frm, command, payload: command == "FILE_CANCEL"
+    await answer(b, reject=open_rows(b.questions())[0].values())
+    with pytest.raises(AssertionError, match=r"never happened: the refusal") as lost:
+        await net.until(lambda: a.attachments(GROUP)[0]["member_status"][B]["status"] == "not_delivered",
+                        "the refusal", limit_s=0.3)
+    assert "clip0.mp4: {'b': ('waiting', None)}" in str(lost.value)
 
 
 

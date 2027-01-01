@@ -38,6 +38,7 @@ from dpc_client_core.managers.file_transfer_manager import (
 from dpc_client_core.message_handlers.file_cancel_handler import FileCancelHandler
 from dpc_client_core.message_handlers.file_complete_handler import FileCompleteHandler
 from dpc_client_core.message_handlers.file_offer_handler import FileOfferHandler
+from tests._file_message_helpers import WaitedSeconds
 
 GROUP = "group-0000000000aa"
 
@@ -137,14 +138,13 @@ class _Network:
 
     async def settle(self, quiet_s: float = 0.2, limit_s: float = 10.0):
         """Wait until nothing has crossed the network for `quiet_s`."""
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + limit_s
-        seen, quiet_since = -1, loop.time()
-        while loop.time() < deadline:
-            await asyncio.sleep(0.02)
+        waited = WaitedSeconds()
+        seen, quiet_since = -1, waited.total
+        while waited.total < limit_s:
+            await waited.turn(0.02)
             if self.in_flight or len(self.frames) != seen:
-                seen, quiet_since = len(self.frames), loop.time()
-            elif loop.time() - quiet_since >= quiet_s:
+                seen, quiet_since = len(self.frames), waited.total
+            elif waited.total - quiet_since >= quiet_s:
                 return
         raise AssertionError(f"the network never went quiet: {len(self.frames)} frames")
 

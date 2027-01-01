@@ -64,21 +64,24 @@ def test_an_empty_graph_is_not_backed_up(agent, tmp_path):
     assert SP._export_graph_snapshot("agent_test", tmp_path / "conversations" / "agent_test") is None
 
 
-def test_only_the_last_few_sleeps_are_kept(agent, tmp_path):
+@pytest.mark.parametrize("sleeps", [
+    [f"202608{day:02d}" for day in range(1, 13)],
+    [f"202512{day:02d}" for day in range(26, 32)] + [f"202601{day:02d}" for day in range(1, 7)],
+], ids=["one month", "over a new year"])
+def test_only_the_last_few_sleeps_are_kept(agent, tmp_path, sleeps):
     _graph_with_content(agent)
     export_dir = agent / SP.GRAPH_EXPORT_DIR
     export_dir.mkdir(exist_ok=True)
-    for day in range(1, 13):
-        (export_dir / f"202608{day:02d}T000000Z-nightly.jsonl").write_text("stale\n", encoding="utf-8")
+    stale = [f"{day}T000000Z-nightly.jsonl" for day in sleeps]
+    for name in stale:
+        (export_dir / name).write_text("stale\n", encoding="utf-8")
     by_hand = export_dir / "before-the-migration.jsonl"
     by_hand.write_text("kept\n", encoding="utf-8")
 
-    SP._export_graph_snapshot("agent_test", tmp_path / "conversations" / "agent_test")
+    written = SP._export_graph_snapshot("agent_test", tmp_path / "conversations" / "agent_test")
 
     nightly = sorted(p.name for p in export_dir.glob("*-nightly.jsonl"))
-    assert len(nightly) == SP.GRAPH_EXPORT_KEEP
-    assert nightly[-1].startswith("2026"), "the newest survives"
-    assert "20260801T000000Z-nightly.jsonl" not in nightly, "the oldest is rotated out"
+    assert nightly == [*stale[1 - SP.GRAPH_EXPORT_KEEP:], written.name], "the newest stay, the oldest go"
     assert by_hand.exists(), "a dump taken by hand must survive rotation"
 
 
