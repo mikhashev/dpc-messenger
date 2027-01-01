@@ -6,7 +6,8 @@
   - Same style (`generate_similar`): the engine (YuE2, on the program the report names; ACE-Step's same style was
     withdrawn, Mike 2026-12-21, so its choice is shown disabled with the core's reason), Keep checkboxes with the values the person
     types, the style description built from them until edited, lyrics none / new / reuse (the track's stored
-    lyrics, the core fills them). On yue2 the opening section of the track (the first 30 s, or the waveform
+    lyrics, the core fills them); under new the person may type their own text and check it with "Prepare lyrics"
+    (MusicLyricsPrep.svelte, as in Create); left empty, the song goes without lyrics (YuE2 writes none). On yue2 the opening section of the track (the first 30 s, or the waveform
     selection) is the song's prompt and is cut off each take, a checked Keep box left empty and an empty style
     are filled by the describer, and "Describe source" fills the fields first for the person to edit; on
     acestep, description or the source's audio as a reference (a timbre reference, marked unverified);
@@ -23,6 +24,8 @@
 
 <script lang="ts">
   import { onMount, untrack } from 'svelte';
+  import MusicLyricsPrep from './MusicLyricsPrep.svelte';
+  import { stressMarkNote, undoInsertedMarks, type LyricsPrepState } from '$lib/utils/musicLyricsPrep';
   import { describeSource, musicJobs, proposeSong, refreshCapabilities } from '$lib/services/musicJobs';
   import {
     ACESTEP_COVER_OFFER,
@@ -141,6 +144,30 @@
     errors = {};
     done = '';
     described = '';
+  }
+
+  // -- prepare lyrics (MusicLyricsPrep.svelte), for the person's own text -----------------
+  // The check is not recorded in the job: a same-style job takes no `lyrics_prep`.
+
+  let prepOpen = $state(false);
+  /** What "Use marked lyrics" replaced, for Undo. */
+  let usedMarks = $state<{ lyrics: string; marked: string; count: number } | null>(null);
+  let ownLyrics = $derived(form.lyricsText.trim() !== '');
+  let markNote = $derived(stressMarkNote(form.lyricsText, form.engine));
+  // As in Create: Undo takes out only the marks the marking added, past the person's typing.
+  let undoable = $derived(usedMarks !== null
+    && undoInsertedMarks(usedMarks.lyrics, usedMarks.marked, form.lyricsText) !== form.lyricsText);
+
+  function useMarked(marked: string, state: LyricsPrepState) {
+    usedMarks = { lyrics: form.lyricsText, marked, count: state.record.marks_inserted ?? 0 };
+    form.lyricsText = marked;
+    prepOpen = false;
+  }
+
+  function undoMarks() {
+    if (!usedMarks) return;
+    form.lyricsText = undoInsertedMarks(usedMarks.lyrics, usedMarks.marked, form.lyricsText);
+    usedMarks = null;
   }
 
   function useSelection() {
@@ -319,11 +346,11 @@
         <span class="field-label">Lyrics</span>
         <select class="list-select" bind:value={form.lyricsMode}>
           <option value="none">None (instrumental)</option>
-          <option value="new">New (the engine writes them)</option>
+          <option value="new">New (your own text)</option>
           <option value="reuse">Reuse this track's lyrics</option>
         </select>
       </label>
-      {#if form.lyricsMode === 'new'}
+      {#if form.lyricsMode === 'new' && !ownLyrics}
         <label class="field">
           <span class="field-label">Theme (optional)</span>
           <input class="text-input" type="text" bind:value={form.lyricsTheme} placeholder="e.g. night roads" />
@@ -339,6 +366,27 @@
         </label>
       {/if}
     </div>
+    {#if form.lyricsMode === 'new'}
+      <label class="field-label" for="similar-lyrics">Your lyrics (optional)</label>
+      <textarea id="similar-lyrics" class="text-input lyrics" rows="8" bind:value={form.lyricsText}
+        placeholder={'empty: the song is sent without lyrics\n\n[verse]\nFirst line of the song'} aria-describedby="similar-lyrics-help"></textarea>
+      <p id="similar-lyrics-help" class="muted tiny">Section tags such as [verse], [chorus], [bridge] are allowed. The text is sent as written, stress marks included.</p>
+      <div class="form-row">
+        <button type="button" class="small-btn" onclick={() => (prepOpen = !prepOpen)} disabled={!ownLyrics && !prepOpen}
+          aria-expanded={prepOpen}
+          title="Counts syllables per line, checks the meter and the stress marks, and finds the stress of Russian words">Prepare lyrics</button>
+      </div>
+      {#if usedMarks && undoable}
+        <p class="muted tiny" role="status">Marked lyrics are in the box: {usedMarks.count} stress {usedMarks.count === 1 ? 'mark' : 'marks'} added.
+          <button type="button" class="small-btn" onclick={undoMarks}>Undo</button></p>
+      {/if}
+      {#if markNote}<p class="warn-text" role="status">{markNote}</p>{/if}
+      {#if prepOpen}
+        <div class="prep-host">
+          <MusicLyricsPrep text={form.lyricsText} engine={form.engine} onprepared={() => {}} onuse={useMarked} onclose={() => (prepOpen = false)} />
+        </div>
+      {/if}
+    {/if}
     {#if form.engine === 'acestep' && form.reference === 'audio'}<p class="muted tiny">{REFERENCE_NOTE}</p>{/if}
   {:else}
     <div class="form-row">
@@ -463,6 +511,25 @@
   .keep-row { display: grid; grid-template-columns: auto 140px minmax(0, 1fr); align-items: center; gap: 8px; }
   .words-first { display: flex; align-items: center; gap: 8px; }
   .keep-name { white-space: nowrap; }
+  .lyrics { width: 100%; box-sizing: border-box; resize: vertical; min-height: 120px; font-family: ui-monospace, 'Cascadia Mono', Consolas, monospace; line-height: 1.45; }
+  .warn-text { margin: 0; font-size: 12px; color: #f0c674; }
+  /* MusicLyricsPrep takes its look from MusicCreate's root; here these rules give it the same. */
+  .prep-host :global(.card) { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; background: var(--bg-primary, #14161a); border: 1px solid var(--border-color, #2c3036); border-radius: 8px; }
+  .prep-host :global(.section-head), .prep-host :global(.form-row) { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .prep-host :global(.section-label) { font-size: 12px; font-weight: 700; letter-spacing: 0.06em; color: var(--text-secondary, #a9b0bb); }
+  .prep-host :global(.muted) { color: var(--text-secondary, #a9b0bb); }
+  .prep-host :global(.small) { font-size: 13px; }
+  .prep-host :global(.tiny) { font-size: 12px; }
+  .prep-host :global(p) { margin: 0; }
+  .prep-host :global(.field-error) { font-size: 12px; color: #f5a5a5; }
+  .prep-host :global(.warn-text) { font-size: 12px; color: #f0c674; }
+  .prep-host :global(.small-btn), .prep-host :global(.chip) { padding: 3px 10px; border-radius: 6px; border: 1px solid #3a3f46; background: transparent; color: #c9d1d9; font-size: 12px; cursor: pointer; }
+  .prep-host :global(.chip) { border-radius: 12px; padding: 2px 8px; }
+  .prep-host :global(.small-btn:hover:not(:disabled)), .prep-host :global(.chip:hover) { background: #2c3036; color: #ffffff; }
+  .prep-host :global(.small-btn:disabled) { opacity: 0.5; cursor: default; }
+  .prep-host :global(.small-btn.primary) { border-color: #58a6ff; color: #58a6ff; }
+  .prep-host :global(.tag) { font-size: 11px; padding: 1px 6px; border-radius: 5px; background: #31353d; color: #c9d1d9; white-space: nowrap; }
+  .prep-host :global(.tag.warn) { background: #3d3016; color: #f0c674; }
   .form-row { display: flex; flex-wrap: wrap; gap: 10px; align-items: flex-end; }
   .field { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
   .text-input, .list-select {
@@ -489,7 +556,7 @@
   .small-btn:hover:not(:disabled) { background: #2c3036; color: #ffffff; }
   .small-btn:disabled { opacity: 0.5; cursor: default; }
   .small-btn.primary { border-color: #58a6ff; color: #58a6ff; }
-  button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px solid #58a6ff; outline-offset: 1px; }
+  button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible { outline: 2px solid #58a6ff; outline-offset: 1px; }
   @media (max-width: 480px) {
     .keep-row { grid-template-columns: auto minmax(0, 1fr); }
     .keep-row .text-input, .keep-row .list-select { grid-column: 1 / -1; }

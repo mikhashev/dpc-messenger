@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import create from './music/MusicCreate.svelte?raw';
+import similar from './music/MusicSimilar.svelte?raw';
 import prep from './music/MusicLyricsPrep.svelte?raw';
 import core from '../coreService.ts?raw';
 
@@ -18,6 +19,19 @@ describe('Prepare lyrics in the Create panel', () => {
         expect(create).toContain('lyricsPrep: state');
         expect(create).toContain('undoInsertedMarks(usedMarks.lyrics, usedMarks.marked, $musicCreateDraft.lyrics) !== $musicCreateDraft.lyrics');
         expect(create).toContain('onclick={undoMarks}');
+    });
+
+    it('is offered for the person\'s own text of a same-style song too, with Undo, and not in a cover (no text is typed there)', () => {
+        expect(similar).toContain("import MusicLyricsPrep from './MusicLyricsPrep.svelte';");
+        expect(similar).toContain('<MusicLyricsPrep text={form.lyricsText} engine={form.engine}');
+        expect(similar).toContain('undoInsertedMarks(usedMarks.lyrics, usedMarks.marked, form.lyricsText) !== form.lyricsText');
+        expect(similar).toContain('onclick={undoMarks}');
+        // YuE2, the one same-style engine, writes no lyrics: the form does not promise it
+        expect(similar).not.toContain('the engine writes them');
+        const box = similar.indexOf('id="similar-lyrics"');
+        expect(box).toBeGreaterThan(similar.indexOf("{#if form.lyricsMode === 'new'}"));
+        expect(box).toBeLessThan(similar.indexOf('· SheetSage2 score'));
+        expect(similar.match(/>Prepare lyrics<\/button>/g)).toHaveLength(1);
     });
 
     it('reads the report through the read-only core command and never writes the text itself', () => {

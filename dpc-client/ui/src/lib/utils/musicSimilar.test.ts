@@ -65,6 +65,36 @@ describe('the generate-similar dialog', () => {
         }
     });
 
+    it('sends the person\'s own lyrics as written, marks and line breaks included, and then no theme', () => {
+        const f = emptySimilarForm(local);
+        f.keepValues.genre = 'lo-fi';
+        f.lyricsMode = 'new';
+        f.lyricsTheme = 'rain';
+        f.lyricsText = '[verse]\nого\u0301нь\n\n[chorus]\nладонь\n';
+        const v = validateSimilarForm(f);
+        expect(v).toMatchObject({ ok: true, params: { lyrics_mode: 'new', lyrics: f.lyricsText } });
+        expect(v.ok && 'lyrics_theme' in v.params).toBe(false);
+        // a job of this type refuses a check record: it is not sent
+        expect(v.ok && 'lyrics_prep' in v.params).toBe(false);
+    });
+
+    it('sends no own lyrics when the box is blank, or under another lyrics mode or a cover', () => {
+        const f = emptySimilarForm(local);
+        f.keepValues.genre = 'lo-fi';
+        f.lyricsTheme = 'rain';
+        f.lyricsText = ' \n ';
+        const blank = validateSimilarForm({ ...f, lyricsMode: 'new' });
+        expect(blank).toMatchObject({ ok: true, params: { lyrics_theme: 'rain' } });
+        expect(blank.ok && 'lyrics' in blank.params).toBe(false);
+        f.lyricsText = 'my line';
+        for (const other of [{ ...f, lyricsMode: 'none' as const }, { ...f, lyricsMode: 'reuse' as const },
+                             { ...emptySimilarForm(local, 'cover'), caption: 'jazz', captionEdited: true, lyricsMode: 'new' as const, lyricsText: 'my line' }]) {
+            const v = validateSimilarForm(other);
+            expect(v.ok).toBe(true);
+            expect(v.ok && 'lyrics' in v.params).toBe(false);
+        }
+    });
+
     it('sends a cover on yue2 by default with the lead melody and no duration; acestep with the strength', () => {
         const f = emptySimilarForm(local, 'cover');
         expect(f.engine).toBe('yue2');

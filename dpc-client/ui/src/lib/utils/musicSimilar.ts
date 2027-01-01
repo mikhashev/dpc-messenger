@@ -81,6 +81,8 @@ export interface SimilarForm {
     captionEdited: boolean;
     lyricsMode: LyricsMode;
     lyricsTheme: string;
+    /** Same style, `lyricsMode` new: the person's own text, sent as written; '' sends none (YuE2 writes no text). */
+    lyricsText: string;
     reference: 'description' | 'audio';
     engine: SongEngine;
     /** The person picked the engine of this mode: the capability report no longer moves it. */
@@ -117,7 +119,7 @@ export function emptySimilarForm(source: SongSource, mode: SongMode = 'same_styl
     const end = source.durationS ? Math.min(SECTION.default, Math.floor(source.durationS * 25) / 25) : SECTION.default;
     return {
         mode, title: '', source, keep: { ...KEEP_DEFAULT }, keepValues, caption: '', captionEdited: false, lyricsMode: 'none',
-        lyricsTheme: '', reference: 'description', engine: 'yue2', engineChosen: false, coverScore: 'melody',
+        lyricsTheme: '', lyricsText: '', reference: 'description', engine: 'yue2', engineChosen: false, coverScore: 'melody',
         coverLyrics: 'reuse', coverStrength: 1, backbone: 'stock', seed: '', vocalNotes: '', sectionStart: '0', sectionEnd: String(end), sectionWordsFirst: true,
         variants: 2, durationS: String(Math.min(Math.max(d, DURATION.acestep.min), DURATION.acestep.max)),
         vocalLanguage: '',
@@ -380,7 +382,9 @@ export function validateSimilarForm(form: SimilarForm): SimilarValidation {
     } else {
         params.keep = keptValues(form);
         params.lyrics_mode = form.lyricsMode;
-        if (form.lyricsMode === 'new' && form.lyricsTheme.trim()) params.lyrics_theme = form.lyricsTheme.trim();
+        // A theme stands in for a text: with the person's own text it is not sent.
+        if (form.lyricsMode === 'new' && form.lyricsText.trim()) params.lyrics = form.lyricsText;
+        else if (form.lyricsMode === 'new' && form.lyricsTheme.trim()) params.lyrics_theme = form.lyricsTheme.trim();
         if (engine === 'yue2') {
             const asked = keepFromSource(form);
             if (asked.length) params.keep_from_source = asked;

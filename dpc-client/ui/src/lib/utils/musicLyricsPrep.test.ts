@@ -72,6 +72,7 @@ describe('labels', () => {
     it('names a status the way a person reads it', () => {
         expect(statusLabel(word({ status: 'ambiguous' }))).toBe('ambiguous');
         expect(statusLabel(word({ status: 'unknown', reason: 'dictionary_missing' }))).toBe('unknown (no dictionary)');
+        expect(statusLabel(word({ status: 'unknown', reason: 'dictionary_not_given' }))).toBe('unknown (dictionary not used)');
         expect(statusLabel(word({ status: 'resolved', source: 'person' }))).toBe('your pick');
         expect(statusLabel(word({ status: 'resolved', source: 'dictionary' }))).toBe('stress found');
         expect(statusLabel(word({ status: 'author_marked', source: 'yo' }))).toBe('marked by ё');
@@ -99,6 +100,9 @@ describe('labels', () => {
         expect(dictionaryLine({ state: 'missing', message: 'x' })).toContain('not installed');
         expect(dictionaryLine({ state: 'missing' })).toContain('Meter and mark checks still work');
         expect(dictionaryLine({ state: 'error', message: 'bad file' })).toContain('unreadable: bad file');
+        // a check made without a dictionary never says that none is installed
+        expect(dictionaryLine({ state: 'not_given', message: 'x' })).toContain('not used in this check');
+        expect(dictionaryLine({ state: 'not_given' })).not.toContain('not installed');
     });
 
     it('sums the report in one line', () => {

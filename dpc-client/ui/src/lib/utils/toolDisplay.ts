@@ -154,6 +154,7 @@ const TOOL_DISPLAY: Record<string, ToolDisplayEntry> = {
     music_list_takes:   { label: 'Music takes',        category: 'music', argExtract: jobArg },
     music_list_library: { label: 'Music library',      category: 'music', argExtract: patternArg },
     music_get_lyrics:   { label: 'Track lyrics',       category: 'music', argExtract: trackArg },
+    music_prepare_lyrics: { label: 'Prepare lyrics',   category: 'music' },
     music_describe_track: { label: 'Describe track',   category: 'music', argExtract: trackOrTakeArg },
     music_playlist_add: { label: 'Add to playlist',    category: 'music' },
     music_inspect_track: { label: 'Inspect track',     category: 'music', argExtract: trackOrTakeArg },

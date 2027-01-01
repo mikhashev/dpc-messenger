@@ -1,5 +1,5 @@
 /**
- * The "Music" category of the agent permissions panel (ADR-051 D42, D43): the twelve
+ * The "Music" category of the agent permissions panel (ADR-051 D42, D43): the thirteen
  * `music_*` tools and `chat_post_file`, with their names as the backend registers them
  * (`dpc_agent/tools/music.py`, `tools/chat_files.py`).
  *
@@ -36,6 +36,7 @@ export const MUSIC_TOOL_CATEGORY: PermissionCategory = {
     { key: 'music_list_takes', label: 'List Takes', desc: "A job's takes: id, length, loudness, QA verdict, file" },
     { key: 'music_list_library', label: 'List Library', desc: "The music library's tracks and your playlists (read-only)" },
     { key: 'music_get_lyrics', label: 'Get Lyrics', desc: "A library track's lyrics from what DPC stores locally (never asks the internet)" },
+    { key: 'music_prepare_lyrics', label: 'Prepare Lyrics', desc: 'Check a lyrics text before a song: stress marks against the Russian dictionary, homographs, meter (reads only, no GPU)' },
     { key: 'music_describe_track', label: 'Describe Track', desc: 'Hear what a library track or generated take sounds like via Music Flamingo (~9.5 GB GPU on cache miss)' },
     { key: 'music_playlist_add', label: 'Add to Playlist', desc: 'Add library tracks to the end of one of your playlists' },
     { key: 'music_inspect_track', label: 'Inspect Track', desc: 'What the spectrogram and loudness show of a track or take, in numbers: clipped places, top-end cut, silences, LUFS (no GPU)' },

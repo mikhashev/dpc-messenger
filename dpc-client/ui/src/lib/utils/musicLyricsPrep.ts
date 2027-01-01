@@ -54,7 +54,8 @@ export interface PrepIssue {
 }
 
 export interface PrepDictionary {
-    state: 'ok' | 'missing' | 'error';
+    /** `not_given`: the check was made without a dictionary, which says nothing about the disk. */
+    state: 'ok' | 'missing' | 'error' | 'not_given';
     message?: string | null;
     source?: string | null;
     licence?: string | null;
@@ -79,7 +80,7 @@ export interface PrepReport {
         audit_issues: Record<string, number>;
         marks_insertable: number;
         marks_chosen: number;
-        pronunciation: 'checked' | 'open_spots' | 'dictionary_missing' | 'not_applicable';
+        pronunciation: 'checked' | 'open_spots' | 'dictionary_missing' | 'dictionary_not_given' | 'not_applicable';
     };
     ignored_choices: string[];
     marked_text: string;
@@ -110,6 +111,7 @@ export function needsAttention(w: PrepWord): boolean {
 
 export function statusLabel(w: PrepWord): string {
     if (w.status === 'unknown' && w.reason === 'dictionary_missing') return 'unknown (no dictionary)';
+    if (w.status === 'unknown' && w.reason === 'dictionary_not_given') return 'unknown (dictionary not used)';
     if (w.status === 'unknown' && w.reason === 'too_many_combinations') return 'unknown (too many readings)';
     if (w.status === 'resolved' && w.source === 'person') return 'your pick';
     if (w.status === 'author_marked' && w.source === 'yo') return 'marked by ё';
@@ -153,6 +155,7 @@ export function dictionaryLine(d: PrepDictionary): string {
         return `Russian stress dictionary: ${bits.join(', ')}`;
     }
     if (d.state === 'error') return `Russian stress dictionary unreadable: ${d.message ?? 'unknown error'}. Meter and mark checks still work.`;
+    if (d.state === 'not_given') return 'Russian stress dictionary not used in this check: stress is not looked up. Meter and mark checks still work.';
     return 'Russian stress dictionary not installed: stress is not looked up. Meter and mark checks still work.';
 }
 
