@@ -11,6 +11,9 @@ mod audio_recorder;
 // Linux: render the webview on the CPU when the display adapter calls for it
 mod webview_rendering;
 
+// Linux: keep WebKit off the accessibility bus when no screen reader is on
+mod accessibility_bus;
+
 // File metadata helper for dynamic timeout calculation (v0.11.2+)
 #[tauri::command]
 fn get_file_metadata(path: String) -> Result<FileMetadata, String> {
@@ -55,6 +58,7 @@ struct FileMetadata {
 fn main() {
     // Before any thread and before the webview exists; nothing off Linux.
     webview_rendering::apply();
+    accessibility_bus::apply();
 
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())

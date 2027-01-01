@@ -219,6 +219,14 @@ of generation 7.5 (Haswell) or older. The terminal shows one line saying what wa
 why. A value you set yourself wins: `WEBKIT_DISABLE_COMPOSITING_MODE=0 npm run tauri dev`
 keeps GPU rendering, and `=1` forces the CPU.
 
+**The window and a screen reader (Linux).** WebKitGTK also aborts when the text selection moves
+over letters outside Latin-1 while a program listens on the accessibility bus. So the app keeps
+the page off that bus (`WEBKIT_A11Y_BUS_ADDRESS=`, an empty value) when no screen reader is on.
+With Orca or Odilia running, or with the desktop's screen-reader switch on, nothing is changed
+and the reader can read the window. The choice is made when the window starts: start the reader
+first, or restart the window after it. The terminal shows one line saying what was decided. A
+value you set yourself wins.
+
 ---
 
 ## Updating an existing copy
